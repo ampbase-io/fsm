@@ -358,32 +358,39 @@ func (s *objectStore) appendStart(ctx context.Context, run Run, event *fsmv1.Sta
 		return err
 	}
 
-	// 2. Write the START event.
-	if err := s.putIdempotent(ctx, eventKey, eventBytes); err != nil {
-		return err
-	}
-
-	// 3. Record the run in the per-resource index. Unlike the lock (deleted at FINISH) and
-	// events (deleted at archival), index markers persist, so past runs stay enumerable.
+	// 2–4. Write the START event, the index marker and the parent link together. The RFC writes
+	// them in turn, but none reads another and none counts without the manifest: a crash leaves a
+	// subset of them beside a lock the reaper deletes, a marker Runs lists and a link
+	// ActiveChildren skips.
 	indexKey := s.runIndexKey(event.GetResourceType(), event.GetId(), event.GetAction(), run.StartVersion)
-	if err := s.putIdempotent(ctx, indexKey, nil); err != nil {
+	err = together(
+		func() error { return s.putIdempotent(ctx, eventKey, eventBytes) },
+		func() error { return s.putIdempotent(ctx, indexKey, nil) },
+		func() error { return s.linkParent(ctx, run.Parent, run.StartVersion) },
+	)
+	if err != nil {
 		return err
 	}
 
-	// 4. Record the parent-child relationship. Before the manifest, so the link can only be
-	// missing from a run that does not exist: everything up to here is provisional (a crash
-	// leaves a lock the reaper deletes, and ActiveChildren skips a child with no manifest),
-	// while a failure after the manifest would leave a live run its parent can never find.
-	if err := s.linkParent(ctx, run.Parent, run.StartVersion); err != nil {
-		return err
-	}
-
-	// 5. Create the manifest, leased to this node: the run exists from here.
+	// 5. Create the manifest, leased to this node: the run exists from here. It stays last and
+	// alone, after every write above has landed, so a live run is never missing its START event
+	// or the link its parent finds it by.
 	manifestBytes, err := s.startManifest(ctx, run, event, start, eventKey, runVersionBytes)
 	if err != nil {
 		return err
 	}
 	return s.createRunManifest(ctx, run, lockKey, manifestBytes, start.Unowned)
+}
+
+// together runs independent writes concurrently and returns every error they met.
+func together(writes ...func() error) error {
+	errs := make([]error, len(writes))
+	var wg sync.WaitGroup
+	for i, write := range writes {
+		wg.Go(func() { errs[i] = write() })
+	}
+	wg.Wait()
+	return errors.Join(errs...)
 }
 
 // startManifest materializes a new run's initial manifest. By default it is leased to this node
