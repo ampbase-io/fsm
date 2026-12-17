@@ -119,6 +119,11 @@ backend's distributed-execution design is the active work.
   - `$(go env GOROOT)/bin/gofmt -l .` — the toolchain's gofmt, not the one on `PATH` (an older
     gofmt false-positives on generic methods).
   - `go mod tidy && git diff --exit-code go.mod go.sum` — CI's tidiness gate, in both modules.
+- **Object-backend latency and write volume** are measured against a real bucket, never the fake:
+  `FSM_BENCH_BUCKET=<bucket> go test -run '^$' -bench ObjectStore -benchtime 20x .` with the AWS
+  SDK's environment (`AWS_ENDPOINT_URL_S3`, credentials) set (`objstore_bench_test.go`; skipped
+  when the bucket is unset). A change to the object backend's request pattern reports before and
+  after from it.
 - **Proto:** regenerate with `go run github.com/bufbuild/buf/cmd/buf@v1.28.1 generate`.
 - **Storage prerequisite:** the backend assumes conditional writes are exclusive and reads
   linearizable **across every region a node runs in**. That is a property of the bucket's location

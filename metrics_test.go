@@ -47,7 +47,7 @@ func TestStorageOutcome(t *testing.T) {
 
 // testInstruments builds instruments that record nowhere, for store-level tests that construct
 // an objectStore directly.
-func testInstruments(t *testing.T) *instruments {
+func testInstruments(t testing.TB) *instruments {
 	t.Helper()
 	i, err := newInstruments(noop.NewMeterProvider().Meter("fsm"))
 	if err != nil {

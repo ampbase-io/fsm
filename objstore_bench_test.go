@@ -1,0 +1,307 @@
+package fsm
+
+import (
+	"context"
+	"log/slog"
+	"net/http"
+	"os"
+	"slices"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/ampbase-io/fsm/fsmtest/fake"
+
+	awshttp "github.com/aws/aws-sdk-go-v2/aws/transport/http"
+	awsconfig "github.com/aws/aws-sdk-go-v2/config"
+	"github.com/aws/aws-sdk-go-v2/service/s3"
+	"github.com/oklog/ulid/v2"
+)
+
+// benchBucketEnv names the real bucket the object storage benchmarks run against, reached through
+// the AWS SDK's default configuration (AWS_ENDPOINT_URL_S3, AWS_REGION, credentials). Unset skips
+// them: a fake answers in microseconds, so it measures none of what these report.
+const benchBucketEnv = "FSM_BENCH_BUCKET"
+
+// benchIdleEnv overrides how long BenchmarkObjectStoreIdle holds its runs, as a Go duration.
+const benchIdleEnv = "FSM_BENCH_IDLE"
+
+// benchIdleRuns is how many runs BenchmarkObjectStoreIdle holds in a transition at once.
+const benchIdleRuns = 4
+
+// requests is a count of wire requests, by what each costs on object storage.
+type requests struct{ puts, gets, lists, deletes int64 }
+
+func (r requests) plus(o requests) requests {
+	return requests{r.puts + o.puts, r.gets + o.gets, r.lists + o.lists, r.deletes + o.deletes}
+}
+
+func (r requests) minus(o requests) requests {
+	return requests{r.puts - o.puts, r.gets - o.gets, r.lists - o.lists, r.deletes - o.deletes}
+}
+
+func (r requests) writes() int64 { return r.puts + r.deletes }
+
+func (r requests) reads() int64 { return r.gets + r.lists }
+
+// requestCounter counts every request an S3 client sends, the SDK's resent attempts included.
+type requestCounter struct {
+	next http.RoundTripper
+
+	mu   sync.Mutex
+	sent requests
+}
+
+func (c *requestCounter) RoundTrip(req *http.Request) (*http.Response, error) {
+	c.count(req)
+	return c.next.RoundTrip(req)
+}
+
+func (c *requestCounter) count(req *http.Request) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	switch {
+	case req.Method == http.MethodPut:
+		c.sent.puts++
+	case req.Method == http.MethodDelete:
+		c.sent.deletes++
+	case req.URL.Query().Has("list-type"):
+		c.sent.lists++
+	default:
+		c.sent.gets++
+	}
+}
+
+func (c *requestCounter) total() requests {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.sent
+}
+
+// openBenchBucket returns a config for the bucket under measurement, under a prefix of this
+// benchmark's own, and the counter its client sends every request through.
+func openBenchBucket(b *testing.B) (*ObjectStorageConfig, *requestCounter) {
+	b.Helper()
+
+	bucket := os.Getenv(benchBucketEnv)
+	if bucket == "" {
+		b.Skipf("%s is not set", benchBucketEnv)
+	}
+
+	counter := &requestCounter{next: awshttp.NewBuildableClient().GetTransport()}
+	awsCfg, err := awsconfig.LoadDefaultConfig(context.Background(),
+		awsconfig.WithDefaultRegion("auto"),
+		awsconfig.WithHTTPClient(&http.Client{Transport: counter}),
+	)
+	if err != nil {
+		b.Fatalf("failed to load AWS config: %v", err)
+	}
+
+	return &ObjectStorageConfig{
+		Bucket:          bucket,
+		Client:          s3.NewFromConfig(awsCfg, func(o *s3.Options) { o.UsePathStyle = true }),
+		Prefix:          "fsm-bench/" + ulid.Make().String() + "/",
+		ArchiveDisabled: true,
+	}, counter
+}
+
+func newBenchStore(b *testing.B, cfg *ObjectStorageConfig, bus EventBus) *objectStore {
+	b.Helper()
+
+	store, err := newObjectStore(context.Background(), slog.New(slog.DiscardHandler), testInstruments(b), cfg, "bench", bus, nil)
+	if err != nil {
+		b.Fatalf("failed to create object store: %v", err)
+	}
+	sweepBenchPrefix(b, store)
+	b.Cleanup(func() { store.Close() })
+	return store
+}
+
+// sweepBenchPrefix deletes everything the benchmark wrote once it ends.
+func sweepBenchPrefix(b *testing.B, store *objectStore) {
+	b.Cleanup(func() {
+		if err := store.deletePrefix(context.Background(), store.key()+"/"); err != nil {
+			b.Errorf("failed to delete benchmark objects: %v", err)
+		}
+	})
+}
+
+func benchRun() Run {
+	return Run{ID: ulid.Make().String(), StartVersion: ulid.Make(), Action: "deploy", TypeName: "orderReq"}
+}
+
+func milliseconds(d time.Duration) float64 {
+	return float64(d) / float64(time.Millisecond)
+}
+
+// reportLatency reports the median and 90th percentile of took, in milliseconds.
+func reportLatency(b *testing.B, name string, took []time.Duration) {
+	slices.Sort(took)
+	b.ReportMetric(milliseconds(took[len(took)/2]), name+"-p50-ms")
+	b.ReportMetric(milliseconds(took[len(took)*9/10]), name+"-p90-ms")
+}
+
+// phase is one store operation of a run's life, measured across a benchmark's iterations.
+type phase struct {
+	name string
+
+	op func(Run) error
+
+	took []time.Duration
+	sent requests
+}
+
+func (p *phase) measure(counter *requestCounter, run Run) error {
+	before, begin := counter.total(), time.Now()
+	err := p.op(run)
+	p.took = append(p.took, time.Since(begin))
+	p.sent = p.sent.plus(counter.total().minus(before))
+	return err
+}
+
+func (p *phase) report(b *testing.B) {
+	reportLatency(b, p.name, p.took)
+	n := float64(len(p.took))
+	b.ReportMetric(float64(p.sent.writes())/n, p.name+"-writes/op")
+	b.ReportMetric(float64(p.sent.reads())/n, p.name+"-reads/op")
+}
+
+// BenchmarkObjectStoreRun times each store operation of an unqueued run's life against a real
+// bucket, with the requests each sends. No coordinate loop runs, so no heartbeat contends.
+func BenchmarkObjectStoreRun(b *testing.B) {
+	cfg, counter := openBenchBucket(b)
+	store := newBenchStore(b, cfg, nil)
+	ctx := context.Background()
+
+	phases := []*phase{
+		{name: "start", op: func(run Run) error { return appendStarted(store, run) }},
+		{name: "set-running", op: func(run Run) error { return store.SetRunning(ctx, run) }},
+		{name: "transition", op: func(run Run) error { return appendComplete(store, run) }},
+		{name: "finish", op: func(run Run) error { return appendFinished(store, run) }},
+	}
+
+	b.ResetTimer()
+	for range b.N {
+		run := benchRun()
+		for _, p := range phases {
+			if err := p.measure(counter, run); err != nil {
+				b.Fatalf("%s: %v", p.name, err)
+			}
+		}
+	}
+	for _, p := range phases {
+		p.report(b)
+	}
+}
+
+// BenchmarkObjectStoreFinishVisible times a finish as a waiter sees it: from the FINISH append
+// beginning to a WaitRun, woken by the bus, returning.
+func BenchmarkObjectStoreFinishVisible(b *testing.B) {
+	cfg, _ := openBenchBucket(b)
+	store := newBenchStore(b, cfg, fake.NewBus())
+	ctx := context.Background()
+
+	var took []time.Duration
+	b.ResetTimer()
+	for range b.N {
+		run := benchRun()
+		if err := appendStarted(store, run); err != nil {
+			b.Fatalf("start: %v", err)
+		}
+		waited := make(chan error, 1)
+		go func() { waited <- store.WaitRun(ctx, run.StartVersion) }()
+		// The transition also gives the waiter time to subscribe and read the manifest once.
+		if err := appendComplete(store, run); err != nil {
+			b.Fatalf("transition: %v", err)
+		}
+
+		begin := time.Now()
+		finished := make(chan error, 1)
+		go func() { finished <- appendFinished(store, run) }()
+		if err := <-waited; err != nil {
+			b.Fatalf("wait: %v", err)
+		}
+		took = append(took, time.Since(begin))
+		if err := <-finished; err != nil {
+			b.Fatalf("finish: %v", err)
+		}
+	}
+	reportLatency(b, "finish-visible", took)
+}
+
+func benchIdle(b *testing.B) time.Duration {
+	b.Helper()
+
+	v := os.Getenv(benchIdleEnv)
+	if v == "" {
+		return time.Minute
+	}
+	hold, err := time.ParseDuration(v)
+	if err != nil {
+		b.Fatalf("%s: %v", benchIdleEnv, err)
+	}
+	return hold
+}
+
+// BenchmarkObjectStoreIdle holds benchIdleRuns runs in a transition on one node at the default
+// timings and reports what the node sends while nothing happens: writes per run-minute (the
+// heartbeat), and the GETs and LISTs of its claim and sweep passes per node-minute.
+func BenchmarkObjectStoreIdle(b *testing.B) {
+	cfg, counter := openBenchBucket(b)
+	hold := benchIdle(b)
+	ctx := context.Background()
+
+	m, err := New(Config{ObjectStorage: cfg, NodeID: "bench", Logger: slog.New(slog.DiscardHandler)})
+	if err != nil {
+		b.Fatalf("failed to create manager: %v", err)
+	}
+	sweepBenchPrefix(b, m.store.(*objectStore))
+	b.Cleanup(func() { m.Shutdown(5 * time.Second) })
+
+	entered := make(chan struct{}, benchIdleRuns)
+	release := make(chan struct{})
+	start, _, err := m.Register[orderReq, orderResp]("idle").
+		Start("held", func(ctx context.Context, req *Request[orderReq, orderResp]) (*Response[orderResp], error) {
+			entered <- struct{}{}
+			<-release
+			return NewResponse(&orderResp{Status: "ok"}), nil
+		}).
+		End("done").
+		Build(ctx)
+	if err != nil {
+		b.Fatalf("failed to build FSM: %v", err)
+	}
+
+	var sent requests
+	b.ResetTimer()
+	for range b.N {
+		versions := make([]ulid.ULID, benchIdleRuns)
+		for i := range versions {
+			versions[i], err = start(ctx, ulid.Make().String(), NewRequest(&orderReq{Name: "idle"}, &orderResp{}))
+			if err != nil {
+				b.Fatalf("failed to start run: %v", err)
+			}
+		}
+		for range versions {
+			<-entered
+		}
+
+		before := counter.total()
+		time.Sleep(hold)
+		sent = sent.plus(counter.total().minus(before))
+
+		for range versions {
+			release <- struct{}{}
+		}
+		for _, version := range versions {
+			if err := m.Wait(ctx, version); err != nil {
+				b.Fatalf("run failed: %v", err)
+			}
+		}
+	}
+
+	nodeMinutes := float64(b.N) * hold.Minutes()
+	b.ReportMetric(float64(sent.writes())/(nodeMinutes*benchIdleRuns), "writes/run-min")
+	b.ReportMetric(float64(sent.gets)/nodeMinutes, "gets/node-min")
+	b.ReportMetric(float64(sent.lists)/nodeMinutes, "lists/node-min")
+}
