@@ -49,7 +49,7 @@ const (
 )
 
 // doneSubject addresses the completion of a single run; a waiter subscribes to it to be
-// released the moment the run's finish cleanup lands.
+// released the moment the run's manifest turns terminal.
 func doneSubject(version ulid.ULID) string { return "fsm.run.done." + version.String() }
 
 // eventSubject addresses the per-transition stream of a single run, for live progress and

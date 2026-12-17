@@ -751,7 +751,7 @@ func TestCompletedRunLockCleanedAtStart(t *testing.T) {
 	putLock(t, a, lockKey, run.StartVersion)
 
 	next := startRun(t, a, "restart-1")
-	owner, err := a.lockOwner(ctx, lockKey)
+	owner, _, err := a.lockOwner(ctx, lockKey)
 	if err != nil || owner != next.StartVersion {
 		t.Fatalf("expected the lock held by the new run %s, got %s (err=%v)", next.StartVersion, owner, err)
 	}

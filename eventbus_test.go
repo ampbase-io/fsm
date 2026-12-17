@@ -38,8 +38,7 @@ func eventually(t *testing.T, d time.Duration, cond func() bool, msg string) {
 }
 
 // TestEventBusPublishesLifecycle verifies the publish points fire against the durable writes:
-// fsm.run.pending at start and fsm.run.done at the end of finish cleanup, both keyed to the run
-// version.
+// fsm.run.pending at start and fsm.run.done at the manifest flip, both keyed to the run version.
 func TestEventBusPublishesLifecycle(t *testing.T) {
 	bus := fake.NewBus()
 	b := newObjectBackendWithBus(t, bus, nil)
@@ -70,12 +69,12 @@ func TestEventBusPublishesLifecycle(t *testing.T) {
 	// done publishes just after the waiter is released, so give it a moment to land.
 	eventually(t, 2*time.Second, func() bool {
 		return hasPublished(bus, fsmv1.RunEventKind_RUN_EVENT_KIND_DONE, doneSubject(version), version)
-	}, "expected a done event published at finish cleanup")
+	}, "expected a done event published at finish")
 }
 
 // TestWaitWakesOnBusDone verifies WaitRun's fast path: a waiter parked on a poll floor far
 // longer than the test is released by the fsm.run.done event, cross-node, the moment the run's
-// finish cleanup lands.
+// manifest turns terminal.
 func TestWaitWakesOnBusDone(t *testing.T) {
 	bus := fake.NewBus()
 	b := newObjectBackendWithBus(t, bus, func(cfg *ObjectStorageConfig) {

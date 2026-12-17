@@ -167,11 +167,10 @@ type objectStore struct {
 	leases  map[ulid.ULID]lease
 
 	// finishes records this process's knowledge of run finishes, preserving typed run errors
-	// for same-process waiters and holding their release until the finish cleanup (lock
-	// delete, history write) lands — the visibility BoltDB waiters get. An entry is created
-	// when appendFinish begins, overwritten with the outcome when it completes, and removed if
-	// the finish fails; absence means the manifest is all there is. It is a bounded
-	// convenience, not state: evicted waiters fall back to the manifest's recorded error.
+	// for same-process waiters. An entry is created when appendFinish begins, overwritten with
+	// the outcome once the manifest is terminal, and removed if the finish fails before that;
+	// absence means the manifest is all there is. It is a bounded convenience, not state:
+	// evicted waiters fall back to the manifest's recorded error.
 	finishMu sync.Mutex
 	finishes map[ulid.ULID]runFinish
 
@@ -446,6 +445,24 @@ func (s *objectStore) deleteObject(ctx context.Context, key string) error {
 		return fmt.Errorf("delete object %s: %w", key, err)
 	}
 	return nil
+}
+
+// deleteUnchanged removes an object only while it is still the one etag was read from (If-Match).
+// An object replaced or removed since is someone else's, and leaving it is not an error.
+func (s *objectStore) deleteUnchanged(ctx context.Context, key, etag string) error {
+	start := time.Now()
+	_, err := s.client.DeleteObject(ctx, &s3.DeleteObjectInput{
+		Bucket:  &s.cfg.Bucket,
+		Key:     &key,
+		IfMatch: &etag,
+	}, leaderRouted)
+	s.instruments.observeStorage(ctx, "delete", start, err)
+	switch {
+	case err == nil, isPreconditionFailed(err), isNotFound(err):
+		return nil
+	default:
+		return fmt.Errorf("delete object %s: %w", key, err)
+	}
 }
 
 // deletePrefix lists every key under prefix and deletes it. Deleting an already-gone key is a
