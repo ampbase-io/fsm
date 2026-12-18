@@ -206,6 +206,8 @@ func (s *store) run(ctx context.Context, r request) answer {
 		return s.put(ctx, r, func(in *s3.PutObjectInput) { in.IfNoneMatch = aws.String("*") })
 	case "delete":
 		return s.remove(ctx, r)
+	case "delete-if-match":
+		return s.removeUnchanged(ctx, r)
 	case "burst":
 		return s.burst(ctx, r)
 	case "where":
@@ -242,6 +244,14 @@ func (s *store) put(ctx context.Context, r request, condition func(*s3.PutObject
 
 func (s *store) remove(ctx context.Context, r request) answer {
 	in := &s3.DeleteObjectInput{Bucket: &s.bucket, Key: &r.Key}
+	_, err := s.client.DeleteObject(ctx, in, routing(r.Routed)...)
+	return answer{OK: err == nil, Status: statusOf(err), Err: errText(err), Now: nowMs()}
+}
+
+// removeUnchanged deletes only while the object is still the one the ETag was read from, as the
+// backend's own lock release does.
+func (s *store) removeUnchanged(ctx context.Context, r request) answer {
+	in := &s3.DeleteObjectInput{Bucket: &s.bucket, Key: &r.Key, IfMatch: &r.ETag}
 	_, err := s.client.DeleteObject(ctx, in, routing(r.Routed)...)
 	return answer{OK: err == nil, Status: statusOf(err), Err: errText(err), Now: nowMs()}
 }

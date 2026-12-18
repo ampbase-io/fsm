@@ -69,3 +69,43 @@ func TestPutLeavesTheObjectWhenTheBodyIsCutOff(t *testing.T) {
 		t.Fatalf("the object holds %q after a cut-off write, want it untouched", body)
 	}
 }
+
+// TestDeleteHonoursIfMatch pins the fake to the conditional delete the backend releases a resource
+// lock with: a stale etag removes nothing, and a key rewritten after a delete carries a new etag,
+// so the etag of a deleted object can never match the run that takes the key next.
+func TestDeleteHonoursIfMatch(t *testing.T) {
+	f := NewS3(t)
+	ctx := context.Background()
+	bucket, key := f.Bucket(), "lock"
+
+	first, err := f.Client().PutObject(ctx, &s3.PutObjectInput{Bucket: &bucket, Key: &key, Body: strings.NewReader("run-one")})
+	if err != nil {
+		t.Fatalf("taking the lock: %v", err)
+	}
+
+	retaken, err := f.Client().PutObject(ctx, &s3.PutObjectInput{
+		Bucket: &bucket, Key: &key, Body: strings.NewReader("run-two"), IfMatch: first.ETag,
+	})
+	if err != nil {
+		t.Fatalf("retaking the lock: %v", err)
+	}
+
+	if _, err := f.Client().DeleteObject(ctx, &s3.DeleteObjectInput{Bucket: &bucket, Key: &key, IfMatch: first.ETag}); err == nil {
+		t.Fatal("the stale etag deleted the lock that replaced it")
+	}
+	if _, err := f.Client().GetObject(ctx, &s3.GetObjectInput{Bucket: &bucket, Key: &key}); err != nil {
+		t.Fatalf("the refused delete removed the lock anyway: %v", err)
+	}
+
+	if _, err := f.Client().DeleteObject(ctx, &s3.DeleteObjectInput{Bucket: &bucket, Key: &key, IfMatch: retaken.ETag}); err != nil {
+		t.Fatalf("the matching etag did not delete the lock: %v", err)
+	}
+
+	again, err := f.Client().PutObject(ctx, &s3.PutObjectInput{Bucket: &bucket, Key: &key, Body: strings.NewReader("run-one")})
+	if err != nil {
+		t.Fatalf("taking the lock again: %v", err)
+	}
+	if *again.ETag == *first.ETag {
+		t.Fatal("a key rewritten after a delete carries the etag of the object that was deleted")
+	}
+}

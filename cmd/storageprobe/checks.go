@@ -160,6 +160,8 @@ func (d *driver) allChecks(here, there side, routed bool) {
 		d.staleETag(writer, reader, routed)
 		d.visible(writer, reader, routed)
 		d.deleteVisible(writer, reader, routed)
+		d.conditionalDelete(writer, reader, routed)
+		d.deleteThenRecreate(writer, reader, routed)
 	}
 	d.exclusiveUpdate(here, there, routed)
 	d.exclusiveCreate(here, there, routed)
@@ -795,6 +797,123 @@ func (d *driver) counter(a, b side, routed, aborted bool) {
 	final := a.do(request{Op: "get", Key: key})
 	v, notes, detail := counterVerdict(ra, rb, d.cfg.burst, aborted, final.Body)
 	d.record(label, routed, v, detail, notes)
+}
+
+// conditionalDelete: a delete under If-Match removes the object its etag was read from and
+// refuses one that has changed since. The backend releases a resource lock this way, so a refusal
+// that deleted anyway would let a start take a resource another run holds.
+func (d *driver) conditionalDelete(writer, reader side, routed bool) {
+	var notes []string
+	for round := range d.cfg.rounds {
+		key := d.key("cdel-%s-%t-%d", writer.name, routed, round)
+		created := writer.do(request{Op: "put-if-absent", Key: key, Body: "held", Routed: routed})
+		if !created.OK {
+			notes = append(notes, fmt.Sprintf("round %d: create %s", round, describe(created)))
+			continue
+		}
+
+		// Replacing it makes the etag just read stale, as a lock retaken by another run does.
+		replaced := writer.do(request{Op: "put-if-match", Key: key, ETag: created.ETag, Body: "retaken", Routed: routed})
+		if !replaced.OK {
+			notes = append(notes, fmt.Sprintf("round %d: replace %s", round, describe(replaced)))
+			continue
+		}
+
+		stale := writer.do(request{Op: "delete-if-match", Key: key, ETag: created.ETag, Routed: routed})
+		switch {
+		case stale.OK:
+			notes = append(notes, fmt.Sprintf("round %d: the stale etag deleted the object that replaced it", round))
+			continue
+		case !refusedDelete(stale):
+			notes = append(notes, fmt.Sprintf("round %d: the stale delete %s, which is neither a refusal nor a conflict", round, describe(stale)))
+			continue
+		}
+
+		switch after := reader.do(request{Op: "get", Key: key}); {
+		case !after.OK:
+			notes = append(notes, fmt.Sprintf("round %d: reading back after the refused delete %s", round, describe(after)))
+			continue
+		case after.Body != "retaken":
+			notes = append(notes, fmt.Sprintf("round %d: the refused delete left %q", round, after.Body))
+			continue
+		}
+
+		if matched := writer.do(request{Op: "delete-if-match", Key: key, ETag: replaced.ETag, Routed: routed}); !matched.OK {
+			notes = append(notes, fmt.Sprintf("round %d: the matching delete %s", round, describe(matched)))
+		}
+	}
+	d.check("conditional delete", writer, reader, routed, verdictOf(notes, fails), d.rounds(), notes)
+}
+
+// deleteThenRecreate asks whether an etag read before a delete can remove the object that takes
+// the key afterwards. S3 etags are a hash of content, so a successor holding the same bytes is
+// expected to carry the same etag and be deletable under it; that arm is reported, not failed,
+// because the backend never recreates a lock with another run's content. A successor holding
+// *different* bytes must be safe, and that is what this fails on: it is the case the backend's
+// conditional lock release relies on.
+func (d *driver) deleteThenRecreate(writer, reader side, routed bool) {
+	var notes []string
+	sameETag := 0
+	for round := range d.cfg.rounds {
+		key := d.key("recreate-%s-%t-%d", writer.name, routed, round)
+		first := writer.do(request{Op: "put-if-absent", Key: key, Body: "run-one", Routed: routed})
+		if !first.OK {
+			notes = append(notes, fmt.Sprintf("round %d: create %s", round, describe(first)))
+			continue
+		}
+		if gone := writer.do(request{Op: "delete-if-match", Key: key, ETag: first.ETag, Routed: routed}); !gone.OK {
+			notes = append(notes, fmt.Sprintf("round %d: deleting the first object %s", round, describe(gone)))
+			continue
+		}
+
+		// The successor is another run, so its bytes differ, as two runs' lock bodies do.
+		second := writer.do(request{Op: "put-if-absent", Key: key, Body: "run-two", Routed: routed})
+		if !second.OK {
+			notes = append(notes, fmt.Sprintf("round %d: recreating the key %s", round, describe(second)))
+			continue
+		}
+
+		stale := writer.do(request{Op: "delete-if-match", Key: key, ETag: first.ETag, Routed: routed})
+		if stale.OK {
+			notes = append(notes, fmt.Sprintf("round %d: the deleted object's etag removed the run that took the key after it", round))
+			continue
+		}
+		if !refusedDelete(stale) {
+			notes = append(notes, fmt.Sprintf("round %d: the stale delete %s, which is neither a refusal nor a conflict", round, describe(stale)))
+			continue
+		}
+		if after := reader.do(request{Op: "get", Key: key}); !after.OK || after.Body != "run-two" {
+			notes = append(notes, fmt.Sprintf("round %d: after the refused delete the successor %s", round, describe(after)))
+			continue
+		}
+		writer.do(request{Op: "delete-if-match", Key: key, ETag: second.ETag, Routed: routed})
+
+		// The same bytes again. Where an etag is a hash of content this successor carries the
+		// deleted object's etag and is deletable under it, which is reported rather than failed:
+		// the backend writes a run's own version into its lock, so two runs never hold the same
+		// bytes, and nothing it does relies on this case being safe.
+		twin := d.key("twin-%s-%t-%d", writer.name, routed, round)
+		once := writer.do(request{Op: "put-if-absent", Key: twin, Body: "same", Routed: routed})
+		if !once.OK {
+			continue
+		}
+		writer.do(request{Op: "delete-if-match", Key: twin, ETag: once.ETag, Routed: routed})
+		if again := writer.do(request{Op: "put-if-absent", Key: twin, Body: "same", Routed: routed}); !again.OK {
+			continue
+		}
+		if writer.do(request{Op: "delete-if-match", Key: twin, ETag: once.ETag, Routed: routed}).OK {
+			sameETag++
+		}
+	}
+	detail := fmt.Sprintf("%s, a successor holding different bytes was always safe; one holding the same bytes was deletable under the old etag in %d of %d",
+		d.rounds(), sameETag, d.cfg.rounds)
+	d.check("delete then recreate", writer, reader, routed, verdictOf(notes, fails), detail, notes)
+}
+
+// refusedDelete reports a conditional delete the storage turned down rather than performed. A 409
+// is a concurrent conditional write on the key, which refuses this delete just as a 412 does.
+func refusedDelete(a answer) bool {
+	return a.Status == http.StatusPreconditionFailed || a.Status == http.StatusConflict
 }
 
 func (d *driver) rounds() string { return fmt.Sprintf("%d rounds", d.cfg.rounds) }

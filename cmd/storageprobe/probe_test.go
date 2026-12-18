@@ -467,3 +467,32 @@ func TestSettingsFallBackToDefaults(t *testing.T) {
 		t.Fatalf("unlabelled sides became %q and %q", cfg.region, cfg.peerRegion)
 	}
 }
+
+// TestConditionalDeleteChecksCatchAStaleDelete pins both conditional-delete checks to the failure
+// they exist for: storage that performs a delete whose If-Match no longer matches. A lock released
+// that way removes whichever run holds the resource now, not the one that asked.
+func TestConditionalDeleteChecksCatchAStaleDelete(t *testing.T) {
+	deletesAnyway := func(req *http.Request, resp *http.Response) *http.Response {
+		if req.Method == http.MethodDelete && req.Header.Get("If-Match") != "" && resp.StatusCode == http.StatusPreconditionFailed {
+			return answered(http.StatusNoContent, "")
+		}
+		return resp
+	}
+
+	for _, tc := range []struct {
+		name string
+		run  func(d *driver, here, there side)
+	}{
+		{name: "conditional delete", run: func(d *driver, here, there side) { d.conditionalDelete(here, there, true) }},
+		{name: "delete then recreate", run: func(d *driver, here, there side) { d.deleteThenRecreate(here, there, true) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d, here, there := probeOver(t, bentStore(t, deletesAnyway))
+			tc.run(d, here, there)
+
+			if got := d.last(t); got.verdict != fails {
+				t.Fatalf("verdict %s when a stale etag deleted the successor, want %s (detail: %s)", got.verdict, fails, got.detail)
+			}
+		})
+	}
+}
