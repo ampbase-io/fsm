@@ -49,6 +49,7 @@ type S3 struct {
 
 	failDelete string
 	failPut    string
+	failGet    string
 	prePut     func(key string)
 
 	puts               int
@@ -100,6 +101,14 @@ func (f *S3) SetFailDelete(key string) {
 
 // SetFailPut makes a PUT of exactly key be refused, to exercise a multi-object write that fails
 // partway through; an empty key clears it.
+// SetFailGet arms a key whose reads answer 500, so a caller that must tell a storage failure from
+// an answer can be driven down the failing path.
+func (f *S3) SetFailGet(key string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.failGet = key
+}
+
 func (f *S3) SetFailPut(key string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -250,6 +259,10 @@ func (f *S3) del(w http.ResponseWriter, r *http.Request, key string) {
 // get answers a ListObjectsV2 or a single object read. Callers hold f.mu.
 func (f *S3) get(w http.ResponseWriter, r *http.Request, bucket, key string) {
 	f.countRead(r)
+	if f.failGet != "" && key == f.failGet {
+		w.WriteHeader(http.StatusInternalServerError)
+		return
+	}
 	if r.URL.Query().Get("list-type") == "2" {
 		f.list(w, bucket, r.URL.Query().Get("prefix"))
 		return

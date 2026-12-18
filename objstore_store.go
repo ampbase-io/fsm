@@ -316,8 +316,16 @@ func (s *objectStore) takeLock(ctx context.Context, lockKey string, version ulid
 	case ownerVersion == version:
 		return nil
 	}
+	// A manifest that cannot be read is not a manifest that says the holder is finished. Only a
+	// missing one is treated as a holder still mid-start, whose lock is left alone; anything else
+	// is propagated, so a failed read is not reported to the caller as a live run.
 	manifest, _, err := s.getManifest(ctx, ownerVersion)
-	if err != nil || !manifestTerminal(manifest) {
+	switch {
+	case errors.Is(err, ErrFsmNotFound):
+		return &AlreadyRunningError{Version: ownerVersion}
+	case err != nil:
+		return err
+	case !manifestTerminal(manifest):
 		return &AlreadyRunningError{Version: ownerVersion}
 	}
 
@@ -608,26 +616,25 @@ func (s *objectStore) cleanUpFinished(ctx context.Context, run Run, manifest *fs
 		}
 	}
 
-	if err := s.writeHistory(ctx, run.StartVersion, historyFromManifest(manifest, event)); err != nil {
-		return err
-	}
+	// History is written before the queue slot is freed but does not gate it: this run is over
+	// either way, and a slot held back by a failed history write blocks the next run on a
+	// capacity-one queue until the roster entry goes stale.
+	historyErr := s.writeHistory(ctx, run.StartVersion, historyFromManifest(manifest, event))
 
 	// Free the queue slot this run held, then wake peers so a run pending on this queue is admitted
 	// at once instead of on the next periodic pass. Gated on admission-controlled runs — a
 	// delayed/run-after run holds no roster slot, and gating the wakeup keeps an ordinary finish
-	// from stampeding every node's claim loop. The publish follows the release so a woken peer
-	// reads the already-freed slot.
-	releaseQueue := admissionQueue(manifest)
-	if releaseQueue == "" {
-		return nil
+	// from stampeding every node's claim loop. The publish follows a *confirmed* release, so a
+	// woken peer never races a slot this node has not actually given back.
+	if releaseQueue := admissionQueue(manifest); releaseQueue != "" {
+		switch err := s.releaseQueued(ctx, releaseQueue, run.StartVersion); {
+		case err != nil:
+			s.logger.ErrorContext(ctx, "failed to release queue slot", "error", err, versionAttr(run.StartVersion), "queue", releaseQueue)
+		case busIsLive(s.bus):
+			s.publishControl(subjectPending, fsmv1.RunEventKind_RUN_EVENT_KIND_PENDING, run.StartVersion, "")
+		}
 	}
-	if err := s.releaseQueued(ctx, releaseQueue, run.StartVersion); err != nil {
-		s.logger.ErrorContext(ctx, "failed to release queue slot", "error", err, versionAttr(run.StartVersion), "queue", releaseQueue)
-	}
-	if busIsLive(s.bus) {
-		s.publishControl(subjectPending, fsmv1.RunEventKind_RUN_EVENT_KIND_PENDING, run.StartVersion, "")
-	}
-	return nil
+	return historyErr
 }
 
 func appendUniqueState(states []string, state string) []string {
