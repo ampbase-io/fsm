@@ -229,10 +229,15 @@ func (s *objectStore) nodeID() string {
 	return s.node
 }
 
-// consistentRead routes the request to the leader on Tigris so reads observe all prior
-// writes, which the read-then-conditional-write flows depend on. Other S3 implementations
-// ignore the header (S3 itself is strongly consistent).
-func consistentRead(o *s3.Options) {
+// leaderRouted routes the request to the leader on Tigris. Every request carries it, writes as
+// much as reads: across regions a conditional write without it is decided against the writing
+// region's own view, so two nodes in two regions both win one compare-and-swap. Other S3
+// implementations ignore the header (S3 itself is strongly consistent).
+//
+// This departs from the object-storage RFC, which describes the header as a read mechanism and
+// takes conditional writes to be linearizable per object on their own. They are not, outside the
+// bucket's own region.
+func leaderRouted(o *s3.Options) {
 	o.APIOptions = append(o.APIOptions, smithyhttp.SetHeaderValue("X-Tigris-Consistent", "true"))
 }
 
@@ -374,7 +379,7 @@ func (s *objectStore) putConditional(ctx context.Context, key string, body []byt
 		in := &s3.PutObjectInput{Bucket: &s.cfg.Bucket, Key: &key, Body: bytes.NewReader(body)}
 		set(in)
 		start := time.Now()
-		_, err := s.client.PutObject(ctx, in)
+		_, err := s.client.PutObject(ctx, in, leaderRouted)
 		s.instruments.observeStorage(ctx, "put", start, err)
 		switch {
 		case err == nil:
@@ -435,7 +440,7 @@ func (s *objectStore) deleteObject(ctx context.Context, key string) error {
 	_, err := s.client.DeleteObject(ctx, &s3.DeleteObjectInput{
 		Bucket: &s.cfg.Bucket,
 		Key:    &key,
-	})
+	}, leaderRouted)
 	s.instruments.observeStorage(ctx, "delete", start, err)
 	if err != nil {
 		return fmt.Errorf("delete object %s: %w", key, err)
@@ -464,7 +469,7 @@ func (s *objectStore) getObject(ctx context.Context, key string) ([]byte, string
 	resp, err := s.client.GetObject(ctx, &s3.GetObjectInput{
 		Bucket: &s.cfg.Bucket,
 		Key:    &key,
-	}, consistentRead)
+	}, leaderRouted)
 	// Observe the raw error before the 404 wrap so not_found classifies correctly.
 	s.instruments.observeStorage(ctx, "get", start, err)
 	if err != nil {
@@ -494,7 +499,7 @@ func (s *objectStore) listKeys(ctx context.Context, prefix string) ([]string, er
 
 	for paginator.HasMorePages() {
 		start := time.Now()
-		page, err := paginator.NextPage(ctx, consistentRead)
+		page, err := paginator.NextPage(ctx, leaderRouted)
 		s.instruments.observeStorage(ctx, "list", start, err)
 		if err != nil {
 			return nil, fmt.Errorf("list objects with prefix %s: %w", prefix, err)

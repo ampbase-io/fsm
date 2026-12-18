@@ -120,6 +120,11 @@ backend's distributed-execution design is the active work.
     gofmt false-positives on generic methods).
   - `go mod tidy && git diff --exit-code go.mod go.sum` — CI's tidiness gate, in both modules.
 - **Proto:** regenerate with `go run github.com/bufbuild/buf/cmd/buf@v1.28.1 generate`.
+- **Storage prerequisite:** `cmd/storageprobe` checks that a bucket gives what the object backend
+  assumes — linearizable reads, exclusive conditional writes — from two regions at once. Run it
+  before deploying across regions, and again whenever the bucket type changes: one process per
+  region against one bucket, the side with no `FSM_PROBE_PEER` serving. Its own test runs it
+  against `fake.S3`, which proves the flow, not the bucket.
 - CI (`.github/workflows/`) runs the same: a `go` job (tidy + gofmt + build + vet + `-race`) for
   the root and for `eventbus/nats`, `buf`, CodeQL.
 
