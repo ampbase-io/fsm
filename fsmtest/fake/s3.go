@@ -206,7 +206,14 @@ func (f *S3) put(w http.ResponseWriter, r *http.Request, key string) {
 		w.WriteHeader(http.StatusPreconditionFailed)
 		return
 	}
-	body, _ := io.ReadAll(r.Body)
+	// S3 stores an object only once its whole body has arrived; a request cut off in flight is
+	// refused and leaves what was there. Keeping the bytes that did arrive would let an
+	// interrupted write truncate an object no real bucket would have touched.
+	body, err := io.ReadAll(r.Body)
+	if err != nil || (r.ContentLength >= 0 && int64(len(body)) != r.ContentLength) {
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
 	f.objects[key] = body
 	f.revs[key]++
 	if conditional && f.LostPuts > 0 {
