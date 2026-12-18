@@ -72,6 +72,11 @@ type driver struct {
 	// abort is the client-side timeout injected into half the counter's increments, scaled to the
 	// round trip so it lands inside an increment rather than before one has begun.
 	abort time.Duration
+
+	// eligibility is the bucket's location type judged on its own. A deployment needs both this
+	// and the verification below: measurements say what this bucket did under this load, and the
+	// location type says what it is promised to do under any.
+	eligibility outcome
 }
 
 func drive(ctx context.Context, s *store, cfg settings) error {
@@ -91,9 +96,7 @@ func drive(ctx context.Context, s *store, cfg settings) error {
 		return err
 	}
 	say("bucket=%s mode=%s rounds=%d burst=%d prefix=%s", s.bucket, cfg.mode, cfg.rounds, cfg.burst, d.prefix)
-	for _, s := range []side{here, there} {
-		say("%s: %s", s.name, s.do(request{Op: "where"}).Body)
-	}
+	d.checkLocation(here, there)
 	d.measureSkew(there)
 
 	switch cfg.mode {
@@ -106,6 +109,42 @@ func drive(ctx context.Context, s *store, cfg settings) error {
 
 	d.cleanUp(here)
 	return d.summarize()
+}
+
+// locationVerdict judges a bucket's location constraint against what the backend needs: that two
+// regions cannot each win the same conditional write. Tigris promises that of its Multi-region
+// and Single-region types and explicitly not of Global or Dual-region, which are strongly
+// consistent only within a region. A constraint this does not recognise is not approved: an
+// unknown promise is not a promise.
+func locationVerdict(here, there string) (verdict, string) {
+	switch {
+	case here != there:
+		return fails, fmt.Sprintf("the two regions report different location types, %q and %q", here, there)
+	case here == "":
+		return unclear, "the bucket reports no location constraint: on Tigris that is the Global default, which is not eligible, and on S3 it is us-east-1, which is — determine which before deploying"
+	case here == "global", here == "auto":
+		return fails, fmt.Sprintf("%q is strongly consistent only within a region, so two regions can each win one conditional write", here)
+	case strings.Contains(here, ","):
+		return fails, fmt.Sprintf("%q is a dual-region bucket, strongly consistent only within a region", here)
+	default:
+		return passes, fmt.Sprintf("%q is a single location, which is promised strongly consistent globally", here)
+	}
+}
+
+// checkLocation records whether the bucket may be deployed across regions at all, separately from
+// whether it behaved under load: a bucket can pass every measurement here and still be a type
+// nobody promises will pass the next one.
+func (d *driver) checkLocation(here, there side) {
+	hereIs, thereIs := here.do(request{Op: "where"}), there.do(request{Op: "where"})
+	say("%s: %s", here.name, hereIs.Body)
+	say("%s: %s", there.name, thereIs.Body)
+
+	v, detail := locationVerdict(hereIs.Location, thereIs.Location)
+	if !hereIs.OK || !thereIs.OK {
+		v, detail = unclear, fmt.Sprintf("the location could not be read: %s, %s", describe(hereIs), describe(thereIs))
+	}
+	d.eligibility = outcome{check: "bucket location type", routed: true, verdict: v, detail: detail}
+	say("%-12s %-34s %-16s %s", v, d.eligibility.check, "eligibility", detail)
 }
 
 // allChecks runs every check at one routing mode. Leader-routed runs first in every mode, so no
@@ -208,11 +247,26 @@ func (d *driver) summarize() error {
 	if plain > 0 {
 		say("plain writes: %d of %d checks did not pass", plainBad, plain)
 	}
-	if routedBad == 0 && routedUnclear == 0 {
-		say("verification passed: %d leader-routed checks", routed)
+
+	// The two requirements are reported separately, and both must hold. A bucket whose type is
+	// not eligible is not approved by having passed today's measurements.
+	eligible := d.eligibility.verdict == passes
+	verified := routedBad == 0 && routedUnclear == 0
+	say("bucket location type: %s — %s", d.eligibility.verdict, d.eligibility.detail)
+	say("leader-routed verification: %d of %d checks passed, %d inconclusive", routed-routedBad-routedUnclear, routed, routedUnclear)
+
+	switch {
+	case eligible && verified:
+		say("approved for deployment across regions")
 		return nil
+	case !eligible && !verified:
+		return fmt.Errorf("not approved: the bucket's location type is %s, and %d of %d leader-routed checks failed with %d inconclusive",
+			d.eligibility.verdict, routedBad, routed, routedUnclear)
+	case !eligible:
+		return fmt.Errorf("not approved: verification passed, but the bucket's location type is not eligible — %s", d.eligibility.detail)
+	default:
+		return fmt.Errorf("not approved: the location type is eligible, but %d of %d leader-routed checks failed and %d were inconclusive", routedBad, routed, routedUnclear)
 	}
-	return fmt.Errorf("verification failed: %d of %d leader-routed checks failed, %d were inconclusive", routedBad, routed, routedUnclear)
 }
 
 // await waits for the far side, so a machine still booting does not fail the run.
@@ -395,8 +449,8 @@ func (d *driver) discardedAck(writer, reader side, routed bool) {
 // exactly one of the two values with an ETag that matches it: never a third value, and never the
 // old body under a new ETag.
 func (d *driver) ambiguousWrite(writer, reader side, routed bool) {
-	var notes []string
-	landed, untouched, beatTheAbort := 0, 0, 0
+	var notes, unexpected []string
+	landed, untouched, finished, interrupted := 0, 0, 0, 0
 
 	// The abort has to fire while the write is still in flight, and how long that is cannot be
 	// known in advance: a warm connection to a near region answers in single-digit milliseconds, a
@@ -416,10 +470,19 @@ func (d *driver) ambiguousWrite(writer, reader side, routed bool) {
 			continue
 		}
 
+		// Only a write the injected deadline cut off was ambiguous. A 500 or a 412 is an answer,
+		// and an answer tells the writer what happened — so what the object holds afterwards says
+		// nothing about an interrupted write, and the round is set aside rather than counted.
 		attempt := writer.do(request{Op: "put-if-match", Key: key, ETag: created.ETag, Body: "after", Routed: routed, Abort: int(abort.Milliseconds())})
-		if attempt.OK {
-			beatTheAbort++
+		switch {
+		case attempt.OK:
+			finished++
 			abort = max(abortFloor, abort/2)
+		case attempt.Aborted:
+			interrupted++
+		default:
+			unexpected = append(unexpected, fmt.Sprintf("round %d: the write answered %s instead of being cut off, so the round says nothing about ambiguity", round, describe(attempt)))
+			continue
 		}
 
 		after := reader.do(request{Op: "get", Key: key})
@@ -436,14 +499,15 @@ func (d *driver) ambiguousWrite(writer, reader side, routed bool) {
 			notes = append(notes, fmt.Sprintf("round %d: left %q, which is neither value", round, after.Body))
 		}
 	}
-	// A round the write finished before the abort was never ambiguous. If no round was, the check
-	// exercised only the ordinary path and has shown nothing about ambiguity.
-	detail := fmt.Sprintf("%s, %d landed, %d untouched, %d finished before the abort, final abort %s", d.rounds(), landed, untouched, beatTheAbort, abort.Round(time.Millisecond))
-	v := verdictOf(notes, fails)
-	if v == passes && beatTheAbort == d.cfg.rounds {
+	// If no write was ever cut off, the check exercised only the ordinary path and has shown
+	// nothing about ambiguity, whatever the rounds that did run concluded.
+	detail := fmt.Sprintf("%s, %d interrupted (%d landed, %d untouched), %d finished first, final abort %s",
+		d.rounds(), interrupted, landed, untouched, finished, abort.Round(time.Millisecond))
+	v := worstOf(notes, unexpected)
+	if v == passes && interrupted == 0 {
 		v, detail = unclear, detail+"; no write was interrupted, so ambiguity was not exercised"
 	}
-	d.check("ambiguous write", writer, reader, routed, v, detail, notes)
+	d.check("ambiguous write", writer, reader, routed, v, detail, append(notes, unexpected...))
 }
 
 // staleETag: a conditional write on an ETag several writes out of date is refused and leaves the

@@ -126,8 +126,11 @@ backend's distributed-execution design is the active work.
   Single-region** bucket, both measured exclusive from two regions; **Global** (the default that
   `fly storage create` gives) and **Dual-region** promise strong consistency only within a region,
   and two regions each win the same CAS. `cmd/storageprobe` is the check — one process per region
-  against one bucket, the side with no `FSM_PROBE_PEER` serving. Run it before deploying across
-  regions and whenever the bucket's type changes. `FSM_PROBE_MODE` is `verify`
+  against one bucket, the side with no `FSM_PROBE_PEER` serving. It approves a bucket only when
+  **both** hold: the location type is eligible, and every leader-routed check passed. They are
+  separate requirements on purpose — a Global bucket passes the measurements and is still not a
+  bucket to deploy across regions, because what it did under one load is not what it promises
+  under the next. Run it before deploying across regions and whenever the bucket's type changes. `FSM_PROBE_MODE` is `verify`
   (leader-routed only, the deployment gate), `compare` (both routing modes, routed decides the
   exit status) or `control` (same, labelling the unrouted runs as controls). Its own tests run it
   against `fake.S3` and bend what storage answers; they prove the harness, never the bucket.
