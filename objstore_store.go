@@ -255,6 +255,17 @@ func (s *objectStore) lockOwner(ctx context.Context, lockKey string) (ulid.ULID,
 // releaseLock deletes a resource lock only while it still records version as its holder. Once a
 // run's manifest is terminal a new start may reap its lock and take the key for itself, so the
 // finished run's own delete must not land on its successor's lock.
+//
+// This deviates from the RFC's unconditional lock DELETE, and it is the fix for a race the
+// unconditional form already loses: a node that read a terminal lock, then paused while another
+// node reaped it and took the key, deletes the new holder's lock and lets a second run start on
+// the resource. Both deletes here are conditional, so the stale one is refused.
+//
+// The fix only holds once **every** worker against the bucket performs it. A worker on an earlier
+// version still deletes unconditionally, and no node can detect that; publishing done at the
+// terminal flip (see appendFinish) also shortens the gap between a lock being freed and the next
+// one being created, so the window an old worker can lose is wider than it was. Deploying this to
+// the whole fleet is a coordinated cutover the operator keeps.
 func (s *objectStore) releaseLock(ctx context.Context, lockKey string, version ulid.ULID) error {
 	owner, etag, err := s.lockOwner(ctx, lockKey)
 	switch {
