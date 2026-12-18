@@ -122,10 +122,12 @@ backend's distributed-execution design is the active work.
 - **Proto:** regenerate with `go run github.com/bufbuild/buf/cmd/buf@v1.28.1 generate`.
 - **Storage prerequisite:** the backend assumes conditional writes are exclusive and reads
   linearizable **across every region a node runs in**. That is a property of the bucket's location
-  type, not of the library: a Tigris Global bucket (the default) is strongly consistent only
-  within a region, and two regions each win the same CAS. `cmd/storageprobe` is the check — one
-  process per region against one bucket, the side with no `FSM_PROBE_PEER` serving. Run it before
-  deploying across regions and whenever the bucket's type changes. `FSM_PROBE_MODE` is `verify`
+  type, not of the library. A cluster spanning regions needs a Tigris **Multi-region or
+  Single-region** bucket, both measured exclusive from two regions; **Global** (the default that
+  `fly storage create` gives) and **Dual-region** promise strong consistency only within a region,
+  and two regions each win the same CAS. `cmd/storageprobe` is the check — one process per region
+  against one bucket, the side with no `FSM_PROBE_PEER` serving. Run it before deploying across
+  regions and whenever the bucket's type changes. `FSM_PROBE_MODE` is `verify`
   (leader-routed only, the deployment gate), `compare` (both routing modes, routed decides the
   exit status) or `control` (same, labelling the unrouted runs as controls). Its own tests run it
   against `fake.S3` and bend what storage answers; they prove the harness, never the bucket.

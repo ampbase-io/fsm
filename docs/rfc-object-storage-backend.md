@@ -48,16 +48,25 @@ S3-compatible object storage now supports conditional write operations that enab
 Tigris (Fly.io's S3-compatible object storage) supports both primitives, plus a `X-Tigris-Consistent: true` header for leader-routed consistent reads, which is essential for read-then-conditional-write patterns.
 
 > **Correction.** This paragraph, and the claim under *Consistency* below that conditional writes
-> give linearizability per object, hold **within the bucket's own region only**. Tigris's default
-> bucket location type — Global — is strongly consistent in a region and eventually consistent
-> across regions, and its documentation recommends a Multi-region or Single-region bucket for
-> workloads that issue conditional writes on the same object from more than one region. Measured
-> on a Global bucket from two regions, two `If-Match` writes on one ETag both succeeded, as did
-> two `If-None-Match` creates of one key. **A bucket location type that serializes conditional
-> writes across every region a node runs in is therefore a deployment prerequisite**, and
-> `cmd/storageprobe` is the check for it. Setting the header on writes as well as reads removed the
-> divergence in measurement, but Tigris does not document the header as applying to writes, so it
-> is defence in depth and not the guarantee the design rests on.
+> give linearizability per object, hold across regions **only for a bucket whose location type
+> promises it**. The guarantee is a property of the bucket, not of the library.
+>
+> Tigris's default location type, Global, is strongly consistent within a region and eventually
+> consistent across regions; Dual-region says the same. Multi-region and Single-region both
+> promise strong consistency globally. Measured from two regions on one continent apart,
+> `cmd/storageprobe` at 10 simultaneous pairs per check:
+>
+> | Location type | Conditional writes from two regions |
+> |---|---|
+> | Global (the default) | **Not exclusive.** Both `If-Match` writes on one ETag won, 10 of 10; both `If-None-Match` creates of one key won, 10 of 10; a counter took 24 increments and reached 19, five values twice; every first read of a write made in the far region missed it |
+> | Multi-region (USA) | Exclusive, 10 of 10, both races; every check passed |
+> | Single-region (iad) | Exclusive, 10 of 10, both races; every check passed |
+>
+> **Provisioning a Multi-region or Single-region bucket is therefore a deployment prerequisite**
+> for a cluster spanning regions, and `cmd/storageprobe` is the gate. On those two types the
+> checks pass whether or not requests carry `X-Tigris-Consistent`; on a Global bucket setting it
+> on writes as well as reads made every check pass, but Tigris does not document the header as
+> applying to writes, so that is a measurement and not a guarantee to build on.
 
 ### Prior art: turbopuffer's object storage queue
 
