@@ -35,17 +35,35 @@ This is a hard prerequisite, not a tuning note. The base RFC rests on the same p
 
 No conditional delete is required by this addendum: it deletes nothing.
 
-**To verify before implementation begins**, against each bucket type a deployment will use, from two regions a node may run in:
+### Measured
 
-1. **Read-after-write, existing key.** Write a key from region A, wait for the acknowledgement, consistently read it from region B. The read returns the write.
-2. **Read-after-create.** Create a key from A with `If-None-Match`, then consistently read it from B. The read finds it — never not-found.
-3. **Read-after-delete is out of scope** but worth recording: this addendum deletes nothing, so a not-found answer is only ever about a key that was never written, or one removed outside the protocol.
-4. **Conditional-write exclusivity.** Two `If-Match` writes on one ETag, issued from A and B at once, repeated enough times to be convincing: exactly one succeeds each time, the other gets 412.
-5. **Create exclusivity.** The same for two `If-None-Match` creates of one key.
-6. **ETag stability.** The ETag a conditional `PutObject` returns equals the one a later consistent `GET` returns, from both regions. (Item 5 of the parent latency work depends on this too.)
-7. **Counter contention.** The epoch counter's CAS loop under as many simultaneous registrations as a deployment's largest rollout, confirming it converges within the bounded retry.
+Checked against the bucket type the hosting platform's default provisioning gives, from two machines — one in the bucket's own region, one on another continent — coordinating over a private network, so every cross-region ordering asserted below is a real one. Both machines resolved the same anycast endpoint and the same bucket.
 
-A bucket type that fails 1, 2, 4 or 5 across regions may still be used by a cluster confined to one region. Record which type was tested and where.
+**The bucket meets the requirement only when the consistency header is set on the conditional write as well as on the read.** A write issued from the bucket's own region is linearizable either way. A write issued from another region is evaluated against that region's own view unless the write itself carries the header, and then two regions disagree.
+
+| Check | Plain write | Header on the write |
+|---|---|---|
+| Read-after-write, from the bucket's region outward | pass | pass |
+| Read-after-write, from the far region inward | **fail** | pass |
+| Read-after-create, far region inward | **fail** — not-found for a key just created, every round | pass |
+| Write's ETag equals a later consistent read's, far region inward | **fail** | pass |
+| Visibility delay, far region inward | median 249 ms, slowest 433 ms | median 14 ms |
+| `If-Match` exclusivity, one region against the other | **fail** — both writes won, 30 of 30 | pass — exactly one winner, 30 of 30 |
+| `If-None-Match` exclusivity, one region against the other | **fail** — both creates won, 30 of 30 | pass — exactly one winner, 30 of 30 |
+| Epoch counter, 24 concurrent registrations split across both regions | **intermittent** — duplicate epochs in one run of three | pass — 24 distinct, no gaps |
+| Delete visible cross-region, both directions | pass | pass |
+| Stale ETag refused after several intervening writes, state untouched | pass | pass |
+| Conditional write whose answer is lost: re-read reconciles, the retry on the spent ETag is refused | pass | pass |
+
+The leader-routed column was measured first, so neither verdict is an artefact of ordering.
+
+Two things follow.
+
+**Every conditional write in the backend has to be leader-routed, not only the ones this addendum adds.** The header is set today on `GetObject` and on the list paginator (`consistentRead`, objstore.go) and on nothing else, so in a deployment spanning regions a manifest CAS, a lock create and a roster CAS are each evaluated against a regional view. Two nodes in two regions can both win one manifest CAS. That is a property the base RFC already assumed and does not have; it is not specific to node liveness, and it is not a tuning problem — no retry, backoff or re-read recovers from two winners. A deployment confined to the bucket's own region is unaffected, which is why it has not been seen.
+
+**The epoch counter's intermittent result is the more dangerous shape.** A registration's CAS loop is several sequential round trips, so two registrations rarely overlap in the window that matters; two of three runs allocated 24 distinct epochs with no gaps, and one allocated duplicates. An invariant that usually holds is not one to build fencing on.
+
+Re-measure when the bucket type changes, and record which type was tested and from where. A bucket whose conditional writes are not exclusive across regions, with the header, does not qualify for a cluster spanning regions at all.
 
 ## Objects
 
@@ -403,9 +421,11 @@ The invariants above land on these call sites. Nothing here is a change yet; it 
 
 **Lost detection.** `cancelUnleased` (`coordinate.go`) already stops a locally running run whose lease is gone, which is the reaction to invalidation; it needs no new rule, only for invalidation to drop the leases it reads.
 
+**Leader-routed writes.** `consistentRead` (`objstore.go`) is applied to `GetObject` and to the list paginator. Every conditional write has to carry it too — `putConditional`, and so `putIfAbsent` and `putIfMatch` — or the exclusivity the whole design rests on does not hold across regions. That is a change to the existing backend, ahead of and independent of this addendum.
+
 ## Assumptions and trade-offs that remain
 
-1. **The storage prerequisite is assumed until verified** for the bucket type in use.
+1. **The storage prerequisite holds only with the header on conditional writes**, as measured above, and is to be re-measured per bucket type. Until the backend sets it, a deployment spanning regions does not have the property, whatever this addendum does.
 2. **A node is declared dead on another node's clock, and it dies whole.** A claimant with a fast clock fences a live node, which loses every run it owns at once and re-registers. Each run is re-executed by its new owner from its last recorded transition; run state is not corrupted. Clock skew is accepted, not mitigated. Lease-timeout tuning is out of scope.
 3. **External side effects can overlap during a takeover**, as in the base RFC. A fenced or superseded node keeps executing transitions until its next renewal is refused — up to one heartbeat period, and for as long as it cannot reach storage at all. The fence protects fsm state only; systems that need protection use the sequencer.
 4. **No self-fencing by clock.** A node that cannot reach storage does not stop its runs when its own clock says its liveness has expired. Deferred.
@@ -469,6 +489,7 @@ Each scenario is a test with a negative control: the rule it pins is reverted, t
 **Read consistency**
 
 - Every liveness and counter read, including one answered not-found, is sent as a consistent read. *Control: drop the consistent-read option.*
+- Every conditional write — manifest, lock, roster, liveness, counter — carries the consistency header. *Control: drop it from `putConditional` and watch the request-level assertion fail.* The cross-region behaviour itself is not reproducible against the in-process fake and belongs to the deployment check above.
 - A liveness object at an epoch below the manifest's authorizes nothing. *Control: treat any differing epoch as dead.*
 - An expired copy of an object that has since been renewed leads to a refused fence and no takeover.
 
