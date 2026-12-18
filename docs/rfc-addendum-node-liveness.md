@@ -3,7 +3,7 @@
 |           |                                              |
 |-----------|----------------------------------------------|
 |**Created**|2026-12-17                                    |
-|**Status** |Draft — for review before implementation      |
+|**Status** |Approved                                      |
 |**Parent** |[Object Storage Backend](rfc-object-storage-backend.md), [Distributed Execution](rfc-object-storage-addendum-distributed-execution.md)|
 |**Target** |ampbase-io/fsm v2                             |
 
@@ -520,7 +520,11 @@ Each scenario is a test with a negative control: the rule it pins is reverted, t
 
 ## Implementation plan
 
-Not started; this document is to be agreed first, and the storage prerequisite verified.
+The storage prerequisite is measured, and the gap it exposed — conditional writes that are not
+leader-routed, so two regions each decide one compare-and-swap against their own view — is fixed
+in its own change. **That change is a hard dependency of everything below**: every claim, fence,
+registration and renewal here is a conditional write, and until it lands none of them is exclusive
+across regions, however correct the protocol is.
 
 1. **Release N.** The epoch counter, `NodeLiveness`, registration and renewal; the registration epoch under `leaseMu` with the lease table, epoch capture at every start, claim and cancellation claim, identified reservations, the checked installation and the dispatch-time re-check; `owner_epoch` recorded; both formats read, with the claim rules, fence-first takeover and the running-registration guard; legacy format written, per-run heartbeats kept; shutdown quiesces and fences, and still releases leases as today.
 2. **Release N+1.** Epoch-only ownership written; per-run heartbeats removed. Deployed only once every worker runs N.
