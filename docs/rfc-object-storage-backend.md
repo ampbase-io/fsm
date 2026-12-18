@@ -47,6 +47,27 @@ S3-compatible object storage now supports conditional write operations that enab
 
 Tigris (Fly.io's S3-compatible object storage) supports both primitives, plus a `X-Tigris-Consistent: true` header for leader-routed consistent reads, which is essential for read-then-conditional-write patterns.
 
+> **Correction.** This paragraph, and the claim under *Consistency* below that conditional writes
+> give linearizability per object, hold across regions **only for a bucket whose location type
+> promises it**. The guarantee is a property of the bucket, not of the library.
+>
+> Tigris's default location type, Global, is strongly consistent within a region and eventually
+> consistent across regions; Dual-region says the same. Multi-region and Single-region both
+> promise strong consistency globally. Measured from two regions on one continent apart,
+> `cmd/storageprobe` at 10 simultaneous pairs per check:
+>
+> | Location type | Conditional writes from two regions |
+> |---|---|
+> | Global (the default) | **Not exclusive.** Both `If-Match` writes on one ETag won, 10 of 10; both `If-None-Match` creates of one key won, 10 of 10; a counter took 24 increments and reached 19, five values twice; every first read of a write made in the far region missed it |
+> | Multi-region (USA) | Exclusive, 10 of 10, both races; every check passed |
+> | Single-region (iad) | Exclusive, 10 of 10, both races; every check passed |
+>
+> **Provisioning a Multi-region or Single-region bucket is therefore a deployment prerequisite**
+> for a cluster spanning regions, and `cmd/storageprobe` is the gate. On those two types the
+> checks pass whether or not requests carry `X-Tigris-Consistent`; on a Global bucket setting it
+> on writes as well as reads made every check pass, but Tigris does not document the header as
+> applying to writes, so that is a measurement and not a guarantee to build on.
+
 ### Prior art: turbopuffer's object storage queue
 
 turbopuffer published a design for building a distributed job queue using a single JSON file on object storage with CAS. The key insight is that a stateless broker process serializes all mutations to the queue file through a group commit loop, eliminating CAS contention from multiple concurrent writers. The broker buffers incoming requests in memory and flushes them as a single CAS write, decoupling request rate from write rate. High availability is achieved by writing the broker's address into the queue file itself; if the broker becomes unreachable, any node can start a new broker and claim ownership via CAS. Worker liveness is tracked through heartbeat timestamps in the queue file.
@@ -545,7 +566,7 @@ New trace attributes on run spans: `fsm.owner_node`, `fsm.lease_epoch`, `fsm.sto
 
 **Complexity.** The object storage backend has more moving parts than BoltDB: CAS retry loops, lease management, broker process. The trade-off is operational simplicity at the infrastructure level: no volumes to provision, no single-machine dependency, no backup/restore procedures.
 
-**Consistency.** BoltDB provides strict serializability within a single process. Object storage provides linearizability per object via conditional writes. Multi-object atomicity is not available; the design works around this by concentrating coordination in the run manifest and accepting that partial failures between objects require recovery/reconciliation.
+**Consistency.** BoltDB provides strict serializability within a single process. Object storage provides linearizability per object via conditional writes — see the correction above: across regions that holds only for a bucket location type that serializes conditional writes globally. Multi-object atomicity is not available; the design works around this by concentrating coordination in the run manifest and accepting that partial failures between objects require recovery/reconciliation.
 
 **Queue throughput.** The brokered queue serializes all operations for a given queue through a single broker. Under expected workloads (tens to low hundreds of operations per second per queue), this is not a bottleneck. If it becomes one, the queue can be sharded, but this adds operational complexity.
 

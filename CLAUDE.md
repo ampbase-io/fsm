@@ -120,6 +120,21 @@ backend's distributed-execution design is the active work.
     gofmt false-positives on generic methods).
   - `go mod tidy && git diff --exit-code go.mod go.sum` — CI's tidiness gate, in both modules.
 - **Proto:** regenerate with `go run github.com/bufbuild/buf/cmd/buf@v1.28.1 generate`.
+- **Storage prerequisite:** the backend assumes conditional writes are exclusive and reads
+  linearizable **across every region a node runs in**. That is a property of the bucket's location
+  type, not of the library. A cluster spanning regions needs a Tigris **Multi-region or
+  Single-region** bucket, both measured exclusive from two regions; **Global** (the default that
+  `fly storage create` gives) and **Dual-region** promise strong consistency only within a region,
+  and two regions each win the same CAS. `cmd/storageprobe` is the check — one process per region
+  against one bucket, the side with no `FSM_PROBE_PEER` serving. Run it before deploying across
+  regions and whenever the bucket's type changes. `FSM_PROBE_MODE` is `verify`
+  (leader-routed only, the deployment gate), `compare` (both routing modes, routed decides the
+  exit status) or `control` (same, labelling the unrouted runs as controls). Its own tests run it
+  against `fake.S3` and bend what storage answers; they prove the harness, never the bucket.
+- **Every request carries the leader-routing option** (`leaderRouted`, objstore.go), writes
+  included — a new request helper, such as a conditional delete, must pass it too. It is not a
+  substitute for the bucket type above, and a fleet sharing a bucket must be wholly on a version
+  that sets it before anything relies on cross-region coordination.
 - CI (`.github/workflows/`) runs the same: a `go` job (tidy + gofmt + build + vet + `-race`) for
   the root and for `eventbus/nats`, `buf`, CodeQL.
 

@@ -1,0 +1,753 @@
+package main
+
+import (
+	"context"
+	"fmt"
+	"net/http"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/oklog/ulid/v2"
+)
+
+const (
+	// visibleCap bounds how long a read waits for the other region's write to appear, once the
+	// first read has already missed it.
+	visibleCap = 20 * time.Second
+
+	// abortFloor is the shortest client-side timeout worth issuing: below it the abort fires
+	// before the request is on the wire, which tests the client's own clock and nothing else.
+	abortFloor = time.Millisecond
+
+	// counterAbort is the fraction of a round trip the counter's injected aborts fire after, so
+	// they land inside an increment rather than before one has begun.
+	counterAbort = 2
+)
+
+// verdict is what a check concluded. A check is inconclusive when the bucket answered in a way
+// that neither proves nor disproves the property — a timeout, a 500, a 409 — which must not read
+// as a pass.
+type verdict string
+
+const (
+	passes  verdict = "PASS"
+	fails   verdict = "FAIL"
+	unclear verdict = "INCONCLUSIVE"
+)
+
+// outcome is one check's result. Only routed outcomes decide the exit status; an unrouted one is
+// a control or an observation, so a bucket that needs leader routing still verifies.
+type outcome struct {
+	check   string
+	routed  bool
+	verdict verdict
+	detail  string
+	notes   []string
+}
+
+// side is one end of the pair, reached the same way whichever end it is.
+type side struct {
+	name string
+
+	do func(request) answer
+}
+
+type driver struct {
+	ctx   context.Context
+	store *store
+	peer  *peer
+	cfg   settings
+
+	prefix   string
+	written  []string
+	outcomes []outcome
+
+	// skew is the far side's clock minus this one's, so one firing instant can be expressed on
+	// each side's own clock.
+	skew time.Duration
+
+	// abort is the client-side timeout injected into half the counter's increments, scaled to the
+	// round trip so it lands inside an increment rather than before one has begun.
+	abort time.Duration
+}
+
+func drive(ctx context.Context, s *store, cfg settings) error {
+	d := &driver{
+		ctx:    ctx,
+		store:  s,
+		peer:   &peer{addr: cfg.peer, client: &http.Client{Timeout: 90 * time.Second}},
+		cfg:    cfg,
+		prefix: "fsm-probe/" + ulid.Make().String() + "/",
+		abort:  abortFloor,
+	}
+
+	here := side{name: cfg.region, do: func(r request) answer { return d.store.do(ctx, r) }}
+	there := side{name: cfg.peerRegion, do: func(r request) answer { return d.peer.do(ctx, r) }}
+
+	if err := d.await(there); err != nil {
+		return err
+	}
+	say("bucket=%s mode=%s rounds=%d burst=%d prefix=%s", s.bucket, cfg.mode, cfg.rounds, cfg.burst, d.prefix)
+	for _, s := range []side{here, there} {
+		say("%s: %s", s.name, s.do(request{Op: "where"}).Body)
+	}
+	d.measureSkew(there)
+
+	switch cfg.mode {
+	case "compare", "control":
+		d.allChecks(here, there, true)
+		d.allChecks(here, there, false)
+	default:
+		d.allChecks(here, there, true)
+	}
+
+	d.cleanUp(here)
+	return d.summarize()
+}
+
+// allChecks runs every check at one routing mode. Leader-routed runs first in every mode, so no
+// verdict can be an artefact of ordering.
+func (d *driver) allChecks(here, there side, routed bool) {
+	for _, pair := range [][2]side{{here, there}, {there, here}} {
+		writer, reader := pair[0], pair[1]
+		d.readAfterWrite(writer, reader, routed)
+		d.readAfterCreate(writer, reader, routed)
+		d.etagStable(writer, reader, routed)
+		d.discardedAck(writer, reader, routed)
+		d.ambiguousWrite(writer, reader, routed)
+		d.staleETag(writer, reader, routed)
+		d.visible(writer, reader, routed)
+		d.deleteVisible(writer, reader, routed)
+	}
+	d.exclusiveUpdate(here, there, routed)
+	d.exclusiveCreate(here, there, routed)
+	d.counter(here, there, routed, false)
+	d.counter(here, there, routed, true)
+}
+
+// key names an object and records it, so cleanup deletes exactly what the run wrote rather than a
+// reconstruction of it. Only the driver's own goroutine calls this.
+func (d *driver) key(format string, args ...any) string {
+	key := d.prefix + fmt.Sprintf(format, args...)
+	d.written = append(d.written, key)
+	return key
+}
+
+func (d *driver) record(check string, routed bool, v verdict, detail string, notes []string) {
+	d.outcomes = append(d.outcomes, outcome{check: check, routed: routed, verdict: v, detail: detail, notes: notes})
+
+	routing := "leader-routed"
+	if !routed {
+		routing = "plain"
+		if d.cfg.mode == "control" {
+			routing = "plain (control)"
+		}
+	}
+	say("%-12s %-34s %-16s %s", v, check, routing, detail)
+	for i, note := range notes {
+		if i == 5 {
+			say("             ... and %d more", len(notes)-5)
+			return
+		}
+		say("             %s", note)
+	}
+}
+
+// worstOf is a failure if anything was wrong, inconclusive if the only trouble was a read that
+// never answered, and a pass otherwise: a request the store did not answer proves nothing either
+// way, and must not read as either verdict.
+func worstOf(notes, unanswered []string) verdict {
+	switch {
+	case len(notes) > 0:
+		return fails
+	case len(unanswered) > 0:
+		return unclear
+	default:
+		return passes
+	}
+}
+
+// verdictOf is passes when nothing was noted, and the given failure otherwise.
+func verdictOf(notes []string, onNotes verdict) verdict {
+	if len(notes) == 0 {
+		return passes
+	}
+	return onNotes
+}
+
+func (d *driver) check(name string, writer, reader side, routed bool, v verdict, detail string, notes []string) {
+	d.record(name+" "+writer.name+"->"+reader.name, routed, v, detail, notes)
+}
+
+// summarize reports the run and decides its exit status. Only leader-routed checks count: a
+// deliberately unrouted check failing is the expected finding on a bucket that needs routing, and
+// must not make a successful verification look like a failure.
+func (d *driver) summarize() error {
+	var routed, routedBad, routedUnclear, plain, plainBad int
+	for _, o := range d.outcomes {
+		switch {
+		case !o.routed:
+			plain++
+			if o.verdict != passes {
+				plainBad++
+			}
+		case o.verdict == fails:
+			routed++
+			routedBad++
+		case o.verdict == unclear:
+			routed++
+			routedUnclear++
+		default:
+			routed++
+		}
+	}
+
+	if plain > 0 {
+		say("plain writes: %d of %d checks did not pass", plainBad, plain)
+	}
+	if routedBad == 0 && routedUnclear == 0 {
+		say("verification passed: %d leader-routed checks", routed)
+		return nil
+	}
+	return fmt.Errorf("verification failed: %d of %d leader-routed checks failed, %d were inconclusive", routedBad, routed, routedUnclear)
+}
+
+// await waits for the far side, so a machine still booting does not fail the run.
+func (d *driver) await(there side) error {
+	deadline := time.Now().Add(2 * time.Minute)
+	for time.Now().Before(deadline) {
+		if a := there.do(request{Op: "get", Key: d.prefix + "ping"}); a.Status == http.StatusNotFound {
+			return nil
+		}
+		time.Sleep(2 * time.Second)
+	}
+	return fmt.Errorf("peer %s never answered", d.peer.addr)
+}
+
+// measureSkew estimates the far side's clock offset from round trips, so the simultaneity the
+// exclusivity checks rest on can be stated rather than assumed.
+func (d *driver) measureSkew(there side) {
+	var best, offset time.Duration
+	for i := range 7 {
+		sent := time.Now()
+		a := there.do(request{Op: "get", Key: d.prefix + "ping"})
+		rtt := time.Since(sent)
+		if i == 0 || rtt < best {
+			best, offset = rtt, time.UnixMilli(a.Now).Sub(sent.Add(rtt/2))
+		}
+	}
+	d.skew = offset
+	d.abort = max(abortFloor, counterAbort*best)
+	say("clock skew %s, best round trip %s, firing lead %s, counter abort %s",
+		offset.Round(time.Millisecond), best.Round(time.Millisecond), d.cfg.lead, d.abort.Round(time.Millisecond))
+}
+
+// fireTogether runs one operation on each side at the same true instant, each expressed on its
+// own clock.
+func (d *driver) fireTogether(a, b side, ra, rb request) (answer, answer) {
+	at := time.Now().Add(d.cfg.lead)
+	ra.At = at.UnixMilli()
+	rb.At = at.Add(d.skew).UnixMilli()
+
+	var (
+		aa, ab answer
+		wg     sync.WaitGroup
+	)
+	wg.Go(func() { aa = a.do(ra) })
+	wg.Go(func() { ab = b.do(rb) })
+	wg.Wait()
+	return aa, ab
+}
+
+// describe names an answer for a failure note, without pretending to know why it failed.
+func describe(a answer) string {
+	switch {
+	case a.OK:
+		return "succeeded"
+	case a.Status != 0:
+		return fmt.Sprintf("status %d", a.Status)
+	default:
+		return "no answer: " + a.Err
+	}
+}
+
+// readAfterWrite: a write acknowledged on one side is visible to a consistent read on the other,
+// for a key that already exists.
+func (d *driver) readAfterWrite(writer, reader side, routed bool) {
+	var notes []string
+	for round := range d.cfg.rounds {
+		key := d.key("raw-%s-%t-%d", writer.name, routed, round)
+		if first := writer.do(request{Op: "put", Key: key, Body: "v1", Routed: routed}); !first.OK {
+			notes = append(notes, fmt.Sprintf("round %d: first write %s", round, describe(first)))
+			continue
+		}
+		if second := writer.do(request{Op: "put", Key: key, Body: "v2", Routed: routed}); !second.OK {
+			notes = append(notes, fmt.Sprintf("round %d: second write %s", round, describe(second)))
+			continue
+		}
+		switch read := reader.do(request{Op: "get", Key: key}); {
+		case !read.OK:
+			notes = append(notes, fmt.Sprintf("round %d: read %s", round, describe(read)))
+		case read.Body != "v2":
+			notes = append(notes, fmt.Sprintf("round %d: read %q, want \"v2\"", round, read.Body))
+		}
+	}
+	d.check("read-after-write", writer, reader, routed, verdictOf(notes, fails), d.rounds(), notes)
+}
+
+// readAfterCreate: a create acknowledged on one side is never not-found to a consistent read on
+// the other. A wrong not-found is worse than a stale body: it reads as "no such run".
+func (d *driver) readAfterCreate(writer, reader side, routed bool) {
+	var notes []string
+	for round := range d.cfg.rounds {
+		key := d.key("rac-%s-%t-%d", writer.name, routed, round)
+		if created := writer.do(request{Op: "put-if-absent", Key: key, Body: "created", Routed: routed}); !created.OK {
+			notes = append(notes, fmt.Sprintf("round %d: create %s", round, describe(created)))
+			continue
+		}
+		switch read := reader.do(request{Op: "get", Key: key}); {
+		case read.Status == http.StatusNotFound:
+			notes = append(notes, fmt.Sprintf("round %d: not-found for a key just created", round))
+		case !read.OK:
+			notes = append(notes, fmt.Sprintf("round %d: read %s", round, describe(read)))
+		case read.Body != "created":
+			notes = append(notes, fmt.Sprintf("round %d: read %q", round, read.Body))
+		}
+	}
+	d.check("read-after-create", writer, reader, routed, verdictOf(notes, fails), d.rounds(), notes)
+}
+
+// etagStable: the ETag a conditional write returns is the one a later consistent read returns, on
+// both sides. A cached-ETag compare-and-swap rests on this.
+func (d *driver) etagStable(writer, reader side, routed bool) {
+	var notes []string
+	for round := range d.cfg.rounds {
+		key := d.key("etag-%s-%t-%d", writer.name, routed, round)
+		created := writer.do(request{Op: "put-if-absent", Key: key, Body: "one", Routed: routed})
+		if !created.OK {
+			notes = append(notes, fmt.Sprintf("round %d: create %s", round, describe(created)))
+			continue
+		}
+		if near := writer.do(request{Op: "get", Key: key}); near.ETag != created.ETag {
+			notes = append(notes, fmt.Sprintf("round %d: create gave %s, local read %s", round, created.ETag, near.ETag))
+		}
+		if far := reader.do(request{Op: "get", Key: key}); far.ETag != created.ETag {
+			notes = append(notes, fmt.Sprintf("round %d: create gave %s, %s read %s", round, created.ETag, reader.name, far.ETag))
+		}
+
+		updated := writer.do(request{Op: "put-if-match", Key: key, ETag: created.ETag, Body: "two", Routed: routed})
+		if !updated.OK {
+			notes = append(notes, fmt.Sprintf("round %d: update %s", round, describe(updated)))
+			continue
+		}
+		if far := reader.do(request{Op: "get", Key: key}); far.ETag != updated.ETag {
+			notes = append(notes, fmt.Sprintf("round %d: update gave %s, %s read %s", round, updated.ETag, reader.name, far.ETag))
+		}
+	}
+	d.check("etag stable", writer, reader, routed, verdictOf(notes, fails), d.rounds(), notes)
+}
+
+// discardedAck simulates a lost acknowledgement by throwing away an answer the writer did in fact
+// receive. It does not create transport-level ambiguity — ambiguousWrite does that — so what it
+// exercises is only the recovery a writer performs afterwards: that a re-read shows the write
+// landed, body and ETag both, and that re-sending the same conditional write on the spent ETag is
+// refused rather than applied a second time.
+func (d *driver) discardedAck(writer, reader side, routed bool) {
+	var notes []string
+	for round := range d.cfg.rounds {
+		key := d.key("ack-%s-%t-%d", writer.name, routed, round)
+		created := writer.do(request{Op: "put-if-absent", Key: key, Body: "base", Routed: routed})
+		if !created.OK {
+			notes = append(notes, fmt.Sprintf("round %d: create %s", round, describe(created)))
+			continue
+		}
+		landed := writer.do(request{Op: "put-if-match", Key: key, ETag: created.ETag, Body: "updated", Routed: routed})
+		if !landed.OK {
+			notes = append(notes, fmt.Sprintf("round %d: update %s", round, describe(landed)))
+			continue
+		}
+
+		switch reread := reader.do(request{Op: "get", Key: key}); {
+		case !reread.OK:
+			notes = append(notes, fmt.Sprintf("round %d: re-read %s", round, describe(reread)))
+		case reread.Body != "updated":
+			notes = append(notes, fmt.Sprintf("round %d: re-read %q, want \"updated\"", round, reread.Body))
+		case reread.ETag != landed.ETag:
+			notes = append(notes, fmt.Sprintf("round %d: re-read gave %s, the write gave %s", round, reread.ETag, landed.ETag))
+		}
+
+		retry := writer.do(request{Op: "put-if-match", Key: key, ETag: created.ETag, Body: "retried", Routed: routed})
+		if retry.Status != http.StatusPreconditionFailed {
+			notes = append(notes, fmt.Sprintf("round %d: the retry on the spent etag %s, want status 412", round, describe(retry)))
+		}
+		if after := reader.do(request{Op: "get", Key: key}); after.Body != "updated" {
+			notes = append(notes, fmt.Sprintf("round %d: the refused retry left %q", round, after.Body))
+		}
+	}
+	d.check("discarded ack", writer, reader, routed, verdictOf(notes, fails), d.rounds(), notes)
+}
+
+// ambiguousWrite aborts a conditional write client-side while it is in flight, so the writer
+// genuinely cannot tell whether it landed. What the store owes is that the object is left at
+// exactly one of the two values with an ETag that matches it: never a third value, and never the
+// old body under a new ETag.
+func (d *driver) ambiguousWrite(writer, reader side, routed bool) {
+	var notes []string
+	landed, untouched, beatTheAbort := 0, 0, 0
+
+	// The abort has to fire while the write is still in flight, and how long that is cannot be
+	// known in advance: a warm connection to a near region answers in single-digit milliseconds, a
+	// far one in hundreds. Start at half the time the create took and halve it after every round
+	// the write outran, so the probe converges on a timeout that interrupts rather than assuming
+	// one.
+	var abort time.Duration
+	for round := range d.cfg.rounds {
+		key := d.key("ambig-%s-%t-%d", writer.name, routed, round)
+		began := time.Now()
+		created := writer.do(request{Op: "put-if-absent", Key: key, Body: "before", Routed: routed})
+		if abort == 0 {
+			abort = max(abortFloor, time.Since(began)/2)
+		}
+		if !created.OK {
+			notes = append(notes, fmt.Sprintf("round %d: create %s", round, describe(created)))
+			continue
+		}
+
+		attempt := writer.do(request{Op: "put-if-match", Key: key, ETag: created.ETag, Body: "after", Routed: routed, Abort: int(abort.Milliseconds())})
+		if attempt.OK {
+			beatTheAbort++
+			abort = max(abortFloor, abort/2)
+		}
+
+		after := reader.do(request{Op: "get", Key: key})
+		switch {
+		case !after.OK:
+			notes = append(notes, fmt.Sprintf("round %d: re-read after the aborted write %s", round, describe(after)))
+		case after.Body == "after" && after.ETag != created.ETag:
+			landed++
+		case after.Body == "before" && after.ETag == created.ETag:
+			untouched++
+		case after.Body == "after" || after.Body == "before":
+			notes = append(notes, fmt.Sprintf("round %d: body %q under etag %s, which belongs to the other value", round, after.Body, after.ETag))
+		default:
+			notes = append(notes, fmt.Sprintf("round %d: left %q, which is neither value", round, after.Body))
+		}
+	}
+	// A round the write finished before the abort was never ambiguous. If no round was, the check
+	// exercised only the ordinary path and has shown nothing about ambiguity.
+	detail := fmt.Sprintf("%s, %d landed, %d untouched, %d finished before the abort, final abort %s", d.rounds(), landed, untouched, beatTheAbort, abort.Round(time.Millisecond))
+	v := verdictOf(notes, fails)
+	if v == passes && beatTheAbort == d.cfg.rounds {
+		v, detail = unclear, detail+"; no write was interrupted, so ambiguity was not exercised"
+	}
+	d.check("ambiguous write", writer, reader, routed, v, detail, notes)
+}
+
+// staleETag: a conditional write on an ETag several writes out of date is refused and leaves the
+// current state alone.
+func (d *driver) staleETag(writer, reader side, routed bool) {
+	var notes []string
+	for round := range d.cfg.rounds {
+		key := d.key("stale-%s-%t-%d", writer.name, routed, round)
+		created := writer.do(request{Op: "put-if-absent", Key: key, Body: "gen-0", Routed: routed})
+		if !created.OK {
+			notes = append(notes, fmt.Sprintf("round %d: create %s", round, describe(created)))
+			continue
+		}
+
+		etag, current := created.ETag, "gen-0"
+		for gen := 1; gen <= 3; gen++ {
+			body := fmt.Sprintf("gen-%d", gen)
+			written := writer.do(request{Op: "put-if-match", Key: key, ETag: etag, Body: body, Routed: routed})
+			if !written.OK {
+				notes = append(notes, fmt.Sprintf("round %d: gen %d %s", round, gen, describe(written)))
+				break
+			}
+			etag, current = written.ETag, body
+		}
+
+		if stale := writer.do(request{Op: "put-if-match", Key: key, ETag: created.ETag, Body: "clobbered", Routed: routed}); stale.Status != http.StatusPreconditionFailed {
+			notes = append(notes, fmt.Sprintf("round %d: the stale write %s, want status 412", round, describe(stale)))
+		}
+		if after := reader.do(request{Op: "get", Key: key}); after.Body != current {
+			notes = append(notes, fmt.Sprintf("round %d: the refused write left %q, want %q", round, after.Body, current))
+		}
+	}
+	d.check("stale etag", writer, reader, routed, verdictOf(notes, fails), "3 intervening writes per round", notes)
+}
+
+// visible separates the two things a read owes. The first read after an acknowledged write must
+// already see it — that is linearizability, and every miss is a failure however quickly the write
+// turns up afterwards. How long a missed write then takes to appear is reported beside it, as the
+// size of the window in which two regions disagree, never as the criterion.
+func (d *driver) visible(writer, reader side, routed bool) {
+	var (
+		notes  []string
+		delays []time.Duration
+		missed int
+		never  int
+	)
+	for round := range d.cfg.rounds {
+		key := d.key("visible-%s-%t-%d", writer.name, routed, round)
+		written := writer.do(request{Op: "put-if-absent", Key: key, Body: "written", Routed: routed})
+		if !written.OK {
+			notes = append(notes, fmt.Sprintf("round %d: write %s", round, describe(written)))
+			continue
+		}
+
+		first := reader.do(request{Op: "get", Key: key})
+		if first.OK && first.Body == "written" {
+			continue
+		}
+		missed++
+		notes = append(notes, fmt.Sprintf("round %d: the first read after the write %s", round, describe(first)))
+
+		delay, appeared := d.waitVisible(reader, key, "written")
+		if !appeared {
+			never++
+			continue
+		}
+		delays = append(delays, delay)
+	}
+
+	detail := fmt.Sprintf("%s, %d first reads missed the write", d.rounds(), missed)
+	if len(delays) > 0 {
+		slices.Sort(delays)
+		detail += fmt.Sprintf(", appearing after a median %s and up to %s", delays[len(delays)/2].Round(time.Millisecond), delays[len(delays)-1].Round(time.Millisecond))
+	}
+	if never > 0 {
+		detail += fmt.Sprintf(", %d never appeared within %s", never, visibleCap)
+	}
+	d.check("first-read visibility", writer, reader, routed, verdictOf(notes, fails), detail, notes)
+}
+
+func (d *driver) waitVisible(reader side, key, want string) (time.Duration, bool) {
+	began := time.Now()
+	for time.Since(began) < visibleCap {
+		if read := reader.do(request{Op: "get", Key: key}); read.OK && read.Body == want {
+			return time.Since(began), true
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	return 0, false
+}
+
+// deleteVisible: a delete acknowledged on one side is not-found to a consistent read on the
+// other. A lock release is a delete, and a start that still sees a released lock refuses a
+// resource that is free.
+func (d *driver) deleteVisible(writer, reader side, routed bool) {
+	var notes, unanswered []string
+	for round := range d.cfg.rounds {
+		key := d.key("del-%s-%t-%d", writer.name, routed, round)
+		if created := writer.do(request{Op: "put-if-absent", Key: key, Body: "lock", Routed: routed}); !created.OK {
+			notes = append(notes, fmt.Sprintf("round %d: create %s", round, describe(created)))
+			continue
+		}
+		if gone := writer.do(request{Op: "delete", Key: key, Routed: routed}); !gone.OK {
+			notes = append(notes, fmt.Sprintf("round %d: delete %s", round, describe(gone)))
+			continue
+		}
+		switch read := reader.do(request{Op: "get", Key: key}); {
+		case read.Status == http.StatusNotFound:
+		case read.OK:
+			notes = append(notes, fmt.Sprintf("round %d: the deleted key still reads %q", round, read.Body))
+		default:
+			unanswered = append(unanswered, fmt.Sprintf("round %d: the read after the delete %s, so it says nothing", round, describe(read)))
+		}
+	}
+	d.check("delete visible", writer, reader, routed, worstOf(notes, unanswered), d.rounds(), append(notes, unanswered...))
+}
+
+// attempt is one side's write in a race, and what the store answered it.
+type attempt struct {
+	side side
+	body string
+	got  answer
+}
+
+// raceVerdict judges one pair of conditional writes issued at the same instant. Exclusivity is one
+// success and one explicit 412. A success paired with a timeout, a 500 or a 409 says nothing
+// about whether the store would have serialized the two, so it is inconclusive — never a pass.
+func raceVerdict(a, b attempt) (winner attempt, v verdict, detail string) {
+	switch {
+	case a.got.OK && b.got.OK:
+		return attempt{}, fails, "both writes succeeded"
+	case a.got.OK && b.got.Status == http.StatusPreconditionFailed:
+		return a, passes, ""
+	case b.got.OK && a.got.Status == http.StatusPreconditionFailed:
+		return b, passes, ""
+	case a.got.Status == http.StatusPreconditionFailed && b.got.Status == http.StatusPreconditionFailed:
+		return attempt{}, fails, "neither write won; both were refused"
+	default:
+		return attempt{}, unclear, fmt.Sprintf("one side %s and the other %s, so neither won on a precondition", describe(a.got), describe(b.got))
+	}
+}
+
+// exclusiveUpdate: of two If-Match writes on one ETag, issued from both regions at one instant,
+// exactly one succeeds and the other is refused on the precondition, and both regions then read
+// the winner's body under the winner's ETag. This is what a manifest compare-and-swap is, and the
+// property the backend has no recovery from losing.
+func (d *driver) exclusiveUpdate(a, b side, routed bool) {
+	var notes []string
+	tally := map[verdict]int{}
+	for round := range d.cfg.rounds {
+		key := d.key("excl-update-%t-%d", routed, round)
+		created := a.do(request{Op: "put-if-absent", Key: key, Body: "base", Routed: routed})
+		if !created.OK {
+			notes = append(notes, fmt.Sprintf("round %d: create %s", round, describe(created)))
+			tally[unclear]++
+			continue
+		}
+
+		fromA, fromB := "from-"+a.name, "from-"+b.name
+		ra, rb := d.fireTogether(a, b,
+			request{Op: "put-if-match", Key: key, ETag: created.ETag, Body: fromA, Routed: routed},
+			request{Op: "put-if-match", Key: key, ETag: created.ETag, Body: fromB, Routed: routed})
+
+		won, v, why := raceVerdict(attempt{side: a, body: fromA, got: ra}, attempt{side: b, body: fromB, got: rb})
+		tally[v]++
+		if v != passes {
+			notes = append(notes, fmt.Sprintf("round %d: %s", round, why))
+			continue
+		}
+		notes = append(notes, d.agreeOnWinner(round, key, a, b, won)...)
+	}
+	d.record("if-match exclusivity "+a.name+"|"+b.name, routed, tallyVerdict(tally, notes), d.pairs(tally), notes)
+}
+
+// exclusiveCreate: of two If-None-Match creates of one key, issued from both regions at one
+// instant, exactly one succeeds and the other is refused. This is what a lock acquisition is.
+func (d *driver) exclusiveCreate(a, b side, routed bool) {
+	var notes []string
+	tally := map[verdict]int{}
+	for round := range d.cfg.rounds {
+		key := d.key("excl-create-%t-%d", routed, round)
+		fromA, fromB := "from-"+a.name, "from-"+b.name
+		ra, rb := d.fireTogether(a, b,
+			request{Op: "put-if-absent", Key: key, Body: fromA, Routed: routed},
+			request{Op: "put-if-absent", Key: key, Body: fromB, Routed: routed})
+
+		won, v, why := raceVerdict(attempt{side: a, body: fromA, got: ra}, attempt{side: b, body: fromB, got: rb})
+		tally[v]++
+		if v != passes {
+			notes = append(notes, fmt.Sprintf("round %d: %s", round, why))
+			continue
+		}
+		notes = append(notes, d.agreeOnWinner(round, key, a, b, won)...)
+	}
+	d.record("create exclusivity "+a.name+"|"+b.name, routed, tallyVerdict(tally, notes), d.pairs(tally), notes)
+}
+
+// agreeOnWinner checks that both regions read the same surviving body under the same ETag, and
+// that it is the one the winning write returned. A race the store serialized but then shows
+// differently in each region is not a serialized race.
+func (d *driver) agreeOnWinner(round int, key string, a, b side, won attempt) []string {
+	var notes []string
+	for _, reader := range []side{a, b} {
+		switch read := reader.do(request{Op: "get", Key: key}); {
+		case !read.OK:
+			notes = append(notes, fmt.Sprintf("round %d: %s could not read the winner: %s", round, reader.name, describe(read)))
+		case read.Body != won.body:
+			notes = append(notes, fmt.Sprintf("round %d: %s reads %q, %s won with %q", round, reader.name, read.Body, won.side.name, won.body))
+		case read.ETag != won.got.ETag:
+			notes = append(notes, fmt.Sprintf("round %d: %s reads etag %s, the winning write returned %s", round, reader.name, read.ETag, won.got.ETag))
+		}
+	}
+	return notes
+}
+
+// tallyVerdict is the worst verdict any round reached: one both-won round is a failure however
+// many rounds behaved.
+func tallyVerdict(tally map[verdict]int, notes []string) verdict {
+	switch {
+	case tally[fails] > 0:
+		return fails
+	case tally[unclear] > 0:
+		return unclear
+	default:
+		return verdictOf(notes, fails)
+	}
+}
+
+// counterVerdict judges one counter race. Every acknowledged value must be unique, and the
+// persisted counter must be at least the highest acknowledged one. With no aborts injected every
+// increment must complete and the counter must be dense; with aborts, gaps are expected — a write
+// that landed unseen consumes a value — but both regions must still have got somewhere, or the
+// check has not exercised contention at all.
+func counterVerdict(ra, rb answer, burst int, aborted bool, final string) (verdict, []string, string) {
+	claimed := slices.Concat(ra.Values, rb.Values)
+	slices.Sort(claimed)
+
+	var notes []string
+	for i := 1; i < len(claimed); i++ {
+		if claimed[i] == claimed[i-1] {
+			notes = append(notes, fmt.Sprintf("value %d was allocated twice", claimed[i]))
+		}
+	}
+
+	last, err := strconv.ParseInt(strings.TrimSpace(final), 10, 64)
+	switch {
+	case err != nil:
+		notes = append(notes, fmt.Sprintf("the counter does not read as a number: %q", final))
+	case len(claimed) > 0 && last < claimed[len(claimed)-1]:
+		notes = append(notes, fmt.Sprintf("the counter is %d, below the highest acknowledged value %d", last, claimed[len(claimed)-1]))
+	}
+
+	detail := fmt.Sprintf("%d increments from each side, %d acknowledged (%d and %d), counter %q", burst, len(claimed), len(ra.Values), len(rb.Values), strings.TrimSpace(final))
+	if !aborted {
+		if len(claimed) != 2*burst {
+			notes = append(notes, fmt.Sprintf("%d of %d increments completed with no aborts injected: %s %s", len(claimed), 2*burst, ra.Err, rb.Err))
+		}
+		if err == nil && last != int64(2*burst) {
+			notes = append(notes, fmt.Sprintf("the counter is %d after %d increments with no aborts injected, so it is not dense", last, 2*burst))
+		}
+	}
+	if aborted && (len(ra.Values) == 0 || len(rb.Values) == 0) {
+		notes = append(notes, "one region acknowledged no increments at all, so contention was not exercised")
+	}
+
+	if len(claimed) == 0 {
+		return unclear, notes, detail
+	}
+	return verdictOf(notes, fails), notes, detail
+}
+
+func (d *driver) counter(a, b side, routed, aborted bool) {
+	key := d.key("counter-%t-%t", routed, aborted)
+	abort := 0
+	label := "counter " + a.name + "|" + b.name
+	if aborted {
+		abort = int(d.abort.Milliseconds())
+		label += " under aborts"
+	}
+
+	ra, rb := d.fireTogether(a, b,
+		request{Op: "burst", Key: key, N: d.cfg.burst, Abort: abort, Routed: routed},
+		request{Op: "burst", Key: key, N: d.cfg.burst, Abort: abort, Routed: routed})
+
+	final := a.do(request{Op: "get", Key: key})
+	v, notes, detail := counterVerdict(ra, rb, d.cfg.burst, aborted, final.Body)
+	d.record(label, routed, v, detail, notes)
+}
+
+func (d *driver) rounds() string { return fmt.Sprintf("%d rounds", d.cfg.rounds) }
+
+func (d *driver) pairs(tally map[verdict]int) string {
+	return fmt.Sprintf("%d simultaneous pairs: %d exclusive, %d not, %d inconclusive",
+		d.cfg.rounds, tally[passes], tally[fails], tally[unclear])
+}
+
+func (d *driver) cleanUp(here side) {
+	gone, left := 0, 0
+	for _, key := range d.written {
+		if here.do(request{Op: "delete", Key: key}).OK {
+			gone++
+			continue
+		}
+		left++
+	}
+	say("cleanup: %d objects deleted, %d refused", gone, left)
+}
