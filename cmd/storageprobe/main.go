@@ -63,7 +63,7 @@ func settingsFromEnv() settings {
 		peer:       os.Getenv("FSM_PROBE_PEER"),
 		peerRegion: env("FSM_PROBE_PEER_REGION", "there"),
 		listen:     env("FSM_PROBE_LISTEN", ":8080"),
-		mode:       env("FSM_PROBE_MODE", "all"),
+		mode:       env("FSM_PROBE_MODE", "verify"),
 		rounds:     envInt("FSM_PROBE_ROUNDS", 10),
 		burst:      envInt("FSM_PROBE_BURST", 12),
 		lead:       1200 * time.Millisecond,
@@ -97,8 +97,9 @@ type request struct {
 	// At is the wall clock to start at, so both sides fire together.
 	At int64 `json:"at_ms"`
 
-	// Abort, when set, cancels every other increment of a burst after that many milliseconds, so
-	// some abort mid-flight — including after their write has landed and before they have seen it.
+	// Abort, when set, cancels the operation after that many milliseconds — for a burst, every
+	// other increment — so it aborts mid-flight, possibly after its write has landed and before
+	// it has seen that it did. This is genuine transport-level ambiguity, not a discarded answer.
 	Abort int `json:"abort_ms"`
 
 	// Routed asks for the write itself to be leader-routed, as every read already is. Whether a
@@ -171,6 +172,11 @@ func (s *store) do(ctx context.Context, r request) answer {
 	if r.At > 0 {
 		time.Sleep(time.Until(time.UnixMilli(r.At)))
 	}
+	if r.Abort > 0 && r.Op != "burst" {
+		aborting, stop := context.WithTimeout(ctx, time.Duration(r.Abort)*time.Millisecond)
+		defer stop()
+		ctx = aborting
+	}
 	switch r.Op {
 	case "get":
 		return s.get(ctx, r.Key)
@@ -184,6 +190,8 @@ func (s *store) do(ctx context.Context, r request) answer {
 		return s.remove(ctx, r)
 	case "burst":
 		return s.burst(ctx, r)
+	case "where":
+		return s.where(ctx)
 	default:
 		return answer{Err: "unknown op " + r.Op, Now: nowMs()}
 	}
@@ -218,6 +226,21 @@ func (s *store) remove(ctx context.Context, r request) answer {
 	in := &s3.DeleteObjectInput{Bucket: &s.bucket, Key: &r.Key}
 	_, err := s.client.DeleteObject(ctx, in, routing(r.Routed)...)
 	return answer{OK: err == nil, Status: statusOf(err), Err: errText(err), Now: nowMs()}
+}
+
+// where reports the bucket's location type and what this side is talking to, so a result is
+// readable against the configuration that produced it and a disagreement between the two ends is
+// not mistaken for a storage guarantee.
+func (s *store) where(ctx context.Context) answer {
+	out, err := s.client.GetBucketLocation(ctx, &s3.GetBucketLocationInput{Bucket: &s.bucket})
+	if err != nil {
+		return answer{Err: errText(err), Status: statusOf(err), Now: nowMs()}
+	}
+	location := string(out.LocationConstraint)
+	if location == "" {
+		location = "(empty: the default location type)"
+	}
+	return answer{OK: true, Body: fmt.Sprintf("location=%s endpoint=%s", location, env("AWS_ENDPOINT_URL_S3", "(default)")), Now: nowMs()}
 }
 
 // burst fires N concurrent increments at one counter object and reports the value each claimed —

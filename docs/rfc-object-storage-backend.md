@@ -47,6 +47,18 @@ S3-compatible object storage now supports conditional write operations that enab
 
 Tigris (Fly.io's S3-compatible object storage) supports both primitives, plus a `X-Tigris-Consistent: true` header for leader-routed consistent reads, which is essential for read-then-conditional-write patterns.
 
+> **Correction.** This paragraph, and the claim under *Consistency* below that conditional writes
+> give linearizability per object, hold **within the bucket's own region only**. Tigris's default
+> bucket location type — Global — is strongly consistent in a region and eventually consistent
+> across regions, and its documentation recommends a Multi-region or Single-region bucket for
+> workloads that issue conditional writes on the same object from more than one region. Measured
+> on a Global bucket from two regions, two `If-Match` writes on one ETag both succeeded, as did
+> two `If-None-Match` creates of one key. **A bucket location type that serializes conditional
+> writes across every region a node runs in is therefore a deployment prerequisite**, and
+> `cmd/storageprobe` is the check for it. Setting the header on writes as well as reads removed the
+> divergence in measurement, but Tigris does not document the header as applying to writes, so it
+> is defence in depth and not the guarantee the design rests on.
+
 ### Prior art: turbopuffer's object storage queue
 
 turbopuffer published a design for building a distributed job queue using a single JSON file on object storage with CAS. The key insight is that a stateless broker process serializes all mutations to the queue file through a group commit loop, eliminating CAS contention from multiple concurrent writers. The broker buffers incoming requests in memory and flushes them as a single CAS write, decoupling request rate from write rate. High availability is achieved by writing the broker's address into the queue file itself; if the broker becomes unreachable, any node can start a new broker and claim ownership via CAS. Worker liveness is tracked through heartbeat timestamps in the queue file.
@@ -545,7 +557,7 @@ New trace attributes on run spans: `fsm.owner_node`, `fsm.lease_epoch`, `fsm.sto
 
 **Complexity.** The object storage backend has more moving parts than BoltDB: CAS retry loops, lease management, broker process. The trade-off is operational simplicity at the infrastructure level: no volumes to provision, no single-machine dependency, no backup/restore procedures.
 
-**Consistency.** BoltDB provides strict serializability within a single process. Object storage provides linearizability per object via conditional writes. Multi-object atomicity is not available; the design works around this by concentrating coordination in the run manifest and accepting that partial failures between objects require recovery/reconciliation.
+**Consistency.** BoltDB provides strict serializability within a single process. Object storage provides linearizability per object via conditional writes — see the correction above: across regions that holds only for a bucket location type that serializes conditional writes globally. Multi-object atomicity is not available; the design works around this by concentrating coordination in the run manifest and accepting that partial failures between objects require recovery/reconciliation.
 
 **Queue throughput.** The brokered queue serializes all operations for a given queue through a single broker. Under expected workloads (tens to low hundreds of operations per second per queue), this is not a bottleneck. If it becomes one, the queue can be sharded, but this adds operational complexity.
 
