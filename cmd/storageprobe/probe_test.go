@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -18,13 +19,21 @@ import (
 // rewrite lets a test bend what storage answers, so the harness can be shown to notice a store
 // that is not exclusive — which no honest store will demonstrate on request.
 type rewrite struct {
-	next http.RoundTripper
-	bend func(*http.Request, *http.Response) *http.Response
+	next  http.RoundTripper
+	bend  func(*http.Request, *http.Response) *http.Response
+	delay func(*http.Request) time.Duration
 }
 
 func (w *rewrite) RoundTrip(req *http.Request) (*http.Response, error) {
+	if w.delay != nil {
+		select {
+		case <-time.After(w.delay(req)):
+		case <-req.Context().Done():
+			return nil, req.Context().Err()
+		}
+	}
 	resp, err := w.next.RoundTrip(req)
-	if err != nil {
+	if err != nil || w.bend == nil {
 		return resp, err
 	}
 	return w.bend(req, resp), nil
@@ -45,10 +54,15 @@ func answered(status int, etag string) *http.Response {
 
 func bentStore(t *testing.T, bend func(*http.Request, *http.Response) *http.Response) *store {
 	t.Helper()
+	return storeWith(t, &rewrite{next: http.DefaultTransport, bend: bend})
+}
+
+func storeWith(t *testing.T, transport http.RoundTripper) *store {
+	t.Helper()
 
 	s3 := fake.NewS3(t)
 	client := awss3.New(s3.Client().Options(), func(o *awss3.Options) {
-		o.HTTPClient = &http.Client{Transport: &rewrite{next: http.DefaultTransport, bend: bend}}
+		o.HTTPClient = &http.Client{Transport: transport}
 	})
 	return &store{client: client, bucket: s3.Bucket()}
 }
@@ -125,41 +139,191 @@ func TestProbeAgainstFake(t *testing.T) {
 	}
 }
 
-// TestSummarizeCountsOnlyRoutedChecks pins the separation the review asked for: a deliberately
-// unrouted check failing is the expected finding on a bucket that needs routing, and must not
-// make a successful verification look like a failure. An inconclusive routed check must.
-func TestSummarizeCountsOnlyRoutedChecks(t *testing.T) {
+// TestApprovalNeedsBothRequirements pins that a deployment is approved only when the bucket's
+// location type is eligible and the leader-routed checks passed. The case that prompted it: a
+// Global bucket passes every leader-routed check and is still not a bucket to deploy across
+// regions. The converse separation also holds — a deliberately unrouted check failing is the
+// expected finding on a bucket that needs routing, and must not fail the run.
+func TestApprovalNeedsBothRequirements(t *testing.T) {
+	eligible := outcome{check: "bucket location type", routed: true, verdict: passes}
+	ineligible := outcome{check: "bucket location type", routed: true, verdict: fails}
+
 	for _, tc := range []struct {
-		name     string
-		outcomes []outcome
-		wantErr  bool
+		name        string
+		eligibility outcome
+		outcomes    []outcome
+		wantErr     bool
 	}{
 		{
-			name:     "a plain check failing does not fail the run",
-			outcomes: []outcome{{check: "a", routed: true, verdict: passes}, {check: "a", verdict: fails}},
+			name:        "eligible and verified is approved",
+			eligibility: eligible,
+			outcomes:    []outcome{{check: "a", routed: true, verdict: passes}},
 		},
 		{
-			name:     "a routed check failing fails the run",
-			outcomes: []outcome{{check: "a", routed: true, verdict: fails}, {check: "a", verdict: fails}},
-			wantErr:  true,
+			name:        "a plain check failing does not fail the run",
+			eligibility: eligible,
+			outcomes:    []outcome{{check: "a", routed: true, verdict: passes}, {check: "a", verdict: fails}},
 		},
 		{
-			name:     "a routed check that is inconclusive fails the run",
-			outcomes: []outcome{{check: "a", routed: true, verdict: unclear}},
-			wantErr:  true,
+			name:        "verified but not eligible is not approved",
+			eligibility: ineligible,
+			outcomes:    []outcome{{check: "a", routed: true, verdict: passes}},
+			wantErr:     true,
+		},
+		{
+			name:        "an unjudged location type is not approved",
+			eligibility: outcome{check: "bucket location type", routed: true, verdict: unclear},
+			outcomes:    []outcome{{check: "a", routed: true, verdict: passes}},
+			wantErr:     true,
+		},
+		{
+			name:        "a routed check failing fails the run",
+			eligibility: eligible,
+			outcomes:    []outcome{{check: "a", routed: true, verdict: fails}, {check: "a", verdict: fails}},
+			wantErr:     true,
+		},
+		{
+			name:        "a routed check that is inconclusive fails the run",
+			eligibility: eligible,
+			outcomes:    []outcome{{check: "a", routed: true, verdict: unclear}},
+			wantErr:     true,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			d := &driver{cfg: settings{mode: "compare"}, outcomes: tc.outcomes}
+			d := &driver{cfg: settings{mode: "compare"}, outcomes: tc.outcomes, eligibility: tc.eligibility}
 			switch err := d.summarize(); {
 			case err == nil && tc.wantErr:
-				t.Fatal("the run was reported as passing")
+				t.Fatal("the deployment was approved")
 			case err != nil && !tc.wantErr:
-				t.Fatalf("the run was reported as failing: %v", err)
+				t.Fatalf("the deployment was not approved: %v", err)
 			}
 		})
 	}
 }
+
+func TestLocationVerdict(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		here, there string
+		want        verdict
+	}{
+		{name: "a multi-region geography", here: "usa", there: "usa", want: passes},
+		{name: "a single region", here: "iad", there: "iad", want: passes},
+		{name: "the tigris global default", here: "global", there: "global", want: fails},
+		{name: "global by its other name", here: "auto", there: "auto", want: fails},
+		{name: "a dual-region pair", here: "iad,sjc", there: "iad,sjc", want: fails},
+		{name: "no constraint at all", here: "", there: "", want: unclear},
+		{name: "the two regions disagree", here: "usa", there: "global", want: fails},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, detail := locationVerdict(tc.here, tc.there)
+			if got != tc.want {
+				t.Fatalf("verdict %s for %q/%q, want %s (%s)", got, tc.here, tc.there, tc.want, detail)
+			}
+			if detail == "" {
+				t.Fatal("the verdict came with no reason")
+			}
+		})
+	}
+}
+
+// isAmbiguousWrite picks out the one write the check puts under an abort — the conditional update,
+// not the create that sets the round up, whose failure is a different finding.
+func isAmbiguousWrite(req *http.Request) bool {
+	return req.Method == http.MethodPut && strings.Contains(req.URL.Path, "ambig-") && req.Header.Get("If-Match") != ""
+}
+
+// isAmbiguousCreate picks out the write that sets a round of that check up.
+func isAmbiguousCreate(req *http.Request) bool {
+	return req.Method == http.MethodPut && strings.Contains(req.URL.Path, "ambig-") && req.Header.Get("If-None-Match") != ""
+}
+
+// TestAmbiguousWriteNeedsAnInterruption pins the distinction the review asked for: only a write
+// the injected deadline cut off is ambiguous, and a write that was answered — however it was
+// answered — says nothing about what an interruption leaves behind.
+func TestAmbiguousWriteNeedsAnInterruption(t *testing.T) {
+	t.Run("a cut-off write counts as interrupted", func(t *testing.T) {
+		s := storeWith(t, &rewrite{
+			next: http.DefaultTransport,
+			delay: func(req *http.Request) time.Duration {
+				if isAmbiguousWrite(req) {
+					return 2 * time.Second
+				}
+				return 0
+			},
+		})
+
+		d, here, there := probeOver(t, s)
+		d.ambiguousWrite(here, there, true)
+
+		got := d.last(t)
+		if got.verdict != passes {
+			t.Fatalf("verdict %s when every write was cut off, want %s (detail: %s, notes: %v)", got.verdict, passes, got.detail, got.notes)
+		}
+		if !strings.Contains(got.detail, fmt.Sprintf("%d interrupted", d.cfg.rounds)) {
+			t.Fatalf("the detail does not report every round as interrupted: %s", got.detail)
+		}
+	})
+
+	// A refused write is an answer: the writer was told it did not happen, so what the object
+	// holds afterwards decides nothing, and counting the round would let an unrelated fault stand
+	// in for the transport ambiguity the check exists to find.
+	t.Run("a refused write is inconclusive", func(t *testing.T) {
+		// The check scales its abort to the create that precedes it, so slowing the create is how
+		// a test gives the write under it enough room to answer rather than be cut off.
+		s := storeWith(t, &rewrite{
+			next: http.DefaultTransport,
+			delay: func(req *http.Request) time.Duration {
+				if isAmbiguousCreate(req) {
+					return 200 * time.Millisecond
+				}
+				return 0
+			},
+			bend: func(req *http.Request, resp *http.Response) *http.Response {
+				if isAmbiguousWrite(req) {
+					return answered(http.StatusPreconditionFailed, "")
+				}
+				return resp
+			},
+		})
+
+		d, here, there := probeOver(t, s)
+		d.ambiguousWrite(here, there, true)
+
+		got := d.last(t)
+		if got.verdict != unclear {
+			t.Fatalf("verdict %s when every write was refused outright, want %s (detail: %s)", got.verdict, unclear, got.detail)
+		}
+		if !strings.Contains(got.detail, "0 interrupted") {
+			t.Fatalf("a refused write was counted as an interruption: %s", got.detail)
+		}
+	})
+
+	// A server error the SDK retries until the injected deadline expires is a real interruption,
+	// and the write may well have landed before the error was manufactured. The check must keep
+	// counting that one, or narrowing the false positive above would blind it to the true case.
+	t.Run("a retried error the deadline cuts off is an interruption", func(t *testing.T) {
+		s := bentStore(t, func(req *http.Request, resp *http.Response) *http.Response {
+			if isAmbiguousWrite(req) {
+				return answered(http.StatusInternalServerError, "")
+			}
+			return resp
+		})
+
+		d, here, there := probeOver(t, s)
+		d.ambiguousWrite(here, there, true)
+
+		got := d.last(t)
+		if got.verdict != passes {
+			t.Fatalf("verdict %s when every write was cut off mid-retry, want %s (detail: %s, notes: %v)", got.verdict, passes, got.detail, got.notes)
+		}
+		if !strings.Contains(got.detail, fmt.Sprintf("%d interrupted", d.cfg.rounds)) {
+			t.Fatalf("the interruptions were not counted: %s", got.detail)
+		}
+	})
+}
+
+// TestExclusivityFailsWhenBothWritesWin
 
 // TestExclusivityFailsWhenBothWritesWin is the harness's own negative control: against a store
 // that accepts both creates of one key, the check must fail rather than report a winner.

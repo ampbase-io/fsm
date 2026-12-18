@@ -115,6 +115,14 @@ type answer struct {
 	Err    string  `json:"err"`
 	Now    int64   `json:"now_ms"`
 	Values []int64 `json:"values"`
+
+	// Location is the bucket's location constraint, as this side sees it.
+	Location string `json:"location"`
+
+	// Aborted says the injected deadline expired, so the operation was cut off in flight rather
+	// than refused. Only this answers the question an aborted write is asked: a 500 or a 412 is a
+	// response, and proves nothing about what an interrupted write leaves behind.
+	Aborted bool `json:"aborted"`
 }
 
 // leaderRouted routes a request to the leader on Tigris. Other S3 implementations ignore it.
@@ -175,8 +183,18 @@ func (s *store) do(ctx context.Context, r request) answer {
 	if r.Abort > 0 && r.Op != "burst" {
 		aborting, stop := context.WithTimeout(ctx, time.Duration(r.Abort)*time.Millisecond)
 		defer stop()
-		ctx = aborting
+		return cutOff(aborting, s.run(aborting, r))
 	}
+	return s.run(ctx, r)
+}
+
+// cutOff marks an answer whose operation the injected deadline ended.
+func cutOff(ctx context.Context, a answer) answer {
+	a.Aborted = !a.OK && errors.Is(ctx.Err(), context.DeadlineExceeded)
+	return a
+}
+
+func (s *store) run(ctx context.Context, r request) answer {
 	switch r.Op {
 	case "get":
 		return s.get(ctx, r.Key)
@@ -237,10 +255,12 @@ func (s *store) where(ctx context.Context) answer {
 		return answer{Err: errText(err), Status: statusOf(err), Now: nowMs()}
 	}
 	location := string(out.LocationConstraint)
-	if location == "" {
-		location = "(empty: the default location type)"
+	return answer{
+		OK:       true,
+		Location: location,
+		Body:     fmt.Sprintf("location=%q endpoint=%s", location, env("AWS_ENDPOINT_URL_S3", "(default)")),
+		Now:      nowMs(),
 	}
-	return answer{OK: true, Body: fmt.Sprintf("location=%s endpoint=%s", location, env("AWS_ENDPOINT_URL_S3", "(default)")), Now: nowMs()}
 }
 
 // burst fires N concurrent increments at one counter object and reports the value each claimed —
