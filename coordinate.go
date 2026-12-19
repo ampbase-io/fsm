@@ -29,8 +29,8 @@ type leaseCoordinator interface {
 // execution-placement sites (an unowned Start the loop picks up, rather than local execution).
 type runClaimer interface {
 	// claimRuns claims every eligible run of the given FSMs, each paired with the key of the
-	// FSM that will resume it. Every returned run is already owned and must be dispatched
-	// even if a later scan failed. The error reports the scan failure.
+	// FSM that will resume it. Even on error, every returned run is owned and must
+	// be dispatched or left for shutdown to release.
 	claimRuns(ctx context.Context, keys []fsmKey) ([]claimedRun, error)
 }
 
@@ -248,6 +248,13 @@ func (m *Manager) claimPass(ctx context.Context, claimer runClaimer) {
 			// Registration is append-only, so this cannot happen; a miss would strand a lease.
 			logger.ErrorContext(ctx, "claimed a run for an unregistered FSM", "action", c.key.action)
 			continue
+		}
+		// Close releases undispatched claims after the coordinator exits.
+		// This check is not atomic with registration in run.
+		select {
+		case <-m.done:
+			return
+		default:
 		}
 		logger.InfoContext(ctx, "claimed run")
 		if err := f.resumeOne(ctx, c.resource); err != nil {

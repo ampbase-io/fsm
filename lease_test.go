@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"path"
 	"sync"
 	"sync/atomic"
@@ -17,6 +18,7 @@ import (
 
 	awsretry "github.com/aws/aws-sdk-go-v2/aws/retry"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
+	smithyhttp "github.com/aws/smithy-go/transport/http"
 	"github.com/oklog/ulid/v2"
 )
 
@@ -384,6 +386,52 @@ func TestClaimPassDispatchesDespiteScanFailure(t *testing.T) {
 	manifest := mustManifest(t, s, run.StartVersion)
 	if !manifestTerminal(manifest) || owns(s, run.StartVersion) {
 		t.Fatalf("earlier claim stranded after heartbeat: status=%v owner=%q epoch=%d", manifest.Status, manifest.OwnerNode, manifest.LeaseEpoch)
+	}
+}
+
+func TestShutdownDuringClaimPass(t *testing.T) {
+	h := newLeaseHarness(t)
+	peer := h.store("peer", time.Hour)
+	run := startRun(t, peer, "first")
+	peer.releaseLeases(t.Context())
+
+	// The second LIST cannot start until the first type's claim has committed.
+	scanning := make(chan struct{})
+	client := s3.New(h.s3.Client().Options(), func(o *s3.Options) {
+		o.HTTPClient = smithyhttp.ClientDoFunc(func(req *http.Request) (*http.Response, error) {
+			if req.URL.Query().Get("prefix") != peer.lockPrefix("shipment") {
+				return http.DefaultClient.Do(req)
+			}
+			close(scanning)
+			<-req.Context().Done()
+			return nil, req.Context().Err()
+		})
+	})
+	m, err := New(Config{NodeID: "worker", ObjectStorage: &ObjectStorageConfig{
+		Bucket: h.s3.Bucket(), Client: client, ClaimInterval: time.Hour,
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	shutdown := sync.OnceFunc(func() { m.Shutdown(5 * time.Second) })
+	defer shutdown()
+	completingFSM(t, m, run.Action)
+	m.mu.Lock()
+	m.fsms[fsmKey{typeName: "shipment", action: "send"}] = &fsm{}
+	m.mu.Unlock()
+	m.nudgeClaim()
+	within(t, scanning, 5*time.Second, "second resource scan")
+	if got := mustManifest(t, peer, run.StartVersion).OwnerNode; got != "worker" {
+		t.Fatalf("first claim owned by %q before shutdown", got)
+	}
+
+	shutdown()
+	manifest := mustManifest(t, peer, run.StartVersion)
+	if manifest.Status != fsmv1.RunState_RUN_STATE_PENDING || manifest.OwnerNode != "" {
+		t.Fatalf("expected released pending run, got status=%v owner=%q", manifest.Status, manifest.OwnerNode)
+	}
+	if _, err := peer.claimManifest(t.Context(), run.StartVersion); err != nil {
+		t.Fatalf("peer could not recover the run: %v", err)
 	}
 }
 
