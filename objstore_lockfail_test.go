@@ -82,12 +82,7 @@ func TestFinishFreesTheQueueSlotWhenHistoryFails(t *testing.T) {
 	t.Cleanup(func() { s.Close() })
 
 	run := startRun(t, s, "queued")
-	switch admitted, err := s.admitQueued(ctx, "q", run.StartVersion); {
-	case err != nil:
-		t.Fatalf("admitting the run: %v", err)
-	case !admitted:
-		t.Fatal("the run was not admitted to its queue")
-	}
+	slot := mustAdmit(t, s, "q", run.StartVersion, true)
 
 	date := ulid.Time(run.StartVersion.Time()).Format(time.DateOnly)
 	h.s3.SetFailPut(s.historyKey(date, run.StartVersion))
@@ -102,7 +97,7 @@ func TestFinishFreesTheQueueSlotWhenHistoryFails(t *testing.T) {
 
 	manifest := &fsmv1.RunManifest{Queue: "q"}
 	finish := &fsmv1.StateEvent{Type: fsmv1.EventType_EVENT_TYPE_FINISH, Id: run.ID}
-	if err := s.cleanUpFinished(ctx, run, manifest, finish); err == nil {
+	if err := s.cleanUpFinished(ctx, run, manifest, finish, slot); err == nil {
 		t.Fatal("a failed history write was not reported")
 	}
 
@@ -115,12 +110,7 @@ func TestFinishFreesTheQueueSlotWhenHistoryFails(t *testing.T) {
 	}
 
 	// The slot is free to the next run now, not once the roster entry goes stale.
-	switch admitted, err := s.admitQueued(ctx, "q", ulid.Make()); {
-	case err != nil:
-		t.Fatalf("admitting the waiting run: %v", err)
-	case !admitted:
-		t.Fatal("the waiting run was refused a slot the finished run no longer holds")
-	}
+	mustAdmit(t, s, "q", ulid.Make(), true)
 
 	switch {
 	case !bus.seen:

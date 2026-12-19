@@ -2,9 +2,9 @@ package fsm
 
 import (
 	"context"
+	"errors"
 	"maps"
 	"math/rand/v2"
-	"slices"
 	"time"
 
 	"github.com/oklog/ulid/v2"
@@ -14,6 +14,7 @@ import (
 // consumes it; each helper takes the narrow role it uses. BoltDB does not implement it, so the
 // Manager runs no coordination loop for BoltDB.
 type leaseCoordinator interface {
+	leaseLosses() <-chan struct{}
 	runClaimer    // claimPass
 	fencer        // cancelUnleased
 	cancelSweeper // sweepCancellations
@@ -24,12 +25,22 @@ type leaseCoordinator interface {
 	coordinationIntervals() (heartbeatEvery, claimEvery time.Duration)
 }
 
+// partialClaimError means a later scan failed after earlier scans acquired
+// leases. Those runs must be dispatched or their leases will renew indefinitely.
+type partialClaimError struct {
+	cause error
+}
+
+func (e *partialClaimError) Error() string { return "partial claim pass: " + e.cause.Error() }
+func (e *partialClaimError) Unwrap() error { return e.cause }
+
 // runClaimer is a backend that distributes runs through the claim loop. Asserting it both drives
 // resumption (claimRuns) and witnesses "this backend executes via cluster claiming" at the
 // execution-placement sites (an unowned Start the loop picks up, rather than local execution).
 type runClaimer interface {
 	// claimRuns claims every eligible run of the given FSMs, each paired with the key of the
 	// FSM that will resume it. Keys, not fsms: a backend selects runs but never executes one.
+	// On error, discard the result unless the error is a *partialClaimError.
 	claimRuns(ctx context.Context, keys []fsmKey) ([]claimedRun, error)
 }
 
@@ -98,6 +109,7 @@ func (m *Manager) coordinate(lc leaseCoordinator) {
 		cancel()
 	}()
 
+	lost := lc.leaseLosses()
 	heartbeatEvery, claimEvery := lc.coordinationIntervals()
 	heartbeat := time.NewTicker(heartbeatEvery)
 	defer heartbeat.Stop()
@@ -152,6 +164,8 @@ func (m *Manager) coordinate(lc leaseCoordinator) {
 		select {
 		case <-m.done:
 			return
+		case <-lost:
+			m.cancelUnleased(lc)
 		case <-heartbeat.C:
 			lc.extendLeases(ctx)
 			m.cancelUnleased(lc)
@@ -221,41 +235,47 @@ func stoppedTimer() *time.Timer {
 // deregistered) may be swept benignly: its durable writes are done, and Append is
 // cancellation-immune regardless.
 func (m *Manager) cancelUnleased(f fencer) {
-	for _, version := range m.runningVersions() {
-		if _, owned := f.ownedEpoch(version); owned {
+	m.mu.RLock()
+	handles := maps.Clone(m.running)
+	m.mu.RUnlock()
+	for v, h := range handles {
+		epoch, ok := f.ownedEpoch(v)
+		if ok && (h.token.epoch == 0 || h.token.epoch == epoch) {
 			continue
 		}
-		m.logger.Warn("run lease lost", versionAttr(version))
-		m.stopRunning(version, ErrLeaseLost)
+		m.logger.Warn("run lease lost", versionAttr(v))
+		h.stop(ErrLeaseLost)
 	}
-}
-
-func (m *Manager) runningVersions() []ulid.ULID {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	return slices.Collect(maps.Keys(m.running))
 }
 
 // claimPass claims and dispatches eligible runs across every registered FSM.
 func (m *Manager) claimPass(ctx context.Context, claimer runClaimer) {
 	claimed, err := claimer.claimRuns(ctx, m.registeredKeys())
-	if err != nil {
+	switch _, partial := errors.AsType[*partialClaimError](err); {
+	case err != nil && !partial:
 		m.logger.ErrorContext(ctx, "claim pass failed", "error", err)
 		return
+	case partial:
+		m.logger.ErrorContext(ctx, "claim pass incomplete", "error", err)
+		fallthrough
+	default:
+		for _, c := range claimed {
+			m.resumeClaim(ctx, c)
+		}
 	}
+}
 
-	for _, c := range claimed {
-		logger := m.logger.With(versionAttr(c.resource.version))
-		f, ok := m.registeredFSM(c.key)
-		if !ok {
-			// Registration is append-only, so this cannot happen; a miss would strand a lease.
-			logger.ErrorContext(ctx, "claimed a run for an unregistered FSM", "action", c.key.action)
-			continue
-		}
-		logger.InfoContext(ctx, "claimed run")
-		if err := f.resumeOne(ctx, c.resource); err != nil {
-			logger.ErrorContext(ctx, "failed to resume claimed run", "error", err)
-		}
+func (m *Manager) resumeClaim(ctx context.Context, c claimedRun) {
+	logger := m.logger.With(versionAttr(c.resource.version))
+	f, ok := m.registeredFSM(c.key)
+	if !ok {
+		// Registration is append-only, so this cannot happen; a miss would strand a lease.
+		logger.ErrorContext(ctx, "claimed a run for an unregistered FSM", "action", c.key.action)
+		return
+	}
+	logger.InfoContext(ctx, "claimed run")
+	if err := f.resumeOne(ctx, c.resource); err != nil {
+		logger.ErrorContext(ctx, "failed to resume claimed run", "error", err)
 	}
 }
 

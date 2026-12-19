@@ -31,15 +31,17 @@ func (h *leaseHarness) queueStore(nodeID string, leaseTimeout time.Duration, que
 	return store
 }
 
-func mustAdmit(t *testing.T, s *objectStore, queue string, v ulid.ULID, want bool) {
+func mustAdmit(t *testing.T, s *objectStore, queue string, v ulid.ULID, want bool) *admission {
 	t.Helper()
-	got, err := s.admitQueued(context.Background(), queue, v)
+	slot := &admission{registration: s.currentEpoch()}
+	got, err := s.admit(context.Background(), queue, v, slot)
 	if err != nil {
 		t.Fatalf("admitQueued(%s): %v", v, err)
 	}
 	if got != want {
 		t.Fatalf("admitQueued(%s) = %v, want %v", v, got, want)
 	}
+	return slot
 }
 
 // TestAdmitQueuedCapacity covers the core admission gate: runs are admitted up to capacity, a full
@@ -50,11 +52,11 @@ func TestAdmitQueuedCapacity(t *testing.T) {
 	ctx := context.Background()
 
 	v1, v2, v3 := ulid.Make(), ulid.Make(), ulid.Make()
-	mustAdmit(t, s, "q", v1, true)
+	slot := mustAdmit(t, s, "q", v1, true)
 	mustAdmit(t, s, "q", v2, true)
 	mustAdmit(t, s, "q", v3, false) // full at capacity 2
 
-	if err := s.releaseQueued(ctx, "q", v1); err != nil {
+	if err := s.releaseAdmission(ctx, "q", v1, slot); err != nil {
 		t.Fatalf("releaseQueued: %v", err)
 	}
 	mustAdmit(t, s, "q", v3, true) // the freed slot admits v3
@@ -69,11 +71,13 @@ func TestAdmitQueuedIdempotentAndOwnerChecked(t *testing.T) {
 	ctx := context.Background()
 
 	v := ulid.Make()
-	mustAdmit(t, a, "q", v, true)
-	mustAdmit(t, a, "q", v, true) // idempotent: already ours
+	slot := mustAdmit(t, a, "q", v, true)
+	if ok, err := a.admit(ctx, "q", v, slot); err != nil || !ok {
+		t.Fatal("retry", err)
+	}
 
 	mustAdmit(t, b, "q", v, false) // held by node-a with a live heartbeat
-	if err := b.releaseQueued(ctx, "q", v); err != nil {
+	if err := b.releaseAdmission(ctx, "q", v, slot); err != nil {
 		t.Fatalf("releaseQueued: %v", err)
 	}
 
@@ -110,7 +114,7 @@ func TestAdmitQueuedCASRetryLosesLastSlot(t *testing.T) {
 			return
 		}
 		h.s3.SetPrePut(nil) // one interposition only, so the peer's own write is not intercepted
-		switch admitted, err := peer.admitQueued(ctx, "q", ulid.Make()); {
+		switch admitted, err := peer.admit(ctx, "q", ulid.Make(), &admission{registration: peer.currentEpoch()}); {
 		case err != nil:
 			t.Errorf("peer admitQueued: %v", err)
 		case !admitted:
@@ -158,23 +162,32 @@ func TestReclaimStaleJobs(t *testing.T) {
 	}
 }
 
-// TestHeartbeatQueuesReAddsMissing exercises the self-healing upsert: a run this node holds the
-// lease on but whose roster slot is missing (a takeover-race miscount) is re-added by the heartbeat.
-func TestHeartbeatQueuesReAddsMissing(t *testing.T) {
+func TestHeartbeatLeavesMissingAdmissionAlone(t *testing.T) {
 	h := newLeaseHarness(t)
-	s := h.queueStore("node-a", 30*time.Second, map[string]int{"q": 2})
-	ctx := context.Background()
-
+	s := h.queueStore("node", time.Minute, map[string]int{"q": 1})
 	v := ulid.Make()
-	s.trackLease(v, 1, "q") // holds the lease under queue q, but the roster has no slot yet
-	s.heartbeatQueues(ctx)
-
-	q, _, err := s.getQueue(ctx, "q")
-	if err != nil {
-		t.Fatalf("getQueue: %v", err)
+	op := s.reserveClaim(v)
+	op.slot = &admission{registration: op.registration}
+	if ok, err := s.admit(t.Context(), "q", v, op.slot); err != nil || !ok {
+		t.Fatal(err)
 	}
-	if job := findJob(q, v); job == nil || job.GetOwnerNode() != "node-a" {
-		t.Fatalf("expected the heartbeat to re-add v for node-a, got %+v", q.GetJobs())
+	if _, err := s.install(v, op, 1, "q"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.releaseAdmission(t.Context(), "q", v, op.slot); err != nil {
+		t.Fatal(err)
+	}
+	s.heartbeatQueues(t.Context())
+	q, _, err := s.getQueue(t.Context(), "q")
+	if err != nil || findJob(q, v) != nil {
+		t.Fatal("heartbeat resurrected missing admission", err)
+	}
+	peer := h.queueStore("peer", time.Minute, map[string]int{"q": 1})
+	mustAdmit(t, peer, "q", v, true)
+	s.heartbeatQueues(t.Context())
+	q, _, err = s.getQueue(t.Context(), "q")
+	if err != nil || findJob(q, v).GetOwnerNode() != "peer" {
+		t.Fatal("heartbeat stole admission", err)
 	}
 }
 
@@ -197,11 +210,11 @@ func TestAdmitQueuedUnconfiguredDefersToRoster(t *testing.T) {
 	// Once a configured node seeds the roster (capacity 1, one job), the unconfigured node gates
 	// against the roster's authoritative capacity instead of bypassing it.
 	v := ulid.Make()
-	mustAdmit(t, configured, "q", v, true)              // fills the single slot
+	slot := mustAdmit(t, configured, "q", v, true)      // fills the single slot
 	mustAdmit(t, unconfigured, "q", ulid.Make(), false) // roster full → not admitted
 
 	// Freeing the slot lets the unconfigured node admit, still within the roster's capacity.
-	if err := configured.releaseQueued(ctx, "q", v); err != nil {
+	if err := configured.releaseAdmission(ctx, "q", v, slot); err != nil {
 		t.Fatalf("releaseQueued: %v", err)
 	}
 	mustAdmit(t, unconfigured, "q", ulid.Make(), true)
@@ -434,7 +447,7 @@ func TestReleaseLeaseFreesQueueSlot(t *testing.T) {
 		t.Fatal("expected node-a to claim the queued run")
 	}
 
-	epoch, ok := a.ownedEpoch(run.StartVersion)
+	epoch, ok := a.snapshotOwned()[run.StartVersion]
 	if !ok {
 		t.Fatal("expected node-a to hold the lease after claiming")
 	}

@@ -106,11 +106,12 @@ func TestPutIfAbsentRetriesConflict(t *testing.T) {
 	store, s3 := newTestObjectStore(t)
 	ctx := context.Background()
 
+	before := s3.Puts()
 	s3.Conflicts = 2
 	if err := store.putIfAbsent(ctx, "fsm/test/conflict", []byte("a")); err != nil {
 		t.Fatalf("expected write to succeed after 409 retries, got %v", err)
 	}
-	if got := s3.Puts(); got != 3 {
+	if got := s3.Puts() - before; got != 3 {
 		t.Fatalf("expected 3 put attempts (2 conflicts + success), got %d", got)
 	}
 }

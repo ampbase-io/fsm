@@ -38,6 +38,11 @@ type ObjectStorageConfig struct {
 	// default credential chain and retryer.
 	Client *s3.Client
 
+	// EpochOnly writes new acquisitions under node liveness. Enable only
+	// after every worker understands both formats. Quiesce all epoch writers
+	// and check CountEpochRuns before downgrading to a legacy-only binary.
+	EpochOnly bool
+
 	LeaseTimeout    time.Duration // Default 30s
 	HeartbeatPeriod time.Duration // Default 10s
 
@@ -139,7 +144,7 @@ type objectStore struct {
 
 	instruments *instruments
 	client      *s3.Client
-	cfg         *ObjectStorageConfig
+	cfg         ObjectStorageConfig
 
 	// node identifies this node in run manifests for lease ownership and on run spans as
 	// fsm.owner_node. It must be unique per process: a zombie sharing a NodeID is still fenced
@@ -158,13 +163,21 @@ type objectStore struct {
 	// fallback. Nil when no queues are configured.
 	queues map[string]int
 
-	// leases tracks this node's claim on each run: mid-claim (reserved, so concurrent
-	// same-store claimers cannot both win) or held at the epoch that every run-mutating
-	// manifest CAS re-verifies. Any loss — a fence tripped in Append, a steal discovered at
-	// heartbeat, a release — just drops the entry; the coordinate loop cancels local runs by
-	// sweeping for executing runs that no longer hold a lease.
-	leaseMu sync.Mutex
-	leases  map[ulid.ULID]lease
+	// Renewal owns inc until Close joins the background loops.
+	inc  incarnation
+	lost chan struct{}
+
+	// leaseMu serializes admission with Close and protects the lease table.
+	leaseMu      sync.Mutex
+	registration int64
+	leases       map[ulid.ULID]lease
+
+	// Shutdown interrupts waiting runners before Close stops renewal.
+	admissionDone   <-chan struct{}
+	cancelAdmission context.CancelFunc
+	operations      sync.WaitGroup
+	closeOnce       func() error
+	archiveCh       chan struct{} // test wakeup, nil when archiving is disabled
 
 	// finishes records this process's knowledge of run finishes, preserving typed run errors
 	// for same-process waiters. An entry is created when appendFinish begins, overwritten with
@@ -173,14 +186,6 @@ type objectStore struct {
 	// evicted waiters fall back to the manifest's recorded error.
 	finishMu sync.Mutex
 	finishes map[ulid.ULID]runFinish
-
-	// The archive loop's lifecycle. archiveCancel stops it (from Close); archiveDone closes when
-	// it has exited, so Close blocks until the in-flight pass returns; archiveCh is a test-only
-	// signal that wakes the loop between intervals. (boltStore overloads one archiveCh for both
-	// the signal and the done-close; here the two roles are split.) All nil when disabled.
-	archiveCancel context.CancelFunc
-	archiveDone   chan struct{}
-	archiveCh     chan struct{}
 }
 
 func newObjectStore(ctx context.Context, logger *slog.Logger, instruments *instruments, cfg *ObjectStorageConfig, nodeID string, bus EventBus, queues map[string]int) (*objectStore, error) {
@@ -201,24 +206,18 @@ func newObjectStore(ctx context.Context, logger *slog.Logger, instruments *instr
 		logger:      logger.With("node_id", nodeID),
 		instruments: instruments,
 		client:      client,
-		cfg:         cfg,
+		cfg:         *cfg,
 		node:        nodeID,
+		lost:        make(chan struct{}, 1),
 		bus:         busOrNoop(bus),
 		queues:      queues,
 		leases:      map[ulid.ULID]lease{},
 		finishes:    map[ulid.ULID]runFinish{},
 	}
 
-	// The archive loop reclaims completed runs past retention. It is store-scoped (it only
-	// touches store objects) with its own context so Close can stop it independently of any run.
-	if !cfg.ArchiveDisabled {
-		archiveCtx, cancel := context.WithCancel(context.Background())
-		s.archiveCancel = cancel
-		s.archiveDone = make(chan struct{})
-		s.archiveCh = make(chan struct{})
-		go s.archive(archiveCtx)
+	if err := s.startNode(ctx); err != nil {
+		return nil, err
 	}
-
 	return s, nil
 }
 
@@ -374,24 +373,28 @@ func (s *objectStore) waitBackoff(ctx context.Context) backoff.BackOff {
 // on 409 Conflict, which S3 returns when concurrent conditional writes race on a key. It returns
 // the raw PutObject error otherwise; callers map a 412 to their own sentinel.
 func (s *objectStore) putConditional(ctx context.Context, key string, body []byte, set func(*s3.PutObjectInput)) error {
-	op := func() error {
+	_, err := s.conditionalETag(ctx, key, body, set)
+	return err
+}
+
+func (s *objectStore) conditionalETag(ctx context.Context, key string, body []byte, set func(*s3.PutObjectInput)) (string, error) {
+	return backoff.RetryWithData(func() (string, error) {
 		in := &s3.PutObjectInput{Bucket: &s.cfg.Bucket, Key: &key, Body: bytes.NewReader(body)}
 		set(in)
 		start := time.Now()
-		_, err := s.client.PutObject(ctx, in, leaderRouted)
+		out, err := s.client.PutObject(ctx, in, leaderRouted)
 		s.instruments.observeStorage(ctx, "put", start, err)
 		switch {
 		case err == nil:
-			return nil
+			return aws.ToString(out.ETag), nil
 		case isConditionalConflict(err):
 			s.instruments.casRetry(ctx, "conflict")
 			s.logger.DebugContext(ctx, "conditional write conflict, retrying", "key", key)
-			return err
+			return "", err
 		default:
-			return backoff.Permanent(err)
+			return "", backoff.Permanent(err)
 		}
-	}
-	return backoff.Retry(op, retryBackoff(ctx, maxConditionalRetries))
+	}, retryBackoff(ctx, maxConditionalRetries))
 }
 
 // putIfAbsent writes an object only if it does not already exist (If-None-Match: *), returning

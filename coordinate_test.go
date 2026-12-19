@@ -36,6 +36,8 @@ type stubCoordinator struct {
 	held map[ulid.ULID]bool
 }
 
+func (*stubCoordinator) leaseLosses() <-chan struct{} { return nil }
+
 func (s *stubCoordinator) extendLeases(context.Context) {}
 
 func (s *stubCoordinator) claimRuns(context.Context, []fsmKey) ([]claimedRun, error) {
@@ -335,4 +337,25 @@ func TestCoordinateStopsPromptly(t *testing.T) {
 	if elapsed := time.Since(begun); elapsed > 2*time.Second {
 		t.Fatalf("shutdown with an active coordinate loop took %s", elapsed)
 	}
+}
+
+type failedClaimer struct {
+	claim claimedRun
+}
+
+func (c failedClaimer) claimRuns(context.Context, []fsmKey) ([]claimedRun, error) {
+	return []claimedRun{c.claim}, ErrShutdown
+}
+
+func TestClaimPassDiscardsResultsOnOrdinaryError(t *testing.T) {
+	m := &Manager{
+		logger: slog.Default(),
+		fsms: map[fsmKey]*fsm{
+			deployKey: {resumeOne: func(context.Context, *activeResource) error {
+				t.Fatal("dispatched an unconfirmed claim")
+				return nil
+			}},
+		},
+	}
+	m.claimPass(t.Context(), failedClaimer{claimedRun{key: deployKey, resource: &activeResource{version: ulid.Make()}}})
 }

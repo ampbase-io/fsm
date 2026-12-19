@@ -410,6 +410,7 @@ func (s *boltStore) archive(ctx context.Context) {
 }
 
 type activeResource struct {
+	token   acquisition
 	version ulid.ULID
 
 	active *fsmv1.ActiveEvent
@@ -822,6 +823,7 @@ func (s *boltStore) ForgetRun(run Run) error {
 // resource and transition list, plus the scheduling the run was started with. The run's queue and
 // parent are on the Run already, so they are not repeated here.
 type startRecord struct {
+	token       acquisition
 	Transitions []string
 
 	Resource []byte

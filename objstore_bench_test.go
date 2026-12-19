@@ -99,6 +99,7 @@ func openBenchBucket(b testing.TB) (*ObjectStorageConfig, *requestCounter) {
 
 	return &ObjectStorageConfig{
 		Bucket:          bucket,
+		EpochOnly:       os.Getenv("FSM_BENCH_EPOCH_ONLY") == "1",
 		Client:          s3.NewFromConfig(awsCfg, func(o *s3.Options) { o.UsePathStyle = true }),
 		Prefix:          "fsm-bench/" + ulid.Make().String() + "/",
 		ArchiveDisabled: true,
@@ -214,6 +215,9 @@ func BenchmarkObjectStoreRun(b *testing.B) {
 	for range b.N {
 		run := benchRun()
 		for _, p := range phases {
+			if p.name == "set-running" {
+				run.token = store.snapshotOwned()[run.StartVersion]
+			}
 			if err := p.measure(counter, run); err != nil {
 				b.Fatalf("%s: %v", p.name, err)
 			}
@@ -238,6 +242,7 @@ func BenchmarkObjectStoreFinishVisible(b *testing.B) {
 		if err := appendStarted(store, run); err != nil {
 			b.Fatalf("start: %v", err)
 		}
+		run.token = store.snapshotOwned()[run.StartVersion]
 		waited := make(chan error, 1)
 		go func() { waited <- store.WaitRun(ctx, run.StartVersion) }()
 		// The transition also gives the waiter time to subscribe and read the manifest once.

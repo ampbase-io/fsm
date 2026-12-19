@@ -55,6 +55,7 @@ type S3 struct {
 	// removal that succeeds server-side while its response is lost.
 	LostDeletes int
 
+	failList   string
 	failDelete string
 	failPut    string
 	failGet    string
@@ -334,6 +335,10 @@ func (f *S3) get(w http.ResponseWriter, r *http.Request, bucket, key string) {
 // list answers ListObjectsV2 for a prefix with every matching key, sorted, in one page.
 // Callers hold f.mu.
 func (f *S3) list(w http.ResponseWriter, bucket, prefix string) {
+	if prefix != "" && prefix == f.failList {
+		w.WriteHeader(http.StatusForbidden)
+		return
+	}
 	keys := make([]string, 0, len(f.objects))
 	for k := range f.objects {
 		if strings.HasPrefix(k, prefix) {
@@ -367,4 +372,11 @@ func (f *S3) countRead(r *http.Request) {
 		return
 	}
 	f.nonConsistentReads++
+}
+
+// SetFailList refuses listings of exactly prefix.
+func (f *S3) SetFailList(prefix string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.failList = prefix
 }

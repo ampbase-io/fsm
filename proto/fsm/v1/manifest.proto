@@ -93,4 +93,20 @@ message RunManifest {
   // The finish builds the lock key to delete from here; without it the finish would delete a key
   // nothing holds and leave the run's own lock for the next start to reap as a terminal one.
   bool exclusive = 31;
+
+  // Registration that acquired this lease. Legacy leases still use lease_expiry.
+  int64 owner_epoch = 32;
+}
+
+// NodeLiveness identifies one registration. Fencing is irreversible within it.
+message NodeLiveness {
+  int64 epoch = 1;
+  int64 expiry = 2;
+  bool fenced = 3;
+  string attempt_id = 4;
+}
+
+// NodeEpoch is a durable high-water mark shared by all nodes.
+message NodeEpoch {
+  int64 last = 1;
 }

@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync/atomic"
 	"time"
 
 	fsmv1 "github.com/ampbase-io/fsm/gen/fsm/v1"
@@ -127,17 +128,14 @@ func (s *objectStore) putRoster(ctx context.Context, key string, body []byte, et
 	return err
 }
 
-// admitQueued CAS-admits version into the queue roster iff there is capacity, reclaiming jobs whose
-// heartbeat has expired, and reports whether the run was admitted. It is called from the claim path
-// only after the run's manifest passed the claimable check, so this node is the run's legitimate
-// taker: a job already owned by this node is treated as admitted (idempotent); a fresh job held by
-// another node is left alone (a stale scan — that node is handling the run, resolved next pass); a
-// full roster returns (false, nil) so the run stays pending for a later pass. Admission always gates
-// against the roster's stored capacity, so a node that lacks the queue in its own config still
-// honors the cluster limit once a configured node has seeded the roster; if no roster exists yet and
-// this node cannot seed one (no configured capacity), it returns (false, nil) — leaving the run
-// pending for a configured node rather than running it ungated (casQueue).
-func (s *objectStore) admitQueued(ctx context.Context, name string, version ulid.ULID) (bool, error) {
+// A roster has no fencing field. Keep the last acknowledged heartbeat as
+// a receipt, and abandon uncertain entries to expiry rather than stealing one.
+type admission struct {
+	registration int64
+	heartbeat    atomic.Int64
+}
+
+func (s *objectStore) admit(ctx context.Context, name string, version ulid.ULID, slot *admission) (bool, error) {
 	admitted := false
 	_, err := s.casQueue(ctx, name, func(q *fsmv1.QueueFile) error {
 		// casQueue re-runs this on every CAS retry, against a freshly read roster, so the verdict
@@ -151,12 +149,13 @@ func (s *objectStore) admitQueued(ctx context.Context, name string, version ulid
 		case job != nil:
 			// Already rostered: admitted if it is ours (idempotent); otherwise a live peer holds
 			// the slot and we leave it be.
-			admitted = job.GetOwnerNode() == s.node
+			admitted = job.GetOwnerNode() == s.node && slot.heartbeat.Load() == job.Heartbeat
 		case len(q.GetJobs()) < int(q.GetCapacity()):
+			slot.heartbeat.Store(time.Now().UnixMilli())
 			q.Jobs = append(q.Jobs, &fsmv1.QueueJob{
 				RunVersion: versionBytes(version),
 				OwnerNode:  s.node,
-				Heartbeat:  time.Now().UnixMilli(),
+				Heartbeat:  slot.heartbeat.Load(),
 			})
 			admitted = true
 			return nil
@@ -170,11 +169,15 @@ func (s *objectStore) admitQueued(ctx context.Context, name string, version ulid
 	return admitted, err
 }
 
-// releaseQueued removes this node's job for version from the queue roster, freeing its slot.
-// Owner-checked, so a slot already taken over by another node is left intact; a missing job or a
-// missing roster is a no-op. Called on manifest-claim-loss, on FINISH, and on early lease release.
-func (s *objectStore) releaseQueued(ctx context.Context, name string, version ulid.ULID) error {
+func (s *objectStore) releaseAdmission(ctx context.Context, name string, version ulid.ULID, slot *admission) error {
+	if slot == nil {
+		return nil
+	}
 	_, err := s.casQueue(ctx, name, func(q *fsmv1.QueueFile) error {
+		job := findJob(q, version)
+		if job == nil || job.Heartbeat != slot.heartbeat.Load() || s.currentEpoch() != slot.registration {
+			return errQueueNoChange
+		}
 		if !removeOwnedJob(q, version, s.node) {
 			return errQueueNoChange
 		}
@@ -183,26 +186,54 @@ func (s *objectStore) releaseQueued(ctx context.Context, name string, version ul
 	return err
 }
 
-// heartbeatQueues refreshes this node's roster entries in every queue it holds admitted runs in,
-// and reclaims stale entries, as one CAS per queue. It upserts — a job for an owned run that is
-// missing is re-added — so a rare roster/lease miscount from a takeover race self-heals: it only
-// asserts jobs for runs whose lease this node still holds. Driven from extendLeases after lost
-// leases are dropped, so it never re-warms a slot this node is losing.
 func (s *objectStore) heartbeatQueues(ctx context.Context) {
-	for name, versions := range s.ownedByQueue() {
-		// A heartbeat always rewrites now into this node's entries, so the CAS always writes; it
-		// reclaims any stale entries it passes over on the way.
-		_, err := s.casQueue(ctx, name, func(q *fsmv1.QueueFile) error {
-			s.reclaimStaleJobs(q)
-			s.refreshOwnedJobs(q, versions)
-			return nil
-		})
-		switch {
-		case err == nil, errors.Is(err, context.Canceled):
-		default:
+	for name, slots := range s.ownedByQueue() {
+		switch err := s.heartbeatQueue(ctx, name, slots); {
+		case errors.Is(err, context.Canceled):
+			return
+		case err != nil:
 			s.logger.ErrorContext(ctx, "failed to heartbeat queue roster", "error", err, "queue", name)
 		}
 	}
+}
+
+// A retry must recheck both the roster and the local lease. Only a
+// successful CAS advances the receipts used to release these slots.
+func (s *objectStore) heartbeatQueue(ctx context.Context, name string, slots map[ulid.ULID]*admission) error {
+	updated := map[*admission]int64{}
+	_, err := s.casQueue(ctx, name, func(q *fsmv1.QueueFile) error {
+		clear(updated)
+		changed := s.reclaimStaleJobs(q)
+		for v, slot := range slots {
+			job := findJob(q, v)
+			if !s.ownsAdmission(v, slot, job) {
+				continue
+			}
+			job.Heartbeat = time.Now().UnixMilli()
+			updated[slot] = job.Heartbeat
+		}
+		if !changed && len(updated) == 0 {
+			return errQueueNoChange
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	for slot, stamp := range updated {
+		slot.heartbeat.Store(stamp)
+	}
+	return nil
+}
+
+func (s *objectStore) ownsAdmission(v ulid.ULID, slot *admission, job *fsmv1.QueueJob) bool {
+	if slot == nil || job == nil || job.OwnerNode != s.node || job.Heartbeat != slot.heartbeat.Load() {
+		return false
+	}
+	s.leaseMu.Lock()
+	defer s.leaseMu.Unlock()
+	current := s.leases[v]
+	return current.owned() && current.slot == slot
 }
 
 // reclaimStaleJobs drops roster entries whose heartbeat is older than the lease timeout — the slots
@@ -228,22 +259,6 @@ func (s *objectStore) reclaimStaleJobs(q *fsmv1.QueueFile) bool {
 	}
 	q.Jobs = kept
 	return removed
-}
-
-// refreshOwnedJobs upserts this node's roster entries for versions — refreshing a present job's
-// heartbeat, re-adding a missing one, and reclaiming one currently attributed to another node
-// (this node holds the run's lease, so it is the true owner).
-func (s *objectStore) refreshOwnedJobs(q *fsmv1.QueueFile, versions []ulid.ULID) {
-	now := time.Now().UnixMilli()
-	for _, version := range versions {
-		job := findJob(q, version)
-		if job == nil {
-			q.Jobs = append(q.Jobs, &fsmv1.QueueJob{RunVersion: versionBytes(version), OwnerNode: s.node, Heartbeat: now})
-			continue
-		}
-		job.OwnerNode = s.node
-		job.Heartbeat = now
-	}
 }
 
 // findJob returns version's job in the roster, or nil.

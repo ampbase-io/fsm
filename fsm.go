@@ -243,6 +243,7 @@ func recordedRunErr(r outcomeRecord) RunErr {
 
 // Run contains the information associated with an active FSM.
 type Run struct {
+	token        acquisition
 	StartVersion ulid.ULID
 
 	TransitionVersion ulid.ULID
@@ -514,6 +515,7 @@ func (m *Manager) resumeOne[R, W any](f *fsm) func(ctx context.Context, resource
 		r := Run{
 			ID:           resource.active.GetResourceId(),
 			StartVersion: resource.version,
+			token:        resource.token,
 			Action:       f.action,
 			ResourceName: f.alias,
 			TypeName:     f.typeName,
@@ -778,6 +780,7 @@ func (m *Manager) persistStart(ctx context.Context, f *fsm, id string, runVersio
 	if _, err := m.store.Start(ctx, run, f.startEvent(id), start); err != nil {
 		return Run{}, err
 	}
+	run.token = start.token
 	return run, nil
 }
 
@@ -886,26 +889,24 @@ func run(ctx context.Context, request AnyRequest, m *Manager, r runner, ri *runI
 		runCtx, stop := context.WithCancelCause(ctx)
 		ctx, cancel := context.WithCancelCause(runCtx)
 
+		x := &execution{version: runVersion}
+		defer m.endExecution(x)
+		defer span.End()
+		defer stop(nil)
 		mb := newMailbox(ri.signals, ri.consumedSignals, logger)
 		defer mb.close()
 		request.withMailbox(mb)
-
-		m.mu.Lock()
-		m.running[runVersion] = runHandle{cancel: cancel, stop: stop, mailbox: mb}
-		m.mu.Unlock()
+		h := runHandle{execution: x, token: run.token, cancel: cancel, stop: stop, mailbox: mb}
+		if !m.dispatch(h) {
+			stop(ErrLeaseLost)
+			return
+		}
 		m.loadSignals(ctx, runVersion, mb)
 
 		if err := m.beginRun(ctx, request); err != nil {
 			stop(err)
+			return
 		}
-
-		defer func() {
-			span.End()
-			m.mu.Lock()
-			delete(m.running, runVersion)
-			m.mu.Unlock()
-			stop(nil)
-		}()
 
 		logger.InfoContext(ctx, "starting fsm")
 
@@ -947,15 +948,21 @@ func run(ctx context.Context, request AnyRequest, m *Manager, r runner, ri *runI
 		}
 	}
 
+	m.mu.Lock()
+	if m.stopping {
+		m.mu.Unlock()
+		span.End()
+		return
+	}
 	m.wg.Add(1)
+	m.mu.Unlock()
 	ack := make(chan struct{})
 	go func() {
 		defer m.wg.Done()
-		r.Run(ctx, logger, ack, runFn)
-		// A finished queued run on the object backend frees a roster slot; wake the local claim
-		// loop so the next pending run is admitted at once instead of on the periodic pass. This
-		// is the no-bus path — a live bus additionally gets the subjectPending publish from the
-		// store's finish cleanup.
+		if !r.Run(ctx, logger, ack, runFn) {
+			span.End()
+		}
+		// A freed queue slot can be claimed immediately even without a bus.
 		if _, ok := m.store.(runClaimer); ok && run.Queue != "" {
 			m.nudgeClaim()
 		}
