@@ -518,7 +518,7 @@ func (s *objectStore) appendMidRun(ctx context.Context, run Run, event *fsmv1.St
 	// A COMPLETE also prunes the consumed IDs whose markers this node has since deleted.
 	pruned := s.deletedSignals(run.StartVersion, epoch)
 	_, err := s.casManifest(ctx, run.StartVersion, func(m *fsmv1.RunManifest) error {
-		if err := s.checkFence(m, epoch); err != nil {
+		if err := s.checkAuthority(run.StartVersion, m, epoch); err != nil {
 			return err
 		}
 		if manifestTerminal(m) {
@@ -578,7 +578,7 @@ func (s *objectStore) appendFinish(ctx context.Context, run Run, event *fsmv1.St
 	}
 
 	manifest, err := s.casManifest(ctx, run.StartVersion, func(m *fsmv1.RunManifest) error {
-		if err := s.checkFence(m, epoch); err != nil {
+		if err := s.checkAuthority(run.StartVersion, m, epoch); err != nil {
 			return err
 		}
 		if manifestTerminal(m) {
@@ -1057,7 +1057,7 @@ func (s *objectStore) SetRunning(ctx context.Context, run Run) error {
 	}
 
 	_, err := s.casManifest(ctx, run.StartVersion, func(m *fsmv1.RunManifest) error {
-		if err := s.checkFence(m, epoch); err != nil {
+		if err := s.checkAuthority(run.StartVersion, m, epoch); err != nil {
 			return err
 		}
 		if m.Status == fsmv1.RunState_RUN_STATE_RUNNING {
@@ -1073,8 +1073,13 @@ func (s *objectStore) SetRunning(ctx context.Context, run Run) error {
 	case errors.Is(err, errRunSettled):
 		return err
 	case err == nil, errors.Is(err, errRunNotPending):
+		// The registration could have been fenced while the write was in flight.
+		if !s.owns(run.StartVersion, epoch) {
+			return ErrLeaseLost
+		}
 		return nil
 	case errors.Is(err, ErrLeaseLost):
+		s.retire(run.StartVersion, epoch, false)
 		return err
 	}
 	// A run must not execute while its manifest says it never started — a cancel takes that as

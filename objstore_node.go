@@ -116,7 +116,12 @@ func (s *objectStore) registerNode(ctx context.Context, prior *fsmv1.NodeLivenes
 			switch {
 			case current.live.Epoch == epoch && current.live.AttemptId == live.AttemptId:
 				if current.live.Fenced {
-					return backoff.Permanent(errFenced)
+					// Our own ambiguous write landed and was then fenced.
+					// Retry from this floor without mistaking it for a rival.
+					prior = current.live
+					floor = current.live.Epoch
+					s.inc = current
+					return errFenced
 				}
 				tag = current.etag
 			case current.live.Epoch > old.live.GetEpoch():

@@ -69,6 +69,15 @@ func (s *objectStore) checkFence(m *fsmv1.RunManifest, epoch acquisition) error 
 	return nil
 }
 
+// Every CAS retry must still have local authority as well as a matching
+// manifest. A release uses checkFence alone because it already retired the slot.
+func (s *objectStore) checkAuthority(v ulid.ULID, m *fsmv1.RunManifest, a acquisition) error {
+	if !s.owns(v, a) {
+		return ErrLeaseLost
+	}
+	return s.checkFence(m, a)
+}
+
 func (l lease) owned() bool { return l.state == leaseHeld || l.state == leaseExecuting }
 
 func (s *objectStore) install(v ulid.ULID, op *reservation, epoch int64, queue string) (acquisition, error) {
@@ -238,10 +247,13 @@ func (s *objectStore) extendLeases(ctx context.Context) {
 	defer s.operations.Done()
 	s.forEachOwned(true, func(version ulid.ULID, epoch acquisition) {
 		_, err := s.casManifest(ctx, version, func(m *fsmv1.RunManifest) error {
-			if err := s.checkFence(m, epoch); err != nil {
+			if err := s.checkAuthority(version, m, epoch); err != nil {
 				return err
 			}
-			m.LeaseExpiry = time.Now().Add(s.cfg.leaseTimeout()).UnixMilli()
+			if manifestTerminal(m) {
+				return ErrLeaseLost
+			}
+			m.LeaseExpiry = s.nextExpiry()
 			return nil
 		})
 		switch {
@@ -480,6 +492,7 @@ func (s *objectStore) releaseLease(ctx context.Context, version ulid.ULID, epoch
 		s.releaseRetired(ctx, version, l)
 	}
 }
+
 func (s *objectStore) releaseRetired(ctx context.Context, version ulid.ULID, l lease) {
 	epoch, queue := l.acquisition, l.queue
 	_, err := s.casManifest(ctx, version, func(m *fsmv1.RunManifest) error {

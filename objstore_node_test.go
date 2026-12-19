@@ -14,7 +14,16 @@ import (
 
 // A manually stepped node has no ticker racing the fault injection.
 func (h *leaseHarness) manualNode(id string) *objectStore {
-	return &objectStore{cfg: &ObjectStorageConfig{Bucket: h.s3.Bucket()}, client: h.s3.Client(), logger: slog.Default(), node: id, instruments: testInstruments(h.t), leases: map[ulid.ULID]lease{}, finishes: map[ulid.ULID]runFinish{}, bus: busOrNoop(nil)}
+	return &objectStore{
+		cfg:         &ObjectStorageConfig{Bucket: h.s3.Bucket()},
+		client:      h.s3.Client(),
+		logger:      slog.Default(),
+		node:        id,
+		instruments: testInstruments(h.t),
+		leases:      map[ulid.ULID]lease{},
+		finishes:    map[ulid.ULID]runFinish{},
+		bus:         busOrNoop(nil),
+	}
 }
 
 func TestRegistrationAttemptAcrossReset(t *testing.T) {
@@ -266,6 +275,41 @@ func TestShutdownFenceAnnouncement(t *testing.T) {
 			node, err := s.readNode(ctx, s.node)
 			if err != nil || node.live.Fenced != (mode == "stale") {
 				t.Fatal("wrong incarnation fenced", err)
+			}
+		})
+	}
+}
+
+func TestInvalidationDuringExecutionWrite(t *testing.T) {
+	for _, phase := range []string{"dispatch", "transition", "finish"} {
+		t.Run(phase, func(t *testing.T) {
+			h := newLeaseHarness(t)
+			s := h.registered("worker")
+			r := startRun(t, s, "lost")
+			key := s.manifestKey(r.StartVersion)
+			h.s3.SetPrePut(func(k string) {
+				// Dispatch loses authority while its manifest CAS is in flight.
+				// Appends lose authority between the immutable event and manifest.
+				if (phase == "dispatch") != (k == key) {
+					return
+				}
+				h.s3.SetPrePut(nil)
+				s.invalidate()
+			})
+			var err error
+			switch phase {
+			case "dispatch":
+				err = s.SetRunning(t.Context(), r)
+			case "transition":
+				err = appendComplete(s, r)
+			case "finish":
+				err = appendFinished(s, r)
+			}
+			if !errors.Is(err, ErrLeaseLost) {
+				t.Fatalf("accepted after invalidation: %v", err)
+			}
+			if phase != "dispatch" && mustManifest(t, s, r.StartVersion).EventCount != 1 {
+				t.Fatal("event committed after local loss")
 			}
 		})
 	}
