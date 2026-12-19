@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"sync"
 	"time"
 
 	fsmv1 "github.com/ampbase-io/fsm/gen/fsm/v1"
@@ -212,7 +213,6 @@ func (s *objectStore) currentEpoch() int64 {
 }
 
 func (s *objectStore) renewLoop(ctx context.Context) {
-	defer close(s.renewed)
 	period := s.cfg.heartbeatPeriod()
 	ticker := time.NewTicker(period)
 	defer ticker.Stop()
@@ -240,12 +240,20 @@ func (s *objectStore) startNode(ctx context.Context) error {
 	if err := s.registerNode(initial, nil); err != nil {
 		return fmt.Errorf("register node: %w", err)
 	}
+
+	s.admissionCtx, s.cancelAdmission = context.WithCancel(context.Background())
 	bg, stop := context.WithCancel(context.Background())
-	s.waitCtx, s.stopWait = context.WithCancel(context.Background())
-	s.stopRenewal = stop
-	s.renewed = make(chan struct{})
-	s.lost = make(chan struct{}, 1)
-	go s.renewLoop(bg)
+	s.closeOnce = sync.OnceValue(func() error {
+		s.stopAccepting()
+		stop()
+		s.operations.Wait()
+		return s.shutdown()
+	})
+	s.operations.Go(func() { s.renewLoop(bg) })
+	if !s.cfg.ArchiveDisabled {
+		s.archiveCh = make(chan struct{})
+		s.operations.Go(func() { s.archive(bg) })
+	}
 	return nil
 }
 

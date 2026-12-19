@@ -23,8 +23,6 @@ import (
 // lets a test wake the loop between intervals; a test asserting on the effect drives runArchive
 // directly.
 func (s *objectStore) archive(ctx context.Context) {
-	defer close(s.archiveDone)
-
 	timer := time.NewTimer(withJitter(s.cfg.archiveInterval()))
 	defer timer.Stop()
 

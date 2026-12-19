@@ -16,14 +16,15 @@ import (
 // A manually stepped node has no ticker racing the fault injection.
 func (h *leaseHarness) manualNode(id string) *objectStore {
 	return &objectStore{
-		cfg:         &ObjectStorageConfig{Bucket: h.s3.Bucket()},
-		client:      h.s3.Client(),
-		logger:      slog.Default(),
-		node:        id,
-		instruments: testInstruments(h.t),
-		leases:      map[ulid.ULID]lease{},
-		finishes:    map[ulid.ULID]runFinish{},
-		bus:         busOrNoop(nil),
+		admissionCtx: h.t.Context(),
+		cfg:          ObjectStorageConfig{Bucket: h.s3.Bucket()},
+		client:       h.s3.Client(),
+		logger:       slog.Default(),
+		node:         id,
+		instruments:  testInstruments(h.t),
+		leases:       map[ulid.ULID]lease{},
+		finishes:     map[ulid.ULID]runFinish{},
+		bus:          busOrNoop(nil),
 	}
 }
 
@@ -262,7 +263,11 @@ func TestShutdownFenceAnnouncement(t *testing.T) {
 			case "failed":
 				h.s3.SetFailPut(s.nodeKey(s.node))
 			}
-			switch err := s.Close(); {
+			err := s.Close()
+			if again := s.Close(); again != err {
+				t.Fatalf("second Close returned %v, first returned %v", again, err)
+			}
+			switch {
 			case mode == "failed" && (err == nil || len(bus.Published()) != 0):
 				t.Fatal("announced unconfirmed fence", err)
 			case mode == "failed":

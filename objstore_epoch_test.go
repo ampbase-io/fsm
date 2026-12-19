@@ -102,7 +102,7 @@ func TestClaimCrossesRegistration(t *testing.T) {
 		t.Run(map[bool]string{true: "settle", false: "dispatch"}[pending], func(t *testing.T) {
 			h := newLeaseHarness(t)
 			s := h.registered("node")
-			s.epochOnly = true
+			s.cfg.EpochOnly = true
 			ctx := t.Context()
 			r := Run{ID: "crossed", StartVersion: ulid.Make(), Action: "deploy", TypeName: "orderReq"}
 			if err := appendStartedWith(s, r, &startRecord{Unowned: true}); err != nil {
@@ -164,10 +164,10 @@ func TestEpochRestartAndLegacyCompatibility(t *testing.T) {
 	h := newLeaseHarness(t)
 	ctx := t.Context()
 	old := h.registered("fixed")
-	old.epochOnly = true
+	old.cfg.EpochOnly = true
 	previous := startRun(t, old, "previous")
 	newer := h.registered("fixed")
-	newer.epochOnly = true
+	newer.cfg.EpochOnly = true
 	current := startRun(t, newer, "current")
 	if _, err := old.claimManifest(ctx, current.StartVersion); !errors.Is(err, errClaimLost) {
 		t.Fatal("older process took newer lease", err)

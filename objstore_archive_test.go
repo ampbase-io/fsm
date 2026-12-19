@@ -417,7 +417,7 @@ func TestArchiveDisabledStartsNoLoop(t *testing.T) {
 		t.Fatalf("failed to create object store: %v", err)
 	}
 
-	if s.archiveCh != nil || s.archiveDone != nil || s.archiveCancel != nil {
+	if s.archiveCh != nil {
 		t.Fatal("no archive loop state should be set when the loop is disabled")
 	}
 	// Close must not block waiting on a loop that never started.

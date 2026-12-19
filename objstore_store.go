@@ -366,7 +366,7 @@ func (s *objectStore) appendStart(ctx context.Context, run Run, event *fsmv1.Sta
 			return ErrLeaseLost
 		}
 		defer s.abandon(run.StartVersion, op)
-		start.token = acquisition{registration: op.registration, epoch: 1, epochOnly: s.epochOnly}
+		start.token = acquisition{registration: op.registration, epoch: 1, epochOnly: s.cfg.EpochOnly}
 	}
 	// 1. Acquire the resource lock. A 412 means another run holds it.
 	lockKey := s.lockKey(run)
@@ -1283,42 +1283,32 @@ func (s *objectStore) Runs(ctx context.Context, resourceType, resourceID string)
 	return runs, nil
 }
 
-// enter and stopAccepting serialize admission with the final Wait. No I/O
-// runs under leaseMu. The renewal and archive loops are joined separately.
+// Serialize admission with stopAccepting so no Add can race the final Wait.
 func (s *objectStore) enter() bool {
 	s.leaseMu.Lock()
 	defer s.leaseMu.Unlock()
-	if s.closing {
+	if s.closing() {
 		return false
 	}
 	s.operations.Add(1)
 	return true
 }
 
-func (s *objectStore) waitContext() context.Context { return s.waitCtx }
+func (s *objectStore) closing() bool { return s.admissionCtx.Err() != nil }
+
+func (s *objectStore) waitContext() context.Context { return s.admissionCtx }
 
 func (s *objectStore) stopAccepting() {
 	s.leaseMu.Lock()
-	s.closing = true
-	s.leaseMu.Unlock()
-	s.stopWait()
+	defer s.leaseMu.Unlock()
+	s.cancelAdmission()
 }
 
 func (s *objectStore) Close() error {
-	s.closeOnce.Do(func() { s.closeErr = s.shutdown() })
-	return s.closeErr
+	return s.closeOnce()
 }
 
 func (s *objectStore) shutdown() error {
-	s.stopAccepting()
-	s.stopRenewal()
-	<-s.renewed
-	s.operations.Wait()
-	if s.archiveCancel != nil {
-		s.archiveCancel()
-		<-s.archiveDone
-	}
-
 	// Keep the captured tokens through conditional releases, including queue
 	// compensation. Never announce work until death has been established.
 	ctx, cancel := context.WithTimeout(context.Background(), leaseReleaseTimeout)

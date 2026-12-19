@@ -144,14 +144,13 @@ type objectStore struct {
 
 	instruments *instruments
 	client      *s3.Client
-	cfg         *ObjectStorageConfig
+	cfg         ObjectStorageConfig
 
 	// node identifies this node in run manifests for lease ownership and on run spans as
 	// fsm.owner_node. It must be unique per process: a zombie sharing a NodeID is still fenced
 	// by the lease epoch. Read through the nodeID() accessor, which the leaseCoordinator
 	// interface exposes.
-	node      string
-	epochOnly bool
+	node string
 
 	// bus publishes lifecycle events after their durable write and backs WaitRun's completion
 	// fast path. Its liveness (busIsLive) gates the publish subject construction and relaxes
@@ -164,22 +163,21 @@ type objectStore struct {
 	// fallback. Nil when no queues are configured.
 	queues map[string]int
 
-	// Renewal owns inc until shutdown joins the loop.
-	inc         incarnation
-	waitCtx     context.Context
-	stopWait    context.CancelFunc
-	stopRenewal context.CancelFunc
-	renewed     chan struct{}
-	lost        chan struct{}
-	// leaseMu guards admission, registration and the slots. An invalidated
-	// execution retains its slot until its own cleanup has returned.
-	closing      bool
-	operations   sync.WaitGroup
-	closeOnce    sync.Once
-	closeErr     error
+	// Renewal owns inc until Close joins the background loops.
+	inc  incarnation
+	lost chan struct{}
+
+	// leaseMu serializes admission with Close and protects the lease table.
 	leaseMu      sync.Mutex
 	registration int64
 	leases       map[ulid.ULID]lease
+
+	// Shutdown interrupts waiting runners before Close stops renewal.
+	admissionCtx    context.Context
+	cancelAdmission context.CancelFunc
+	operations      sync.WaitGroup
+	closeOnce       func() error
+	archiveCh       chan struct{} // test wakeup, nil when archiving is disabled
 
 	// finishes records this process's knowledge of run finishes, preserving typed run errors
 	// for same-process waiters. An entry is created when appendFinish begins, overwritten with
@@ -188,14 +186,6 @@ type objectStore struct {
 	// evicted waiters fall back to the manifest's recorded error.
 	finishMu sync.Mutex
 	finishes map[ulid.ULID]runFinish
-
-	// The archive loop's lifecycle. archiveCancel stops it (from Close); archiveDone closes when
-	// it has exited, so Close blocks until the in-flight pass returns; archiveCh is a test-only
-	// signal that wakes the loop between intervals. (boltStore overloads one archiveCh for both
-	// the signal and the done-close; here the two roles are split.) All nil when disabled.
-	archiveCancel context.CancelFunc
-	archiveDone   chan struct{}
-	archiveCh     chan struct{}
 }
 
 func newObjectStore(ctx context.Context, logger *slog.Logger, instruments *instruments, cfg *ObjectStorageConfig, nodeID string, bus EventBus, queues map[string]int) (*objectStore, error) {
@@ -216,9 +206,9 @@ func newObjectStore(ctx context.Context, logger *slog.Logger, instruments *instr
 		logger:      logger.With("node_id", nodeID),
 		instruments: instruments,
 		client:      client,
-		cfg:         cfg,
+		cfg:         *cfg,
 		node:        nodeID,
-		epochOnly:   cfg.EpochOnly,
+		lost:        make(chan struct{}, 1),
 		bus:         busOrNoop(bus),
 		queues:      queues,
 		leases:      map[ulid.ULID]lease{},
@@ -228,16 +218,6 @@ func newObjectStore(ctx context.Context, logger *slog.Logger, instruments *instr
 	if err := s.startNode(ctx); err != nil {
 		return nil, err
 	}
-	// The archive loop reclaims completed runs past retention. It is store-scoped (it only
-	// touches store objects) with its own context so Close can stop it independently of any run.
-	if !cfg.ArchiveDisabled {
-		archiveCtx, cancel := context.WithCancel(context.Background())
-		s.archiveCancel = cancel
-		s.archiveDone = make(chan struct{})
-		s.archiveCh = make(chan struct{})
-		go s.archive(archiveCtx)
-	}
-
 	return s, nil
 }
 

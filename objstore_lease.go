@@ -89,7 +89,7 @@ func (s *objectStore) install(v ulid.ULID, op *reservation, epoch int64, queue s
 	if op == nil || l.op != op || l.state != leaseClaiming || op.registration != s.registration {
 		return acquisition{}, ErrLeaseLost
 	}
-	a := acquisition{registration: op.registration, epoch: epoch, epochOnly: s.epochOnly}
+	a := acquisition{registration: op.registration, epoch: epoch, epochOnly: s.cfg.EpochOnly}
 	s.leases[v] = lease{state: leaseHeld, acquisition: a, queue: queue, slot: op.slot}
 	return a, nil
 }
@@ -288,7 +288,7 @@ func (s *objectStore) claimable(m *fsmv1.RunManifest, now time.Time) bool {
 func (s *objectStore) reserveClaim(version ulid.ULID) *reservation {
 	s.leaseMu.Lock()
 	defer s.leaseMu.Unlock()
-	if _, ok := s.leases[version]; ok || s.registration == 0 || s.closing {
+	if _, ok := s.leases[version]; ok || s.registration == 0 || s.closing() {
 		return nil
 	}
 	op := &reservation{registration: s.registration}
@@ -554,7 +554,7 @@ func (s *objectStore) pinExecution(x *execution, token acquisition) bool {
 	s.leaseMu.Lock()
 	defer s.leaseMu.Unlock()
 	l := s.leases[x.version]
-	if s.closing || l.state != leaseHeld || l.acquisition != token {
+	if s.closing() || l.state != leaseHeld || l.acquisition != token {
 		return false
 	}
 	l.state = leaseExecuting
@@ -593,7 +593,7 @@ func (s *objectStore) unpinExecution(x *execution) {
 // acquisitionExpiry applies only to new ownership. Existing ownership
 // is interpreted using the manifest, independently of the writer setting.
 func (s *objectStore) acquisitionExpiry() int64 {
-	if s.epochOnly {
+	if s.cfg.EpochOnly {
 		return leaseUnderEpoch
 	}
 	return s.nextExpiry()
