@@ -635,8 +635,11 @@ func (s *objectStore) cleanUpFinished(ctx context.Context, run Run, manifest *fs
 	// Free the queue slot this run held, then wake peers so a run pending on this queue is admitted
 	// at once instead of on the next periodic pass. Gated on admission-controlled runs — a
 	// delayed/run-after run holds no roster slot, and gating the wakeup keeps an ordinary finish
-	// from stampeding every node's claim loop. The publish follows a *confirmed* release, so a
-	// woken peer never races a slot this node has not actually given back.
+	// from stampeding every node's claim loop. The publish follows the release rather than
+	// preceding it, so no peer is woken while this node's own entry is still on the roster. The
+	// release reports success once this node holds no slot for the run, which a takeover or a
+	// stale reclaim can also bring about, so this is not proof that the call removed anything;
+	// admission reads the roster and counts capacity itself, and needs none.
 	if releaseQueue := admissionQueue(manifest); releaseQueue != "" {
 		switch err := s.releaseQueued(ctx, releaseQueue, run.StartVersion); {
 		case err != nil:

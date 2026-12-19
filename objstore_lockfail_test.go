@@ -232,7 +232,7 @@ func TestStartRetriesALockDeleteRefusedByAConflict(t *testing.T) {
 }
 
 // rosterOnPending reports the queue roster as it stood when pending was first published, so a test
-// can require that the notification followed the durable slot removal it announces.
+// can require that the notification followed the durable release it announces.
 type rosterOnPending struct {
 	EventBus
 
