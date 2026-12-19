@@ -235,9 +235,110 @@ func (s *objectStore) startNode(ctx context.Context) error {
 		return fmt.Errorf("register node: %w", err)
 	}
 	bg, stop := context.WithCancel(context.Background())
+	s.waitCtx, s.stopWait = context.WithCancel(context.Background())
 	s.stopRenewal = stop
 	s.renewed = make(chan struct{})
 	s.lost = make(chan struct{}, 1)
 	go s.renewLoop(bg)
 	return nil
+}
+
+// Only this combination selects liveness. Older writers can preserve owner_epoch
+// as an unknown field while replacing the sentinel with a real expiry.
+const leaseUnderEpoch int64 = math.MaxInt64
+
+func epochHeld(m *fsmv1.RunManifest) bool {
+	return m.OwnerNode != "" && m.OwnerEpoch > 0 && m.LeaseExpiry == leaseUnderEpoch
+}
+
+// confirmFence uses the same CAS for takeover and shutdown. A timeout or
+// conflict alone proves nothing. Re-read before attempting another write.
+func (s *objectStore) confirmFence(ctx context.Context, node string, epoch int64, self *incarnation) (bool, error) {
+	var confirmed bool
+	first := self
+	err := backoff.Retry(func() error {
+		var current incarnation
+		if first != nil {
+			current = *first
+			first = nil
+		} else {
+			var err error
+			current, err = s.readNode(ctx, node)
+			if err != nil {
+				return backoff.Permanent(fmt.Errorf("read liveness of %s at %d: %w", node, epoch, err))
+			}
+		}
+		live := current.live
+		switch {
+		case live.Epoch < epoch:
+			return backoff.Permanent(errRegressed)
+		case live.Epoch > epoch:
+			confirmed = true
+			return nil
+		case self != nil && live.AttemptId != self.live.AttemptId:
+			return backoff.Permanent(errSuperseded)
+		case live.Fenced:
+			confirmed = true
+			return nil
+		case self == nil && live.Expiry >= time.Now().UnixMilli():
+			return nil
+		}
+		fenced := proto.Clone(live).(*fsmv1.NodeLiveness)
+		fenced.Fenced = true
+		_, err := s.writeRecord(ctx, s.nodeKey(node), current.etag, fenced)
+		if err == nil {
+			confirmed = true
+			return nil
+		}
+		if hasHTTPStatus(err, 403) {
+			return backoff.Permanent(err)
+		}
+		return err
+	}, retryBackoff(ctx, maxManifestCASRetries))
+	return confirmed, err
+}
+
+func (s *objectStore) mayTake(ctx context.Context, m *fsmv1.RunManifest, registration int64) bool {
+	if manifestTerminal(m) || registration == 0 {
+		return false
+	}
+	if !epochHeld(m) {
+		return s.claimable(m, time.Now())
+	}
+	if m.OwnerNode == s.node && m.OwnerEpoch == registration {
+		return true
+	}
+	dead, err := s.confirmFence(ctx, m.OwnerNode, m.OwnerEpoch, nil)
+	if err != nil {
+		s.logger.ErrorContext(ctx, "cannot establish owner death", "node", m.OwnerNode, "epoch", m.OwnerEpoch, "error", err)
+	}
+	return dead
+}
+
+// CountEpochRuns scans manifests, including runs with no registered FSM.
+// For rollback, quiesce every epoch writer first. A partial scan is never a pass.
+func (m *Manager) CountEpochRuns(ctx context.Context) (int, error) {
+	s, ok := m.store.(*objectStore)
+	if !ok {
+		return 0, errors.New("epoch preflight requires object storage")
+	}
+	keys, err := s.listKeys(ctx, s.runsPrefix())
+	if err != nil {
+		return 0, err
+	}
+	count := 0
+	for _, key := range keys {
+		v, err := versionFromKey(key)
+		if err != nil {
+			return 0, err
+		}
+		run, _, err := s.getManifest(ctx, v)
+		if err != nil {
+			return 0, err
+		}
+		if !manifestTerminal(run) && run.LeaseExpiry == leaseUnderEpoch {
+			count++
+		}
+	}
+	return count, nil
 }

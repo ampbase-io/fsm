@@ -7,6 +7,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ampbase-io/fsm/fsmtest/fake"
+	fsmv1 "github.com/ampbase-io/fsm/gen/fsm/v1"
 	"github.com/oklog/ulid/v2"
 )
 
@@ -109,5 +111,162 @@ func TestFencedAndSuperseded(t *testing.T) {
 	}
 	if a.reserveClaim(ulid.Make()) != nil {
 		t.Fatal("superseded node reserved")
+	}
+}
+
+func (h *leaseHarness) registered(id string) *objectStore {
+	s := h.manualNode(id)
+	if err := s.registerNode(h.t.Context(), nil); err != nil {
+		h.t.Fatal(err)
+	}
+	return s
+}
+
+func seedEpoch(t *testing.T, s *objectStore, id string) Run {
+	t.Helper()
+	r := startRun(t, s, id)
+	if _, err := s.casManifest(t.Context(), r.StartVersion, func(m *fsmv1.RunManifest) error { m.LeaseExpiry = leaseUnderEpoch; return nil }); err != nil {
+		t.Fatal(err)
+	}
+	return r
+}
+
+func expireNode(t *testing.T, s *objectStore) {
+	t.Helper()
+	s.inc.live.Expiry = 1
+	tag, err := s.writeRecord(t.Context(), s.nodeKey(s.node), s.inc.etag, s.inc.live)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.inc.etag = tag
+}
+
+func TestMixedTakeover(t *testing.T) {
+	h := newLeaseHarness(t)
+	a, b := h.registered("a"), h.registered("b")
+	r := seedEpoch(t, a, "mixed")
+	ctx, v := t.Context(), r.StartVersion
+	m := &Manager{store: b}
+	if n, err := m.CountEpochRuns(ctx); err != nil || n != 1 {
+		t.Fatal("unregistered run missed", n, err)
+	}
+	if _, err := b.claimManifest(ctx, v); !errors.Is(err, errClaimLost) {
+		t.Fatal("live owner stolen", err)
+	}
+	expireNode(t, a)
+	h.s3.SetPrePut(func(key string) {
+		if key == a.nodeKey(a.node) {
+			h.s3.SetPrePut(nil)
+			if err := a.renewNode(ctx); err != nil {
+				t.Error(err)
+			}
+		}
+	})
+	if _, err := b.claimManifest(ctx, v); !errors.Is(err, errClaimLost) {
+		t.Fatal("renewal lost to stale fence", err)
+	}
+	expireNode(t, a)
+	got, err := b.claimManifest(ctx, v)
+	if err != nil || epochHeld(got) || got.OwnerEpoch != b.currentEpoch() || got.LeaseEpoch != 2 {
+		t.Fatal("legacy takeover", got, err)
+	}
+	dead, err := a.readNode(ctx, a.node)
+	if err != nil || !dead.live.Fenced || dead.live.AttemptId != a.inc.live.AttemptId {
+		t.Fatal("owner not fenced", err)
+	}
+	if err := a.renewNode(ctx); !errors.Is(err, errFenced) {
+		t.Fatal("renewed through fence", err)
+	}
+	if err := appendComplete(a, r); !errors.Is(err, ErrLeaseLost) {
+		t.Fatal("stale writer", err)
+	}
+	if n, err := m.CountEpochRuns(ctx); err != nil || n != 0 {
+		t.Fatal(n, err)
+	}
+	b.releaseLeases(ctx)
+	if got := mustManifest(t, b, v); got.OwnerNode != "" || got.OwnerEpoch != 0 || got.LeaseExpiry != 0 {
+		t.Fatal("partial release")
+	}
+}
+
+func TestClaimVerdictDoesNotCrossFormats(t *testing.T) {
+	h := newLeaseHarness(t)
+	a, b := h.registered("a"), h.registered("b")
+	v := seedEpoch(t, a, "change").StartVersion
+	expireNode(t, a)
+	h.s3.SetPrePut(func(key string) {
+		if key == b.manifestKey(v) {
+			h.s3.SetPrePut(nil)
+			_, err := a.casManifest(t.Context(), v, func(m *fsmv1.RunManifest) error { m.LeaseExpiry = 1; return nil })
+			if err != nil {
+				t.Error(err)
+			}
+		}
+	})
+	if _, err := b.claimManifest(t.Context(), v); !errors.Is(err, errClaimLost) {
+		t.Fatal("reused verdict after format changed", err)
+	}
+	if _, err := b.claimManifest(t.Context(), v); err != nil {
+		t.Fatal("fresh pass", err)
+	}
+}
+
+func TestNoDeathFromMissingOrRegressedRecord(t *testing.T) {
+	h := newLeaseHarness(t)
+	a, b := h.registered("a"), h.registered("b")
+	v := seedEpoch(t, a, "missing").StartVersion
+	ctx := t.Context()
+	if _, err := a.casManifest(ctx, v, func(m *fsmv1.RunManifest) error { m.OwnerEpoch++; return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.claimPending(ctx, v); !errors.Is(err, errClaimLost) {
+		t.Fatal("regressed", err)
+	}
+	if err := a.deleteObject(ctx, a.nodeKey(a.node)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.claimPending(ctx, v); !errors.Is(err, errClaimLost) {
+		t.Fatal("missing", err)
+	}
+}
+
+func TestShutdownFenceAnnouncement(t *testing.T) {
+	for _, mode := range []string{"stale", "superseded", "failed"} {
+		t.Run(mode, func(t *testing.T) {
+			h := newLeaseHarness(t)
+			s := h.store("owner", time.Minute)
+			bus := fake.NewBus()
+			s.bus = bus
+			ctx := t.Context()
+			switch mode {
+			case "stale":
+				live := s.inc.live
+				if _, err := s.writeRecord(ctx, s.nodeKey(s.node), s.inc.etag, live); err != nil {
+					t.Fatal(err)
+				}
+			case "superseded":
+				h.registered("owner")
+			case "failed":
+				h.s3.SetFailPut(s.nodeKey(s.node))
+			}
+			err := s.Close()
+			if mode == "failed" {
+				if err == nil || len(bus.Published()) != 0 {
+					t.Fatal("announced unconfirmed fence", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			events := bus.Published()
+			if len(events) != 1 || events[0].Subject != subjectPending {
+				t.Fatal(events)
+			}
+			node, err := s.readNode(ctx, s.node)
+			if err != nil || node.live.Fenced != (mode == "stale") {
+				t.Fatal("wrong incarnation fenced", err)
+			}
+		})
 	}
 }

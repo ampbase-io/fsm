@@ -93,8 +93,14 @@ func (s *objectStore) pendingCancellations(ctx context.Context) (map[ulid.ULID]e
 // started — a takeover not yet dispatched — or gone terminal, or that this node no longer owns,
 // is left alone.
 func (s *objectStore) cancelOwnedRun(ctx context.Context, version ulid.ULID, cause error) error {
-	a, ok := s.snapshotOwned()[version]
-	if !ok {
+	s.leaseMu.Lock()
+	l := s.leases[version]
+	s.leaseMu.Unlock()
+	return s.settleOwned(ctx, version, l.acquisition, cause)
+}
+
+func (s *objectStore) settleOwned(ctx context.Context, version ulid.ULID, a acquisition, cause error) error {
+	if !s.owns(version, a) {
 		return nil
 	}
 	manifest, _, err := s.getManifest(ctx, version)
@@ -136,6 +142,10 @@ func (s *objectStore) cancelOwnedRun(ctx context.Context, version ulid.ULID, cau
 // belongs to whichever node takes it over, and either way the sentinel reaches it through its
 // context; or it has gone terminal.
 func (s *objectStore) cancelPending(ctx context.Context, version ulid.ULID, cause error) error {
+	if !s.enter() {
+		return ErrShutdown
+	}
+	defer s.operations.Done()
 	manifest, err := s.claimPending(ctx, version)
 	switch {
 	case errors.Is(err, errClaimLost), errors.Is(err, ErrFsmNotFound):
@@ -144,7 +154,7 @@ func (s *objectStore) cancelPending(ctx context.Context, version ulid.ULID, caus
 		return err
 	}
 
-	if err := s.cancelOwnedRun(ctx, version, cause); err != nil {
+	if err := s.settleOwned(ctx, version, manifestToken(manifest), cause); err != nil {
 		// The lease was taken to settle the run, not to execute it: held, the heartbeat would
 		// extend it for as long as this node lives and no other node could take the run over.
 		s.releaseLease(ctx, version, manifestToken(manifest))

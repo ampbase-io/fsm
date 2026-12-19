@@ -138,6 +138,10 @@ func (s *objectStore) Append(ctx context.Context, run Run, event *fsmv1.StateEve
 // is the object storage implementation of the single mutation path all run state flows through;
 // start is set for START only.
 func (s *objectStore) record(ctx context.Context, run Run, event *fsmv1.StateEvent, start *startRecord) (ulid.ULID, error) {
+	if !s.enter() {
+		return ulid.ULID{}, ErrShutdown
+	}
+	defer s.operations.Done()
 	// Persistence must complete even when the run itself is being canceled — the CANCEL and
 	// FINISH events are appended from an already-canceled run context, and BoltDB's local
 	// writes are likewise not interruptible. Values (e.g. trace context) are preserved.
@@ -456,18 +460,15 @@ func (s *objectStore) createRunManifest(ctx context.Context, run Run, lockKey st
 		}
 		return nil
 	case errors.Is(err, errPreconditionFailed):
-		return s.adoptRunManifest(ctx, run, lockKey, start, op)
+		return s.adoptRunManifest(ctx, run, lockKey, start, op, manifestBytes)
 	default:
 		return err
 	}
 }
 
-// adoptRunManifest resumes a START whose earlier attempt already created the manifest; the
-// existing manifest is authoritative. Its lease is adopted if this node still owns it — but
-// never from a terminal manifest: a START retry arriving after the run finished must not
-// re-execute it, and the lock the retry re-acquired is undone so the duplicate leaves no
-// trace. An unowned START has no lease to adopt: the run is persisted, whoever has claimed it.
-func (s *objectStore) adoptRunManifest(ctx context.Context, run Run, lockKey string, start *startRecord, op *reservation) error {
+// adoptRunManifest reconciles one ambiguous creation, never a restart.
+// A successful unowned submission may already have been picked up.
+func (s *objectStore) adoptRunManifest(ctx context.Context, run Run, lockKey string, start *startRecord, op *reservation, attempt []byte) error {
 	existing, _, err := s.getManifest(ctx, run.StartVersion)
 	if err != nil {
 		return err
@@ -482,11 +483,15 @@ func (s *objectStore) adoptRunManifest(ctx context.Context, run Run, lockKey str
 	switch {
 	case start.Unowned:
 		return nil
-	case existing.GetOwnerNode() != s.node:
+	case existing.OwnerNode != s.node || existing.OwnerEpoch != op.registration || existing.LeaseEpoch != 1:
 		return ErrLeaseLost
 	}
 
-	start.token, err = s.install(run.StartVersion, op, existing.GetLeaseEpoch(), admissionQueue(existing))
+	var wanted fsmv1.RunManifest
+	if proto.Unmarshal(attempt, &wanted) != nil || !proto.Equal(existing, &wanted) {
+		return ErrLeaseLost
+	}
+	start.token, err = s.install(run.StartVersion, op, 1, "")
 	return err
 }
 
@@ -614,7 +619,7 @@ func (s *objectStore) appendFinish(ctx context.Context, run Run, event *fsmv1.St
 		return err
 	}
 
-	s.retire(run.StartVersion, epoch, false)
+	held, _ := s.retire(run.StartVersion, epoch, false)
 
 	// The run is finished from the flip: a waiter is released here, here and on any node, not
 	// after the cleanup. The distributed-execution addendum first published done after it; what a
@@ -625,12 +630,12 @@ func (s *objectStore) appendFinish(ctx context.Context, run Run, event *fsmv1.St
 		s.publishControl(doneSubject(run.StartVersion), fsmv1.RunEventKind_RUN_EVENT_KIND_DONE, run.StartVersion, "")
 	}
 
-	return s.cleanUpFinished(ctx, run, manifest, event)
+	return s.cleanUpFinished(ctx, run, manifest, event, held.slot)
 }
 
 // cleanUpFinished removes what a finished run no longer needs and writes its history record. A
 // crash anywhere in it leaves only what a lock scan, a start or the archive loop repairs.
-func (s *objectStore) cleanUpFinished(ctx context.Context, run Run, manifest *fsmv1.RunManifest, event *fsmv1.StateEvent) error {
+func (s *objectStore) cleanUpFinished(ctx context.Context, run Run, manifest *fsmv1.RunManifest, event *fsmv1.StateEvent, slot *admission) error {
 	// Deviates from the RFC's unconditional lock DELETE: see releaseLock.
 	lockKey := s.lockKey(lockedRun(run.StartVersion, manifest))
 	if err := s.releaseLock(ctx, lockKey, run.StartVersion); err != nil {
@@ -661,7 +666,7 @@ func (s *objectStore) cleanUpFinished(ctx context.Context, run Run, manifest *fs
 	// stale reclaim can also bring about, so this is not proof that the call removed anything;
 	// admission reads the roster and counts capacity itself, and needs none.
 	if releaseQueue := admissionQueue(manifest); releaseQueue != "" {
-		switch err := s.releaseQueued(ctx, releaseQueue, run.StartVersion); {
+		switch err := s.releaseAdmission(ctx, releaseQueue, run.StartVersion, slot); {
 		case err != nil:
 			s.logger.ErrorContext(ctx, "failed to release queue slot", "error", err, versionAttr(run.StartVersion), "queue", releaseQueue)
 		case busIsLive(s.bus):
@@ -1042,6 +1047,10 @@ var errRunNotPending = errors.New("run is not pending")
 // A write that fails releases the run and reports ErrLeaseLost, so it is claimed and started again
 // rather than executed unrecorded or stranded under a lease nobody is running.
 func (s *objectStore) SetRunning(ctx context.Context, run Run) error {
+	if !s.enter() {
+		return ErrLeaseLost
+	}
+	defer s.operations.Done()
 	epoch := run.token
 	if !s.owns(run.StartVersion, epoch) {
 		return ErrLeaseLost
@@ -1051,11 +1060,11 @@ func (s *objectStore) SetRunning(ctx context.Context, run Run) error {
 		if err := s.checkFence(m, epoch); err != nil {
 			return err
 		}
-		if manifestTerminal(m) {
-			return errRunSettled
+		if m.Status == fsmv1.RunState_RUN_STATE_RUNNING {
+			return errRunNotPending
 		}
 		if m.Status != fsmv1.RunState_RUN_STATE_PENDING {
-			return errRunNotPending
+			return errRunSettled
 		}
 		m.Status = fsmv1.RunState_RUN_STATE_RUNNING
 		return nil
@@ -1078,9 +1087,12 @@ func (s *objectStore) SetRunning(ctx context.Context, run Run) error {
 
 // ForgetRun releases this node's claim on the run after a failed resume so another node — or
 // this one, after the resume retry interval — can adopt it; the resource lock stays visible
-// until recovery succeeds. The deferral holds whether or not the lease was still held: a lost
-// lease does not make the run decodable.
+// until recovery succeeds. Only the failed acquisition can defer its slot.
 func (s *objectStore) ForgetRun(run Run) error {
+	if !s.enter() {
+		return ErrShutdown
+	}
+	defer s.operations.Done()
 	if l, ok := s.retire(run.StartVersion, run.token, true); ok {
 		ctx, cancel := context.WithTimeout(context.Background(), leaseReleaseTimeout)
 		defer cancel()
@@ -1266,20 +1278,55 @@ func (s *objectStore) Runs(ctx context.Context, resourceType, resourceID string)
 	return runs, nil
 }
 
-// Close stops the archive loop and releases every lease this node still holds so peers can claim
-// its runs immediately instead of waiting out the lease timeout.
+// enter and stopAccepting serialize admission with the final Wait. No I/O
+// runs under leaseMu. The renewal and archive loops are joined separately.
+func (s *objectStore) enter() bool {
+	s.leaseMu.Lock()
+	defer s.leaseMu.Unlock()
+	if s.closing {
+		return false
+	}
+	s.operations.Add(1)
+	return true
+}
+
+func (s *objectStore) stopAccepting() {
+	s.leaseMu.Lock()
+	s.closing = true
+	s.leaseMu.Unlock()
+}
+
 func (s *objectStore) Close() error {
-	s.logger.Info("shutting down object store")
+	s.closeOnce.Do(func() { s.closeErr = s.shutdown() })
+	return s.closeErr
+}
+
+func (s *objectStore) shutdown() error {
+	s.stopAccepting()
+	s.stopWait()
 	s.stopRenewal()
 	<-s.renewed
-
+	s.operations.Wait()
 	if s.archiveCancel != nil {
 		s.archiveCancel()
 		<-s.archiveDone
 	}
 
+	// Keep the captured tokens through conditional releases, including queue
+	// compensation. Never announce work until death has been established.
 	ctx, cancel := context.WithTimeout(context.Background(), leaseReleaseTimeout)
-	defer cancel()
 	s.releaseLeases(ctx)
+	cancel()
+	s.invalidate()
+	ctx, cancel = context.WithTimeout(context.Background(), leaseReleaseTimeout)
+	defer cancel()
+	confirmed, err := s.confirmFence(ctx, s.node, s.inc.live.Epoch, &s.inc)
+	if err != nil {
+		return fmt.Errorf("self-fence: %w", err)
+	}
+	if !confirmed {
+		return errors.New("unconfirmed node fence")
+	}
+	s.bus.Publish(subjectPending, &fsmv1.RunEvent{Kind: fsmv1.RunEventKind_RUN_EVENT_KIND_PENDING})
 	return nil
 }

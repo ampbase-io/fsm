@@ -164,9 +164,15 @@ type objectStore struct {
 	// heartbeat, a release — just drops the entry; the coordinate loop cancels local runs by
 	// sweeping for executing runs that no longer hold a lease.
 	inc          incarnation
+	waitCtx      context.Context
+	stopWait     context.CancelFunc
 	stopRenewal  context.CancelFunc
 	renewed      chan struct{}
 	lost         chan struct{}
+	closing      bool
+	operations   sync.WaitGroup
+	closeOnce    sync.Once
+	closeErr     error
 	leaseMu      sync.Mutex
 	registration int64
 	leases       map[ulid.ULID]lease

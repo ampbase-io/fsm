@@ -3,15 +3,39 @@ package fsm
 import (
 	"context"
 	"errors"
-	fsmv1 "github.com/ampbase-io/fsm/gen/fsm/v1"
-	"github.com/benbjohnson/immutable"
-	"github.com/oklog/ulid/v2"
-	"go.opentelemetry.io/otel/sdk/trace"
-	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	"log/slog"
+	"net/http"
+	"strings"
+	"sync"
 	"testing"
 	"time"
+
+	"github.com/aws/aws-sdk-go-v2/service/s3"
+	"github.com/benbjohnson/immutable"
+	"github.com/oklog/ulid/v2"
+	"go.opentelemetry.io/otel/trace"
+	"go.opentelemetry.io/otel/trace/noop"
 )
+
+type testSpan struct {
+	noop.Span
+	ended int
+}
+
+func (s *testSpan) End(...trace.SpanEndOption) { s.ended++ }
+
+type testTracer struct {
+	noop.Tracer
+	span *testSpan
+}
+
+func (t testTracer) Start(ctx context.Context, _ string, _ ...trace.SpanStartOption) (context.Context, trace.Span) {
+	return trace.ContextWithSpan(ctx, t.span), t.span
+}
+
+type afterManifest func(*http.Request) (*http.Response, error)
+
+func (f afterManifest) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
 func TestPartialClaimPass(t *testing.T) {
 	h := newLeaseHarness(t)
@@ -27,27 +51,57 @@ func TestPartialClaimPass(t *testing.T) {
 
 // Reproduce the interval after a pending cancellation commits but before it drops its lease.
 func TestTerminalDispatch(t *testing.T) {
-	s := newLeaseHarness(t).store("worker", time.Minute)
+	h := newLeaseHarness(t)
+	committed, resume := make(chan struct{}), make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(resume) })
+	defer unblock()
+	client := s3.New(h.s3.Client().Options(), func(o *s3.Options) {
+		o.HTTPClient = &http.Client{Transport: afterManifest(func(req *http.Request) (*http.Response, error) {
+			resp, err := http.DefaultTransport.RoundTrip(req)
+			if err == nil && resp.StatusCode == 200 && req.Method == "PUT" && req.Header.Get("If-Match") != "" && strings.Contains(req.URL.Path, "/runs/") {
+				select {
+				case <-committed:
+				default:
+					close(committed)
+					<-resume
+				}
+			}
+			return resp, err
+		})}
+	})
+	s := h.storeWith("worker", time.Minute, client)
 	r := startRun(t, s, "terminal")
-	_, err := s.casManifest(t.Context(), r.StartVersion, func(m *fsmv1.RunManifest) error { m.Status = fsmv1.RunState_RUN_STATE_COMPLETE; return nil })
-	if err != nil {
-		t.Fatal(err)
-	}
+	settled := make(chan error, 1)
+	go func() {
+		settled <- s.cancelOwnedRun(t.Context(), r.StartVersion, &CancelError{Reason: "before dispatch"})
+	}()
+	within(t, committed, 5*time.Second, "terminal CAS")
 	if err := s.SetRunning(t.Context(), r); !errors.Is(err, errRunSettled) {
 		t.Errorf("dispatch: %v", err)
 	}
-	rec := tracetest.NewSpanRecorder()
-	m := &Manager{store: s, logger: slog.Default(), tracer: trace.NewTracerProvider(trace.WithSpanProcessor(rec)).Tracer("test"), running: map[ulid.ULID]runHandle{}, instruments: testInstruments(t)}
+	for _, appendEvent := range []func(*objectStore, Run) error{appendComplete, appendFinished} {
+		if err := appendEvent(s, r); !errors.Is(err, errRunSettled) {
+			t.Errorf("terminal append: %v", err)
+		}
+	}
+	rec := new(testSpan)
+	m := &Manager{store: s, logger: slog.Default(),
+		tracer:  testTracer{span: rec},
+		running: map[ulid.ULID]runHandle{}, instruments: testInstruments(t),
+	}
 	req := NewRequest(&orderReq{}, &orderResp{})
 	req.run = r
 	body := func(context.Context, AnyRequest) (AnyResponse, error) {
 		t.Error("application code ran")
 		return nil, nil
 	}
-	ri := &runInstance{signals: map[string]AnySignal{"pause": testPause}, initializers: []InitializerFunc{func(ctx context.Context, _ AnyRequest) context.Context { t.Error("initializer ran"); return ctx }}, transitions: immutable.NewList[*transition]().Append(&transition{name: "body", impl: body}).Append(&transition{name: "finish", impl: body})}
+	ri := &runInstance{signals: map[string]AnySignal{"pause": testPause},
+		initializers: []InitializerFunc{func(ctx context.Context, _ AnyRequest) context.Context { t.Error("initializer ran"); return ctx }},
+		transitions:  immutable.NewList[*transition]().Append(&transition{name: "body", impl: body}).Append(&transition{name: "finish", impl: body}),
+	}
 	run(t.Context(), req, m, defaultRunner(), ri)
 	m.wg.Wait()
-	if len(m.running) != 0 || len(rec.Ended()) != 1 {
+	if len(m.running) != 0 || rec.ended != 1 {
 		t.Fatal("registration or span leaked")
 	}
 	select {
@@ -55,10 +109,9 @@ func TestTerminalDispatch(t *testing.T) {
 	default:
 		t.Error("mailbox leaked")
 	}
-	for _, appendEvent := range []func(*objectStore, Run) error{appendComplete, appendFinished} {
-		if err := appendEvent(s, r); !errors.Is(err, errRunSettled) && !errors.Is(err, ErrLeaseLost) {
-			t.Errorf("terminal append: %v", err)
-		}
+	unblock()
+	if err := <-settled; err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -89,7 +142,7 @@ func TestSlotLifetime(t *testing.T) {
 	if s.snapshotOwned()[v] != r.token {
 		t.Fatal("execution invisible to heartbeat")
 	}
-	s.retire(v, r.token, false)
+	s.releaseLease(t.Context(), v, r.token)
 	m.endExecution(old, &execution{v})
 	if s.reserveClaim(v) != nil || len(m.running) != 1 || owns(s, v) {
 		t.Fatal("unwinding lost its pin or retained authority")

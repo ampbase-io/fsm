@@ -139,8 +139,9 @@ type Manager struct {
 	// signal because only the lease-coordinated coordinate loop drains it.
 	claimNudge chan struct{}
 
-	mu      sync.RWMutex
-	running map[ulid.ULID]runHandle
+	mu       sync.RWMutex
+	stopping bool
+	running  map[ulid.ULID]runHandle
 }
 
 // runHandle is the two ways an executing run can be ended.
@@ -368,14 +369,21 @@ func (m *Manager) serveAdmin(socket string) error {
 func (m *Manager) Shutdown(timeout time.Duration) {
 	m.logger.Info("shutting down", "shutdown_timeout", timeout)
 
-	m.mu.RLock()
-	for id, run := range m.running {
+	m.mu.Lock()
+	m.stopping = true
+	if s, ok := m.store.(*objectStore); ok {
+		s.stopAccepting()
+	}
+	runs := maps.Clone(m.running)
+	m.mu.Unlock()
+	if s, ok := m.store.(*objectStore); ok {
+		s.stopWait()
+	}
+	close(m.done)
+	for id, run := range runs {
 		m.logger.Info("shutting down fsm", versionAttr(id))
 		run.stop(ErrShutdown)
 	}
-	m.mu.RUnlock()
-
-	close(m.done)
 
 	wait := make(chan struct{})
 	go func() {
@@ -571,15 +579,6 @@ func (m *Manager) cancelRunning(version ulid.ULID, cause error) bool {
 	}
 	run.cancel(cause)
 	return true
-}
-
-// stopRunning ends the run with the given cause, if this Manager is executing it.
-func (m *Manager) stopRunning(version ulid.ULID, cause error) {
-	run, ok := m.executing(version)
-	if !ok {
-		return
-	}
-	run.stop(cause)
 }
 
 func (m *Manager) executing(version ulid.ULID) (runHandle, bool) {

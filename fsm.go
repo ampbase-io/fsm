@@ -889,18 +889,23 @@ func run(ctx context.Context, request AnyRequest, m *Manager, r runner, ri *runI
 		runCtx, stop := context.WithCancelCause(ctx)
 		ctx, cancel := context.WithCancelCause(runCtx)
 
+		x := &execution{version: runVersion}
+		registered := false
+		defer func() {
+			if registered {
+				m.endExecution(run, x)
+			}
+		}()
+		defer span.End()
+		defer stop(nil)
 		mb := newMailbox(ri.signals, ri.consumedSignals, logger)
 		defer mb.close()
 		request.withMailbox(mb)
-
-		defer span.End()
-		defer stop(nil)
-		x := &execution{version: runVersion}
-		if !m.dispatch(run, x, runHandle{execution: x, token: run.token, cancel: cancel, stop: stop, mailbox: mb}) {
+		registered = m.dispatch(run, x, runHandle{execution: x, token: run.token, cancel: cancel, stop: stop, mailbox: mb})
+		if !registered {
 			stop(ErrLeaseLost)
 			return
 		}
-		defer m.endExecution(run, x)
 		m.loadSignals(ctx, runVersion, mb)
 
 		if err := m.beginRun(ctx, request); err != nil {
@@ -948,11 +953,32 @@ func run(ctx context.Context, request AnyRequest, m *Manager, r runner, ri *runI
 		}
 	}
 
+	m.mu.Lock()
+	if m.stopping {
+		m.mu.Unlock()
+		span.End()
+		return
+	}
 	m.wg.Add(1)
+	m.mu.Unlock()
 	ack := make(chan struct{})
 	go func() {
 		defer m.wg.Done()
-		r.Run(ctx, logger, ack, runFn)
+		if s, ok := m.store.(*objectStore); ok {
+			// Object runners call their body synchronously or return on shutdown
+			// while waiting for a delay/dependency. A skipped body owns no cleanup.
+			waitCtx, cancel := context.WithCancel(ctx)
+			defer cancel()
+			detach := context.AfterFunc(s.waitCtx, cancel)
+			defer detach()
+			dispatched := false
+			r.Run(waitCtx, logger, ack, func() { dispatched = true; runFn() })
+			if !dispatched {
+				span.End()
+			}
+		} else {
+			r.Run(ctx, logger, ack, runFn)
+		}
 		// A finished queued run on the object backend frees a roster slot; wake the local claim
 		// loop so the next pending run is admitted at once instead of on the periodic pass. This
 		// is the no-bus path — a live bus additionally gets the subjectPending publish from the

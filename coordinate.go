@@ -2,6 +2,7 @@ package fsm
 
 import (
 	"context"
+	"maps"
 
 	"math/rand/v2"
 
@@ -228,15 +229,13 @@ func stoppedTimer() *time.Timer {
 // cancellation-immune regardless.
 func (m *Manager) cancelUnleased(f fencer) {
 	m.mu.RLock()
-	lost := map[ulid.ULID]runHandle{}
-	for v, h := range m.running {
-		epoch, ok := f.ownedEpoch(v)
-		if !ok || h.token.epoch != 0 && h.token.epoch != epoch {
-			lost[v] = h
-		}
-	}
+	handles := maps.Clone(m.running)
 	m.mu.RUnlock()
-	for v, h := range lost {
+	for v, h := range handles {
+		epoch, ok := f.ownedEpoch(v)
+		if ok && (h.token.epoch == 0 || h.token.epoch == epoch) {
+			continue
+		}
 		m.logger.Warn("run lease lost", versionAttr(v))
 		h.stop(ErrLeaseLost)
 	}

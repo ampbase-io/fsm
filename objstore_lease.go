@@ -10,6 +10,7 @@ import (
 	fsmv1 "github.com/ampbase-io/fsm/gen/fsm/v1"
 
 	"github.com/oklog/ulid/v2"
+	"google.golang.org/protobuf/proto"
 )
 
 // leaseReleaseTimeout bounds the best-effort lease releases done outside a caller's context
@@ -32,7 +33,10 @@ const (
 
 // acquisition travels with the run, including through a runner wait.
 type acquisition struct{ registration, epoch int64 }
-type reservation struct{ registration int64 }
+type reservation struct {
+	registration int64
+	slot         *admission
+}
 type lease struct {
 	acquisition
 	op        *reservation
@@ -44,6 +48,7 @@ type lease struct {
 	// queue's cluster-wide capacity. It lets the heartbeat refresh (heartbeatQueues) and the
 	// release paths find the run's queue roster after the fact.
 	queue string
+	slot  *admission
 
 	// deletedSignals are consumed signals whose markers this node has deleted, so the manifest
 	// need not keep their IDs: the next COMPLETE drops them from consumed_signals. They go with
@@ -71,7 +76,7 @@ func (s *objectStore) install(v ulid.ULID, op *reservation, epoch int64, queue s
 		return acquisition{}, ErrLeaseLost
 	}
 	a := acquisition{op.registration, epoch}
-	s.leases[v] = lease{state: leaseHeld, acquisition: a, queue: queue}
+	s.leases[v] = lease{state: leaseHeld, acquisition: a, queue: queue, slot: op.slot}
 	return a, nil
 }
 
@@ -85,15 +90,18 @@ func (s *objectStore) abandon(v ulid.ULID, op *reservation) {
 
 // ownedByQueue groups the run versions this node holds admitted-queue leases on by queue name, for
 // the piggybacked queue-roster heartbeat.
-func (s *objectStore) ownedByQueue() map[string][]ulid.ULID {
+func (s *objectStore) ownedByQueue() map[string]map[ulid.ULID]*admission {
 	s.leaseMu.Lock()
 	defer s.leaseMu.Unlock()
-	byQueue := map[string][]ulid.ULID{}
+	byQueue := map[string]map[ulid.ULID]*admission{}
 	for version, l := range s.leases {
 		if !l.owned() || l.queue == "" {
 			continue
 		}
-		byQueue[l.queue] = append(byQueue[l.queue], version)
+		if byQueue[l.queue] == nil {
+			byQueue[l.queue] = map[ulid.ULID]*admission{}
+		}
+		byQueue[l.queue][version] = l.slot
 	}
 	return byQueue
 }
@@ -218,6 +226,10 @@ func (s *objectStore) forEachOwned(fn func(version ulid.ULID, epoch acquisition)
 // storage errors keep the lease and retry next tick; liveness only degrades to the lease
 // timeout.
 func (s *objectStore) extendLeases(ctx context.Context) {
+	if !s.enter() {
+		return
+	}
+	defer s.operations.Done()
 	s.forEachOwned(func(version ulid.ULID, epoch acquisition) {
 		_, err := s.casManifest(ctx, version, func(m *fsmv1.RunManifest) error {
 			if err := s.checkFence(m, epoch); err != nil {
@@ -244,23 +256,9 @@ func (s *objectStore) extendLeases(ctx context.Context) {
 	s.heartbeatQueues(ctx)
 }
 
-// claimable reports the manifest-side claim conditions: the run is non-terminal and either
-// unowned, left over from a previous incarnation of this node (the epoch bump fences the
-// zombie), or past its lease expiry. Expiry uses the local clock as a liveness heuristic
-// only; correctness rests on the epoch CAS. Takeover is immediate at expiry — no grace
-// period; the epoch fences the stale owner (see the RFC's no-grace-period trade-off note).
+// claimable is the legacy expiry rule, including for an earlier process with the same id.
 func (s *objectStore) claimable(m *fsmv1.RunManifest, now time.Time) bool {
-	if manifestTerminal(m) {
-		return false
-	}
-	switch {
-	case m.GetOwnerNode() == "":
-		return true
-	case m.GetOwnerNode() == s.node:
-		return true
-	default:
-		return now.UnixMilli() > m.GetLeaseExpiry()
-	}
+	return !manifestTerminal(m) && !epochHeld(m) && (m.OwnerNode == "" || now.UnixMilli() > m.LeaseExpiry)
 }
 
 // reserveClaim serializes same-store claimers on a run: only one goroutine may be mid-claim,
@@ -270,7 +268,7 @@ func (s *objectStore) claimable(m *fsmv1.RunManifest, now time.Time) bool {
 func (s *objectStore) reserveClaim(version ulid.ULID) *reservation {
 	s.leaseMu.Lock()
 	defer s.leaseMu.Unlock()
-	if _, ok := s.leases[version]; ok || s.registration == 0 {
+	if _, ok := s.leases[version]; ok || s.registration == 0 || s.closing {
 		return nil
 	}
 	op := &reservation{registration: s.registration}
@@ -286,7 +284,7 @@ func (s *objectStore) claimManifest(ctx context.Context, version ulid.ULID) (*fs
 	if op == nil {
 		return nil, errClaimLost
 	}
-	return s.claimReserved(ctx, op, version, "")
+	return s.claimIf(ctx, op, version, "", nil, false)
 }
 
 // claimPending is claimManifest for a run no node has started, the only run a cancel may settle: a
@@ -297,35 +295,43 @@ func (s *objectStore) claimPending(ctx context.Context, version ulid.ULID) (*fsm
 	if op == nil {
 		return nil, errClaimLost
 	}
-	return s.claimIf(ctx, op, version, "", s.unstarted)
+	return s.claimIf(ctx, op, version, "", nil, true)
 }
 
-// unstarted reports whether a claimable manifest records a run no node has started.
-func (s *objectStore) unstarted(m *fsmv1.RunManifest, now time.Time) bool {
-	return m.GetStatus() == fsmv1.RunState_RUN_STATE_PENDING && s.claimable(m, now)
-}
-
-// claimReserved takes ownership of an already-reserved run via manifest CAS, tracking the lease
-// (under queue, so the roster heartbeat can find it) on success and dropping the reservation on
-// failure. Claimability is re-checked against the fresh manifest on every CAS attempt, so losing a
-// race to another node surfaces as errClaimLost rather than a steal. The caller must already hold
-// the reservation (reserveClaim); this never reserves, so it composes with the queued path.
-func (s *objectStore) claimReserved(ctx context.Context, op *reservation, version ulid.ULID, queue string) (*fsmv1.RunManifest, error) {
-	return s.claimIf(ctx, op, version, queue, s.claimable)
-}
-
-// claimIf is claimReserved under the given claim condition, checked against every fresh manifest.
-func (s *objectStore) claimIf(ctx context.Context, op *reservation, version ulid.ULID, queue string, may func(*fsmv1.RunManifest, time.Time) bool) (*fsmv1.RunManifest, error) {
+// A death verdict belongs only to the observed ownership. A CAS retry
+// cannot transfer it to another format, incarnation or acquisition.
+func (s *objectStore) claimIf(ctx context.Context, op *reservation, version ulid.ULID, queue string, observed *fsmv1.RunManifest, pending bool) (*fsmv1.RunManifest, error) {
+	var attempted *fsmv1.RunManifest
+	reconciled := errors.New("claim already committed")
 	manifest, err := s.casManifest(ctx, version, func(m *fsmv1.RunManifest) error {
-		if !may(m, time.Now()) {
+		if manifestTerminal(m) || pending && m.Status != fsmv1.RunState_RUN_STATE_PENDING || s.currentEpoch() != op.registration {
+			return errClaimLost
+		}
+		if attempted != nil && proto.Equal(m, attempted) {
+			return reconciled
+		}
+		if observed == nil {
+			if !s.mayTake(ctx, m, op.registration) {
+				return errClaimLost
+			}
+			observed = proto.Clone(m).(*fsmv1.RunManifest)
+		}
+		if m.OwnerNode != observed.OwnerNode || manifestToken(m) != manifestToken(observed) || epochHeld(m) != epochHeld(observed) {
+			return errClaimLost
+		}
+		if !epochHeld(m) && !s.claimable(m, time.Now()) {
 			return errClaimLost
 		}
 		m.OwnerNode = s.node
 		m.OwnerEpoch = op.registration
-		m.LeaseExpiry = time.Now().Add(s.cfg.leaseTimeout()).UnixMilli()
+		m.LeaseExpiry = s.nextExpiry()
 		m.LeaseEpoch++
+		attempted = m
 		return nil
 	})
+	if errors.Is(err, reconciled) {
+		manifest, err = attempted, nil
+	}
 	if err != nil {
 		if errors.Is(err, errClaimLost) {
 			s.instruments.leaseRenewal(ctx, "claim_lost")
@@ -347,6 +353,10 @@ func (s *objectStore) claimIf(ctx context.Context, op *reservation, version ulid
 // action registered on it; failures on individual runs are logged and skipped so one bad
 // manifest cannot block the rest.
 func (s *objectStore) claimRuns(ctx context.Context, keys []fsmKey) ([]claimedRun, error) {
+	if !s.enter() {
+		return nil, ErrShutdown
+	}
+	defer s.operations.Done()
 	registered := keySet(keys)
 
 	var claimed []claimedRun
@@ -400,21 +410,20 @@ func keySet(keys []fsmKey) map[fsmKey]struct{} {
 	return set
 }
 
-// claimEntry attempts to claim one scanned run for key, reporting whether it was won. A run
-// this store already holds, is mid-claim on, or is deferring after a failed resume falls out
-// at reserveClaim, which checks atomically; the claimable pre-filter just avoids pointless CAS
-// attempts. Lost races and individual failures are skipped so one bad manifest cannot block
-// the rest of the pass.
+// claimEntry reserves before judging liveness or touching a queue.
 func (s *objectStore) claimEntry(ctx context.Context, key fsmKey, e lockEntry) (claimedRun, bool) {
-	if !s.claimable(e.manifest, time.Now()) {
+	op := s.reserveClaim(e.version)
+	if op == nil {
 		return claimedRun{}, false
 	}
-
-	if queue := admissionQueue(e.manifest); queue != "" {
-		return s.claimQueued(ctx, key, e, queue)
+	defer s.abandon(e.version, op)
+	if !s.mayTake(ctx, e.manifest, op.registration) {
+		return claimedRun{}, false
 	}
-
-	manifest, err := s.claimManifest(ctx, e.version)
+	if queue := admissionQueue(e.manifest); queue != "" {
+		return s.claimQueued(ctx, key, e, queue, op)
+	}
+	manifest, err := s.claimIf(ctx, op, e.version, "", e.manifest, false)
 	switch {
 	case errors.Is(err, errClaimLost), errors.Is(err, ErrFsmNotFound):
 		return claimedRun{}, false
@@ -426,19 +435,10 @@ func (s *objectStore) claimEntry(ctx context.Context, key fsmKey, e lockEntry) (
 	return claimedRun{key: key, resource: manifestResource(e.version, manifest)}, true
 }
 
-// claimQueued claims a queued run only if its queue admits it under the cluster-wide capacity
-// limit. It reserves the run locally first — so a run already held or mid-claim here is skipped
-// before the roster is touched, even though claimable() returns true for owner==self — then
-// CAS-admits it into the queue roster, then claims the manifest lease, releasing the admitted slot
-// if that manifest claim loses the race (per the RFC's "Interaction with run manifests"). A full
-// queue leaves the run pending for a later pass, when a finishing run frees a slot.
-func (s *objectStore) claimQueued(ctx context.Context, key fsmKey, e lockEntry, queue string) (claimedRun, bool) {
-	op := s.reserveClaim(e.version)
-	if op == nil {
-		return claimedRun{}, false
-	}
-
-	switch admitted, err := s.admitQueued(ctx, queue, e.version); {
+// claimQueued compensates an admission when the manifest race is lost.
+func (s *objectStore) claimQueued(ctx context.Context, key fsmKey, e lockEntry, queue string, op *reservation) (claimedRun, bool) {
+	op.slot = &admission{registration: op.registration}
+	switch admitted, err := s.admit(ctx, queue, e.version, op.slot); {
 	case err != nil:
 		s.abandon(e.version, op)
 		s.logger.ErrorContext(ctx, "failed to admit queued run", "error", err, versionAttr(e.version), "queue", queue)
@@ -448,14 +448,13 @@ func (s *objectStore) claimQueued(ctx context.Context, key fsmKey, e lockEntry, 
 		return claimedRun{}, false
 	}
 
-	// claimReserved drops the reservation on failure; releaseQueued gives the admitted slot back.
-	manifest, err := s.claimReserved(ctx, op, e.version, queue)
+	manifest, err := s.claimIf(ctx, op, e.version, queue, e.manifest, false)
 	if err != nil {
 		// Release on a fresh context: a claim canceled by shutdown leaves ctx canceled, and the
 		// compensating release must still land or the admitted slot leaks until its heartbeat goes
 		// stale (this run was never tracked as held, so Close's lease sweep won't free it).
 		releaseCtx, cancel := context.WithTimeout(context.Background(), leaseReleaseTimeout)
-		s.releaseQueued(releaseCtx, queue, e.version)
+		s.releaseAdmission(releaseCtx, queue, e.version, op.slot)
 		cancel()
 		if !errors.Is(err, errClaimLost) && !errors.Is(err, ErrFsmNotFound) {
 			s.logger.ErrorContext(ctx, "failed to claim queued run", "error", err, versionAttr(e.version))
@@ -481,6 +480,9 @@ func (s *objectStore) releaseRetired(ctx context.Context, version ulid.ULID, l l
 		if err := s.checkFence(m, epoch); err != nil {
 			return err
 		}
+		if manifestTerminal(m) {
+			return ErrLeaseLost
+		}
 		m.OwnerNode = ""
 		m.OwnerEpoch = 0
 		m.LeaseExpiry = 0
@@ -494,7 +496,7 @@ func (s *objectStore) releaseRetired(ctx context.Context, version ulid.ULID, l l
 	// out the roster heartbeat timeout — the graceful-shutdown (Close) and failed-resume
 	// (ForgetRun) paths, where the released job's heartbeat is otherwise still fresh.
 	if queue != "" {
-		if rerr := s.releaseQueued(ctx, queue, version); rerr != nil {
+		if rerr := s.releaseAdmission(ctx, queue, version, l.slot); rerr != nil {
 			s.logger.ErrorContext(ctx, "failed to release queue slot", "error", rerr, versionAttr(version), "queue", queue)
 		}
 	}
@@ -521,7 +523,7 @@ func (m *Manager) dispatch(run Run, x *execution, h runHandle) bool {
 		s.leaseMu.Lock()
 		defer s.leaseMu.Unlock()
 		l := s.leases[x.version]
-		if _, busy := m.running[x.version]; busy || l.state != leaseHeld || l.acquisition != run.token {
+		if _, busy := m.running[x.version]; s.closing || busy || l.state != leaseHeld || l.acquisition != run.token {
 			return false
 		}
 		l.state = leaseExecuting
@@ -537,7 +539,8 @@ func (m *Manager) endExecution(run Run, x *execution) {
 		return
 	}
 	s, object := m.store.(*objectStore)
-	if object {
+	if object && s.enter() {
+		defer s.operations.Done()
 		ctx, cancel := context.WithTimeout(context.Background(), leaseReleaseTimeout)
 		defer cancel()
 		s.releaseLease(ctx, x.version, run.token)
@@ -551,7 +554,14 @@ func (m *Manager) endExecution(run Run, x *execution) {
 		s.leaseMu.Lock()
 		defer s.leaseMu.Unlock()
 		if l := s.leases[x.version]; l.execution == x {
-			delete(s.leases, x.version)
+			if l.state == leaseExecuting {
+				// Shutdown owns the final release once admission has closed.
+				l.state = leaseHeld
+				l.execution = nil
+				s.leases[x.version] = l
+			} else {
+				delete(s.leases, x.version)
+			}
 		}
 	}
 	delete(m.running, x.version)
