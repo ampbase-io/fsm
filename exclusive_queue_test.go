@@ -80,9 +80,9 @@ func TestExclusiveQueueRefusesSecondStart(t *testing.T) {
 		t.Fatalf("expected objectStore, got %T", m.store)
 	}
 	held := store.lockKey(Run{TypeName: "orderReq", ID: "excl-3", Action: "excl-running", Queue: "deploys", Exclusive: true})
-	if !objectGone(t, store, held) {
-		t.Fatalf("expected the finish to delete the lock at %s", held)
-	}
+	// The wait returns at the manifest flip, ahead of the delete.
+	eventually(t, 5*time.Second, func() bool { return objectGone(t, store, held) },
+		"expected the finish to delete the lock at "+held)
 
 	// A peer, which reads the lock from storage rather than from this manager's memory, can start.
 	peer, _ := b.newManager(map[string]int{"deploys": 2})

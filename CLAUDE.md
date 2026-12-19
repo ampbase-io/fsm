@@ -140,6 +140,14 @@ backend's distributed-execution design is the active work.
   (leader-routed only, the deployment gate), `compare` (both routing modes, routed decides the
   exit status) or `control` (same, labelling the unrouted runs as controls). Its own tests run it
   against `fake.S3` and bend what storage answers; they prove the harness, never the bucket.
+- **Resource locks are deleted conditionally** (`releaseLock`, `reapTerminalLock`, through
+  `deleteUnchanged`), which deviates from the RFC's unconditional DELETE and fixes a race the
+  unconditional form loses. It holds only once every worker against the bucket runs a version
+  that does it: an older worker still deletes unconditionally and can remove a lock a newer one
+  just took, so a fleet upgrade is a coordinated cutover. `deleteUnchanged` protects a key only
+  while its content identifies its holder — an etag hashes content, and a key rewritten with the
+  same bytes is deletable under the old etag — so never reach for it on a key whose body can
+  repeat, such as an empty marker or a fixed sentinel.
 - **Every request carries the leader-routing option** (`leaderRouted`, objstore.go), writes
   included — a new request helper, such as a conditional delete, must pass it too. It is not a
   substitute for the bucket type above, and a fleet sharing a bucket must be wholly on a version

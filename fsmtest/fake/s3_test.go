@@ -109,3 +109,38 @@ func TestDeleteHonoursIfMatch(t *testing.T) {
 		t.Fatal("a key rewritten after a delete carries the etag of the object that was deleted")
 	}
 }
+
+// TestDeleteFaultsApplyInOrder pins the difference the two delete faults model: a conflict refuses
+// before the object is removed, a lost answer refuses after. A test that relies on one getting the
+// other would draw the opposite conclusion about what storage did.
+func TestDeleteFaultsApplyInOrder(t *testing.T) {
+	f := NewS3(t)
+	ctx := context.Background()
+	bucket, key := f.Bucket(), "locks/faults"
+
+	held, err := f.Client().PutObject(ctx, &s3.PutObjectInput{Bucket: &bucket, Key: &key, Body: strings.NewReader("held")})
+	if err != nil {
+		t.Fatalf("taking the lock: %v", err)
+	}
+	gone := func() bool {
+		t.Helper()
+		_, err := f.Client().GetObject(ctx, &s3.GetObjectInput{Bucket: &bucket, Key: &key})
+		return err != nil
+	}
+
+	f.DeleteConflicts = 1
+	if _, err := f.Client().DeleteObject(ctx, &s3.DeleteObjectInput{Bucket: &bucket, Key: &key, IfMatch: held.ETag}); err == nil {
+		t.Fatal("a conflicted delete was not refused")
+	}
+	if gone() {
+		t.Fatal("a conflicted delete removed the object it refused")
+	}
+
+	f.LostDeletes = 1
+	if _, err := f.Client().DeleteObject(ctx, &s3.DeleteObjectInput{Bucket: &bucket, Key: &key, IfMatch: held.ETag}); err == nil {
+		t.Fatal("a delete whose answer was lost was not refused")
+	}
+	if !gone() {
+		t.Fatal("a delete whose answer was lost did not remove the object")
+	}
+}

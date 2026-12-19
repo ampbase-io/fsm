@@ -126,6 +126,36 @@ func sweepBenchPrefix(b testing.TB, store *objectStore) {
 	})
 }
 
+// TestBucketHonorsConditionalDelete checks the real bucket for what releaseLock rests on: a DELETE
+// conditioned on a replaced object's ETag is refused and leaves the replacement.
+func TestBucketHonorsConditionalDelete(t *testing.T) {
+	cfg, _ := openBenchBucket(t)
+	store := newBenchStore(t, cfg, nil)
+	ctx := context.Background()
+	key := store.key("locks", "replaced")
+
+	if err := store.putIfAbsent(ctx, key, []byte("first")); err != nil {
+		t.Fatalf("failed to write object: %v", err)
+	}
+	_, stale, err := store.getObject(ctx, key)
+	if err != nil {
+		t.Fatalf("failed to read object: %v", err)
+	}
+	if err := store.deleteObject(ctx, key); err != nil {
+		t.Fatalf("failed to delete object: %v", err)
+	}
+	if err := store.putIfAbsent(ctx, key, []byte("second")); err != nil {
+		t.Fatalf("failed to replace object: %v", err)
+	}
+
+	if err := store.deleteUnchanged(ctx, key, stale); err != nil {
+		t.Fatalf("expected a refused delete to be no error, got %v", err)
+	}
+	if body, _, err := store.getObject(ctx, key); err != nil || string(body) != "second" {
+		t.Fatalf("the bucket deleted a replaced object under a stale If-Match: body %q, err %v", body, err)
+	}
+}
+
 func benchRun() Run {
 	return Run{ID: ulid.Make().String(), StartVersion: ulid.Make(), Action: "deploy", TypeName: "orderReq"}
 }

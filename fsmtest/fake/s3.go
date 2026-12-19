@@ -47,10 +47,21 @@ type S3 struct {
 	// re-send meets the object its first attempt wrote.
 	ErroredPuts int
 
+	// DeleteConflicts is the number of conditional DELETEs to reject with 409 before accepting,
+	// simulating a concurrent conditional write on the key.
+	DeleteConflicts int
+
+	// LostDeletes is the number of conditional DELETEs to apply but answer with 409, simulating a
+	// removal that succeeds server-side while its response is lost.
+	LostDeletes int
+
 	failDelete string
 	failPut    string
+	failGet    string
 	prePut     func(key string)
 
+	preDelete          func(key string)
+	deletes            int
 	puts               int
 	consistentReads    int
 	nonConsistentReads int
@@ -98,6 +109,14 @@ func (f *S3) SetFailDelete(key string) {
 	f.failDelete = key
 }
 
+// SetFailGet arms a key whose reads answer 500, so a caller that must tell a storage failure from
+// an answer can be driven down the failing path.
+func (f *S3) SetFailGet(key string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.failGet = key
+}
+
 // SetFailPut makes a PUT of exactly key be refused, to exercise a multi-object write that fails
 // partway through; an empty key clears it.
 func (f *S3) SetFailPut(key string) {
@@ -121,6 +140,26 @@ func (f *S3) SetPrePut(fn func(key string)) {
 }
 
 // Puts is the number of PUT requests served, conditional or not, accepted or refused.
+// SetPreDelete arms (or, with nil, disarms) a hook that runs just before a DELETE is applied,
+// outside the server's lock so the hook may itself write through a store. It lets a test hold a
+// release at the point where it has read the object it means to remove but has not yet removed it.
+//
+// A hook that blocks holds one of the server's request goroutines, and the server's Close waits
+// for it. Release it on every test exit — a deferred sync.OnceFunc, not a line after the
+// assertions — or a failed assertion hangs the package to its timeout instead of failing.
+func (f *S3) SetPreDelete(fn func(key string)) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.preDelete = fn
+}
+
+// Deletes is the number of DELETE requests served, conditional or not, accepted or refused.
+func (f *S3) Deletes() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.deletes
+}
+
 func (f *S3) Puts() int {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -154,6 +193,15 @@ func (f *S3) firePrePut(key string) {
 
 // etag returns the current ETag for a key; it changes on every accepted write so If-Match
 // detects concurrent modification. Callers hold f.mu.
+func (f *S3) firePreDelete(key string) {
+	f.mu.Lock()
+	fn := f.preDelete
+	f.mu.Unlock()
+	if fn != nil {
+		fn(key)
+	}
+}
+
 func (f *S3) etag(key string) string {
 	return fmt.Sprintf("%q", fmt.Sprintf("%s#%d", key, f.revs[key]))
 }
@@ -162,8 +210,11 @@ func (f *S3) etag(key string) string {
 func (f *S3) Handler(bucket string) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		key := strings.TrimPrefix(strings.TrimPrefix(r.URL.Path, "/"+bucket), "/")
-		if r.Method == http.MethodPut {
+		switch r.Method {
+		case http.MethodPut:
 			f.firePrePut(key)
+		case http.MethodDelete:
+			f.firePreDelete(key)
 		}
 
 		f.mu.Lock()
@@ -230,11 +281,19 @@ func (f *S3) put(w http.ResponseWriter, r *http.Request, key string) {
 	w.WriteHeader(http.StatusOK)
 }
 
-// del removes a key under its If-Match condition, or fails it when it is the armed failDelete.
-// Callers hold f.mu.
+// del removes a key under its If-Match condition, then the armed faults: DeleteConflicts refuses
+// before applying, LostDeletes refuses after. A key armed through SetFailDelete is refused
+// outright. Callers hold f.mu.
 func (f *S3) del(w http.ResponseWriter, r *http.Request, key string) {
+	f.deletes++
 	if f.failDelete != "" && key == f.failDelete {
 		w.WriteHeader(http.StatusForbidden) // a client error: the SDK's retryer does not stretch the test
+		return
+	}
+	conditional := r.Header.Get("If-Match") != ""
+	if conditional && f.DeleteConflicts > 0 {
+		f.DeleteConflicts--
+		w.WriteHeader(http.StatusConflict)
 		return
 	}
 	_, exists := f.objects[key]
@@ -244,12 +303,21 @@ func (f *S3) del(w http.ResponseWriter, r *http.Request, key string) {
 	}
 	// The revision outlives the object, so a key deleted and written again gets a new ETag.
 	delete(f.objects, key)
+	if conditional && f.LostDeletes > 0 {
+		f.LostDeletes--
+		w.WriteHeader(http.StatusConflict)
+		return
+	}
 	w.WriteHeader(http.StatusNoContent)
 }
 
 // get answers a ListObjectsV2 or a single object read. Callers hold f.mu.
 func (f *S3) get(w http.ResponseWriter, r *http.Request, bucket, key string) {
 	f.countRead(r)
+	if f.failGet != "" && key == f.failGet {
+		w.WriteHeader(http.StatusInternalServerError)
+		return
+	}
 	if r.URL.Query().Get("list-type") == "2" {
 		f.list(w, bucket, r.URL.Query().Get("prefix"))
 		return

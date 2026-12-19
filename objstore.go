@@ -167,11 +167,10 @@ type objectStore struct {
 	leases  map[ulid.ULID]lease
 
 	// finishes records this process's knowledge of run finishes, preserving typed run errors
-	// for same-process waiters and holding their release until the finish cleanup (lock
-	// delete, history write) lands — the visibility BoltDB waiters get. An entry is created
-	// when appendFinish begins, overwritten with the outcome when it completes, and removed if
-	// the finish fails; absence means the manifest is all there is. It is a bounded
-	// convenience, not state: evicted waiters fall back to the manifest's recorded error.
+	// for same-process waiters. An entry is created when appendFinish begins, overwritten with
+	// the outcome once the manifest is terminal, and removed if the finish fails before that;
+	// absence means the manifest is all there is. It is a bounded convenience, not state:
+	// evicted waiters fall back to the manifest's recorded error.
 	finishMu sync.Mutex
 	finishes map[ulid.ULID]runFinish
 
@@ -446,6 +445,40 @@ func (s *objectStore) deleteObject(ctx context.Context, key string) error {
 		return fmt.Errorf("delete object %s: %w", key, err)
 	}
 	return nil
+}
+
+// deleteUnchanged removes an object only while it is still the one etag was read from (If-Match).
+// An object replaced or removed since is someone else's, and leaving it is not an error. A 409 is
+// a concurrent conditional write on the key, which leaves the object equally unclaimed by this
+// caller; a caller that must act on the key re-reads and decides again.
+//
+// An empty etag is refused rather than sent: an If-Match the storage may read as "any" would turn
+// this into the unconditional delete it exists to avoid.
+//
+// This protects a key only while its content identifies its holder. An etag is a hash of content,
+// not an identity: measured against the bucket, an object deleted and written again with the same
+// bytes carries the same etag and is removed under it, 10 times in 10. A resource lock holds its
+// own run's version, so two runs never write the same bytes and no run can delete another's lock.
+// A key whose content can repeat — an empty marker, a fixed sentinel — gets no protection here at
+// all, and must not be deleted through this.
+func (s *objectStore) deleteUnchanged(ctx context.Context, key, etag string) error {
+	if etag == "" {
+		return fmt.Errorf("delete object %s: no etag to match", key)
+	}
+
+	start := time.Now()
+	_, err := s.client.DeleteObject(ctx, &s3.DeleteObjectInput{
+		Bucket:  &s.cfg.Bucket,
+		Key:     &key,
+		IfMatch: &etag,
+	}, leaderRouted)
+	s.instruments.observeStorage(ctx, "delete", start, err)
+	switch {
+	case err == nil, isPreconditionFailed(err), isConditionalConflict(err), isNotFound(err):
+		return nil
+	default:
+		return fmt.Errorf("delete object %s: %w", key, err)
+	}
 }
 
 // deletePrefix lists every key under prefix and deletes it. Deleting an already-gone key is a

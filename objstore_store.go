@@ -191,9 +191,8 @@ func (s *objectStore) record(ctx context.Context, run Run, event *fsmv1.StateEve
 	}
 
 	// Publish after the durable write, skipping construction entirely under the no-op bus — this
-	// runs on every transition. FINISH is the exception: fsm.run.done is emitted from inside the
-	// finish cleanup (after the lock is deleted and history written), never here at the manifest
-	// flip, or a released waiter could race the not-yet-deleted lock.
+	// runs on every transition. FINISH publishes its own fsm.run.done, between the manifest flip
+	// and the cleanup that follows it (appendFinish).
 	if busIsLive(s.bus) {
 		switch event.GetType() {
 		case fsmv1.EventType_EVENT_TYPE_START:
@@ -239,28 +238,79 @@ func (s *objectStore) publishTransition(run Run, event *fsmv1.StateEvent, eventV
 	})
 }
 
-// lockOwner reads the run version a resource lock records as its holder.
-func (s *objectStore) lockOwner(ctx context.Context, lockKey string) (ulid.ULID, error) {
-	owner, _, err := s.getObject(ctx, lockKey)
+// lockOwner reads the run version a resource lock records as its holder, and the ETag a delete
+// of that holder's lock is conditioned on.
+func (s *objectStore) lockOwner(ctx context.Context, lockKey string) (ulid.ULID, string, error) {
+	owner, etag, err := s.getObject(ctx, lockKey)
 	if err != nil {
-		return ulid.ULID{}, fmt.Errorf("resource lock %s is held but unreadable: %w", lockKey, err)
+		return ulid.ULID{}, "", fmt.Errorf("resource lock %s is held but unreadable: %w", lockKey, err)
 	}
 	var ownerVersion ulid.ULID
 	if err := ownerVersion.UnmarshalText(owner); err != nil {
-		return ulid.ULID{}, fmt.Errorf("resource lock %s has invalid owner: %w", lockKey, err)
+		return ulid.ULID{}, "", fmt.Errorf("resource lock %s has invalid owner: %w", lockKey, err)
 	}
-	return ownerVersion, nil
+	return ownerVersion, etag, nil
 }
 
-// acquireRunLock takes the resource lock. A lock held by a run whose manifest is already
-// terminal is a crash (or in-flight cleanup) window between manifest completion and lock
-// deletion: the cleanup is finished here and the acquire retried once, so a caller that
-// restarts a resource right after waiting on its completion doesn't see a spurious
-// AlreadyRunning.
+// releaseLock deletes a resource lock only while it still records version as its holder. Once a
+// run's manifest is terminal a new start may reap its lock and take the key for itself, so the
+// finished run's own delete must not land on its successor's lock.
+//
+// This deviates from the RFC's unconditional lock DELETE, and it is the fix for a race the
+// unconditional form already loses: a node that read a terminal lock, then paused while another
+// node reaped it and took the key, deletes the new holder's lock and lets a second run start on
+// the resource. Both deletes here are conditional, so the stale one is refused.
+//
+// The fix only holds once **every** worker against the bucket performs it. A worker on an earlier
+// version still deletes unconditionally, and no node can detect that; publishing done at the
+// terminal flip (see appendFinish) also shortens the gap between a lock being freed and the next
+// one being created, so the window an old worker can lose is wider than it was. Deploying this to
+// the whole fleet is a coordinated cutover the operator keeps.
+func (s *objectStore) releaseLock(ctx context.Context, lockKey string, version ulid.ULID) error {
+	owner, etag, err := s.lockOwner(ctx, lockKey)
+	switch {
+	case errors.Is(err, ErrFsmNotFound):
+		return nil
+	case err != nil:
+		return err
+	case owner != version:
+		return nil
+	}
+	return s.deleteUnchanged(ctx, lockKey, etag)
+}
+
+// errLockFreed reports a lock whose holder finished while a start was looking at it: the key is
+// free now, so the start tries again.
+var errLockFreed = errors.New("resource lock freed")
+
+// maxLockAttempts bounds a start's attempts at a lock that keeps being freed and retaken under it.
+const maxLockAttempts = 3
+
+// acquireRunLock takes the resource lock, trying again at once when the run holding it turns out
+// to have finished: a caller that restarts a resource right after waiting on its completion is
+// ahead of that run's own lock delete, and must not see a spurious AlreadyRunning.
+func (s *objectStore) acquireRunLock(ctx context.Context, lockKey string, version ulid.ULID, runVersionBytes []byte) error {
+	op := func() error {
+		switch err := s.takeLock(ctx, lockKey, version, runVersionBytes); {
+		case err == nil:
+			return nil
+		case errors.Is(err, errLockFreed):
+			return err
+		default:
+			return backoff.Permanent(err)
+		}
+	}
+	return backoff.Retry(op, backoff.WithContext(backoff.WithMaxRetries(&backoff.ZeroBackOff{}, maxLockAttempts-1), ctx))
+}
+
+// takeLock makes one attempt at the resource lock. A lock held by a run whose manifest is
+// terminal is that run's finish not yet at its lock delete, or crashed before it: the delete is
+// done here and errLockFreed returned, as it is when the holder deleted the lock itself between
+// the refused create and the read.
 //
 // A 412 on a lock that names this run is this run's own lock: a create that landed but whose
 // answer was lost, re-sent by the S3 client's retryer.
-func (s *objectStore) acquireRunLock(ctx context.Context, lockKey string, version ulid.ULID, runVersionBytes []byte) error {
+func (s *objectStore) takeLock(ctx context.Context, lockKey string, version ulid.ULID, runVersionBytes []byte) error {
 	switch err := s.putIfAbsent(ctx, lockKey, runVersionBytes); {
 	case err == nil:
 		return nil
@@ -268,37 +318,32 @@ func (s *objectStore) acquireRunLock(ctx context.Context, lockKey string, versio
 		return err
 	}
 
-	ownerVersion, err := s.lockOwner(ctx, lockKey)
+	ownerVersion, etag, err := s.lockOwner(ctx, lockKey)
 	switch {
+	case errors.Is(err, ErrFsmNotFound):
+		return errLockFreed
 	case err != nil:
 		return err
 	case ownerVersion == version:
 		return nil
 	}
+	// A manifest that cannot be read is not a manifest that says the holder is finished. Only a
+	// missing one is treated as a holder still mid-start, whose lock is left alone; anything else
+	// is propagated, so a failed read is not reported to the caller as a live run.
 	manifest, _, err := s.getManifest(ctx, ownerVersion)
-	if err != nil || !manifestTerminal(manifest) {
+	switch {
+	case errors.Is(err, ErrFsmNotFound):
+		return &AlreadyRunningError{Version: ownerVersion}
+	case err != nil:
+		return err
+	case !manifestTerminal(manifest):
 		return &AlreadyRunningError{Version: ownerVersion}
 	}
 
-	if err := s.reapTerminalLock(ctx, lockKey); err != nil {
+	if err := s.reapTerminalLock(ctx, lockKey, etag); err != nil {
 		return fmt.Errorf("failed to delete orphaned lock %s: %w", lockKey, err)
 	}
-	switch err := s.putIfAbsent(ctx, lockKey, runVersionBytes); {
-	case err == nil:
-		return nil
-	case !errors.Is(err, errPreconditionFailed):
-		return err
-	}
-
-	// Lost the re-acquire race to another starter, or to this run's own resent create.
-	ownerVersion, err = s.lockOwner(ctx, lockKey)
-	switch {
-	case err != nil:
-		return err
-	case ownerVersion == version:
-		return nil
-	}
-	return &AlreadyRunningError{Version: ownerVersion}
+	return errLockFreed
 }
 
 func (s *objectStore) appendStart(ctx context.Context, run Run, event *fsmv1.StateEvent, start *startRecord, eventKey string, eventBytes []byte) error {
@@ -415,7 +460,7 @@ func (s *objectStore) adoptRunManifest(ctx context.Context, run Run, lockKey str
 	}
 
 	if manifestTerminal(existing) {
-		if err := s.deleteObject(ctx, lockKey); err != nil {
+		if err := s.releaseLock(ctx, lockKey, run.StartVersion); err != nil {
 			s.logger.ErrorContext(ctx, "failed to delete lock of completed run", "error", err, "key", lockKey)
 		}
 		return &AlreadyRunningError{Version: run.StartVersion}
@@ -551,10 +596,24 @@ func (s *objectStore) appendFinish(ctx context.Context, run Run, event *fsmv1.St
 
 	s.dropLease(run.StartVersion)
 
-	// The lock is deleted after the manifest records completion; a crash in between leaves an
-	// orphaned lock that Active detects (manifest complete) and removes opportunistically.
+	// The run is finished from the flip: a waiter is released here, here and on any node, not
+	// after the cleanup. The distributed-execution addendum first published done after it; what a
+	// released waiter can meet instead is repaired where it is met — a start reaps a terminal
+	// run's lock (acquireRunLock), and History answers from the terminal manifest.
+	s.completeFinish(run.StartVersion, run.fsmErr)
+	if busIsLive(s.bus) {
+		s.publishControl(doneSubject(run.StartVersion), fsmv1.RunEventKind_RUN_EVENT_KIND_DONE, run.StartVersion, "")
+	}
+
+	return s.cleanUpFinished(ctx, run, manifest, event)
+}
+
+// cleanUpFinished removes what a finished run no longer needs and writes its history record. A
+// crash anywhere in it leaves only what a lock scan, a start or the archive loop repairs.
+func (s *objectStore) cleanUpFinished(ctx context.Context, run Run, manifest *fsmv1.RunManifest, event *fsmv1.StateEvent) error {
+	// Deviates from the RFC's unconditional lock DELETE: see releaseLock.
 	lockKey := s.lockKey(lockedRun(run.StartVersion, manifest))
-	if err := s.deleteObject(ctx, lockKey); err != nil {
+	if err := s.releaseLock(ctx, lockKey, run.StartVersion); err != nil {
 		s.logger.ErrorContext(ctx, "failed to delete resource lock", "error", err, "key", lockKey)
 	}
 
@@ -568,33 +627,28 @@ func (s *objectStore) appendFinish(ctx context.Context, run Run, event *fsmv1.St
 		}
 	}
 
-	if err := s.writeHistory(ctx, run.StartVersion, historyFromManifest(manifest, event)); err != nil {
-		return err
-	}
-
-	s.completeFinish(run.StartVersion, run.fsmErr)
+	// History is written before the queue slot is freed but does not gate it: this run is over
+	// either way, and a slot held back by a failed history write blocks the next run on a
+	// capacity-one queue until the roster entry goes stale.
+	historyErr := s.writeHistory(ctx, run.StartVersion, historyFromManifest(manifest, event))
 
 	// Free the queue slot this run held, then wake peers so a run pending on this queue is admitted
 	// at once instead of on the next periodic pass. Gated on admission-controlled runs — a
 	// delayed/run-after run holds no roster slot, and gating the wakeup keeps an ordinary finish
-	// from stampeding every node's claim loop. The publish follows the release so a woken peer
-	// reads the already-freed slot.
+	// from stampeding every node's claim loop. The publish follows the release rather than
+	// preceding it, so no peer is woken while this node's own entry is still on the roster. The
+	// release reports success once this node holds no slot for the run, which a takeover or a
+	// stale reclaim can also bring about, so this is not proof that the call removed anything;
+	// admission reads the roster and counts capacity itself, and needs none.
 	if releaseQueue := admissionQueue(manifest); releaseQueue != "" {
-		if err := s.releaseQueued(ctx, releaseQueue, run.StartVersion); err != nil {
+		switch err := s.releaseQueued(ctx, releaseQueue, run.StartVersion); {
+		case err != nil:
 			s.logger.ErrorContext(ctx, "failed to release queue slot", "error", err, versionAttr(run.StartVersion), "queue", releaseQueue)
-		}
-		if busIsLive(s.bus) {
+		case busIsLive(s.bus):
 			s.publishControl(subjectPending, fsmv1.RunEventKind_RUN_EVENT_KIND_PENDING, run.StartVersion, "")
 		}
 	}
-
-	// The finish cleanup is complete — lock deleted, history written, outcome recorded — so a
-	// waiter released now observes everything fsm.run.done implies.
-	if busIsLive(s.bus) {
-		s.publishControl(doneSubject(run.StartVersion), fsmv1.RunEventKind_RUN_EVENT_KIND_DONE, run.StartVersion, "")
-	}
-
-	return nil
+	return historyErr
 }
 
 func appendUniqueState(states []string, state string) []string {
@@ -755,7 +809,7 @@ func (s *objectStore) resolveLock(ctx context.Context, lockKey string) (*lockEnt
 		return nil, nil
 	}
 
-	version, err := s.lockOwner(ctx, lockKey)
+	version, etag, err := s.lockOwner(ctx, lockKey)
 	if err != nil {
 		logger.ErrorContext(ctx, "failed to resolve lock owner", "error", err)
 		return nil, nil
@@ -769,7 +823,7 @@ func (s *objectStore) resolveLock(ctx context.Context, lockKey string) (*lockEnt
 		// still be writing it (the run version carries its creation time) is reaped.
 		if time.Since(ulid.Time(version.Time())) > 2*s.cfg.leaseTimeout() {
 			logger.WarnContext(ctx, "stale lock with no manifest, removing")
-			if err := s.deleteObject(ctx, lockKey); err != nil {
+			if err := s.deleteUnchanged(ctx, lockKey, etag); err != nil {
 				logger.ErrorContext(ctx, "failed to delete stale lock", "error", err)
 			}
 			return nil, nil
@@ -781,7 +835,7 @@ func (s *objectStore) resolveLock(ctx context.Context, lockKey string) (*lockEnt
 	}
 
 	if manifestTerminal(manifest) {
-		if err := s.reapTerminalLock(ctx, lockKey); err != nil {
+		if err := s.reapTerminalLock(ctx, lockKey, etag); err != nil {
 			logger.ErrorContext(ctx, "failed to delete orphaned lock", "error", err)
 		}
 		return nil, nil
@@ -790,11 +844,11 @@ func (s *objectStore) resolveLock(ctx context.Context, lockKey string) (*lockEnt
 	return &lockEntry{action: action, version: version, manifest: manifest}, nil
 }
 
-// reapTerminalLock finishes the cleanup of a completed run's lock — the crash window between
-// manifest completion and lock deletion.
-func (s *objectStore) reapTerminalLock(ctx context.Context, lockKey string) error {
-	s.logger.InfoContext(ctx, "completed run still holds its lock, removing", "key", lockKey)
-	return s.deleteObject(ctx, lockKey)
+// reapTerminalLock deletes a completed run's lock, read at etag, on behalf of a finish that has
+// not reached its own delete yet or crashed before it.
+func (s *objectStore) reapTerminalLock(ctx context.Context, lockKey, etag string) error {
+	s.logger.DebugContext(ctx, "completed run still holds its lock, removing", "key", lockKey)
+	return s.deleteUnchanged(ctx, lockKey, etag)
 }
 
 // Active returns every incomplete run of one FSM, enumerated from the locks/ prefix. The Manager
@@ -871,8 +925,8 @@ func (s *objectStore) ActiveChildren(ctx context.Context, parent ulid.ULID) ([]R
 // of on the next poll tick, and a live bus relaxes the poll floor to a rare insurance interval
 // (waitBackoff). Outcomes of runs this process completed are answered from the in-process
 // finished map, which preserves typed run errors; a missing manifest is answered from history.
-// A terminal manifest whose finish is still being cleaned up by this process keeps the waiter
-// polling until the outcome is recorded.
+// A waiter that reads the terminal manifest before this process has recorded that outcome polls
+// once more for it.
 func (s *objectStore) WaitRun(ctx context.Context, runVersion ulid.ULID) error {
 	// Subscribe before the first manifest read: a completion landing between the read and the
 	// wait still wakes us, and one that landed before Subscribe returned is caught by that
@@ -900,8 +954,8 @@ func (s *objectStore) WaitRun(ctx context.Context, runVersion ulid.ULID) error {
 		}
 
 		// The terminal manifest is durable truth; localFinish decides atomically whether this
-		// process's finish cleanup supplies a typed outcome, is still landing, or never ran
-		// here (a run finished by another node).
+		// process's finish supplies a typed outcome, is about to, or never ran here (a run
+		// finished by another node).
 		switch runErr, state := s.localFinish(runVersion); state {
 		case finishDone:
 			outcome = runErr.Err
@@ -1015,7 +1069,7 @@ type finishState int
 
 const (
 	finishUnknown  finishState = iota // never finished here; the manifest is all there is
-	finishInFlight                    // appendFinish is mid-cleanup here; the outcome is coming
+	finishInFlight                    // appendFinish is flipping the manifest here; the outcome is coming
 	finishDone                        // finished here; the typed outcome is recorded
 )
 
@@ -1029,14 +1083,14 @@ type runFinish struct {
 const maxFinishes = 4096
 
 // beginFinish marks the run's finish as in flight before the manifest turns terminal, so a
-// waiter that observes completion holds until the cleanup lands.
+// waiter that observes the flip holds for the typed outcome instead of the manifest's copy.
 func (s *objectStore) beginFinish(version ulid.ULID) {
 	s.finishMu.Lock()
 	defer s.finishMu.Unlock()
 	s.finishes[version] = runFinish{state: finishInFlight}
 }
 
-// completeFinish records the run's typed outcome once the finish cleanup has landed.
+// completeFinish records the run's typed outcome once the manifest is terminal.
 func (s *objectStore) completeFinish(version ulid.ULID, runErr RunErr) {
 	s.finishMu.Lock()
 	defer s.finishMu.Unlock()
@@ -1060,7 +1114,7 @@ func (s *objectStore) evictSettledFinish() {
 	}
 }
 
-// settleFinish clears a finish that failed mid-cleanup. A completed finish was already
+// settleFinish clears a finish that failed before the flip. A completed finish was already
 // overwritten to done, which this leaves in place — the deferred call cannot clobber a
 // recorded outcome.
 func (s *objectStore) settleFinish(version ulid.ULID) {
@@ -1086,8 +1140,9 @@ func (s *objectStore) localFinish(version ulid.ULID) (RunErr, finishState) {
 }
 
 // History returns the terminal record for a completed run, on any node, from the moment the run
-// is observably terminal. The history object is the last write of a finish, after the manifest
-// flip a peer's WaitRun returns at, so a run without one is answered from its terminal manifest.
+// is observably terminal. The history object is written after the manifest flip every waiter is
+// released at, so a run without one is not yet archived, not unknown, and is answered from its
+// terminal manifest.
 func (s *objectStore) History(ctx context.Context, runVersion ulid.ULID) (*fsmv1.HistoryEvent, error) {
 	history, err := s.readHistory(ctx, runVersion)
 	switch {
