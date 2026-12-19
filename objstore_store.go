@@ -358,32 +358,39 @@ func (s *objectStore) appendStart(ctx context.Context, run Run, event *fsmv1.Sta
 		return err
 	}
 
-	// 2. Write the START event.
-	if err := s.putIdempotent(ctx, eventKey, eventBytes); err != nil {
-		return err
-	}
-
-	// 3. Record the run in the per-resource index. Unlike the lock (deleted at FINISH) and
-	// events (deleted at archival), index markers persist, so past runs stay enumerable.
+	// 2–4. Write the START event, the index marker and the parent link together. The RFC writes
+	// them in turn, but none reads another and none counts without the manifest: a crash leaves a
+	// subset of them beside a lock the reaper deletes, a marker Runs lists and a link
+	// ActiveChildren skips.
 	indexKey := s.runIndexKey(event.GetResourceType(), event.GetId(), event.GetAction(), run.StartVersion)
-	if err := s.putIdempotent(ctx, indexKey, nil); err != nil {
+	err = together(
+		func() error { return s.putIdempotent(ctx, eventKey, eventBytes) },
+		func() error { return s.putIdempotent(ctx, indexKey, nil) },
+		func() error { return s.linkParent(ctx, run.Parent, run.StartVersion) },
+	)
+	if err != nil {
 		return err
 	}
 
-	// 4. Record the parent-child relationship. Before the manifest, so the link can only be
-	// missing from a run that does not exist: everything up to here is provisional (a crash
-	// leaves a lock the reaper deletes, and ActiveChildren skips a child with no manifest),
-	// while a failure after the manifest would leave a live run its parent can never find.
-	if err := s.linkParent(ctx, run.Parent, run.StartVersion); err != nil {
-		return err
-	}
-
-	// 5. Create the manifest, leased to this node: the run exists from here.
+	// 5. Create the manifest, leased to this node: the run exists from here. It stays last and
+	// alone, after every write above has landed, so a live run is never missing its START event
+	// or the link its parent finds it by.
 	manifestBytes, err := s.startManifest(ctx, run, event, start, eventKey, runVersionBytes)
 	if err != nil {
 		return err
 	}
 	return s.createRunManifest(ctx, run, lockKey, manifestBytes, start.Unowned)
+}
+
+// together runs independent writes concurrently and returns every error they met.
+func together(writes ...func() error) error {
+	errs := make([]error, len(writes))
+	var wg sync.WaitGroup
+	for i, write := range writes {
+		wg.Go(func() { errs[i] = write() })
+	}
+	wg.Wait()
+	return errors.Join(errs...)
 }
 
 // startManifest materializes a new run's initial manifest. By default it is leased to this node
@@ -1193,14 +1200,59 @@ func (s *objectStore) RunResult(ctx context.Context, runVersion ulid.ULID) ([]by
 	}
 }
 
-// Children is implemented by the children/ prefix listing.
+// Children is the children/ prefix listing, less the links of starts that never committed.
 func (s *objectStore) Children(ctx context.Context, parent ulid.ULID) ([]ulid.ULID, error) {
-	return s.listChildren(ctx, parent)
+	children, err := s.listChildren(ctx, parent)
+	if err != nil {
+		return nil, err
+	}
+	return s.committedRuns(ctx, children)
+}
+
+// committedRuns keeps the versions among them that name a run which exists. A START writes its
+// index marker and its parent link before the manifest that commits the run, so either can outlive
+// a start that got no further; nothing rewrites or removes them, because a retry under the same
+// version is entitled to commit the markers already there. What proves the run happened is the
+// manifest, or the history record that outlives it once the run is archived.
+func (s *objectStore) committedRuns(ctx context.Context, versions []ulid.ULID) ([]ulid.ULID, error) {
+	committed := make([]ulid.ULID, 0, len(versions))
+	for _, version := range versions {
+		switch recorded, err := s.runRecorded(ctx, version); {
+		case err != nil:
+			return nil, err
+		case recorded:
+			committed = append(committed, version)
+		}
+	}
+	return committed, nil
+}
+
+// runRecorded reports whether a run version has a manifest or a history record. An unexpected read
+// failure is returned, never read as an absence: a query that cannot see a run must say so rather
+// than report the run gone.
+func (s *objectStore) runRecorded(ctx context.Context, version ulid.ULID) (bool, error) {
+	switch _, _, err := s.getManifest(ctx, version); {
+	case err == nil:
+		return true, nil
+	case !errors.Is(err, ErrFsmNotFound):
+		return false, err
+	}
+	switch _, err := s.readHistory(ctx, version); {
+	case err == nil:
+		return true, nil
+	case errors.Is(err, ErrFsmNotFound):
+		return false, nil
+	default:
+		return false, err
+	}
 }
 
 // Runs returns the versions of all runs ever recorded for the resource, oldest first, from the
 // keys-only index/ prefix listing. Index markers outlive locks and events, so completed and
-// archived runs remain enumerable.
+// archived runs remain enumerable — and a marker whose start never committed outlives it too, so
+// the listing is resolved against what recorded the run. Without that, a failed start would shadow
+// the resource's last real outcome, which is what a caller resolving an id by its newest run
+// reads.
 func (s *objectStore) Runs(ctx context.Context, resourceType, resourceID string) ([]ulid.ULID, error) {
 	keys, err := s.listKeys(ctx, s.runIndexPrefix(resourceType, resourceID))
 	if err != nil {
@@ -1217,9 +1269,14 @@ func (s *objectStore) Runs(ctx context.Context, resourceType, resourceID string)
 		runs = append(runs, version)
 	}
 
+	recorded, err := s.committedRuns(ctx, runs)
+	if err != nil {
+		return nil, err
+	}
+
 	// The listing groups keys by action, so re-sort chronologically across actions.
-	slices.SortFunc(runs, func(a, b ulid.ULID) int { return a.Compare(b) })
-	return runs, nil
+	slices.SortFunc(recorded, func(a, b ulid.ULID) int { return a.Compare(b) })
+	return recorded, nil
 }
 
 // Close stops the archive loop and releases every lease this node still holds so peers can claim
