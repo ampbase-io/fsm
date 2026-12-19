@@ -261,6 +261,9 @@ func (s *objectStore) startNode(ctx context.Context) error {
 	}
 
 	bg, stop := context.WithCancel(context.Background())
+	admission, cancelAdmission := context.WithCancel(bg)
+	s.admissionDone = admission.Done()
+	s.cancelAdmission = cancelAdmission
 	s.closeOnce = sync.OnceValue(func() error {
 		s.stopAccepting()
 		stop()

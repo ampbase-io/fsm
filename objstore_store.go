@@ -1281,9 +1281,7 @@ func (s *objectStore) admissionClosed() <-chan struct{} { return s.admissionDone
 func (s *objectStore) stopAccepting() {
 	s.leaseMu.Lock()
 	defer s.leaseMu.Unlock()
-	if !s.closing() {
-		close(s.admissionDone)
-	}
+	s.cancelAdmission()
 }
 
 func (s *objectStore) Close() error {
