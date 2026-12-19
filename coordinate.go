@@ -253,25 +253,31 @@ func (m *Manager) cancelUnleased(f fencer) {
 // claimPass claims and dispatches eligible runs across every registered FSM.
 func (m *Manager) claimPass(ctx context.Context, claimer runClaimer) {
 	claimed, err := claimer.claimRuns(ctx, m.registeredKeys())
-	if err != nil {
+	switch _, partial := errors.AsType[*partialClaimError](err); {
+	case err != nil && !partial:
 		m.logger.ErrorContext(ctx, "claim pass failed", "error", err)
-		if _, partial := errors.AsType[*partialClaimError](err); !partial {
-			return
+		return
+	case partial:
+		m.logger.ErrorContext(ctx, "claim pass incomplete", "error", err)
+		fallthrough
+	default:
+		for _, c := range claimed {
+			m.resumeClaim(ctx, c)
 		}
 	}
+}
 
-	for _, c := range claimed {
-		logger := m.logger.With(versionAttr(c.resource.version))
-		f, ok := m.registeredFSM(c.key)
-		if !ok {
-			// Registration is append-only, so this cannot happen; a miss would strand a lease.
-			logger.ErrorContext(ctx, "claimed a run for an unregistered FSM", "action", c.key.action)
-			continue
-		}
-		logger.InfoContext(ctx, "claimed run")
-		if err := f.resumeOne(ctx, c.resource); err != nil {
-			logger.ErrorContext(ctx, "failed to resume claimed run", "error", err)
-		}
+func (m *Manager) resumeClaim(ctx context.Context, c claimedRun) {
+	logger := m.logger.With(versionAttr(c.resource.version))
+	f, ok := m.registeredFSM(c.key)
+	if !ok {
+		// Registration is append-only, so this cannot happen; a miss would strand a lease.
+		logger.ErrorContext(ctx, "claimed a run for an unregistered FSM", "action", c.key.action)
+		return
+	}
+	logger.InfoContext(ctx, "claimed run")
+	if err := f.resumeOne(ctx, c.resource); err != nil {
+		logger.ErrorContext(ctx, "failed to resume claimed run", "error", err)
 	}
 }
 
