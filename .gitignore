@@ -1,0 +1,2 @@
+# Go leaves a built command here when it is not given an output path.
+/storageprobe

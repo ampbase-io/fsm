@@ -173,7 +173,7 @@ func (f *S3) Handler(bucket string) http.Handler {
 		case http.MethodPut:
 			f.put(w, r, key)
 		case http.MethodDelete:
-			f.del(w, key)
+			f.del(w, r, key)
 		case http.MethodGet:
 			f.get(w, r, bucket, key)
 		default:
@@ -230,14 +230,20 @@ func (f *S3) put(w http.ResponseWriter, r *http.Request, key string) {
 	w.WriteHeader(http.StatusOK)
 }
 
-// del removes a key, or fails it when it is the armed failDelete. Callers hold f.mu.
-func (f *S3) del(w http.ResponseWriter, key string) {
+// del removes a key under its If-Match condition, or fails it when it is the armed failDelete.
+// Callers hold f.mu.
+func (f *S3) del(w http.ResponseWriter, r *http.Request, key string) {
 	if f.failDelete != "" && key == f.failDelete {
 		w.WriteHeader(http.StatusForbidden) // a client error: the SDK's retryer does not stretch the test
 		return
 	}
+	_, exists := f.objects[key]
+	if ifMatch := r.Header.Get("If-Match"); ifMatch != "" && (!exists || ifMatch != f.etag(key)) {
+		w.WriteHeader(http.StatusPreconditionFailed)
+		return
+	}
+	// The revision outlives the object, so a key deleted and written again gets a new ETag.
 	delete(f.objects, key)
-	delete(f.revs, key)
 	w.WriteHeader(http.StatusNoContent)
 }
 
