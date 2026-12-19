@@ -2,6 +2,7 @@ package fsm
 
 import (
 	"context"
+	"errors"
 	"maps"
 	"math/rand/v2"
 	"time"
@@ -23,12 +24,22 @@ type leaseCoordinator interface {
 	coordinationIntervals() (heartbeatEvery, claimEvery time.Duration)
 }
 
+// partialClaimError means a later scan failed after earlier scans acquired
+// leases. Those runs must be dispatched or their leases will renew indefinitely.
+type partialClaimError struct {
+	cause error
+}
+
+func (e *partialClaimError) Error() string { return "partial claim pass: " + e.cause.Error() }
+func (e *partialClaimError) Unwrap() error { return e.cause }
+
 // runClaimer is a backend that distributes runs through the claim loop. Asserting it both drives
 // resumption (claimRuns) and witnesses "this backend executes via cluster claiming" at the
 // execution-placement sites (an unowned Start the loop picks up, rather than local execution).
 type runClaimer interface {
 	// claimRuns claims every eligible run of the given FSMs, each paired with the key of the
 	// FSM that will resume it. Keys, not fsms: a backend selects runs but never executes one.
+	// On error, discard the result unless the error is a *partialClaimError.
 	claimRuns(ctx context.Context, keys []fsmKey) ([]claimedRun, error)
 }
 
@@ -244,6 +255,9 @@ func (m *Manager) claimPass(ctx context.Context, claimer runClaimer) {
 	claimed, err := claimer.claimRuns(ctx, m.registeredKeys())
 	if err != nil {
 		m.logger.ErrorContext(ctx, "claim pass failed", "error", err)
+		if _, partial := errors.AsType[*partialClaimError](err); !partial {
+			return
+		}
 	}
 
 	for _, c := range claimed {

@@ -44,10 +44,17 @@ func TestPartialClaimPass(t *testing.T) {
 	s.releaseLeases(t.Context())
 	h.s3.SetFailList(s.lockPrefix("zzz"))
 	claims, err := s.claimRuns(t.Context(), []fsmKey{deployKey, {typeName: "zzz"}})
-	if err == nil || len(claims) != 1 || claims[0].resource.version != r.StartVersion {
+	if _, partial := errors.AsType[*partialClaimError](err); !partial || len(claims) != 1 || claims[0].resource.version != r.StartVersion {
 		t.Fatalf("claims=%v error=%v", claims, err)
 	}
+	if errors.Unwrap(err) == nil {
+		t.Fatal("partial claim error lost the scan failure")
+	}
 	s.releaseLeases(t.Context())
+	_, err = s.claimRuns(t.Context(), []fsmKey{{typeName: "zzz"}})
+	if _, partial := errors.AsType[*partialClaimError](err); err == nil || partial {
+		t.Fatalf("first scan failure should be an ordinary error, got %v", err)
+	}
 	var dispatched ulid.ULID
 	m := &Manager{logger: slog.Default(), fsms: map[fsmKey]*fsm{
 		deployKey: {resumeOne: func(_ context.Context, r *activeResource) error {
