@@ -85,10 +85,11 @@ func (s *objectStore) getManifest(ctx context.Context, runVersion ulid.ULID) (*f
 	return &manifest, etag, nil
 }
 
-// casManifest applies mutate to the manifest under an If-Match compare-and-swap, re-reading and
-// retrying on concurrent modification, so mutate always observes fresh state. A mutate error
-// (a tripped fence, a lost claim race) aborts the CAS and is returned as-is. It returns the
-// manifest as written.
+var errManifestNoChange = errors.New("manifest unchanged")
+
+// casManifest retries mutate against fresh state on an If-Match conflict.
+// Returning errManifestNoChange accepts the current manifest without a write.
+// Any other mutation error aborts the CAS.
 func (s *objectStore) casManifest(ctx context.Context, runVersion ulid.ULID, mutate func(*fsmv1.RunManifest) error) (*fsmv1.RunManifest, error) {
 	key := s.manifestKey(runVersion)
 	var updated *fsmv1.RunManifest
@@ -98,7 +99,11 @@ func (s *objectStore) casManifest(ctx context.Context, runVersion ulid.ULID, mut
 			return backoff.Permanent(err)
 		}
 
-		if err := mutate(manifest); err != nil {
+		switch err := mutate(manifest); {
+		case errors.Is(err, errManifestNoChange):
+			updated = manifest
+			return nil
+		case err != nil:
 			return backoff.Permanent(err)
 		}
 		manifest.UpdatedAt = time.Now().Unix()
@@ -179,7 +184,7 @@ func (s *objectStore) record(ctx context.Context, run Run, event *fsmv1.StateEve
 		err = fmt.Errorf("%T: %w", event.Type, errInvalidEventType)
 	}
 	switch {
-	case errors.Is(err, errRunStarted):
+	case errors.Is(err, errRunStarted), errors.Is(err, errRunSettled):
 		return ulid.ULID{}, err
 	case errors.Is(err, ErrLeaseLost):
 		// Expected control flow after a takeover, not a storage failure.
@@ -502,6 +507,12 @@ func (s *objectStore) appendMidRun(ctx context.Context, run Run, event *fsmv1.St
 		if err := s.checkFence(m, epoch); err != nil {
 			return err
 		}
+		switch {
+		case manifestTerminal(m):
+			return errRunSettled
+		case string(m.LatestEventKey) == eventKey:
+			return errManifestNoChange
+		}
 		m.LatestEventKey = []byte(eventKey)
 		m.EventCount++
 		if m.Status == fsmv1.RunState_RUN_STATE_PENDING {
@@ -559,9 +570,13 @@ func (s *objectStore) appendFinish(ctx context.Context, run Run, event *fsmv1.St
 		if err := s.checkFence(m, epoch); err != nil {
 			return err
 		}
-		// A settle read PENDING before it got here; SetRunning can have moved the run on since,
-		// and the run is then executing under this same epoch.
-		if run.unstarted && m.Status != fsmv1.RunState_RUN_STATE_PENDING {
+		// Only the FINISH that committed this key may continue its cleanup.
+		switch {
+		case manifestTerminal(m) && string(m.EndEventKey) == eventKey:
+			return errManifestNoChange
+		case manifestTerminal(m):
+			return errRunSettled
+		case run.unstarted && m.Status != fsmv1.RunState_RUN_STATE_PENDING:
 			return errRunStarted
 		}
 		m.Status = fsmv1.RunState_RUN_STATE_COMPLETE
@@ -1013,9 +1028,6 @@ func (s *objectStore) ListActive(ctx context.Context) ([]runSnapshot, error) {
 	return active, nil
 }
 
-// errRunNotPending aborts the SetRunning CAS, so resuming a mid-flight run costs no write.
-var errRunNotPending = errors.New("run is not pending")
-
 // SetRunning flips the manifest to RUNNING under the fence. Appending a transition would set it
 // too, but not until the first one finished — too late to tell an executing run from a waiting one.
 // A write that fails releases the run and reports ErrLeaseLost, so it is claimed and started again
@@ -1030,16 +1042,18 @@ func (s *objectStore) SetRunning(ctx context.Context, run Run) error {
 		if err := s.checkFence(m, epoch); err != nil {
 			return err
 		}
-		if m.Status != fsmv1.RunState_RUN_STATE_PENDING {
-			return errRunNotPending
+		switch m.Status {
+		case fsmv1.RunState_RUN_STATE_PENDING:
+			m.Status = fsmv1.RunState_RUN_STATE_RUNNING
+			return nil
+		case fsmv1.RunState_RUN_STATE_RUNNING:
+			return errManifestNoChange
+		default:
+			return errRunSettled
 		}
-		m.Status = fsmv1.RunState_RUN_STATE_RUNNING
-		return nil
 	})
 	switch {
-	case err == nil, errors.Is(err, errRunNotPending):
-		return nil
-	case errors.Is(err, ErrLeaseLost):
+	case err == nil, errors.Is(err, ErrLeaseLost), errors.Is(err, errRunSettled):
 		return err
 	}
 	// A run must not execute while its manifest says it never started — a cancel takes that as
