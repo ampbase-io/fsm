@@ -98,6 +98,10 @@ func (m *Manager) coordinate(lc leaseCoordinator) {
 		cancel()
 	}()
 
+	var lost <-chan struct{}
+	if s, ok := lc.(*objectStore); ok {
+		lost = s.lost
+	}
 	heartbeatEvery, claimEvery := lc.coordinationIntervals()
 	heartbeat := time.NewTicker(heartbeatEvery)
 	defer heartbeat.Stop()
@@ -152,6 +156,8 @@ func (m *Manager) coordinate(lc leaseCoordinator) {
 		select {
 		case <-m.done:
 			return
+		case <-lost:
+			m.cancelUnleased(lc)
 		case <-heartbeat.C:
 			lc.extendLeases(ctx)
 			m.cancelUnleased(lc)

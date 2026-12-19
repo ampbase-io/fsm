@@ -163,6 +163,10 @@ type objectStore struct {
 	// manifest CAS re-verifies. Any loss — a fence tripped in Append, a steal discovered at
 	// heartbeat, a release — just drops the entry; the coordinate loop cancels local runs by
 	// sweeping for executing runs that no longer hold a lease.
+	inc          incarnation
+	stopRenewal  context.CancelFunc
+	renewed      chan struct{}
+	lost         chan struct{}
 	leaseMu      sync.Mutex
 	registration int64
 	leases       map[ulid.ULID]lease
@@ -210,6 +214,9 @@ func newObjectStore(ctx context.Context, logger *slog.Logger, instruments *instr
 		finishes:    map[ulid.ULID]runFinish{},
 	}
 
+	if err := s.startNode(ctx); err != nil {
+		return nil, err
+	}
 	// The archive loop reclaims completed runs past retention. It is store-scoped (it only
 	// touches store objects) with its own context so Close can stop it independently of any run.
 	if !cfg.ArchiveDisabled {
@@ -375,14 +382,21 @@ func (s *objectStore) waitBackoff(ctx context.Context) backoff.BackOff {
 // on 409 Conflict, which S3 returns when concurrent conditional writes race on a key. It returns
 // the raw PutObject error otherwise; callers map a 412 to their own sentinel.
 func (s *objectStore) putConditional(ctx context.Context, key string, body []byte, set func(*s3.PutObjectInput)) error {
+	_, err := s.conditionalETag(ctx, key, body, set)
+	return err
+}
+
+func (s *objectStore) conditionalETag(ctx context.Context, key string, body []byte, set func(*s3.PutObjectInput)) (string, error) {
+	var tag string
 	op := func() error {
 		in := &s3.PutObjectInput{Bucket: &s.cfg.Bucket, Key: &key, Body: bytes.NewReader(body)}
 		set(in)
 		start := time.Now()
-		_, err := s.client.PutObject(ctx, in, leaderRouted)
+		out, err := s.client.PutObject(ctx, in, leaderRouted)
 		s.instruments.observeStorage(ctx, "put", start, err)
 		switch {
 		case err == nil:
+			tag = aws.ToString(out.ETag)
 			return nil
 		case isConditionalConflict(err):
 			s.instruments.casRetry(ctx, "conflict")
@@ -392,7 +406,8 @@ func (s *objectStore) putConditional(ctx context.Context, key string, body []byt
 			return backoff.Permanent(err)
 		}
 	}
-	return backoff.Retry(op, retryBackoff(ctx, maxConditionalRetries))
+	err := backoff.Retry(op, retryBackoff(ctx, maxConditionalRetries))
+	return tag, err
 }
 
 // putIfAbsent writes an object only if it does not already exist (If-None-Match: *), returning

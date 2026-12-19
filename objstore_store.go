@@ -352,6 +352,9 @@ func (s *objectStore) appendStart(ctx context.Context, run Run, event *fsmv1.Sta
 		return err
 	}
 
+	if s.currentEpoch() == 0 {
+		return ErrLeaseLost
+	}
 	var op *reservation
 	if !start.Unowned {
 		op = s.reserveClaim(run.StartVersion)
@@ -359,6 +362,7 @@ func (s *objectStore) appendStart(ctx context.Context, run Run, event *fsmv1.Sta
 			return ErrLeaseLost
 		}
 		defer s.abandon(run.StartVersion, op)
+		start.token = acquisition{registration: op.registration, epoch: 1}
 	}
 	// 1. Acquire the resource lock. A 412 means another run holds it.
 	lockKey := s.lockKey(run)
@@ -426,6 +430,7 @@ func (s *objectStore) startManifest(ctx context.Context, run Run, event *fsmv1.S
 		DelayUntil:     delayMillis(start.DelayUntil),
 		RunAfter:       optionalVersionBytes(start.RunAfter),
 		OwnerNode:      ownerNode,
+		OwnerEpoch:     start.token.registration,
 		LeaseExpiry:    leaseExpiry,
 		LeaseEpoch:     leaseEpoch,
 		TraceContext:   map[string]string{},
@@ -1265,6 +1270,8 @@ func (s *objectStore) Runs(ctx context.Context, resourceType, resourceID string)
 // its runs immediately instead of waiting out the lease timeout.
 func (s *objectStore) Close() error {
 	s.logger.Info("shutting down object store")
+	s.stopRenewal()
+	<-s.renewed
 
 	if s.archiveCancel != nil {
 		s.archiveCancel()

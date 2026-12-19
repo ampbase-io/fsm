@@ -55,7 +55,7 @@ type lease struct {
 // epoch it claimed with. The epoch is the fencing token: a stale owner whose lease was taken
 // over fails this check on every manifest CAS, no matter what its local clock believes.
 func (s *objectStore) checkFence(m *fsmv1.RunManifest, epoch acquisition) error {
-	if m.GetOwnerNode() != s.node || m.GetLeaseEpoch() != epoch.epoch {
+	if m.GetOwnerNode() != s.node || m.GetLeaseEpoch() != epoch.epoch || m.OwnerEpoch != epoch.registration {
 		return ErrLeaseLost
 	}
 	return nil
@@ -270,7 +270,7 @@ func (s *objectStore) claimable(m *fsmv1.RunManifest, now time.Time) bool {
 func (s *objectStore) reserveClaim(version ulid.ULID) *reservation {
 	s.leaseMu.Lock()
 	defer s.leaseMu.Unlock()
-	if _, ok := s.leases[version]; ok {
+	if _, ok := s.leases[version]; ok || s.registration == 0 {
 		return nil
 	}
 	op := &reservation{registration: s.registration}
@@ -321,6 +321,7 @@ func (s *objectStore) claimIf(ctx context.Context, op *reservation, version ulid
 			return errClaimLost
 		}
 		m.OwnerNode = s.node
+		m.OwnerEpoch = op.registration
 		m.LeaseExpiry = time.Now().Add(s.cfg.leaseTimeout()).UnixMilli()
 		m.LeaseEpoch++
 		return nil
@@ -481,6 +482,7 @@ func (s *objectStore) releaseRetired(ctx context.Context, version ulid.ULID, l l
 			return err
 		}
 		m.OwnerNode = ""
+		m.OwnerEpoch = 0
 		m.LeaseExpiry = 0
 		return nil
 	})
@@ -504,7 +506,9 @@ func (s *objectStore) releaseLeases(ctx context.Context) {
 	})
 }
 
-func manifestToken(m *fsmv1.RunManifest) acquisition { return acquisition{epoch: m.LeaseEpoch} }
+func manifestToken(m *fsmv1.RunManifest) acquisition {
+	return acquisition{registration: m.OwnerEpoch, epoch: m.LeaseEpoch}
+}
 
 type execution struct{ version ulid.ULID }
 
