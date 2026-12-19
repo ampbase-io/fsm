@@ -166,7 +166,7 @@ func TestHeartbeatQueuesReAddsMissing(t *testing.T) {
 	ctx := context.Background()
 
 	v := ulid.Make()
-	s.trackLease(v, 1, "q") // holds the lease under queue q, but the roster has no slot yet
+	s.install(v, s.reserveClaim(v), 1, "q") // holds the lease under queue q, but the roster has no slot yet
 	s.heartbeatQueues(ctx)
 
 	q, _, err := s.getQueue(ctx, "q")
@@ -434,7 +434,7 @@ func TestReleaseLeaseFreesQueueSlot(t *testing.T) {
 		t.Fatal("expected node-a to claim the queued run")
 	}
 
-	epoch, ok := a.ownedEpoch(run.StartVersion)
+	epoch, ok := a.snapshotOwned()[run.StartVersion]
 	if !ok {
 		t.Fatal("expected node-a to hold the lease after claiming")
 	}

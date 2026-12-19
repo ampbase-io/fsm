@@ -93,7 +93,8 @@ func (s *objectStore) pendingCancellations(ctx context.Context) (map[ulid.ULID]e
 // started — a takeover not yet dispatched — or gone terminal, or that this node no longer owns,
 // is left alone.
 func (s *objectStore) cancelOwnedRun(ctx context.Context, version ulid.ULID, cause error) error {
-	if _, ok := s.ownedEpoch(version); !ok {
+	a, ok := s.snapshotOwned()[version]
+	if !ok {
 		return nil
 	}
 	manifest, _, err := s.getManifest(ctx, version)
@@ -110,6 +111,7 @@ func (s *objectStore) cancelOwnedRun(ctx context.Context, version ulid.ULID, cau
 	}
 
 	run := runFromManifest(version, manifest)
+	run.token = a
 	run.fsmErr = RunErr{Err: halt(cause), State: cancelBeforeExecState}
 	run.unstarted = true
 	event := finishEvent(run, cancelBeforeExecState)
@@ -145,7 +147,7 @@ func (s *objectStore) cancelPending(ctx context.Context, version ulid.ULID, caus
 	if err := s.cancelOwnedRun(ctx, version, cause); err != nil {
 		// The lease was taken to settle the run, not to execute it: held, the heartbeat would
 		// extend it for as long as this node lives and no other node could take the run over.
-		s.releaseLease(ctx, version, manifest.GetLeaseEpoch())
+		s.releaseLease(ctx, version, manifestToken(manifest))
 		return err
 	}
 	return nil

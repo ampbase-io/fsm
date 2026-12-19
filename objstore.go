@@ -163,8 +163,9 @@ type objectStore struct {
 	// manifest CAS re-verifies. Any loss — a fence tripped in Append, a steal discovered at
 	// heartbeat, a release — just drops the entry; the coordinate loop cancels local runs by
 	// sweeping for executing runs that no longer hold a lease.
-	leaseMu sync.Mutex
-	leases  map[ulid.ULID]lease
+	leaseMu      sync.Mutex
+	registration int64
+	leases       map[ulid.ULID]lease
 
 	// finishes records this process's knowledge of run finishes, preserving typed run errors
 	// for same-process waiters. An entry is created when appendFinish begins, overwritten with

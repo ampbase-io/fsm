@@ -2,9 +2,9 @@ package fsm
 
 import (
 	"context"
-	"maps"
+
 	"math/rand/v2"
-	"slices"
+
 	"time"
 
 	"github.com/oklog/ulid/v2"
@@ -221,19 +221,19 @@ func stoppedTimer() *time.Timer {
 // deregistered) may be swept benignly: its durable writes are done, and Append is
 // cancellation-immune regardless.
 func (m *Manager) cancelUnleased(f fencer) {
-	for _, version := range m.runningVersions() {
-		if _, owned := f.ownedEpoch(version); owned {
-			continue
-		}
-		m.logger.Warn("run lease lost", versionAttr(version))
-		m.stopRunning(version, ErrLeaseLost)
-	}
-}
-
-func (m *Manager) runningVersions() []ulid.ULID {
 	m.mu.RLock()
-	defer m.mu.RUnlock()
-	return slices.Collect(maps.Keys(m.running))
+	lost := map[ulid.ULID]runHandle{}
+	for v, h := range m.running {
+		epoch, ok := f.ownedEpoch(v)
+		if !ok || h.token.epoch != 0 && h.token.epoch != epoch {
+			lost[v] = h
+		}
+	}
+	m.mu.RUnlock()
+	for v, h := range lost {
+		m.logger.Warn("run lease lost", versionAttr(v))
+		h.stop(ErrLeaseLost)
+	}
 }
 
 // claimPass claims and dispatches eligible runs across every registered FSM.

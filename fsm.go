@@ -243,6 +243,7 @@ func recordedRunErr(r outcomeRecord) RunErr {
 
 // Run contains the information associated with an active FSM.
 type Run struct {
+	token        acquisition
 	StartVersion ulid.ULID
 
 	TransitionVersion ulid.ULID
@@ -514,6 +515,7 @@ func (m *Manager) resumeOne[R, W any](f *fsm) func(ctx context.Context, resource
 		r := Run{
 			ID:           resource.active.GetResourceId(),
 			StartVersion: resource.version,
+			token:        resource.token,
 			Action:       f.action,
 			ResourceName: f.alias,
 			TypeName:     f.typeName,
@@ -778,6 +780,7 @@ func (m *Manager) persistStart(ctx context.Context, f *fsm, id string, runVersio
 	if _, err := m.store.Start(ctx, run, f.startEvent(id), start); err != nil {
 		return Run{}, err
 	}
+	run.token = start.token
 	return run, nil
 }
 
@@ -890,17 +893,14 @@ func run(ctx context.Context, request AnyRequest, m *Manager, r runner, ri *runI
 		defer mb.close()
 		request.withMailbox(mb)
 
-		m.mu.Lock()
-		m.running[runVersion] = runHandle{cancel: cancel, stop: stop, mailbox: mb}
-		m.mu.Unlock()
-		defer func() {
-			span.End()
-			m.mu.Lock()
-			delete(m.running, runVersion)
-			m.mu.Unlock()
-			stop(nil)
-		}()
-
+		defer span.End()
+		defer stop(nil)
+		x := &execution{version: runVersion}
+		if !m.dispatch(run, x, runHandle{execution: x, token: run.token, cancel: cancel, stop: stop, mailbox: mb}) {
+			stop(ErrLeaseLost)
+			return
+		}
+		defer m.endExecution(run, x)
 		m.loadSignals(ctx, runVersion, mb)
 
 		if err := m.beginRun(ctx, request); err != nil {

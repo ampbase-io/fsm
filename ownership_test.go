@@ -61,3 +61,81 @@ func TestTerminalDispatch(t *testing.T) {
 		}
 	}
 }
+
+func TestSlotLifetime(t *testing.T) {
+	s := newLeaseHarness(t).store("worker", time.Hour)
+	r := startRun(t, s, "slot")
+	v := r.StartVersion
+	m := &Manager{store: s, running: map[ulid.ULID]runHandle{}}
+	old := r
+	s.releaseLease(t.Context(), v, r.token)
+	claim, err := s.claimManifest(t.Context(), v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.token = manifestToken(claim)
+	x := &execution{v}
+	if m.dispatch(old, x, runHandle{execution: x}) || len(m.running) != 0 {
+		t.Fatal("stale dispatch")
+	}
+	s.releaseLease(t.Context(), v, old.token)
+	s.noteDeletedSignals(v, old.token, []string{"old"})
+	if len(s.deletedSignals(v, r.token)) != 0 {
+		t.Error("stale signal cleanup")
+	}
+	if !m.dispatch(r, x, runHandle{execution: x, token: r.token}) {
+		t.Fatal("dispatch")
+	}
+	if s.snapshotOwned()[v] != r.token {
+		t.Fatal("execution invisible to heartbeat")
+	}
+	s.retire(v, r.token, false)
+	m.endExecution(old, &execution{v})
+	if s.reserveClaim(v) != nil || len(m.running) != 1 || owns(s, v) {
+		t.Fatal("unwinding lost its pin or retained authority")
+	}
+	m.endExecution(r, x)
+	op := s.reserveClaim(v)
+	if op == nil {
+		t.Fatal("slot stranded")
+	}
+	s.abandon(v, op)
+	next := s.reserveClaim(v)
+	s.abandon(v, op)
+	if _, err := s.install(v, op, 9, ""); !errors.Is(err, ErrLeaseLost) {
+		t.Fatal("stale installation")
+	}
+	s.abandon(v, next)
+	claim, err = s.claimManifest(t.Context(), v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.token = manifestToken(claim)
+	x = &execution{v}
+	if !m.dispatch(r, x, runHandle{execution: x, token: r.token}) {
+		t.Fatal("redispatch")
+	}
+	m.endExecution(r, x)
+	s.extendLeases(t.Context())
+	if owns(s, v) || mustManifest(t, s, v).OwnerNode != "" {
+		t.Fatal("orphan lease after execution exit")
+	}
+}
+
+func TestOverlappingFinishes(t *testing.T) {
+	s := newLeaseHarness(t).store("worker", time.Hour)
+	v := ulid.Make()
+	winner := s.beginFinish(v)
+	loser := s.beginFinish(v)
+	s.settleFinish(v, loser)
+	s.settleFinish(v, loser)
+	if _, state := s.localFinish(v); state != finishInFlight {
+		t.Fatal("loser retired winner")
+	}
+	s.completeFinish(v, RunErr{Err: errRunSettled})
+	s.settleFinish(v, winner)
+	s.settleFinish(v, s.beginFinish(v))
+	if e, state := s.localFinish(v); state != finishDone || e.Err != errRunSettled {
+		t.Fatal("winner lost")
+	}
+}

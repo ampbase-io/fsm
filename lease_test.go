@@ -105,6 +105,7 @@ func startRun(t *testing.T, s *objectStore, id string) Run {
 	if err := appendStarted(s, run); err != nil {
 		t.Fatalf("failed to append start event: %v", err)
 	}
+	run.token = s.snapshotOwned()[run.StartVersion]
 	return run
 }
 
@@ -124,6 +125,7 @@ func appendStartedWith(s *objectStore, run Run, start *startRecord) error {
 }
 
 func appendComplete(s *objectStore, run Run) error {
+	run.token = s.snapshotOwned()[run.StartVersion]
 	_, err := s.Append(context.Background(), run, &fsmv1.StateEvent{
 		Type:         fsmv1.EventType_EVENT_TYPE_COMPLETE,
 		Id:           run.ID,
@@ -135,6 +137,7 @@ func appendComplete(s *objectStore, run Run) error {
 }
 
 func appendFinished(s *objectStore, run Run) error {
+	run.token = s.snapshotOwned()[run.StartVersion]
 	_, err := s.Append(context.Background(), run, &fsmv1.StateEvent{
 		Type:         fsmv1.EventType_EVENT_TYPE_FINISH,
 		Id:           run.ID,
@@ -509,6 +512,7 @@ func TestForgetRunDefersReclaim(t *testing.T) {
 	if claimed, err := b.claimRuns(ctx, []fsmKey{deployKey}); err != nil || len(claimed) != 1 {
 		t.Fatalf("expected a peer to claim the run at once, got %v (err=%v)", claimed, err)
 	}
+	run.token = b.snapshotOwned()[run.StartVersion]
 	if err := b.ForgetRun(run); err != nil {
 		t.Fatalf("failed to forget run on the peer: %v", err)
 	}
@@ -542,7 +546,7 @@ func TestAdoptRunManifest(t *testing.T) {
 
 	// A restarted incarnation of the owning node adopts the existing lease.
 	a2 := h.store("node-a", 10*time.Second)
-	if err := a2.adoptRunManifest(ctx, run, runLockKey(a2, run), false); err != nil {
+	if err := a2.adoptRunManifest(ctx, run, runLockKey(a2, run), &startRecord{}, a2.reserveClaim(run.StartVersion)); err != nil {
 		t.Fatalf("expected the owning node to adopt its manifest, got %v", err)
 	}
 	if epoch, ok := a2.ownedEpoch(run.StartVersion); !ok || epoch != 7 {
@@ -551,7 +555,7 @@ func TestAdoptRunManifest(t *testing.T) {
 
 	// A foreign node is fenced.
 	b := h.store("node-b", 10*time.Second)
-	if err := b.adoptRunManifest(ctx, run, runLockKey(b, run), false); !errors.Is(err, ErrLeaseLost) {
+	if err := b.adoptRunManifest(ctx, run, runLockKey(b, run), &startRecord{}, b.reserveClaim(run.StartVersion)); !errors.Is(err, ErrLeaseLost) {
 		t.Fatalf("expected a foreign adopter fenced with ErrLeaseLost, got %v", err)
 	}
 	if owns(b, run.StartVersion) {
