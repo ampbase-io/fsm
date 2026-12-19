@@ -1,6 +1,7 @@
 package fsm
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -341,6 +342,48 @@ func TestUnownedStartClaimableByPeer(t *testing.T) {
 	claimedManifest := mustManifest(t, worker, run.StartVersion)
 	if claimedManifest.GetOwnerNode() != "node-worker" || claimedManifest.GetLeaseEpoch() != 1 {
 		t.Fatalf("expected owner node-worker at epoch 1, got %q/%d", claimedManifest.GetOwnerNode(), claimedManifest.GetLeaseEpoch())
+	}
+}
+
+func TestClaimPassDispatchesDespiteScanFailure(t *testing.T) {
+	h := newLeaseHarness(t)
+	s := h.resendingStore("worker")
+	run := startRun(t, s, "first")
+	s.releaseLeases(t.Context())
+
+	// Resource types are scanned in order. Fail the second scan after the
+	// first has committed its claim, before the pass can dispatch anything.
+	later := Run{ID: "second", StartVersion: ulid.Make(), TypeName: "shipment", Action: "send"}
+	putLock(t, s, s.lockKey(later), later.StartVersion)
+	h.s3.SetFailGet(s.manifestKey(later.StartVersion))
+
+	failed := &fsm{typeName: later.TypeName, action: later.Action}
+	var logs bytes.Buffer
+	m := &Manager{
+		store:  s,
+		logger: slog.New(slog.NewTextHandler(&logs, nil)),
+		fsms: map[fsmKey]*fsm{
+			deployKey: {resumeOne: func(_ context.Context, resource *activeResource) error {
+				if resource.version != run.StartVersion {
+					t.Fatalf("unexpected claim %s", resource.version)
+				}
+				finishRun(t, s, run)
+				return nil
+			}},
+			failed.key(): failed,
+		},
+	}
+	if err := m.resume(t.Context(), failed); err == nil {
+		t.Fatal("explicit resume did not report the scan failure")
+	}
+	m.claimPass(t.Context(), s)
+	if !bytes.Contains(logs.Bytes(), []byte("claim pass failed")) {
+		t.Errorf("scan failure was not reported: %s", &logs)
+	}
+	s.extendLeases(t.Context())
+	manifest := mustManifest(t, s, run.StartVersion)
+	if !manifestTerminal(manifest) || owns(s, run.StartVersion) {
+		t.Fatalf("earlier claim stranded after heartbeat: status=%v owner=%q epoch=%d", manifest.Status, manifest.OwnerNode, manifest.LeaseEpoch)
 	}
 }
 

@@ -306,7 +306,7 @@ func (s *objectStore) claimRuns(ctx context.Context, keys []fsmKey) ([]claimedRu
 	for _, typeName := range resourceTypes(keys) {
 		runs, err := s.claimLocks(ctx, typeName, registered)
 		if err != nil {
-			return nil, err
+			return claimed, err
 		}
 		claimed = append(claimed, runs...)
 	}
