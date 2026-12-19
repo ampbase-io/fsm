@@ -972,7 +972,10 @@ func run(ctx context.Context, request AnyRequest, m *Manager, r runner, ri *runI
 			detach := context.AfterFunc(s.waitCtx, cancel)
 			defer detach()
 			dispatched := false
-			r.Run(waitCtx, logger, ack, func() { dispatched = true; runFn() })
+			r.Run(waitCtx, logger, ack, func() {
+				dispatched = true
+				runFn()
+			})
 			if !dispatched {
 				span.End()
 			}

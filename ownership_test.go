@@ -50,7 +50,10 @@ func TestPartialClaimPass(t *testing.T) {
 	s.releaseLeases(t.Context())
 	var dispatched ulid.ULID
 	m := &Manager{logger: slog.Default(), fsms: map[fsmKey]*fsm{
-		deployKey:         {resumeOne: func(_ context.Context, r *activeResource) error { dispatched = r.version; return nil }},
+		deployKey: {resumeOne: func(_ context.Context, r *activeResource) error {
+			dispatched = r.version
+			return nil
+		}},
 		{typeName: "zzz"}: {},
 	}}
 	m.claimPass(t.Context(), s)
@@ -106,8 +109,11 @@ func TestTerminalDispatch(t *testing.T) {
 		return nil, nil
 	}
 	ri := &runInstance{signals: map[string]AnySignal{"pause": testPause},
-		initializers: []InitializerFunc{func(ctx context.Context, _ AnyRequest) context.Context { t.Error("initializer ran"); return ctx }},
-		transitions:  immutable.NewList[*transition]().Append(&transition{name: "body", impl: body}).Append(&transition{name: "finish", impl: body}),
+		initializers: []InitializerFunc{func(ctx context.Context, _ AnyRequest) context.Context {
+			t.Error("initializer ran")
+			return ctx
+		}},
+		transitions: immutable.NewList[*transition]().Append(&transition{name: "body", impl: body}).Append(&transition{name: "finish", impl: body}),
 	}
 	run(t.Context(), req, m, defaultRunner(), ri)
 	m.wg.Wait()

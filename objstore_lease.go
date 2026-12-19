@@ -36,10 +36,12 @@ type acquisition struct {
 	registration, epoch int64
 	epochOnly           bool
 }
+
 type reservation struct {
 	registration int64
 	slot         *admission
 }
+
 type lease struct {
 	acquisition
 	op        *reservation

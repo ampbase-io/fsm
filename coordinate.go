@@ -3,9 +3,7 @@ package fsm
 import (
 	"context"
 	"maps"
-
 	"math/rand/v2"
-
 	"time"
 
 	"github.com/oklog/ulid/v2"

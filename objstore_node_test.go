@@ -9,6 +9,7 @@ import (
 
 	"github.com/ampbase-io/fsm/fsmtest/fake"
 	fsmv1 "github.com/ampbase-io/fsm/gen/fsm/v1"
+
 	"github.com/oklog/ulid/v2"
 )
 
@@ -206,7 +207,10 @@ func TestClaimVerdictDoesNotCrossFormats(t *testing.T) {
 	h.s3.SetPrePut(func(key string) {
 		if key == b.manifestKey(v) {
 			h.s3.SetPrePut(nil)
-			_, err := a.casManifest(t.Context(), v, func(m *fsmv1.RunManifest) error { m.LeaseExpiry = 1; return nil })
+			_, err := a.casManifest(t.Context(), v, func(m *fsmv1.RunManifest) error {
+				m.LeaseExpiry = 1
+				return nil
+			})
 			if err != nil {
 				t.Error(err)
 			}
