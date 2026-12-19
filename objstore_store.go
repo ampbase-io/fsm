@@ -502,6 +502,9 @@ func (s *objectStore) appendMidRun(ctx context.Context, run Run, event *fsmv1.St
 		if err := s.checkFence(m, epoch); err != nil {
 			return err
 		}
+		if manifestTerminal(m) {
+			return errRunSettled
+		}
 		m.LatestEventKey = []byte(eventKey)
 		m.EventCount++
 		if m.Status == fsmv1.RunState_RUN_STATE_PENDING {
@@ -558,6 +561,9 @@ func (s *objectStore) appendFinish(ctx context.Context, run Run, event *fsmv1.St
 	manifest, err := s.casManifest(ctx, run.StartVersion, func(m *fsmv1.RunManifest) error {
 		if err := s.checkFence(m, epoch); err != nil {
 			return err
+		}
+		if manifestTerminal(m) {
+			return errRunSettled
 		}
 		// A settle read PENDING before it got here; SetRunning can have moved the run on since,
 		// and the run is then executing under this same epoch.
@@ -1030,6 +1036,9 @@ func (s *objectStore) SetRunning(ctx context.Context, run Run) error {
 		if err := s.checkFence(m, epoch); err != nil {
 			return err
 		}
+		if manifestTerminal(m) {
+			return errRunSettled
+		}
 		if m.Status != fsmv1.RunState_RUN_STATE_PENDING {
 			return errRunNotPending
 		}
@@ -1037,6 +1046,8 @@ func (s *objectStore) SetRunning(ctx context.Context, run Run) error {
 		return nil
 	})
 	switch {
+	case errors.Is(err, errRunSettled):
+		return err
 	case err == nil, errors.Is(err, errRunNotPending):
 		return nil
 	case errors.Is(err, ErrLeaseLost):

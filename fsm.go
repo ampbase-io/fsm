@@ -893,12 +893,6 @@ func run(ctx context.Context, request AnyRequest, m *Manager, r runner, ri *runI
 		m.mu.Lock()
 		m.running[runVersion] = runHandle{cancel: cancel, stop: stop, mailbox: mb}
 		m.mu.Unlock()
-		m.loadSignals(ctx, runVersion, mb)
-
-		if err := m.beginRun(ctx, request); err != nil {
-			stop(err)
-		}
-
 		defer func() {
 			span.End()
 			m.mu.Lock()
@@ -906,6 +900,13 @@ func run(ctx context.Context, request AnyRequest, m *Manager, r runner, ri *runI
 			m.mu.Unlock()
 			stop(nil)
 		}()
+
+		m.loadSignals(ctx, runVersion, mb)
+
+		if err := m.beginRun(ctx, request); err != nil {
+			stop(err)
+			return
+		}
 
 		logger.InfoContext(ctx, "starting fsm")
 
