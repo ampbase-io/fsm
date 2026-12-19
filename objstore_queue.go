@@ -191,7 +191,7 @@ func (s *objectStore) releaseAdmission(ctx context.Context, name string, version
 func (s *objectStore) heartbeatQueues(ctx context.Context) {
 	for name, slots := range s.ownedByQueue() {
 		updated := map[*admission]int64{}
-		_, err := s.casQueue(ctx, name, func(q *fsmv1.QueueFile) error {
+		switch _, err := s.casQueue(ctx, name, func(q *fsmv1.QueueFile) error {
 			clear(updated)
 			changed := s.reclaimStaleJobs(q)
 			for v, slot := range slots {
@@ -212,12 +212,14 @@ func (s *objectStore) heartbeatQueues(ctx context.Context) {
 				return errQueueNoChange
 			}
 			return nil
-		})
-		if err == nil {
+		}); {
+		case errors.Is(err, context.Canceled):
+			return
+		case err == nil:
 			for slot, stamp := range updated {
 				slot.heartbeat.Store(stamp)
 			}
-		} else if !errors.Is(err, context.Canceled) {
+		default:
 			s.logger.ErrorContext(ctx, "failed to heartbeat queue roster", "error", err, "queue", name)
 		}
 	}

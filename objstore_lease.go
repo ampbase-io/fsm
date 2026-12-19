@@ -330,10 +330,10 @@ func (s *objectStore) claimIf(ctx context.Context, op *reservation, version ulid
 		if attempted != nil && proto.Equal(m, attempted) {
 			return reconciled
 		}
-		if observed == nil {
-			if !s.mayTake(ctx, m, op.registration) {
-				return errClaimLost
-			}
+		switch {
+		case observed == nil && !s.mayTake(ctx, m, op.registration):
+			return errClaimLost
+		case observed == nil:
 			observed = proto.Clone(m).(*fsmv1.RunManifest)
 		}
 		if m.OwnerNode != observed.OwnerNode || manifestToken(m) != manifestToken(observed) {
@@ -534,10 +534,12 @@ func (s *objectStore) releaseLeases(ctx context.Context) {
 		}
 		// The single shutdown fence releases these manifests together. Roster
 		// accounting still requires individual conditional releases.
-		if l, ok := s.retire(version, epoch, false); ok && l.slot != nil {
-			if err := s.releaseAdmission(ctx, l.queue, version, l.slot); err != nil {
-				s.logger.ErrorContext(ctx, "failed to release queue admission", "error", err, versionAttr(version))
-			}
+		l, ok := s.retire(version, epoch, false)
+		if !ok || l.slot == nil {
+			return
+		}
+		if err := s.releaseAdmission(ctx, l.queue, version, l.slot); err != nil {
+			s.logger.ErrorContext(ctx, "failed to release queue admission", "error", err, versionAttr(version))
 		}
 	})
 }

@@ -10,14 +10,33 @@ import (
 )
 
 type runner interface {
-	Run(ctx context.Context, logger *slog.Logger, ack chan struct{}, fn func())
+	// Run reports whether fn ran or was accepted for asynchronous execution.
+	Run(ctx context.Context, logger *slog.Logger, ack chan struct{}, fn func()) bool
 }
 
-type runnerFn func(ctx context.Context, logger *slog.Logger, fn func())
+type waitFunc func(context.Context, *slog.Logger) bool
 
-func (r runnerFn) Run(ctx context.Context, logger *slog.Logger, ack chan struct{}, fn func()) {
+func (wait waitFunc) Run(ctx context.Context, logger *slog.Logger, ack chan struct{}, fn func()) bool {
 	close(ack)
-	r(ctx, logger, fn)
+	if !wait(ctx, logger) {
+		return false
+	}
+	fn()
+	return true
+}
+
+func (m *Manager) interruptible(wait waitFunc) runner {
+	s, ok := m.store.(admissionController)
+	if !ok {
+		return wait
+	}
+	return waitFunc(func(ctx context.Context, logger *slog.Logger) bool {
+		ctx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		detach := context.AfterFunc(s.waitContext(), cancel)
+		defer detach()
+		return wait(ctx, logger)
+	})
 }
 
 // queueGated reports whether a run passes through a queue's shared, cluster-wide capacity limit: a
@@ -37,9 +56,9 @@ func admissionControlled(opts *startOptions) bool {
 func runnerFromOpts(opts *startOptions, m *Manager) runner {
 	switch {
 	case !opts.until.IsZero():
-		return delayedRunner(opts.until)
+		return m.interruptible(delayedRunner(opts.until))
 	case opts.runAfter.Compare(ulid.ULID{}) != 0:
-		return runAfter(m, opts.runAfter)
+		return m.interruptible(runAfter(m, opts.runAfter))
 	case opts.queue != "":
 		if _, ok := m.store.(runClaimer); ok {
 			// Object backend: the queue's cluster-wide capacity was already enforced when the claim
@@ -59,43 +78,41 @@ func runnerFromOpts(opts *startOptions, m *Manager) runner {
 }
 
 func defaultRunner() runner {
-	return runnerFn(func(ctx context.Context, logger *slog.Logger, fn func()) {
-		fn()
-	})
+	return waitFunc(func(context.Context, *slog.Logger) bool { return true })
 }
 
-func delayedRunner(delayUntil time.Time) runner {
-	return runnerFn(func(ctx context.Context, logger *slog.Logger, fn func()) {
+func delayedRunner(delayUntil time.Time) waitFunc {
+	return func(ctx context.Context, logger *slog.Logger) bool {
 		delay := delayUntil.Sub(time.Now())
 		logger.DebugContext(ctx, "delaying start", "delay", delay)
 		t := time.NewTimer(delay)
 		select {
 		case <-t.C:
-			fn()
+			return true
 		case <-ctx.Done():
 			t.Stop()
+			return false
 		}
-	})
+	}
 }
 
 type waiter interface {
 	Wait(context.Context, ulid.ULID) error
 }
 
-func runAfter(w waiter, after ulid.ULID) runner {
-	return runnerFn(func(ctx context.Context, logger *slog.Logger, fn func()) {
-		err := w.Wait(ctx, after)
-		switch {
+func runAfter(w waiter, after ulid.ULID) waitFunc {
+	return func(ctx context.Context, logger *slog.Logger) bool {
+		switch err := w.Wait(ctx, after); {
 		case errors.Is(err, context.Canceled):
 			logger.InfoContext(ctx, "context canceled, fsm shutting down")
-			return
+			return false
 		case errors.Is(err, ErrFsmNotFound):
 			logger.WarnContext(ctx, "FSM not found, immediately starting", "run_after_version", after.String())
 		case err != nil:
 			logger.ErrorContext(ctx, "failed to wait for FSM to complete, immediately starting", "error", err)
 		}
-		fn()
-	})
+		return true
+	}
 }
 
 type queuedRunner struct {
@@ -119,7 +136,7 @@ func (r *queuedRunner) occupancy(logger *slog.Logger, msg string) {
 	logger.Debug(msg, "inflight", r.inflight, "queued", len(r.queued))
 }
 
-func (r *queuedRunner) Run(ctx context.Context, logger *slog.Logger, ack chan struct{}, fn func()) {
+func (r *queuedRunner) Run(ctx context.Context, logger *slog.Logger, ack chan struct{}, fn func()) bool {
 	item := queueItem{
 		fn: func() {
 			logger.DebugContext(ctx, "running queued function")
@@ -129,6 +146,7 @@ func (r *queuedRunner) Run(ctx context.Context, logger *slog.Logger, ack chan st
 	}
 	r.queue <- item
 	<-item.ack
+	return true
 }
 
 // run drives the queue. Its logger already carries the queue's name and size.

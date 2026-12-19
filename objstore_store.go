@@ -483,7 +483,7 @@ func (s *objectStore) adoptRunManifest(ctx context.Context, run Run, lockKey str
 	switch {
 	case start.Unowned:
 		return nil
-	case existing.OwnerNode != s.node || existing.OwnerEpoch != op.registration || existing.LeaseEpoch != 1:
+	case existing.OwnerNode != s.node, existing.OwnerEpoch != op.registration, existing.LeaseEpoch != 1:
 		return ErrLeaseLost
 	}
 

@@ -890,19 +890,14 @@ func run(ctx context.Context, request AnyRequest, m *Manager, r runner, ri *runI
 		ctx, cancel := context.WithCancelCause(runCtx)
 
 		x := &execution{version: runVersion}
-		registered := false
-		defer func() {
-			if registered {
-				m.endExecution(run, x)
-			}
-		}()
+		defer m.endExecution(run, x)
 		defer span.End()
 		defer stop(nil)
 		mb := newMailbox(ri.signals, ri.consumedSignals, logger)
 		defer mb.close()
 		request.withMailbox(mb)
-		registered = m.dispatch(run, x, runHandle{execution: x, token: run.token, cancel: cancel, stop: stop, mailbox: mb})
-		if !registered {
+		h := runHandle{execution: x, token: run.token, cancel: cancel, stop: stop, mailbox: mb}
+		if !m.dispatch(run, x, h) {
 			stop(ErrLeaseLost)
 			return
 		}
@@ -964,28 +959,10 @@ func run(ctx context.Context, request AnyRequest, m *Manager, r runner, ri *runI
 	ack := make(chan struct{})
 	go func() {
 		defer m.wg.Done()
-		if s, ok := m.store.(admissionController); ok {
-			// Object runners call their body synchronously or return on shutdown
-			// while waiting for a delay/dependency. A skipped body owns no cleanup.
-			waitCtx, cancel := context.WithCancel(ctx)
-			defer cancel()
-			detach := context.AfterFunc(s.waitContext(), cancel)
-			defer detach()
-			dispatched := false
-			r.Run(waitCtx, logger, ack, func() {
-				dispatched = true
-				runFn()
-			})
-			if !dispatched {
-				span.End()
-			}
-		} else {
-			r.Run(ctx, logger, ack, runFn)
+		if !r.Run(ctx, logger, ack, runFn) {
+			span.End()
 		}
-		// A finished queued run on the object backend frees a roster slot; wake the local claim
-		// loop so the next pending run is admitted at once instead of on the periodic pass. This
-		// is the no-bus path — a live bus additionally gets the subjectPending publish from the
-		// store's finish cleanup.
+		// A freed queue slot can be claimed immediately even without a bus.
 		if _, ok := m.store.(runClaimer); ok && run.Queue != "" {
 			m.nudgeClaim()
 		}

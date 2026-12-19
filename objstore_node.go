@@ -56,9 +56,9 @@ func (s *objectStore) writeRecord(ctx context.Context, key, tag string, msg prot
 	return s.conditionalETag(ctx, key, body, func(in *s3.PutObjectInput) {
 		if tag == "" {
 			in.IfNoneMatch = aws.String("*")
-		} else {
-			in.IfMatch = aws.String(tag)
+			return
 		}
+		in.IfMatch = aws.String(tag)
 	})
 }
 
@@ -127,7 +127,7 @@ func (s *objectStore) registerNode(ctx context.Context, prior *fsmv1.NodeLivenes
 				tag = current.etag
 			case current.live.Epoch > old.live.GetEpoch():
 				return backoff.Permanent(errSuperseded)
-			case current.live.Epoch < old.live.GetEpoch() || current.live.AttemptId != old.live.GetAttemptId():
+			case current.live.Epoch < old.live.GetEpoch(), current.live.AttemptId != old.live.GetAttemptId():
 				return backoff.Permanent(errRegressed)
 			default:
 				return err
@@ -163,7 +163,7 @@ func (s *objectStore) renewNode(ctx context.Context) error {
 		return err
 	case current.live.Epoch < own.live.Epoch:
 		return errRegressed
-	case current.live.Epoch > own.live.Epoch || current.live.AttemptId != own.live.AttemptId:
+	case current.live.Epoch > own.live.Epoch, current.live.AttemptId != own.live.AttemptId:
 		return errSuperseded
 	case current.live.Fenced:
 		return errFenced
@@ -180,9 +180,9 @@ func (s *objectStore) invalidate() {
 	for v, l := range s.leases {
 		if l.execution != nil {
 			s.leases[v] = lease{state: leaseUnwinding, execution: l.execution}
-		} else {
-			delete(s.leases, v)
+			continue
 		}
+		delete(s.leases, v)
 	}
 }
 
@@ -262,17 +262,17 @@ func epochHeld(m *fsmv1.RunManifest) bool {
 func (s *objectStore) confirmFence(ctx context.Context, node string, epoch int64, self *incarnation) (bool, error) {
 	var confirmed bool
 	first := self
+	read := func() (incarnation, error) {
+		if first == nil {
+			return s.readNode(ctx, node)
+		}
+		first = nil
+		return *self, nil
+	}
 	err := backoff.Retry(func() error {
-		var current incarnation
-		if first != nil {
-			current = *first
-			first = nil
-		} else {
-			var err error
-			current, err = s.readNode(ctx, node)
-			if err != nil {
-				return backoff.Permanent(fmt.Errorf("read liveness of %s at %d: %w", node, epoch, err))
-			}
+		current, err := read()
+		if err != nil {
+			return backoff.Permanent(fmt.Errorf("read liveness of %s at %d: %w", node, epoch, err))
 		}
 		live := current.live
 		switch {
@@ -291,15 +291,15 @@ func (s *objectStore) confirmFence(ctx context.Context, node string, epoch int64
 		}
 		fenced := proto.Clone(live).(*fsmv1.NodeLiveness)
 		fenced.Fenced = true
-		_, err := s.writeRecord(ctx, s.nodeKey(node), current.etag, fenced)
-		if err == nil {
+		switch _, err := s.writeRecord(ctx, s.nodeKey(node), current.etag, fenced); {
+		case err == nil:
 			confirmed = true
 			return nil
-		}
-		if hasHTTPStatus(err, 403) {
+		case hasHTTPStatus(err, 403):
 			return backoff.Permanent(err)
+		default:
+			return err
 		}
-		return err
 	}, retryBackoff(ctx, maxManifestCASRetries))
 	return confirmed, err
 }

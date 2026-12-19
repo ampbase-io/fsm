@@ -125,12 +125,14 @@ func TestClaimCrossesRegistration(t *testing.T) {
 				}
 				successor <- s.reserveClaim(v)
 			})
-			var err error
-			if pending {
-				err = s.cancelPending(ctx, v, &CancelError{Reason: "lost"})
-			} else {
-				_, err = s.claimManifest(ctx, v)
+			acquire := func() error {
+				if pending {
+					return s.cancelPending(ctx, v, &CancelError{Reason: "lost"})
+				}
+				_, err := s.claimManifest(ctx, v)
+				return err
 			}
+			err := acquire()
 			if !errors.Is(err, ErrLeaseLost) || owns(s, v) {
 				t.Fatalf("stale completion installed: %v", err)
 			}

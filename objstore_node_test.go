@@ -262,14 +262,12 @@ func TestShutdownFenceAnnouncement(t *testing.T) {
 			case "failed":
 				h.s3.SetFailPut(s.nodeKey(s.node))
 			}
-			err := s.Close()
-			if mode == "failed" {
-				if err == nil || len(bus.Published()) != 0 {
-					t.Fatal("announced unconfirmed fence", err)
-				}
+			switch err := s.Close(); {
+			case mode == "failed" && (err == nil || len(bus.Published()) != 0):
+				t.Fatal("announced unconfirmed fence", err)
+			case mode == "failed":
 				return
-			}
-			if err != nil {
+			case err != nil:
 				t.Fatal(err)
 			}
 			events := bus.Published()
