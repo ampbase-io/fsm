@@ -25,18 +25,12 @@ func (wait waitFunc) Run(ctx context.Context, logger *slog.Logger, ack chan stru
 	return true
 }
 
-func (m *Manager) interruptible(wait waitFunc) runner {
+func (m *Manager) admissionClosed() <-chan struct{} {
 	s, ok := m.store.(admissionController)
 	if !ok {
-		return wait
+		return nil
 	}
-	return waitFunc(func(ctx context.Context, logger *slog.Logger) bool {
-		ctx, cancel := context.WithCancel(ctx)
-		defer cancel()
-		detach := context.AfterFunc(s.waitContext(), cancel)
-		defer detach()
-		return wait(ctx, logger)
-	})
+	return s.admissionClosed()
 }
 
 // queueGated reports whether a run passes through a queue's shared, cluster-wide capacity limit: a
@@ -56,9 +50,9 @@ func admissionControlled(opts *startOptions) bool {
 func runnerFromOpts(opts *startOptions, m *Manager) runner {
 	switch {
 	case !opts.until.IsZero():
-		return m.interruptible(delayedRunner(opts.until))
+		return delayedRunner(opts.until, m.admissionClosed())
 	case opts.runAfter.Compare(ulid.ULID{}) != 0:
-		return m.interruptible(runAfter(m, opts.runAfter))
+		return m.runAfter(opts.runAfter)
 	case opts.queue != "":
 		if _, ok := m.store.(runClaimer); ok {
 			// Object backend: the queue's cluster-wide capacity was already enforced when the claim
@@ -81,28 +75,44 @@ func defaultRunner() runner {
 	return waitFunc(func(context.Context, *slog.Logger) bool { return true })
 }
 
-func delayedRunner(delayUntil time.Time) waitFunc {
+func delayedRunner(delayUntil time.Time, closed <-chan struct{}) waitFunc {
 	return func(ctx context.Context, logger *slog.Logger) bool {
-		delay := delayUntil.Sub(time.Now())
+		delay := time.Until(delayUntil)
 		logger.DebugContext(ctx, "delaying start", "delay", delay)
 		t := time.NewTimer(delay)
+		defer t.Stop()
 		select {
 		case <-t.C:
 			return true
+		case <-closed:
+			return false
 		case <-ctx.Done():
-			t.Stop()
 			return false
 		}
 	}
 }
 
-type waiter interface {
-	Wait(context.Context, ulid.ULID) error
+func (m *Manager) waitForDependency(ctx context.Context, after ulid.ULID) error {
+	closed := m.admissionClosed()
+	if closed == nil {
+		return m.Wait(ctx, after)
+	}
+	// Cancel in-flight storage reads as well as the wait between polls.
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	go func() {
+		select {
+		case <-closed:
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
+	return m.Wait(ctx, after)
 }
 
-func runAfter(w waiter, after ulid.ULID) waitFunc {
+func (m *Manager) runAfter(after ulid.ULID) waitFunc {
 	return func(ctx context.Context, logger *slog.Logger) bool {
-		switch err := w.Wait(ctx, after); {
+		switch err := m.waitForDependency(ctx, after); {
 		case errors.Is(err, context.Canceled):
 			logger.InfoContext(ctx, "context canceled, fsm shutting down")
 			return false

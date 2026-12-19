@@ -269,7 +269,7 @@ func TestShutdownWaitsForStart(t *testing.T) {
 	within(t, entered, 5*time.Second, "in-flight start")
 	closed := make(chan error, 1)
 	go func() { closed <- s.Close() }()
-	within(t, s.waitContext().Done(), 5*time.Second, "admission shutdown")
+	within(t, s.admissionClosed(), 5*time.Second, "admission shutdown")
 	if live, err := s.readNode(t.Context(), s.node); err != nil || live.live.Fenced {
 		t.Fatal("fenced before start completed", err)
 	}

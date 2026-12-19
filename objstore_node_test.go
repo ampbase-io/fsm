@@ -16,15 +16,15 @@ import (
 // A manually stepped node has no ticker racing the fault injection.
 func (h *leaseHarness) manualNode(id string) *objectStore {
 	return &objectStore{
-		admissionCtx: h.t.Context(),
-		cfg:          ObjectStorageConfig{Bucket: h.s3.Bucket()},
-		client:       h.s3.Client(),
-		logger:       slog.Default(),
-		node:         id,
-		instruments:  testInstruments(h.t),
-		leases:       map[ulid.ULID]lease{},
-		finishes:     map[ulid.ULID]runFinish{},
-		bus:          busOrNoop(nil),
+		admissionDone: make(chan struct{}),
+		cfg:           ObjectStorageConfig{Bucket: h.s3.Bucket()},
+		client:        h.s3.Client(),
+		logger:        slog.Default(),
+		node:          id,
+		instruments:   testInstruments(h.t),
+		leases:        map[ulid.ULID]lease{},
+		finishes:      map[ulid.ULID]runFinish{},
+		bus:           busOrNoop(nil),
 	}
 }
 

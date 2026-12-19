@@ -260,7 +260,6 @@ func (s *objectStore) startNode(ctx context.Context) error {
 		return fmt.Errorf("register node: %w", err)
 	}
 
-	s.admissionCtx, s.cancelAdmission = context.WithCancel(context.Background())
 	bg, stop := context.WithCancel(context.Background())
 	s.closeOnce = sync.OnceValue(func() error {
 		s.stopAccepting()

@@ -173,11 +173,10 @@ type objectStore struct {
 	leases       map[ulid.ULID]lease
 
 	// Shutdown interrupts waiting runners before Close stops renewal.
-	admissionCtx    context.Context
-	cancelAdmission context.CancelFunc
-	operations      sync.WaitGroup
-	closeOnce       func() error
-	archiveCh       chan struct{} // test wakeup, nil when archiving is disabled
+	admissionDone chan struct{}
+	operations    sync.WaitGroup
+	closeOnce     func() error
+	archiveCh     chan struct{} // test wakeup, nil when archiving is disabled
 
 	// finishes records this process's knowledge of run finishes, preserving typed run errors
 	// for same-process waiters. An entry is created when appendFinish begins, overwritten with
@@ -203,16 +202,17 @@ func newObjectStore(ctx context.Context, logger *slog.Logger, instruments *instr
 	}
 
 	s := &objectStore{
-		logger:      logger.With("node_id", nodeID),
-		instruments: instruments,
-		client:      client,
-		cfg:         *cfg,
-		node:        nodeID,
-		lost:        make(chan struct{}, 1),
-		bus:         busOrNoop(bus),
-		queues:      queues,
-		leases:      map[ulid.ULID]lease{},
-		finishes:    map[ulid.ULID]runFinish{},
+		logger:        logger.With("node_id", nodeID),
+		instruments:   instruments,
+		client:        client,
+		cfg:           *cfg,
+		node:          nodeID,
+		lost:          make(chan struct{}, 1),
+		admissionDone: make(chan struct{}),
+		bus:           busOrNoop(bus),
+		queues:        queues,
+		leases:        map[ulid.ULID]lease{},
+		finishes:      map[ulid.ULID]runFinish{},
 	}
 
 	if err := s.startNode(ctx); err != nil {

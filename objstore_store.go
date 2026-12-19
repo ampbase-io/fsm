@@ -1267,14 +1267,23 @@ func (s *objectStore) enter() bool {
 	return true
 }
 
-func (s *objectStore) closing() bool { return s.admissionCtx.Err() != nil }
+func (s *objectStore) closing() bool {
+	select {
+	case <-s.admissionDone:
+		return true
+	default:
+		return false
+	}
+}
 
-func (s *objectStore) waitContext() context.Context { return s.admissionCtx }
+func (s *objectStore) admissionClosed() <-chan struct{} { return s.admissionDone }
 
 func (s *objectStore) stopAccepting() {
 	s.leaseMu.Lock()
 	defer s.leaseMu.Unlock()
-	s.cancelAdmission()
+	if !s.closing() {
+		close(s.admissionDone)
+	}
 }
 
 func (s *objectStore) Close() error {

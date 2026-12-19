@@ -424,7 +424,7 @@ func (m *Manager) CountEpochRuns(ctx context.Context) (int, error) {
 
 type admissionController interface {
 	stopAccepting()
-	waitContext() context.Context
+	admissionClosed() <-chan struct{}
 }
 
 // Shutdown stops every run this Manager is executing and blocks until they have all stopped. A

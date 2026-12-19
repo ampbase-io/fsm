@@ -11,12 +11,12 @@ import (
 
 type waitingStore struct {
 	Store
-	ctx               context.Context
-	stopAcceptingFunc context.CancelFunc
+	closed chan struct{}
 }
 
-func (s waitingStore) waitContext() context.Context { return s.ctx }
-func (s waitingStore) stopAccepting()               { s.stopAcceptingFunc() }
+func (s waitingStore) admissionClosed() <-chan struct{} { return s.closed }
+func (s waitingStore) stopAccepting()                   { close(s.closed) }
+
 func (waitingStore) WaitRun(ctx context.Context, _ ulid.ULID) error {
 	<-ctx.Done()
 	return ctx.Err()
@@ -28,9 +28,7 @@ func TestShutdownInterruptsWait(t *testing.T) {
 		"dependency": {runAfter: ulid.Make()},
 	} {
 		t.Run(name, func(t *testing.T) {
-			ctx, cancel := context.WithCancel(t.Context())
-			defer cancel()
-			s := waitingStore{ctx: ctx, stopAcceptingFunc: cancel}
+			s := waitingStore{closed: make(chan struct{})}
 			m := &Manager{store: s, logger: slog.Default()}
 			r := runnerFromOpts(&opts, m)
 			ack := make(chan struct{})
