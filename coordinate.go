@@ -241,7 +241,6 @@ func (m *Manager) claimPass(ctx context.Context, claimer runClaimer) {
 	claimed, err := claimer.claimRuns(ctx, m.registeredKeys())
 	if err != nil {
 		m.logger.ErrorContext(ctx, "claim pass failed", "error", err)
-		return
 	}
 
 	for _, c := range claimed {
