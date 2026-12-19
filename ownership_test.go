@@ -44,8 +44,11 @@ func TestPartialClaimPass(t *testing.T) {
 	s.releaseLeases(t.Context())
 	h.s3.SetFailList(s.lockPrefix("zzz"))
 	claims, err := s.claimRuns(t.Context(), []fsmKey{deployKey, {typeName: "zzz"}})
-	if _, partial := errors.AsType[*partialClaimError](err); !partial || len(claims) != 1 || claims[0].resource.version != r.StartVersion {
-		t.Fatalf("claims=%v error=%v", claims, err)
+	if _, partial := errors.AsType[*partialClaimError](err); !partial {
+		t.Fatalf("expected partial claim error, got %v", err)
+	}
+	if len(claims) != 1 || claims[0].resource.version != r.StartVersion {
+		t.Fatalf("claims=%v", claims)
 	}
 	if errors.Unwrap(err) == nil {
 		t.Fatal("partial claim error lost the scan failure")
@@ -75,19 +78,22 @@ func TestTerminalDispatch(t *testing.T) {
 	committed, resume := make(chan struct{}), make(chan struct{})
 	unblock := sync.OnceFunc(func() { close(resume) })
 	defer unblock()
-	client := s3.New(h.s3.Client().Options(), func(o *s3.Options) {
-		o.HTTPClient = &http.Client{Transport: afterManifest(func(req *http.Request) (*http.Response, error) {
-			resp, err := http.DefaultTransport.RoundTrip(req)
-			if err == nil && resp.StatusCode == 200 && req.Method == "PUT" && req.Header.Get("If-Match") != "" && strings.Contains(req.URL.Path, "/runs/") {
-				select {
-				case <-committed:
-				default:
-					close(committed)
-					<-resume
-				}
-			}
+	pause := sync.OnceFunc(func() {
+		close(committed)
+		<-resume
+	})
+	transport := afterManifest(func(req *http.Request) (*http.Response, error) {
+		resp, err := http.DefaultTransport.RoundTrip(req)
+		if err != nil || resp.StatusCode != http.StatusOK {
 			return resp, err
-		})}
+		}
+		if req.Method == http.MethodPut && req.Header.Get("If-Match") != "" && strings.Contains(req.URL.Path, "/runs/") {
+			pause()
+		}
+		return resp, nil
+	})
+	client := s3.New(h.s3.Client().Options(), func(o *s3.Options) {
+		o.HTTPClient = &http.Client{Transport: transport}
 	})
 	s := h.storeWith("worker", time.Minute, client)
 	r := startRun(t, s, "terminal")
@@ -156,7 +162,7 @@ func TestSlotLifetime(t *testing.T) {
 	}
 	r.token = manifestToken(claim)
 	x := &execution{v}
-	if m.dispatch(old, x, runHandle{execution: x}) || len(m.running) != 0 {
+	if m.dispatch(runHandle{execution: x, token: old.token}) || len(m.running) != 0 {
 		t.Fatal("stale dispatch")
 	}
 	s.releaseLease(t.Context(), v, old.token)
@@ -164,18 +170,18 @@ func TestSlotLifetime(t *testing.T) {
 	if len(s.deletedSignals(v, r.token)) != 0 {
 		t.Error("stale signal cleanup")
 	}
-	if !m.dispatch(r, x, runHandle{execution: x, token: r.token}) {
+	if !m.dispatch(runHandle{execution: x, token: r.token}) {
 		t.Fatal("dispatch")
 	}
 	if s.snapshotOwned()[v] != r.token {
 		t.Fatal("execution invisible to heartbeat")
 	}
 	s.releaseLease(t.Context(), v, r.token)
-	m.endExecution(old, &execution{v})
+	m.endExecution(&execution{v})
 	if s.reserveClaim(v) != nil || len(m.running) != 1 || owns(s, v) {
 		t.Fatal("unwinding lost its pin or retained authority")
 	}
-	m.endExecution(r, x)
+	m.endExecution(x)
 	op := s.reserveClaim(v)
 	if op == nil {
 		t.Fatal("slot stranded")
@@ -193,10 +199,10 @@ func TestSlotLifetime(t *testing.T) {
 	}
 	r.token = manifestToken(claim)
 	x = &execution{v}
-	if !m.dispatch(r, x, runHandle{execution: x, token: r.token}) {
+	if !m.dispatch(runHandle{execution: x, token: r.token}) {
 		t.Fatal("redispatch")
 	}
-	m.endExecution(r, x)
+	m.endExecution(x)
 	s.extendLeases(t.Context())
 	if owns(s, v) || mustManifest(t, s, v).OwnerNode != "" {
 		t.Fatal("orphan lease after execution exit")
@@ -208,14 +214,14 @@ func TestOverlappingFinishes(t *testing.T) {
 	v := ulid.Make()
 	winner := s.beginFinish(v)
 	loser := s.beginFinish(v)
-	s.settleFinish(v, loser)
-	s.settleFinish(v, loser)
+	s.settleFinish(loser)
+	s.settleFinish(loser)
 	if _, state := s.localFinish(v); state != finishInFlight {
 		t.Fatal("loser retired winner")
 	}
 	s.completeFinish(v, RunErr{Err: errRunSettled})
-	s.settleFinish(v, winner)
-	s.settleFinish(v, s.beginFinish(v))
+	s.settleFinish(winner)
+	s.settleFinish(s.beginFinish(v))
 	if e, state := s.localFinish(v); state != finishDone || e.Err != errRunSettled {
 		t.Fatal("winner lost")
 	}

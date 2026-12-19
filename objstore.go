@@ -378,8 +378,7 @@ func (s *objectStore) putConditional(ctx context.Context, key string, body []byt
 }
 
 func (s *objectStore) conditionalETag(ctx context.Context, key string, body []byte, set func(*s3.PutObjectInput)) (string, error) {
-	var tag string
-	op := func() error {
+	return backoff.RetryWithData(func() (string, error) {
 		in := &s3.PutObjectInput{Bucket: &s.cfg.Bucket, Key: &key, Body: bytes.NewReader(body)}
 		set(in)
 		start := time.Now()
@@ -387,18 +386,15 @@ func (s *objectStore) conditionalETag(ctx context.Context, key string, body []by
 		s.instruments.observeStorage(ctx, "put", start, err)
 		switch {
 		case err == nil:
-			tag = aws.ToString(out.ETag)
-			return nil
+			return aws.ToString(out.ETag), nil
 		case isConditionalConflict(err):
 			s.instruments.casRetry(ctx, "conflict")
 			s.logger.DebugContext(ctx, "conditional write conflict, retrying", "key", key)
-			return err
+			return "", err
 		default:
-			return backoff.Permanent(err)
+			return "", backoff.Permanent(err)
 		}
-	}
-	err := backoff.Retry(op, retryBackoff(ctx, maxConditionalRetries))
-	return tag, err
+	}, retryBackoff(ctx, maxConditionalRetries))
 }
 
 // putIfAbsent writes an object only if it does not already exist (If-None-Match: *), returning

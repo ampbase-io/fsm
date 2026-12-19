@@ -65,43 +65,47 @@ func (s *objectStore) writeRecord(ctx context.Context, key, tag string, msg prot
 
 func (s *objectStore) allocate(ctx context.Context, floor int64) (int64, error) {
 	key := s.key("nodes-epoch")
-	var candidate int64
-	err := backoff.Retry(func() error {
+	return backoff.RetryWithData(func() (int64, error) {
 		b, tag, err := s.getObject(ctx, key)
 		var counter fsmv1.NodeEpoch
 		switch {
 		case errors.Is(err, ErrFsmNotFound):
 		case err != nil:
-			return backoff.Permanent(err)
+			return 0, backoff.Permanent(err)
 		default:
 			if err := proto.Unmarshal(b, &counter); err != nil {
-				return backoff.Permanent(err)
+				return 0, backoff.Permanent(err)
 			}
 		}
 		high := max(counter.Last, floor)
 		if high == math.MaxInt64 {
-			return backoff.Permanent(errors.New("node epoch exhausted"))
+			return 0, backoff.Permanent(errors.New("node epoch exhausted"))
 		}
-		candidate = high + 1
-		counter.Last = candidate
+		counter.Last = high + 1
 		// Even an ambiguous success burns this number. Never infer ownership from a read.
 		_, err = s.writeRecord(ctx, key, tag, &counter)
-		return err
+		return counter.Last, err
 	}, retryBackoff(ctx, maxManifestCASRetries))
-	return candidate, err
+}
+
+func (i incarnation) supersedes(prior *fsmv1.NodeLiveness) bool {
+	if prior == nil || i.live == nil {
+		return false
+	}
+	if i.live.Epoch == prior.Epoch {
+		return i.live.AttemptId != prior.AttemptId
+	}
+	return i.live.Epoch > prior.Epoch
 }
 
 func (s *objectStore) registerNode(ctx context.Context, prior *fsmv1.NodeLiveness) error {
-	var floor int64
-	if prior != nil {
-		floor = prior.Epoch
-	}
 	return backoff.Retry(func() error {
+		floor := prior.GetEpoch()
 		old, err := s.readNode(ctx, s.node)
 		if err != nil && !errors.Is(err, ErrFsmNotFound) {
 			return backoff.Permanent(err)
 		}
-		if prior != nil && old.live != nil && (old.live.Epoch > floor || old.live.Epoch == floor && old.live.AttemptId != prior.AttemptId) {
+		if old.supersedes(prior) {
 			return backoff.Permanent(errSuperseded)
 		}
 		epoch, err := s.allocate(ctx, max(floor, old.live.GetEpoch()))
@@ -109,37 +113,46 @@ func (s *objectStore) registerNode(ctx context.Context, prior *fsmv1.NodeLivenes
 			return backoff.Permanent(err)
 		}
 		live := &fsmv1.NodeLiveness{Epoch: epoch, Expiry: s.nextExpiry(), AttemptId: ulid.Make().String()}
-		tag, err := s.writeRecord(ctx, s.nodeKey(s.node), old.etag, live)
-		if err != nil {
-			current, readErr := s.readNode(ctx, s.node)
-			if readErr != nil {
-				return backoff.Permanent(errors.Join(err, readErr))
-			}
-			switch {
-			case current.live.Epoch == epoch && current.live.AttemptId == live.AttemptId:
-				if current.live.Fenced {
-					// Our own ambiguous write landed and was then fenced.
-					// Retry from this floor without mistaking it for a rival.
-					prior = current.live
-					floor = current.live.Epoch
-					s.inc = current
-					return errFenced
-				}
-				tag = current.etag
-			case current.live.Epoch > old.live.GetEpoch():
-				return backoff.Permanent(errSuperseded)
-			case current.live.Epoch < old.live.GetEpoch(), current.live.AttemptId != old.live.GetAttemptId():
-				return backoff.Permanent(errRegressed)
-			default:
-				return err
-			}
+		next, err := s.writeRegistration(ctx, old, live)
+		switch {
+		case errors.Is(err, errFenced):
+			// Our ambiguous write landed and was fenced. Retry from its epoch.
+			prior = next.live
+			s.inc = next
+			return err
+		case err != nil:
+			return err
 		}
-		s.inc = incarnation{live, tag}
+		s.inc = next
 		s.leaseMu.Lock()
 		s.registration = epoch
 		s.leaseMu.Unlock()
 		return nil
 	}, retryBackoff(ctx, maxManifestCASRetries))
+}
+
+func (s *objectStore) writeRegistration(ctx context.Context, old incarnation, live *fsmv1.NodeLiveness) (incarnation, error) {
+	tag, err := s.writeRecord(ctx, s.nodeKey(s.node), old.etag, live)
+	if err == nil {
+		return incarnation{live, tag}, nil
+	}
+	current, readErr := s.readNode(ctx, s.node)
+	if readErr != nil {
+		return incarnation{}, backoff.Permanent(errors.Join(err, readErr))
+	}
+	ours := current.live.Epoch == live.Epoch && current.live.AttemptId == live.AttemptId
+	switch {
+	case ours && current.live.Fenced:
+		return current, errFenced
+	case ours:
+		return current, nil
+	case current.live.Epoch > old.live.GetEpoch():
+		return incarnation{}, backoff.Permanent(errSuperseded)
+	case current.live.Epoch < old.live.GetEpoch(), current.live.AttemptId != old.live.GetAttemptId():
+		return incarnation{}, backoff.Permanent(errRegressed)
+	default:
+		return incarnation{}, err
+	}
 }
 
 func (s *objectStore) nextExpiry() int64 { return time.Now().Add(s.cfg.leaseTimeout()).UnixMilli() }
@@ -164,7 +177,7 @@ func (s *objectStore) renewNode(ctx context.Context) error {
 		return err
 	case current.live.Epoch < own.live.Epoch:
 		return errRegressed
-	case current.live.Epoch > own.live.Epoch, current.live.AttemptId != own.live.AttemptId:
+	case current.supersedes(own.live):
 		return errSuperseded
 	case current.live.Fenced:
 		return errFenced
@@ -188,22 +201,28 @@ func (s *objectStore) invalidate() {
 }
 
 func (s *objectStore) maintainNode(ctx context.Context) error {
-	if s.currentEpoch() != 0 {
-		err := s.renewNode(ctx)
-		if !errors.Is(err, errSuperseded) && !errors.Is(err, errRegressed) && !errors.Is(err, errFenced) {
-			return err
-		}
-		s.invalidate()
-		select {
-		case s.lost <- struct{}{}:
-		default:
-		}
-		if errors.Is(err, errSuperseded) {
-			return err
-		}
-		s.logger.WarnContext(ctx, "node registration lost", "error", err)
+	if s.currentEpoch() == 0 {
+		return s.registerNode(ctx, s.inc.live)
 	}
-	return s.registerNode(ctx, s.inc.live)
+	switch err := s.renewNode(ctx); {
+	case errors.Is(err, errSuperseded):
+		s.loseRegistration()
+		return err
+	case errors.Is(err, errRegressed), errors.Is(err, errFenced):
+		s.loseRegistration()
+		s.logger.WarnContext(ctx, "node registration lost", "error", err)
+		return s.registerNode(ctx, s.inc.live)
+	default:
+		return err
+	}
+}
+
+func (s *objectStore) loseRegistration() {
+	s.invalidate()
+	select {
+	case s.lost <- struct{}{}:
+	default:
+	}
 }
 
 func (s *objectStore) currentEpoch() int64 {
@@ -268,7 +287,6 @@ func epochHeld(m *fsmv1.RunManifest) bool {
 // confirmFence uses the same CAS for takeover and shutdown. A timeout or
 // conflict alone proves nothing. Re-read before attempting another write.
 func (s *objectStore) confirmFence(ctx context.Context, node string, epoch int64, self *incarnation) (bool, error) {
-	var confirmed bool
 	first := self
 	read := func() (incarnation, error) {
 		if first == nil {
@@ -277,39 +295,35 @@ func (s *objectStore) confirmFence(ctx context.Context, node string, epoch int64
 		first = nil
 		return *self, nil
 	}
-	err := backoff.Retry(func() error {
+	return backoff.RetryWithData(func() (bool, error) {
 		current, err := read()
 		if err != nil {
-			return backoff.Permanent(fmt.Errorf("read liveness of %s at %d: %w", node, epoch, err))
+			return false, backoff.Permanent(fmt.Errorf("read liveness of %s at %d: %w", node, epoch, err))
 		}
 		live := current.live
 		switch {
 		case live.Epoch < epoch:
-			return backoff.Permanent(errRegressed)
+			return false, backoff.Permanent(errRegressed)
 		case live.Epoch > epoch:
-			confirmed = true
-			return nil
+			return true, nil
 		case self != nil && live.AttemptId != self.live.AttemptId:
-			return backoff.Permanent(errSuperseded)
+			return false, backoff.Permanent(errSuperseded)
 		case live.Fenced:
-			confirmed = true
-			return nil
+			return true, nil
 		case self == nil && live.Expiry >= time.Now().UnixMilli():
-			return nil
+			return false, nil
 		}
 		fenced := proto.Clone(live).(*fsmv1.NodeLiveness)
 		fenced.Fenced = true
 		switch _, err := s.writeRecord(ctx, s.nodeKey(node), current.etag, fenced); {
 		case err == nil:
-			confirmed = true
-			return nil
+			return true, nil
 		case hasHTTPStatus(err, 403):
-			return backoff.Permanent(err)
+			return false, backoff.Permanent(err)
 		default:
-			return err
+			return false, err
 		}
 	}, retryBackoff(ctx, maxManifestCASRetries))
-	return confirmed, err
 }
 
 func (s *objectStore) mayTake(ctx context.Context, m *fsmv1.RunManifest, registration int64) bool {

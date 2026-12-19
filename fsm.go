@@ -890,14 +890,14 @@ func run(ctx context.Context, request AnyRequest, m *Manager, r runner, ri *runI
 		ctx, cancel := context.WithCancelCause(runCtx)
 
 		x := &execution{version: runVersion}
-		defer m.endExecution(run, x)
+		defer m.endExecution(x)
 		defer span.End()
 		defer stop(nil)
 		mb := newMailbox(ri.signals, ri.consumedSignals, logger)
 		defer mb.close()
 		request.withMailbox(mb)
 		h := runHandle{execution: x, token: run.token, cancel: cancel, stop: stop, mailbox: mb}
-		if !m.dispatch(run, x, h) {
+		if !m.dispatch(h) {
 			stop(ErrLeaseLost)
 			return
 		}

@@ -288,7 +288,11 @@ func TestShutdownFenceAnnouncement(t *testing.T) {
 }
 
 func TestInvalidationDuringExecutionWrite(t *testing.T) {
-	for _, phase := range []string{"dispatch", "transition", "finish"} {
+	for phase, write := range map[string]func(*objectStore, Run) error{
+		"dispatch":   func(s *objectStore, r Run) error { return s.SetRunning(t.Context(), r) },
+		"transition": appendComplete,
+		"finish":     appendFinished,
+	} {
 		t.Run(phase, func(t *testing.T) {
 			h := newLeaseHarness(t)
 			s := h.registered("worker")
@@ -303,16 +307,7 @@ func TestInvalidationDuringExecutionWrite(t *testing.T) {
 				h.s3.SetPrePut(nil)
 				s.invalidate()
 			})
-			var err error
-			switch phase {
-			case "dispatch":
-				err = s.SetRunning(t.Context(), r)
-			case "transition":
-				err = appendComplete(s, r)
-			case "finish":
-				err = appendFinished(s, r)
-			}
-			if !errors.Is(err, ErrLeaseLost) {
+			if err := write(s, r); !errors.Is(err, ErrLeaseLost) {
 				t.Fatalf("accepted after invalidation: %v", err)
 			}
 			if phase != "dispatch" && mustManifest(t, s, r.StartVersion).EventCount != 1 {

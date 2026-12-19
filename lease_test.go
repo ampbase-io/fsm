@@ -98,6 +98,16 @@ func (h *leaseHarness) storeWith(nodeID string, leaseTimeout time.Duration, clie
 
 var deployKey = fsmKey{typeName: "orderReq", action: "deploy"}
 
+// claimManifest bypasses the lock scan to exercise a single manifest CAS.
+func (s *objectStore) claimManifest(ctx context.Context, version ulid.ULID) (*fsmv1.RunManifest, error) {
+	op := s.reserveClaim(version)
+	if op == nil {
+		return nil, errClaimLost
+	}
+	defer s.abandon(version, op)
+	return s.claimIf(ctx, op, version, "", nil, false)
+}
+
 func startRun(t *testing.T, s *objectStore, id string) Run {
 	t.Helper()
 

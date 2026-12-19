@@ -186,43 +186,54 @@ func (s *objectStore) releaseAdmission(ctx context.Context, name string, version
 	return err
 }
 
-// A retry starts from the new roster and rechecks the captured admission.
-// An old heartbeat may neither recreate a job nor change its owner.
 func (s *objectStore) heartbeatQueues(ctx context.Context) {
 	for name, slots := range s.ownedByQueue() {
-		updated := map[*admission]int64{}
-		switch _, err := s.casQueue(ctx, name, func(q *fsmv1.QueueFile) error {
-			clear(updated)
-			changed := s.reclaimStaleJobs(q)
-			for v, slot := range slots {
-				job := findJob(q, v)
-				if slot == nil || job == nil || job.OwnerNode != s.node || job.Heartbeat != slot.heartbeat.Load() {
-					continue
-				}
-				s.leaseMu.Lock()
-				current := s.leases[v]
-				s.leaseMu.Unlock()
-				if !current.owned() || current.slot != slot {
-					continue
-				}
-				job.Heartbeat = time.Now().UnixMilli()
-				updated[slot] = job.Heartbeat
-			}
-			if !changed && len(updated) == 0 {
-				return errQueueNoChange
-			}
-			return nil
-		}); {
+		switch err := s.heartbeatQueue(ctx, name, slots); {
 		case errors.Is(err, context.Canceled):
 			return
-		case err == nil:
-			for slot, stamp := range updated {
-				slot.heartbeat.Store(stamp)
-			}
-		default:
+		case err != nil:
 			s.logger.ErrorContext(ctx, "failed to heartbeat queue roster", "error", err, "queue", name)
 		}
 	}
+}
+
+// A retry must recheck both the roster and the local lease. Only a
+// successful CAS advances the receipts used to release these slots.
+func (s *objectStore) heartbeatQueue(ctx context.Context, name string, slots map[ulid.ULID]*admission) error {
+	updated := map[*admission]int64{}
+	_, err := s.casQueue(ctx, name, func(q *fsmv1.QueueFile) error {
+		clear(updated)
+		changed := s.reclaimStaleJobs(q)
+		for v, slot := range slots {
+			job := findJob(q, v)
+			if !s.ownsAdmission(v, slot, job) {
+				continue
+			}
+			job.Heartbeat = time.Now().UnixMilli()
+			updated[slot] = job.Heartbeat
+		}
+		if !changed && len(updated) == 0 {
+			return errQueueNoChange
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	for slot, stamp := range updated {
+		slot.heartbeat.Store(stamp)
+	}
+	return nil
+}
+
+func (s *objectStore) ownsAdmission(v ulid.ULID, slot *admission, job *fsmv1.QueueJob) bool {
+	if slot == nil || job == nil || job.OwnerNode != s.node || job.Heartbeat != slot.heartbeat.Load() {
+		return false
+	}
+	s.leaseMu.Lock()
+	defer s.leaseMu.Unlock()
+	current := s.leases[v]
+	return current.owned() && current.slot == slot
 }
 
 // reclaimStaleJobs drops roster entries whose heartbeat is older than the lease timeout — the slots

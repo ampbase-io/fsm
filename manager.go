@@ -170,31 +170,27 @@ type executionLeaser interface {
 	unpinExecution(*execution)
 }
 
-func (m *Manager) dispatch(run Run, x *execution, h runHandle) bool {
+func (m *Manager) dispatch(h runHandle) bool {
+	x := h.execution
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	h.leases, _ = m.store.(executionLeaser)
+	leases, coordinated := m.store.(executionLeaser)
 	_, busy := m.running[x.version]
-	if h.leases != nil && busy {
+	if coordinated && (busy || !leases.pinExecution(x, h.token)) {
 		return false
 	}
-	// Publish the handle under the lock so the lease and handle become
-	// visible together. A rejected pin leaves no registration behind.
+	h.leases = leases
 	m.running[x.version] = h
-	if h.leases != nil && !h.leases.pinExecution(x, run.token) {
-		delete(m.running, x.version)
-		return false
-	}
 	return true
 }
 
-func (m *Manager) endExecution(run Run, x *execution) {
+func (m *Manager) endExecution(x *execution) {
 	h, ok := m.executing(x.version)
 	if !ok || h.execution != x {
 		return
 	}
 	if h.leases != nil {
-		done := h.leases.releaseExecution(x, run.token)
+		done := h.leases.releaseExecution(x, h.token)
 		defer done()
 	}
 	m.mu.Lock()
