@@ -14,6 +14,7 @@ import (
 // consumes it; each helper takes the narrow role it uses. BoltDB does not implement it, so the
 // Manager runs no coordination loop for BoltDB.
 type leaseCoordinator interface {
+	leaseLosses() <-chan struct{}
 	runClaimer    // claimPass
 	fencer        // cancelUnleased
 	cancelSweeper // sweepCancellations
@@ -108,10 +109,7 @@ func (m *Manager) coordinate(lc leaseCoordinator) {
 		cancel()
 	}()
 
-	var lost <-chan struct{}
-	if s, ok := lc.(*objectStore); ok {
-		lost = s.lost
-	}
+	lost := lc.leaseLosses()
 	heartbeatEvery, claimEvery := lc.coordinationIntervals()
 	heartbeat := time.NewTicker(heartbeatEvery)
 	defer heartbeat.Stop()

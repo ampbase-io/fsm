@@ -147,6 +147,7 @@ type Manager struct {
 // runHandle is the two ways an executing run can be ended.
 type runHandle struct {
 	execution *execution
+	leases    executionLeaser
 	token     acquisition
 	// cancel halts the run's transitions on an operator's cancel; its finalizers still run.
 	cancel context.CancelCauseFunc
@@ -157,6 +158,54 @@ type runHandle struct {
 
 	// mailbox delivers the run's signals; nil for a run whose FSM accepts none.
 	mailbox *mailbox
+}
+
+type execution struct{ version ulid.ULID }
+
+// Pin and unpin run under the manager lock. Only release may do I/O.
+// Its completion function keeps shutdown waiting until the pin is removed.
+type executionLeaser interface {
+	pinExecution(*execution, acquisition) bool
+	releaseExecution(*execution, acquisition) func()
+	unpinExecution(*execution)
+}
+
+func (m *Manager) dispatch(run Run, x *execution, h runHandle) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	h.leases, _ = m.store.(executionLeaser)
+	_, busy := m.running[x.version]
+	if h.leases != nil && busy {
+		return false
+	}
+	// Publish the handle under the lock so the lease and handle become
+	// visible together. A rejected pin leaves no registration behind.
+	m.running[x.version] = h
+	if h.leases != nil && !h.leases.pinExecution(x, run.token) {
+		delete(m.running, x.version)
+		return false
+	}
+	return true
+}
+
+func (m *Manager) endExecution(run Run, x *execution) {
+	h, ok := m.executing(x.version)
+	if !ok || h.execution != x {
+		return
+	}
+	if h.leases != nil {
+		done := h.leases.releaseExecution(x, run.token)
+		defer done()
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.running[x.version].execution != x {
+		return
+	}
+	delete(m.running, x.version)
+	if h.leases != nil {
+		h.leases.unpinExecution(x)
+	}
 }
 
 type fsmKey struct {
@@ -363,22 +412,38 @@ func (m *Manager) serveAdmin(socket string) error {
 	return nil
 }
 
+type epochRunCounter interface {
+	countEpochRuns(context.Context) (int, error)
+}
+
+// CountEpochRuns scans manifests, including runs with no registered FSM.
+// For rollback, quiesce every epoch writer first. A partial scan is never a pass.
+func (m *Manager) CountEpochRuns(ctx context.Context) (int, error) {
+	s, ok := m.store.(epochRunCounter)
+	if !ok {
+		return 0, errors.New("epoch preflight requires object storage")
+	}
+	return s.countEpochRuns(ctx)
+}
+
+type admissionController interface {
+	stopAccepting()
+	waitContext() context.Context
+}
+
 // Shutdown stops every run this Manager is executing and blocks until they have all stopped. A
 // stopped run's context — its finalizers' included — ends with cause ErrShutdown; the run
 // records nothing and resumes where it left off on the next start or claim.
 func (m *Manager) Shutdown(timeout time.Duration) {
 	m.logger.Info("shutting down", "shutdown_timeout", timeout)
 
-	m.mu.Lock()
-	m.stopping = true
-	if s, ok := m.store.(*objectStore); ok {
+	if s, ok := m.store.(admissionController); ok {
 		s.stopAccepting()
 	}
+	m.mu.Lock()
+	m.stopping = true
 	runs := maps.Clone(m.running)
 	m.mu.Unlock()
-	if s, ok := m.store.(*objectStore); ok {
-		s.stopWait()
-	}
 	close(m.done)
 	for id, run := range runs {
 		m.logger.Info("shutting down fsm", versionAttr(id))

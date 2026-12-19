@@ -546,59 +546,46 @@ func manifestToken(m *fsmv1.RunManifest) acquisition {
 	return acquisition{registration: m.OwnerEpoch, epoch: m.LeaseEpoch, epochOnly: epochHeld(m)}
 }
 
-type execution struct{ version ulid.ULID }
+func (s *objectStore) leaseLosses() <-chan struct{} { return s.lost }
 
-// dispatch commits both registrations together, after any queue or delay wait.
-// Always acquire the manager lock first. No callbacks or I/O under either lock.
-func (m *Manager) dispatch(run Run, x *execution, h runHandle) bool {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if s, ok := m.store.(*objectStore); ok {
-		s.leaseMu.Lock()
-		defer s.leaseMu.Unlock()
-		l := s.leases[x.version]
-		if _, busy := m.running[x.version]; s.closing || busy || l.state != leaseHeld || l.acquisition != run.token {
-			return false
-		}
-		l.state = leaseExecuting
-		l.execution = x
-		s.leases[x.version] = l
+func (s *objectStore) pinExecution(x *execution, token acquisition) bool {
+	s.leaseMu.Lock()
+	defer s.leaseMu.Unlock()
+	l := s.leases[x.version]
+	if s.closing || l.state != leaseHeld || l.acquisition != token {
+		return false
 	}
-	m.running[x.version] = h
+	l.state = leaseExecuting
+	l.execution = x
+	s.leases[x.version] = l
 	return true
 }
 
-func (m *Manager) endExecution(run Run, x *execution) {
-	if h, ok := m.executing(x.version); !ok || h.execution != x {
+func (s *objectStore) releaseExecution(x *execution, token acquisition) func() {
+	if !s.enter() {
+		return func() {}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), leaseReleaseTimeout)
+	defer cancel()
+	s.releaseLease(ctx, x.version, token)
+	return s.operations.Done
+}
+
+func (s *objectStore) unpinExecution(x *execution) {
+	s.leaseMu.Lock()
+	defer s.leaseMu.Unlock()
+	l := s.leases[x.version]
+	switch {
+	case l.execution != x:
 		return
+	case l.state == leaseExecuting:
+		// Shutdown owns the final release once admission has closed.
+		l.state = leaseHeld
+		l.execution = nil
+		s.leases[x.version] = l
+	default:
+		delete(s.leases, x.version)
 	}
-	s, object := m.store.(*objectStore)
-	if object && s.enter() {
-		defer s.operations.Done()
-		ctx, cancel := context.WithTimeout(context.Background(), leaseReleaseTimeout)
-		defer cancel()
-		s.releaseLease(ctx, x.version, run.token)
-	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.running[x.version].execution != x {
-		return
-	}
-	if object {
-		s.leaseMu.Lock()
-		defer s.leaseMu.Unlock()
-		if l := s.leases[x.version]; l.execution == x {
-			if l.state == leaseExecuting {
-				// Shutdown owns the final release once admission has closed.
-				l.state = leaseHeld
-				l.execution = nil
-				s.leases[x.version] = l
-			} else {
-				delete(s.leases, x.version)
-			}
-		}
-	}
-	delete(m.running, x.version)
 }
 
 // acquisitionExpiry applies only to new ownership. Existing ownership

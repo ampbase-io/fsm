@@ -964,12 +964,12 @@ func run(ctx context.Context, request AnyRequest, m *Manager, r runner, ri *runI
 	ack := make(chan struct{})
 	go func() {
 		defer m.wg.Done()
-		if s, ok := m.store.(*objectStore); ok {
+		if s, ok := m.store.(admissionController); ok {
 			// Object runners call their body synchronously or return on shutdown
 			// while waiting for a delay/dependency. A skipped body owns no cleanup.
 			waitCtx, cancel := context.WithCancel(ctx)
 			defer cancel()
-			detach := context.AfterFunc(s.waitCtx, cancel)
+			detach := context.AfterFunc(s.waitContext(), cancel)
 			defer detach()
 			dispatched := false
 			r.Run(waitCtx, logger, ack, func() {

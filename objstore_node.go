@@ -321,13 +321,7 @@ func (s *objectStore) mayTake(ctx context.Context, m *fsmv1.RunManifest, registr
 	return dead
 }
 
-// CountEpochRuns scans manifests, including runs with no registered FSM.
-// For rollback, quiesce every epoch writer first. A partial scan is never a pass.
-func (m *Manager) CountEpochRuns(ctx context.Context) (int, error) {
-	s, ok := m.store.(*objectStore)
-	if !ok {
-		return 0, errors.New("epoch preflight requires object storage")
-	}
+func (s *objectStore) countEpochRuns(ctx context.Context) (int, error) {
 	keys, err := s.listKeys(ctx, s.runsPrefix())
 	if err != nil {
 		return 0, err

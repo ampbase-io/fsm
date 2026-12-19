@@ -1295,10 +1295,13 @@ func (s *objectStore) enter() bool {
 	return true
 }
 
+func (s *objectStore) waitContext() context.Context { return s.waitCtx }
+
 func (s *objectStore) stopAccepting() {
 	s.leaseMu.Lock()
 	s.closing = true
 	s.leaseMu.Unlock()
+	s.stopWait()
 }
 
 func (s *objectStore) Close() error {
@@ -1308,7 +1311,6 @@ func (s *objectStore) Close() error {
 
 func (s *objectStore) shutdown() error {
 	s.stopAccepting()
-	s.stopWait()
 	s.stopRenewal()
 	<-s.renewed
 	s.operations.Wait()

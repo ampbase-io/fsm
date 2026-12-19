@@ -36,6 +36,8 @@ type stubCoordinator struct {
 	held map[ulid.ULID]bool
 }
 
+func (*stubCoordinator) leaseLosses() <-chan struct{} { return nil }
+
 func (s *stubCoordinator) extendLeases(context.Context) {}
 
 func (s *stubCoordinator) claimRuns(context.Context, []fsmKey) ([]claimedRun, error) {

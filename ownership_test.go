@@ -142,7 +142,12 @@ func TestSlotLifetime(t *testing.T) {
 	s := newLeaseHarness(t).store("worker", time.Hour)
 	r := startRun(t, s, "slot")
 	v := r.StartVersion
-	m := &Manager{store: s, running: map[ulid.ULID]runHandle{}}
+	// A wrapper exposing the lease capability must enforce the same fences.
+	type wrappedStore struct {
+		Store
+		executionLeaser
+	}
+	m := &Manager{store: wrappedStore{s, s}, running: map[ulid.ULID]runHandle{}}
 	old := r
 	s.releaseLease(t.Context(), v, r.token)
 	claim, err := s.claimManifest(t.Context(), v)
