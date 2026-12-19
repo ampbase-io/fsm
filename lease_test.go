@@ -1,10 +1,12 @@
 package fsm
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"path"
 	"sync"
 	"sync/atomic"
@@ -16,6 +18,7 @@ import (
 
 	awsretry "github.com/aws/aws-sdk-go-v2/aws/retry"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
+	smithyhttp "github.com/aws/smithy-go/transport/http"
 	"github.com/oklog/ulid/v2"
 )
 
@@ -341,6 +344,94 @@ func TestUnownedStartClaimableByPeer(t *testing.T) {
 	claimedManifest := mustManifest(t, worker, run.StartVersion)
 	if claimedManifest.GetOwnerNode() != "node-worker" || claimedManifest.GetLeaseEpoch() != 1 {
 		t.Fatalf("expected owner node-worker at epoch 1, got %q/%d", claimedManifest.GetOwnerNode(), claimedManifest.GetLeaseEpoch())
+	}
+}
+
+func TestClaimPassDispatchesDespiteScanFailure(t *testing.T) {
+	h := newLeaseHarness(t)
+	s := h.resendingStore("worker")
+	run := startRun(t, s, "first")
+	s.releaseLeases(t.Context())
+
+	// Resource types are scanned in order. Fail the second scan after the
+	// first has committed its claim, before the pass can dispatch anything.
+	later := Run{ID: "second", StartVersion: ulid.Make(), TypeName: "shipment", Action: "send"}
+	putLock(t, s, s.lockKey(later), later.StartVersion)
+	h.s3.SetFailGet(s.manifestKey(later.StartVersion))
+
+	failed := &fsm{typeName: later.TypeName, action: later.Action}
+	var logs bytes.Buffer
+	m := &Manager{
+		store:  s,
+		logger: slog.New(slog.NewTextHandler(&logs, nil)),
+		fsms: map[fsmKey]*fsm{
+			deployKey: {resumeOne: func(_ context.Context, resource *activeResource) error {
+				if resource.version != run.StartVersion {
+					t.Fatalf("unexpected claim %s", resource.version)
+				}
+				finishRun(t, s, run)
+				return nil
+			}},
+			failed.key(): failed,
+		},
+	}
+	if err := m.resume(t.Context(), failed); err == nil {
+		t.Fatal("explicit resume did not report the scan failure")
+	}
+	m.claimPass(t.Context(), s)
+	if !bytes.Contains(logs.Bytes(), []byte("claim pass failed")) {
+		t.Errorf("scan failure was not reported: %s", &logs)
+	}
+	s.extendLeases(t.Context())
+	manifest := mustManifest(t, s, run.StartVersion)
+	if !manifestTerminal(manifest) || owns(s, run.StartVersion) {
+		t.Fatalf("earlier claim stranded after heartbeat: status=%v owner=%q epoch=%d", manifest.Status, manifest.OwnerNode, manifest.LeaseEpoch)
+	}
+}
+
+func TestShutdownDuringClaimPass(t *testing.T) {
+	h := newLeaseHarness(t)
+	peer := h.store("peer", time.Hour)
+	run := startRun(t, peer, "first")
+	peer.releaseLeases(t.Context())
+
+	// The second LIST cannot start until the first type's claim has committed.
+	scanning := make(chan struct{})
+	client := s3.New(h.s3.Client().Options(), func(o *s3.Options) {
+		o.HTTPClient = smithyhttp.ClientDoFunc(func(req *http.Request) (*http.Response, error) {
+			if req.URL.Query().Get("prefix") != peer.lockPrefix("shipment") {
+				return http.DefaultClient.Do(req)
+			}
+			close(scanning)
+			<-req.Context().Done()
+			return nil, req.Context().Err()
+		})
+	})
+	m, err := New(Config{NodeID: "worker", ObjectStorage: &ObjectStorageConfig{
+		Bucket: h.s3.Bucket(), Client: client, ClaimInterval: time.Hour,
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	shutdown := sync.OnceFunc(func() { m.Shutdown(5 * time.Second) })
+	defer shutdown()
+	completingFSM(t, m, run.Action)
+	m.mu.Lock()
+	m.fsms[fsmKey{typeName: "shipment", action: "send"}] = &fsm{}
+	m.mu.Unlock()
+	m.nudgeClaim()
+	within(t, scanning, 5*time.Second, "second resource scan")
+	if got := mustManifest(t, peer, run.StartVersion).OwnerNode; got != "worker" {
+		t.Fatalf("first claim owned by %q before shutdown", got)
+	}
+
+	shutdown()
+	manifest := mustManifest(t, peer, run.StartVersion)
+	if manifest.Status != fsmv1.RunState_RUN_STATE_PENDING || manifest.OwnerNode != "" {
+		t.Fatalf("expected released pending run, got status=%v owner=%q", manifest.Status, manifest.OwnerNode)
+	}
+	if _, err := peer.claimManifest(t.Context(), run.StartVersion); err != nil {
+		t.Fatalf("peer could not recover the run: %v", err)
 	}
 }
 
