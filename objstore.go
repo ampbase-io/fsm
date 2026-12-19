@@ -38,6 +38,11 @@ type ObjectStorageConfig struct {
 	// default credential chain and retryer.
 	Client *s3.Client
 
+	// EpochOnly writes new acquisitions under node liveness. Enable only
+	// after every worker understands both formats. Quiesce all epoch writers
+	// and check CountEpochRuns before downgrading to a legacy-only binary.
+	EpochOnly bool
+
 	LeaseTimeout    time.Duration // Default 30s
 	HeartbeatPeriod time.Duration // Default 10s
 
@@ -145,7 +150,8 @@ type objectStore struct {
 	// fsm.owner_node. It must be unique per process: a zombie sharing a NodeID is still fenced
 	// by the lease epoch. Read through the nodeID() accessor, which the leaseCoordinator
 	// interface exposes.
-	node string
+	node      string
+	epochOnly bool
 
 	// bus publishes lifecycle events after their durable write and backs WaitRun's completion
 	// fast path. Its liveness (busIsLive) gates the publish subject construction and relaxes
@@ -158,17 +164,15 @@ type objectStore struct {
 	// fallback. Nil when no queues are configured.
 	queues map[string]int
 
-	// leases tracks this node's claim on each run: mid-claim (reserved, so concurrent
-	// same-store claimers cannot both win) or held at the epoch that every run-mutating
-	// manifest CAS re-verifies. Any loss — a fence tripped in Append, a steal discovered at
-	// heartbeat, a release — just drops the entry; the coordinate loop cancels local runs by
-	// sweeping for executing runs that no longer hold a lease.
-	inc          incarnation
-	waitCtx      context.Context
-	stopWait     context.CancelFunc
-	stopRenewal  context.CancelFunc
-	renewed      chan struct{}
-	lost         chan struct{}
+	// Renewal owns inc until shutdown joins the loop.
+	inc         incarnation
+	waitCtx     context.Context
+	stopWait    context.CancelFunc
+	stopRenewal context.CancelFunc
+	renewed     chan struct{}
+	lost        chan struct{}
+	// leaseMu guards admission, registration and the slots. An invalidated
+	// execution retains its slot until its own cleanup has returned.
 	closing      bool
 	operations   sync.WaitGroup
 	closeOnce    sync.Once
@@ -214,6 +218,7 @@ func newObjectStore(ctx context.Context, logger *slog.Logger, instruments *instr
 		client:      client,
 		cfg:         cfg,
 		node:        nodeID,
+		epochOnly:   cfg.EpochOnly,
 		bus:         busOrNoop(bus),
 		queues:      queues,
 		leases:      map[ulid.ULID]lease{},

@@ -32,7 +32,10 @@ const (
 )
 
 // acquisition travels with the run, including through a runner wait.
-type acquisition struct{ registration, epoch int64 }
+type acquisition struct {
+	registration, epoch int64
+	epochOnly           bool
+}
 type reservation struct {
 	registration int64
 	slot         *admission
@@ -60,7 +63,7 @@ type lease struct {
 // epoch it claimed with. The epoch is the fencing token: a stale owner whose lease was taken
 // over fails this check on every manifest CAS, no matter what its local clock believes.
 func (s *objectStore) checkFence(m *fsmv1.RunManifest, epoch acquisition) error {
-	if m.GetOwnerNode() != s.node || m.GetLeaseEpoch() != epoch.epoch || m.OwnerEpoch != epoch.registration {
+	if m.GetOwnerNode() != s.node || m.GetLeaseEpoch() != epoch.epoch || m.OwnerEpoch != epoch.registration || epochHeld(m) != epoch.epochOnly {
 		return ErrLeaseLost
 	}
 	return nil
@@ -75,7 +78,7 @@ func (s *objectStore) install(v ulid.ULID, op *reservation, epoch int64, queue s
 	if op == nil || l.op != op || l.state != leaseClaiming || op.registration != s.registration {
 		return acquisition{}, ErrLeaseLost
 	}
-	a := acquisition{op.registration, epoch}
+	a := acquisition{registration: op.registration, epoch: epoch, epochOnly: s.epochOnly}
 	s.leases[v] = lease{state: leaseHeld, acquisition: a, queue: queue, slot: op.slot}
 	return a, nil
 }
@@ -203,12 +206,15 @@ func (s *objectStore) coordinationIntervals() (heartbeatEvery, claimEvery time.D
 // buffer is the bound on in-flight object storage operations. Both the heartbeat and release
 // passes go through it: serially, a node owning many runs could outrun the heartbeat interval
 // and expire the very leases it was extending.
-func (s *objectStore) forEachOwned(fn func(version ulid.ULID, epoch acquisition)) {
+func (s *objectStore) forEachOwned(legacyOnly bool, fn func(version ulid.ULID, epoch acquisition)) {
 	var (
 		sem = make(chan struct{}, scanFanout)
 		wg  sync.WaitGroup
 	)
 	for version, epoch := range s.snapshotOwned() {
+		if legacyOnly && epoch.epochOnly {
+			continue
+		}
 		sem <- struct{}{}
 		wg.Add(1)
 		go func() {
@@ -220,7 +226,7 @@ func (s *objectStore) forEachOwned(fn func(version ulid.ULID, epoch acquisition)
 	wg.Wait()
 }
 
-// extendLeases performs one heartbeat pass: every held lease has its expiry pushed out under
+// extendLeases performs one heartbeat pass: every legacy lease has its expiry pushed out under
 // the fence, and a lease found lost (stolen, or its run's manifest gone) is dropped from the
 // local set — the coordinate loop's sweep then cancels the run it belonged to. Transient
 // storage errors keep the lease and retry next tick; liveness only degrades to the lease
@@ -230,7 +236,7 @@ func (s *objectStore) extendLeases(ctx context.Context) {
 		return
 	}
 	defer s.operations.Done()
-	s.forEachOwned(func(version ulid.ULID, epoch acquisition) {
+	s.forEachOwned(true, func(version ulid.ULID, epoch acquisition) {
 		_, err := s.casManifest(ctx, version, func(m *fsmv1.RunManifest) error {
 			if err := s.checkFence(m, epoch); err != nil {
 				return err
@@ -316,7 +322,7 @@ func (s *objectStore) claimIf(ctx context.Context, op *reservation, version ulid
 			}
 			observed = proto.Clone(m).(*fsmv1.RunManifest)
 		}
-		if m.OwnerNode != observed.OwnerNode || manifestToken(m) != manifestToken(observed) || epochHeld(m) != epochHeld(observed) {
+		if m.OwnerNode != observed.OwnerNode || manifestToken(m) != manifestToken(observed) {
 			return errClaimLost
 		}
 		if !epochHeld(m) && !s.claimable(m, time.Now()) {
@@ -324,7 +330,7 @@ func (s *objectStore) claimIf(ctx context.Context, op *reservation, version ulid
 		}
 		m.OwnerNode = s.node
 		m.OwnerEpoch = op.registration
-		m.LeaseExpiry = s.nextExpiry()
+		m.LeaseExpiry = s.acquisitionExpiry()
 		m.LeaseEpoch++
 		attempted = m
 		return nil
@@ -503,13 +509,23 @@ func (s *objectStore) releaseRetired(ctx context.Context, version ulid.ULID, l l
 }
 
 func (s *objectStore) releaseLeases(ctx context.Context) {
-	s.forEachOwned(func(version ulid.ULID, epoch acquisition) {
-		s.releaseLease(ctx, version, epoch)
+	s.forEachOwned(false, func(version ulid.ULID, epoch acquisition) {
+		if !epoch.epochOnly {
+			s.releaseLease(ctx, version, epoch)
+			return
+		}
+		// The single shutdown fence releases these manifests together. Roster
+		// accounting still requires individual conditional releases.
+		if l, ok := s.retire(version, epoch, false); ok && l.slot != nil {
+			if err := s.releaseAdmission(ctx, l.queue, version, l.slot); err != nil {
+				s.logger.ErrorContext(ctx, "failed to release queue admission", "error", err, versionAttr(version))
+			}
+		}
 	})
 }
 
 func manifestToken(m *fsmv1.RunManifest) acquisition {
-	return acquisition{registration: m.OwnerEpoch, epoch: m.LeaseEpoch}
+	return acquisition{registration: m.OwnerEpoch, epoch: m.LeaseEpoch, epochOnly: epochHeld(m)}
 }
 
 type execution struct{ version ulid.ULID }
@@ -565,4 +581,13 @@ func (m *Manager) endExecution(run Run, x *execution) {
 		}
 	}
 	delete(m.running, x.version)
+}
+
+// acquisitionExpiry applies only to new ownership. Existing ownership
+// is interpreted using the manifest, independently of the writer setting.
+func (s *objectStore) acquisitionExpiry() int64 {
+	if s.epochOnly {
+		return leaseUnderEpoch
+	}
+	return s.nextExpiry()
 }

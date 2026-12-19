@@ -47,6 +47,16 @@ func TestPartialClaimPass(t *testing.T) {
 	if err == nil || len(claims) != 1 || claims[0].resource.version != r.StartVersion {
 		t.Fatalf("claims=%v error=%v", claims, err)
 	}
+	s.releaseLeases(t.Context())
+	var dispatched ulid.ULID
+	m := &Manager{logger: slog.Default(), fsms: map[fsmKey]*fsm{
+		deployKey:         {resumeOne: func(_ context.Context, r *activeResource) error { dispatched = r.version; return nil }},
+		{typeName: "zzz"}: {},
+	}}
+	m.claimPass(t.Context(), s)
+	if dispatched != r.StartVersion {
+		t.Fatal("claim pass discarded its partial result")
+	}
 }
 
 // Reproduce the interval after a pending cancellation commits but before it drops its lease.
@@ -190,5 +200,66 @@ func TestOverlappingFinishes(t *testing.T) {
 	s.settleFinish(v, s.beginFinish(v))
 	if e, state := s.localFinish(v); state != finishDone || e.Err != errRunSettled {
 		t.Fatal("winner lost")
+	}
+}
+
+type ownershipCheck func(ulid.ULID) (int64, bool)
+
+func (f ownershipCheck) ownedEpoch(v ulid.ULID) (int64, bool) { return f(v) }
+
+func TestLossSweepKeepsCapturedExecution(t *testing.T) {
+	v := ulid.Make()
+	old, stop := context.WithCancelCause(t.Context())
+	next, successor := context.WithCancelCause(t.Context())
+	defer stop(nil)
+	defer successor(nil)
+	m := &Manager{logger: slog.Default(), running: map[ulid.ULID]runHandle{v: {stop: stop}}}
+	m.cancelUnleased(ownershipCheck(func(version ulid.ULID) (int64, bool) {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		m.running[version] = runHandle{stop: successor}
+		return 0, false
+	}))
+	if !errors.Is(context.Cause(old), ErrLeaseLost) || next.Err() != nil {
+		t.Fatal("lease-loss sweep stopped the wrong execution")
+	}
+}
+
+func TestShutdownWaitsForStart(t *testing.T) {
+	h := newLeaseHarness(t)
+	s := h.store("worker", time.Minute)
+	r := Run{ID: "closing", StartVersion: ulid.Make(), Action: "deploy", TypeName: "orderReq"}
+	entered, resume := make(chan struct{}), make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(resume) })
+	defer unblock()
+	h.s3.SetPrePut(func(k string) {
+		if k != s.manifestKey(r.StartVersion) {
+			return
+		}
+		h.s3.SetPrePut(nil)
+		close(entered)
+		<-resume
+	})
+	started := make(chan error, 1)
+	go func() { started <- appendStarted(s, r) }()
+	within(t, entered, 5*time.Second, "in-flight start")
+	closed := make(chan error, 1)
+	go func() { closed <- s.Close() }()
+	within(t, s.renewed, 5*time.Second, "renewal shutdown")
+	if live, err := s.readNode(t.Context(), s.node); err != nil || live.live.Fenced {
+		t.Fatal("fenced before start completed", err)
+	}
+	unblock()
+	if err := <-started; err != nil {
+		t.Fatal(err)
+	}
+	if err := <-closed; err != nil {
+		t.Fatal(err)
+	}
+	if got := mustManifest(t, s, r.StartVersion); got.OwnerNode != "" {
+		t.Fatal("shutdown stranded legacy ownership")
+	}
+	if live, err := s.readNode(t.Context(), s.node); err != nil || !live.live.Fenced {
+		t.Fatal("shutdown did not fence", err)
 	}
 }

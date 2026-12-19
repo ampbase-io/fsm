@@ -366,7 +366,7 @@ func (s *objectStore) appendStart(ctx context.Context, run Run, event *fsmv1.Sta
 			return ErrLeaseLost
 		}
 		defer s.abandon(run.StartVersion, op)
-		start.token = acquisition{registration: op.registration, epoch: 1}
+		start.token = acquisition{registration: op.registration, epoch: 1, epochOnly: s.epochOnly}
 	}
 	// 1. Acquire the resource lock. A 412 means another run holds it.
 	lockKey := s.lockKey(run)
@@ -409,7 +409,7 @@ func (s *objectStore) appendStart(ctx context.Context, run Run, event *fsmv1.Sta
 // claim.
 func (s *objectStore) startManifest(ctx context.Context, run Run, event *fsmv1.StateEvent, start *startRecord, eventKey string, runVersionBytes []byte) ([]byte, error) {
 	ownerNode := s.node
-	leaseExpiry := time.Now().Add(s.cfg.leaseTimeout()).UnixMilli()
+	leaseExpiry := s.acquisitionExpiry()
 	leaseEpoch := int64(1)
 	if start.Unowned {
 		ownerNode = ""

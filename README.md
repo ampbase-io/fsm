@@ -229,8 +229,8 @@ State is persisted through a `Store` interface with two implementations, selecte
   deployments.
 - **Object storage** (`ObjectStorage`): S3-compatible persistence (e.g.
   [Tigris](https://www.tigrisdata.com)) with no local disk dependency, using conditional writes
-  for coordination. See `docs/rfc-object-storage-backend.md` for the design; cluster
-  coordination (leases, distributed cancel, brokered queues) arrives in later phases.
+  for coordination. See [object storage](docs/rfc-object-storage-backend.md) and
+  [node liveness](docs/rfc-addendum-node-liveness.md) for the coordination protocol.
 
 ```go
 m, err := fsm.New(fsm.Config{
@@ -250,6 +250,31 @@ A run whose persisted request no longer decodes with the registered definition c
 resumed. The node that fails it releases the run and leaves it for ten lease timeouts (five
 minutes at the default) before trying again, while peers try on their own schedules; a restart
 with a fixed definition retries at once.
+
+### Rolling out node liveness
+
+Object stores register at startup. Each live process needs a unique `NodeID`.
+A restart with the same ID supersedes the old process. Protect `nodes/` and
+`nodes-epoch` from deletion, lifecycle expiry and external writes. For a cluster
+spanning regions, verify conditional writes and consistent reads with
+`cmd/storageprobe` first. On Tigris use Multi-region or Single-region.
+
+1. Deploy this version everywhere with `ObjectStorageConfig.EpochOnly` left
+   false. Each worker renews its node record and each legacy lease. All
+   workers must understand both formats before any worker writes epoch leases.
+2. Set `EpochOnly: true` on new managers to acquire runs under the node
+   registration. Heartbeats renew one node record independent of run count.
+   Queue rosters still have separate heartbeats. A claimant must fence an
+   expired registration before takeover. Application side effects can overlap
+   during a partition, so use the run fencing token at external systems.
+3. To roll back, stop all epoch writers and run compatible workers with the
+   flag off. Turning the flag off changes future acquisitions only. Keep all
+   FSMs registered for recovery. Before deploying an older binary, require
+   `manager.CountEpochRuns(ctx)` to return zero and no error while writers
+   remain quiescent. Older workers can leave epoch-held work stuck indefinitely.
+
+The library cannot enforce deployment order. For the real-bucket idle-volume
+test, set `FSM_BENCH_EPOCH_ONLY=1` to compare with the default compatibility mode.
 
 ### Event bus on a shared NATS hub
 

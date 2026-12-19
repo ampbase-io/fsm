@@ -99,6 +99,7 @@ func openBenchBucket(b testing.TB) (*ObjectStorageConfig, *requestCounter) {
 
 	return &ObjectStorageConfig{
 		Bucket:          bucket,
+		EpochOnly:       os.Getenv("FSM_BENCH_EPOCH_ONLY") == "1",
 		Client:          s3.NewFromConfig(awsCfg, func(o *s3.Options) { o.UsePathStyle = true }),
 		Prefix:          "fsm-bench/" + ulid.Make().String() + "/",
 		ArchiveDisabled: true,
