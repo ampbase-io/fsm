@@ -467,12 +467,7 @@ func (f *fsm) key() fsmKey {
 // run is dispatched even when another fails — the claims are already this node's, and an
 // undispatched claimed run would stay heartbeat-extended but never execute.
 func (m *Manager) resume(ctx context.Context, f *fsm) error {
-	resources, err := m.resumable(ctx, f)
-	if err != nil {
-		return err
-	}
-
-	var errs error
+	resources, errs := m.resumable(ctx, f)
 	for _, resource := range resources {
 		errs = errors.Join(errs, f.resumeOne(ctx, resource))
 	}
