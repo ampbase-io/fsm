@@ -90,7 +90,7 @@ func (t dispatchTracer) Start(ctx context.Context, _ string, _ ...trace.SpanStar
 	return trace.ContextWithSpan(ctx, t.span), t.span
 }
 
-func checkRefusedDispatch(t *testing.T, s *objectStore, r Run) {
+func checkRefusedDispatch(t *testing.T, s Store, r Run) {
 	t.Helper()
 	span := new(dispatchSpan)
 	m := &Manager{

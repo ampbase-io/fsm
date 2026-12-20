@@ -511,6 +511,7 @@ func (s *objectStore) appendMidRun(ctx context.Context, run Run, event *fsmv1.St
 		case manifestTerminal(m):
 			return errRunSettled
 		case string(m.LatestEventKey) == eventKey:
+			// The execution appends serially, so its next event cannot overtake this retry.
 			return errManifestNoChange
 		}
 		m.LatestEventKey = []byte(eventKey)
