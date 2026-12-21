@@ -203,7 +203,7 @@ func TestDeleteDenied(t *testing.T) {
 			}
 
 			d, here, _ := probeOver(t, s)
-			d.protect(prefixDeletes, here)
+			d.protect(prefixDeletes(), here)
 
 			assertFound(t, d.last(t), tc.want)
 		})
@@ -258,7 +258,7 @@ func TestRevokedKeyRefused(t *testing.T) {
 			}
 
 			d, here, _ := probeOver(t, s)
-			d.protect(revocation, here)
+			d.protect(revocation(), here)
 
 			assertFound(t, d.last(t), tc.want)
 		})
@@ -347,7 +347,7 @@ func TestLifecycleSpares(t *testing.T) {
 			s3.SetLifecycle(tc.rules...)
 
 			d, here, _ := probeOver(t, storeOn(s3, &rewrite{next: http.DefaultTransport, bend: tc.bend}))
-			d.protect(lifecycle, here)
+			d.protect(lifecycle(), here)
 
 			assertFound(t, d.last(t), tc.want)
 		})
@@ -1064,7 +1064,7 @@ func TestKeyDeleteDenied(t *testing.T) {
 				prove = (*driver).proveConditionalDelete
 			}
 			prove(d, here, there)
-			d.protect(keyDeletes, here)
+			d.protect(keyDeletes(), here)
 
 			assertFound(t, d.last(t), tc.want)
 			if got := sent.requests(); !slices.Equal(got, tc.sent) {
@@ -1096,4 +1096,149 @@ func wholeBucket(t *testing.T, s3 *fake.S3) map[string]string {
 		held[aws.ToString(object.Key)] = aws.ToString(head.ETag)
 	}
 	return held
+}
+
+// TestSettlingHintIsAdviceOnly pins which checks say that a key or policy changed in the last
+// minute may not have taken effect: one with a control refused for who sent it, or with a request
+// that should have been refused and was not. The check says it exactly once, on its own line,
+// however many findings it has, and no finding repeats it. It pins too that the hint decides
+// nothing: each row's verdict is the one the same answers reached before the hint existed, and a
+// check that failed for any other reason does not carry it.
+func TestSettlingHintIsAdviceOnly(t *testing.T) {
+	t.Parallel()
+
+	const hint = "if a key or policy was changed in the last minute it may not have taken effect yet"
+	forbid := func(match func(*http.Request) bool) func(*http.Request, *http.Response) *http.Response {
+		return func(req *http.Request, resp *http.Response) *http.Response {
+			if match(req) {
+				return answered(http.StatusForbidden, "")
+			}
+			return resp
+		}
+	}
+	unanswered := func(req *http.Request, resp *http.Response) *http.Response {
+		return answered(http.StatusNotImplemented, "")
+	}
+	for _, tc := range []struct {
+		name   string
+		check  protection
+		bucket func(s3 *fake.S3)
+		bend   func(*http.Request, *http.Response) *http.Response
+		strip  string
+		want   verdict
+		hinted bool
+	}{
+		// A key or a policy that has not taken effect yet.
+		{
+			name:  "a worker key refused everywhere, as one just created is",
+			check: prefixDeletes(),
+			bucket: func(s3 *fake.S3) {
+				protect(s3)
+				s3.Revoke(fakeWorker)
+			},
+			want: unclear, hinted: true,
+		},
+		{
+			name:  "a worker key refused the rehearsal's write",
+			check: keyDeletes(),
+			bucket: func(s3 *fake.S3) {
+				protect(s3)
+				s3.Revoke(fakeWorker)
+			},
+			want: unclear, hinted: true,
+		},
+		{
+			name:   "a worker key refused a listing under a permanent prefix",
+			check:  prefixDeletes(),
+			bucket: protect,
+			bend: forbid(func(req *http.Request) bool {
+				return req.Method == http.MethodGet && req.URL.Query().Get("prefix") == "fsm/runs/"
+			}),
+			want: unclear, hinted: true,
+		},
+		{
+			name:   "a worker key refused a read of a permanent key",
+			check:  keyDeletes(),
+			bucket: protect,
+			bend: forbid(func(req *http.Request) bool {
+				return req.Method == http.MethodGet && strings.HasSuffix(req.URL.Path, "/fsm/format")
+			}),
+			want: unclear, hinted: true,
+		},
+		{
+			name:   "a revoked key that still works",
+			check:  revocation(),
+			bucket: func(*fake.S3) {},
+			want:   misconfigured, hinted: true,
+		},
+		{
+			name:   "a worker key not yet denied its deletes",
+			check:  prefixDeletes(),
+			bucket: func(*fake.S3) {},
+			want:   misconfigured, hinted: true,
+		},
+		{
+			name:   "a worker key not yet denied a permanent key",
+			check:  keyDeletes(),
+			bucket: func(*fake.S3) {},
+			want:   misconfigured, hinted: true,
+		},
+
+		// Failures that waiting does not mend.
+		{name: "no worker key on this side", check: prefixDeletes(), bucket: protect, strip: workerKey, want: unclear},
+		{name: "no worker key on this side, at the permanent keys", check: keyDeletes(), bucket: protect, strip: workerKey, want: unclear},
+		{name: "no revoked key on this side", check: revocation(), bucket: protect, strip: revokedKey, want: unclear},
+		{name: "the worker control is not answered", check: prefixDeletes(), bucket: protect, bend: unanswered, want: unclear},
+		{name: "the revoked key's requests are not answered", check: revocation(), bucket: protect, bend: unanswered, want: unclear},
+		{
+			name:   "the conditional-delete check did not pass",
+			check:  keyDeletes(),
+			bucket: protect,
+			bend: func(req *http.Request, resp *http.Response) *http.Response {
+				if req.Method == http.MethodDelete && strings.Contains(req.URL.Path, "/cdel-") {
+					return answered(http.StatusNoContent, "")
+				}
+				return resp
+			},
+			want: unclear,
+		},
+
+		// Nothing to hint at.
+		{name: "worker deletes denied", check: prefixDeletes(), bucket: protect, want: passes},
+		{name: "permanent keys denied", check: keyDeletes(), bucket: protect, want: passes},
+		{name: "the revoked key refused", check: revocation(), bucket: protect, want: passes},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			s3 := fake.NewS3(t)
+			tc.bucket(s3)
+			s := storeOn(s3, &rewrite{next: http.DefaultTransport, bend: tc.bend})
+			delete(s.keys, tc.strip)
+
+			d, here, there := probeOver(t, s)
+			d.proveConditionalDelete(here, there)
+			d.protect(tc.check, here)
+
+			got := d.last(t)
+			if got.verdict != tc.want {
+				t.Fatalf("verdict %s, want %s (notes: %q)", got.verdict, tc.want, got.notes)
+			}
+			if tc.want != passes && len(got.notes) == 0 {
+				t.Fatal("a check that did not pass has no findings")
+			}
+			wantHints := 0
+			if tc.hinted {
+				wantHints = 1
+			}
+			if n := strings.Count(got.detail, hint); n != wantHints {
+				t.Errorf("the check's line carries the hint %d times, want %d: %s", n, wantHints, got.detail)
+			}
+			for _, note := range got.notes {
+				if strings.Contains(note, hint) {
+					t.Errorf("a finding repeats the hint: %s", note)
+				}
+			}
+		})
+	}
 }

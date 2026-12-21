@@ -178,9 +178,9 @@ func TestRequireApprovesNothingUnproven(t *testing.T) {
 			run: func(d *driver, here, there side) {
 				d.proveConditionalDelete(here, there)
 				for _, s := range []side{here, there} {
-					d.protect(prefixDeletes, s)
-					d.protect(revocation, s)
-					d.protect(lifecycle, s)
+					d.protect(prefixDeletes(), s)
+					d.protect(revocation(), s)
+					d.protect(lifecycle(), s)
 				}
 			},
 			check: "permanent key delete denied one",

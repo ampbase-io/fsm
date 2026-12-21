@@ -37,8 +37,11 @@ message RunManifest {
   // resource is the serialized request (the R in Request[R, W]).
   bytes resource = 12;
 
-  // latest_response is the serialized response from the most recent COMPLETE event.
-  bytes latest_response = 13;
+  // latest_response is the serialized response from the most recent COMPLETE event that carries
+  // one. It carries presence as StateEvent.response does: an empty response is not the absence
+  // of one. Manifests written before the field carried presence stored an empty response as
+  // absent and read as none supplied.
+  optional bytes latest_response = 13;
 
   string queue = 14;
 

@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"slices"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -625,5 +626,78 @@ func TestServiceHandlerOverHTTP(t *testing.T) {
 	// Two Starts, a Signal, two Waits, a History and a Cancel.
 	if n := calls.Load(); n != 7 {
 		t.Fatalf("expected the caller's interceptor on all 7 calls, saw %d", n)
+	}
+}
+
+// TestControlHaltMessageNotUTF8 verifies the control API can answer for a run halted by an error
+// whose message is not valid UTF-8, on the node that ran it: that node's waiter and its active
+// listing hold the original error, and a response string that is not valid UTF-8 does not
+// marshal.
+func TestControlHaltMessageNotUTF8(t *testing.T) { runBackends(t, testControlHaltMessageNotUTF8) }
+
+func testControlHaltMessageNotUTF8(t *testing.T, b *backend) {
+	m, _ := b.newManager(nil)
+	ctx := context.Background()
+
+	entered, held := make(chan struct{}), make(chan struct{})
+	release := sync.OnceFunc(func() { close(held) })
+	t.Cleanup(release)
+	start, _, err := m.Register[orderReq, orderResp]("garbled-rpc").
+		Start("created", func(ctx context.Context, req *Request[orderReq, orderResp]) (*Response[orderResp], error) {
+			return nil, Abort(errors.New("bad \xff bytes"))
+		}).
+		End("done", WithFinalizers(func(ctx context.Context, req *Request[orderReq, orderResp], _ RunErr) {
+			close(entered)
+			<-held
+		})).
+		Build(ctx)
+	if err != nil {
+		t.Fatalf("failed to build FSM: %v", err)
+	}
+
+	path, handler := m.ServiceHandler()
+	mux := http.NewServeMux()
+	mux.Handle(path, handler)
+	server := httptest.NewServer(mux)
+	t.Cleanup(server.Close)
+	client := fsmv1connect.NewFSMServiceClient(server.Client(), server.URL)
+
+	version, err := start(ctx, "garbled-rpc-1", NewRequest(&orderReq{}, &orderResp{}))
+	if err != nil {
+		t.Fatalf("failed to start FSM: %v", err)
+	}
+	within(t, entered, 10*time.Second, "the halted run to reach its finalizer")
+
+	const want = "bad \uFFFD bytes"
+	// The run is halted and still active while its finalizer runs.
+	listed, err := client.ListActive(ctx, connect.NewRequest(&fsmv1.ListActiveRequest{}))
+	if err != nil {
+		t.Fatalf("ListActive: %v", err)
+	}
+	var found bool
+	for _, af := range listed.Msg.GetActive() {
+		if af.GetVersion() != version.String() {
+			continue
+		}
+		found = true
+		// The object backend's listing rebuilds the error from the recorded halt; BoltDB's
+		// carries none for a run that has not finished.
+		if got := af.GetError(); got != want && got != "" {
+			t.Errorf("ListActive reports the error as %q, want %q", got, want)
+		}
+	}
+	if !found {
+		t.Errorf("ListActive did not list the halted run: %v", listed.Msg.GetActive())
+	}
+
+	release()
+	waitCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	waited, err := client.Wait(waitCtx, connect.NewRequest(&fsmv1.WaitRequest{Version: version.String()}))
+	if err != nil {
+		t.Fatalf("Wait: %v", err)
+	}
+	if got := waited.Msg.GetError(); got != want || waited.Msg.GetHaltKind() != fsmv1.HaltKind_HALT_KIND_ABORT {
+		t.Errorf("Wait reports %v %q, want an abort carrying %q", waited.Msg.GetHaltKind(), got, want)
 	}
 }

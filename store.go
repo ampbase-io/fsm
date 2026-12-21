@@ -455,6 +455,13 @@ func (s *boltStore) Active(ctx context.Context, key fsmKey) ([]*activeResource, 
 		resourcePrefixKey = bytes.Join([][]byte{[]byte(resourceType), emptyPrefix}, keySeparator)
 	)
 
+	// The index writer is held from before the scan, as record holds it across its own bolt
+	// transaction, so no FINISH or START lands between reading a run as active and seeding its
+	// row: a run that finished in that gap, its row since evicted by a later start of its id,
+	// would be seeded as waiting to start and its resume would execute it again.
+	txn := s.memDB.Txn(true)
+	defer txn.Abort()
+
 	err := s.db.View(func(tx *bbolt.Tx) error {
 		b := tx.Bucket(activeBucket)
 		eventB := tx.Bucket(eventsBucket)
@@ -497,8 +504,6 @@ func (s *boltStore) Active(ctx context.Context, key fsmKey) ([]*activeResource, 
 		return nil, err
 	}
 
-	txn := s.memDB.Txn(true)
-	defer txn.Abort()
 	for _, ae := range activeEvents {
 		// A run whose row already records an outcome was settled while the scan above was reading
 		// its still-live entry — takePending records the outcome before the FINISH that deletes the
@@ -728,14 +733,29 @@ func (s *boltStore) ListActive(ctx context.Context) ([]runSnapshot, error) {
 	return active, err
 }
 
-// errRunSettled reports that the run reached its outcome before it began executing, so this node
-// must not run it: a cancel that arrived while it waited for a runner settled it.
+// errRunSettled reports that the run is not one this node may begin executing: it reached its
+// outcome first — a cancel that arrived while it waited for a runner settled it, or it finished
+// under an earlier dispatch.
 var errRunSettled = errors.New("run settled before it started")
+
+// errRunUnverified reports that the backend could not establish whether the run is one this node
+// may begin executing: the record that would say so could not be read. It is a refusal, like
+// errRunSettled, because executing a run on the strength of an unreadable record could repeat a
+// finished one; it is a different one because the run has not been found settled.
+var errRunUnverified = errors.New("run not verified as active")
 
 // SetRunning claims the run for execution, refusing one already settled. It and takePending are
 // the two sides of the arbiter for a cancel racing a dispatch: memdb serializes writers, so the
 // check and the write cannot straddle the settle, and exactly one of them finds the run still to
 // be started.
+//
+// A dispatch can also be stale: a Resume's scan can outlive the run, whose row a later start of
+// its id then evicts. So the run must still be the one its ACTIVE entry names, or executing it
+// would repeat a finished run's side effects. The row cannot say so — a missing one is also what
+// a failed resume leaves (ForgetRun) of a run whose own start is still to dispatch it — and the
+// entry is read under the index writer, as record writes it, so no FINISH lands in between. An
+// entry that cannot be read refuses the run too (errRunUnverified); a failure after that, to
+// record a start the entry allowed, is an ordinary error the run loop carries on past.
 func (s *boltStore) SetRunning(ctx context.Context, run Run) error {
 	txn := s.memDB.Txn(true)
 	defer txn.Abort()
@@ -747,12 +767,28 @@ func (s *boltStore) SetRunning(ctx context.Context, run Run) error {
 	if rs.State == fsmv1.RunState_RUN_STATE_COMPLETE {
 		return errRunSettled
 	}
+	switch active, err := s.active(run); {
+	case err != nil:
+		return fmt.Errorf("%w: %w", errRunUnverified, err)
+	case !active:
+		return errRunSettled
+	}
 
 	if err := txn.Insert(fsmTable, runSnapshot{Run: run, State: fsmv1.RunState_RUN_STATE_RUNNING}); err != nil {
 		return err
 	}
 	txn.Commit()
 	return nil
+}
+
+// active reports whether run is still the one its ACTIVE entry names.
+func (s *boltStore) active(run Run) (bool, error) {
+	var active bool
+	err := s.db.View(func(tx *bbolt.Tx) (err error) {
+		active, err = activeIn(tx, run)
+		return err
+	})
+	return active, err
 }
 
 // runRow reads a run's row within txn. A run the index does not hold comes back as the zero
@@ -912,7 +948,10 @@ func (s *boltStore) record(ctx context.Context, run Run, event *fsmv1.StateEvent
 
 	txn := s.memDB.Txn(true)
 	defer txn.Abort()
-	var eventVersion ulid.ULID
+	var (
+		eventVersion ulid.ULID
+		stale        bool
+	)
 	err = s.db.Update(func(tx *bbolt.Tx) error {
 		activeB := tx.Bucket(activeBucket)
 		eventB := tx.Bucket(eventsBucket)
@@ -1019,6 +1058,16 @@ func (s *boltStore) record(ctx context.Context, run Run, event *fsmv1.StateEvent
 			}
 			return consumeSignals(tx, run.StartVersion, event.GetConsumedSignals())
 		case fsmv1.EventType_EVENT_TYPE_FINISH:
+			// A run that does not stack shares its ACTIVE key with every other run of its
+			// resource, so the entry there may be a later run's. Only its own run finishes it.
+			switch live, err := activeIn(tx, run); {
+			case err != nil:
+				return err
+			case !live:
+				stale = true
+				return nil
+			}
+
 			if err := eventB.Put(eventKey, eventBytes); err != nil {
 				return err
 			}
@@ -1026,14 +1075,8 @@ func (s *boltStore) record(ctx context.Context, run Run, event *fsmv1.StateEvent
 				return err
 			}
 
-			activeResource := activeB.Get(aeEventKey)
-			if activeResource == nil {
-				s.logger.WarnContext(ctx, "active event not found", "key", string(aeEventKey))
-				return nil
-			}
-
 			var ae fsmv1.ActiveEvent
-			if err := proto.Unmarshal(activeResource, &ae); err != nil {
+			if err := proto.Unmarshal(activeB.Get(aeEventKey), &ae); err != nil {
 				return err
 			}
 			ae.EndEvent = eventKey
@@ -1068,9 +1111,32 @@ func (s *boltStore) record(ctx context.Context, run Run, event *fsmv1.StateEvent
 		s.logger.ErrorContext(ctx, "failed to append event", "error", err)
 		return ulid.ULID{}, err
 	}
+	if stale {
+		s.logger.WarnContext(ctx, "run is not the active one, its finish records nothing", "key", string(aeEventKey), versionAttr(run.StartVersion))
+		return ulid.ULID{}, dropIncompleteRow(txn, run)
+	}
 	txn.Commit()
 
 	return eventVersion, nil
+}
+
+// dropIncompleteRow removes the row a stale dispatch left for a run that is no longer the active
+// one, leaving its waiters to its history: nothing else would ever complete that row. A row that
+// already records the run's outcome stands, since it is what the run's own FINISH wrote and holds
+// the outcome as the run returned it.
+func dropIncompleteRow(txn *memdb.Txn, run Run) error {
+	rs, err := runRow(txn, run.StartVersion)
+	if err != nil {
+		return err
+	}
+	if rs.State != fsmv1.RunState_RUN_STATE_PENDING && rs.State != fsmv1.RunState_RUN_STATE_RUNNING {
+		return nil
+	}
+	if err := txn.Delete(fsmTable, rs); err != nil {
+		return err
+	}
+	txn.Commit()
+	return nil
 }
 
 func (s *boltStore) History(ctx context.Context, runVersion ulid.ULID) (*fsmv1.HistoryEvent, error) {

@@ -71,6 +71,10 @@ type findings struct {
 	broken        []finding
 	misconfigured []finding
 	unanswered    []finding
+
+	// unsettled marks findings a key or policy changed moments ago would also produce. It is
+	// advice for whoever reads the check and takes no part in its verdict.
+	unsettled bool
 }
 
 // fault records storage answering wrongly.
@@ -891,6 +895,11 @@ func counterVerdict(ra, rb answer, burst int, aborted bool, final string) (verdi
 	}
 
 	detail := fmt.Sprintf("%d increments from each side, %d acknowledged (%d and %d), counter %q", burst, len(claimed), len(ra.Values), len(rb.Values), strings.TrimSpace(final))
+	// Only where the counter and the acknowledged values agree so far: a counter that failed
+	// either test above must not be described as holding to anything.
+	if aborted && err == nil && len(notes) == 0 && len(claimed) > 0 {
+		detail += "; " + surplus(last, len(claimed), claimed[len(claimed)-1])
+	}
 	if !aborted {
 		if len(claimed) != 2*burst {
 			notes = append(notes, fmt.Sprintf("%d of %d increments completed with no aborts injected: %s %s", len(claimed), 2*burst, ra.Err, rb.Err))
@@ -907,6 +916,19 @@ func counterVerdict(ra, rb answer, burst int, aborted bool, final string) (verdi
 		return unclear, notes, detail
 	}
 	return verdictOf(notes, fails), notes, detail
+}
+
+// surplus says how a counter under aborts compares with what was acknowledged, for a counter no
+// value was allocated twice from and that is not below the highest one acknowledged. It reports
+// what was observed and no cause: a counter above the acknowledged count is what an increment
+// applied without its side learning so leaves behind, and an injected abort, a timeout and a lost
+// response all do that alike. The probe sees the surplus, not which of them it was.
+func surplus(counter int64, acknowledged int, highest int64) string {
+	beyond := counter - int64(acknowledged)
+	if beyond == 0 {
+		return fmt.Sprintf("the highest acknowledged value is %d, and the counter equals the %d acknowledged", highest, acknowledged)
+	}
+	return fmt.Sprintf("the highest acknowledged value is %d, and the counter is %d above the %d acknowledged, which is consistent with increments applied without being acknowledged", highest, beyond, acknowledged)
 }
 
 func (d *driver) counter(a, b side, routed, aborted bool) {
