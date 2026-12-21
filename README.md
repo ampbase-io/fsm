@@ -371,10 +371,16 @@ come from the global tracer provider.
 | `fsm.lease.renewals` | counter | `fsm.lease.result` |
 | `fsm.queue.depth` | gauge | `fsm.queue` |
 | `fsm.queue.commits` | counter | `fsm.queue` |
+| `fsm.run.cleanup.failures` | counter | `fsm.cleanup.step` (`lock`, `cancel_sentinel`, `history`, `queue_slot`) |
 
 A run is recorded once, when its finisher returns, by the node that finishes it. Its duration
 runs from submission through its finalizers, whether it succeeded or halted. A run resumed after a
 crash is counted by the node that resumes it, not the one that stopped.
+
+On the object backend a run is finished once its manifest says so. What follows — deleting its
+lock and cancel sentinel, writing its history record, freeing its queue slot — cannot fail the
+run: a step that fails is logged, counted in `fsm.run.cleanup.failures`, and repaired later by the
+same passes that repair a crash at that point.
 
 A transition can run for hours, so the duration histograms carry explicit bucket advice up to
 4 h for an SDK with no View. The recommended configuration is a base-2 exponential histogram,
