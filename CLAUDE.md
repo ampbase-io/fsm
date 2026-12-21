@@ -73,7 +73,10 @@ backend's distributed-execution design is the active work.
   (manager.go), `nodeIdentified` (fsm.go). BoltDB implements none of the lease-shaped ones, so it
   is excluded structurally rather than by a nil check.
 - `store.go` — the BoltDB implementation. `boltStore` is memdb-backed and private; the object
-  impl is `objectStore`.
+  impl is `objectStore`. A dispatch can be stale — a Resume's scan outlived the run — so `SetRunning`
+  claims only a run the index holds as incomplete (`Start` and `Active` put the row there; `Active`
+  holds the index writer across its scan), and a FINISH records only for the run its ACTIVE entry
+  names (`activeIn`): one from any other run writes nothing and drops its row.
 - `objstore_store.go` / `objstore_lease.go` / `objstore_cancel.go` / `objstore.go` — the object
   backend: Append + queries + WaitRun; leases and `lease_epoch` fencing (a run that failed to
   resume keeps a `leaseReleasing` slot, which `reserveClaim` refuses until a timer clears it —
