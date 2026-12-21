@@ -23,21 +23,30 @@
 // both machines:
 //
 //	FSM_PROBE_WORKER_ACCESS_KEY_ID, FSM_PROBE_WORKER_SECRET_ACCESS_KEY
-//	    the key workers will run with. It must be refused a delete under each permanent prefix.
+//	    the key workers will run with. It must be refused a delete under each permanent prefix
+//	    and of each permanent key.
 //	FSM_PROBE_REVOKED_ACCESS_KEY_ID, FSM_PROBE_REVOKED_SECRET_ACCESS_KEY
 //	    a key that worked and has been revoked. Every request it signs must be refused.
 //	FSM_PROBE_KEY_PREFIX
 //	    the store's ObjectStorageConfig.Prefix, "fsm/" by default.
 //	FSM_PROBE_PERMANENT_PREFIXES
-//	    the prefixes under it that nothing may delete from, comma-separated.
+//	    the prefixes under it that nothing may delete from, comma-separated. It may add to
+//	    format 2's own, which are fixed here, and may not leave one of them out.
+//
+// A protection check that was skipped, not sent or not answered withholds the format 2 approval
+// like one that failed: an approval says every one of them was seen to hold, from both sides.
 //
 // The serving side performs whatever its port is asked, as the probe's own key and as the worker
 // key, so that port must be reachable only over the private network between the two machines.
 //
 // The probe never writes under a permanent prefix, and the deletes it sends there name a key that
-// does not exist, so a bucket that fails to refuse one loses nothing. For the same reason it
-// cannot test a rule on a single key such as the format record: the only request that would is a
-// delete of that key.
+// does not exist, so a bucket that fails to refuse one loses nothing. A permanent single key, the
+// format record or nodes-epoch, cannot be named that way. What is sent at each is one conditional
+// delete under an ETag no object carries, as the worker key, and only once this run has shown
+// from that side that such a delete removes nothing. So an approval says the worker key was
+// refused a conditional delete of those two keys; a plain or a multi-object delete of them is
+// never sent, and that they too are refused rests on the policy denying the action whatever
+// headers it arrives with.
 package main
 
 import (
@@ -50,6 +59,7 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -94,10 +104,18 @@ func (k keyPair) complete() bool {
 	return k.id != "" && k.secret != ""
 }
 
-// defaultPermanent is format 2's prefixes that are never deleted from, relative to the store's
-// key prefix. The two permanent single keys, format and nodes-epoch, are absent on purpose: see
-// the package comment.
-const defaultPermanent = "runs/,runs-by-resource/,runs-by-parent/,nodes/"
+// permanentPrefixes is format 2's prefixes that are never deleted from, relative to the store's
+// key prefix, and permanentKeys its single keys that never are. The source is the object layout in
+// docs/rfc-object-storage-commit-and-discovery-reference.md. fsmtest/fake keeps its own copy for
+// the writes it guards, which this command cannot import outside its tests; a test holds the two
+// equal. Configuration may add a prefix and can remove neither.
+func permanentPrefixes() []string {
+	return []string{"runs/", "runs-by-resource/", "runs-by-parent/", "nodes/"}
+}
+
+func permanentKeys() []string {
+	return []string{"format", "nodes-epoch"}
+}
 
 type settings struct {
 	region     string
@@ -168,7 +186,7 @@ func settingsFrom(e environ) settings {
 
 		protections: e.or("FSM_PROBE_PROTECTIONS", protectionsSkipped),
 		keyPrefix:   strings.TrimSuffix(e.or("FSM_PROBE_KEY_PREFIX", "fsm/"), "/") + "/",
-		permanent:   strings.Split(e.or("FSM_PROBE_PERMANENT_PREFIXES", defaultPermanent), ","),
+		permanent:   strings.Split(e.or("FSM_PROBE_PERMANENT_PREFIXES", strings.Join(permanentPrefixes(), ",")), ","),
 		keys:        map[string]keyPair{workerKey: e.keyPair(workerKey), revokedKey: e.keyPair(revokedKey)},
 	}
 }
@@ -180,6 +198,9 @@ func (cfg settings) validate() error {
 	default:
 		return fmt.Errorf("FSM_PROBE_PROTECTIONS is %q, want skip or require", cfg.protections)
 	}
+	if cfg.region == cfg.peerRegion {
+		return fmt.Errorf("FSM_PROBE_REGION and FSM_PROBE_PEER_REGION are both %q: a check is recorded by the side it ran from, so one side's result would stand for the other's", cfg.region)
+	}
 	for who, pair := range cfg.keys {
 		if halfSet := !pair.unset() && !pair.complete(); halfSet {
 			return fmt.Errorf("the %s key is half set: FSM_PROBE_%s_ACCESS_KEY_ID and FSM_PROBE_%s_SECRET_ACCESS_KEY go together", who, strings.ToUpper(who), strings.ToUpper(who))
@@ -190,7 +211,12 @@ func (cfg settings) validate() error {
 			return fmt.Errorf("FSM_PROBE_PERMANENT_PREFIXES entry %q contains a space: a prefix that names nothing would be reported as unprotected", prefix)
 		}
 		if !strings.HasSuffix(prefix, "/") {
-			return fmt.Errorf("FSM_PROBE_PERMANENT_PREFIXES entry %q is a key, not a prefix ending in a slash: the only request that tests a rule on one key is a delete of it, which the probe will not send", prefix)
+			return fmt.Errorf("FSM_PROBE_PERMANENT_PREFIXES entry %q is a key, not a prefix ending in a slash: the permanent single keys are fixed, and a delete of any other key is not one the probe will send", prefix)
+		}
+	}
+	for _, mandatory := range permanentPrefixes() {
+		if !slices.Contains(cfg.permanent, mandatory) {
+			return fmt.Errorf("FSM_PROBE_PERMANENT_PREFIXES leaves out %q: it may add to format 2's permanent prefixes, never remove one", mandatory)
 		}
 	}
 	return nil

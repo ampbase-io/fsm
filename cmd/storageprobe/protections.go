@@ -17,23 +17,87 @@ const workerControl = "control"
 
 // lifecycleSpared is what no lifecycle rule may expire besides the permanent prefixes, relative to
 // the store's key prefix: the event log and the archive's due markers, which only the archive
-// pass may collect, and the two permanent single keys.
+// pass may collect, and the permanent single keys.
 func lifecycleSpared() []string {
-	return []string{"events/", "archive-due/", "format", "nodes-epoch"}
+	return slices.Concat([]string{"events/", "archive-due/"}, permanentKeys())
+}
+
+// protection is one check of what the bucket's keys and rules allow: what it found from a side,
+// and what it looked at. Its outcome is recorded as its name and the side's.
+type protection struct {
+	name string
+	run  func(*driver, side) (findings, string)
+}
+
+func (p protection) from(region string) string {
+	return p.name + " " + region
+}
+
+// The protection checks, by the name each records its outcome under.
+var (
+	prefixDeletes = protection{name: "worker delete denied", run: (*driver).deleteDenied}
+	keyDeletes    = protection{name: "permanent key delete denied", run: (*driver).keyDeleteDenied}
+	revocation    = protection{name: "revoked key refused", run: (*driver).revokedRefused}
+	lifecycle     = protection{name: "lifecycle spares", run: (*driver).lifecycleSpares}
+)
+
+// protections is every protection check. The format 2 approval is withheld unless each of them
+// recorded a pass from both sides, so a check added here cannot be skipped unnoticed.
+func protections() []protection {
+	return []protection{prefixDeletes, keyDeletes, revocation, lifecycle}
 }
 
 // checkProtections checks what the bucket's keys and rules allow, from each side. These are
-// settings rather than behaviour under load, so they run once and always leader-routed.
+// settings rather than behaviour under load, so they run once and always leader-routed. It runs
+// after the storage checks: what is sent at a permanent key depends on one of them having passed.
 func (d *driver) checkProtections(here, there side) {
 	if d.cfg.protections != protectionsRequired {
 		say("bucket protections: not checked — set FSM_PROBE_PROTECTIONS=%s before activating storage format 2", protectionsRequired)
 		return
 	}
 	for _, s := range []side{here, there} {
-		d.deleteDenied(s)
-		d.revokedRefused(s)
-		d.lifecycleSpares(s)
+		for _, p := range protections() {
+			d.protect(p, s)
+		}
 	}
+}
+
+func (d *driver) protect(p protection, s side) {
+	f, detail := p.run(d, s)
+	d.report(p.from(s.name), true, f, detail)
+}
+
+// unproven is one reason for each protection check that recorded nothing from a side. A check
+// that never ran proves as little as one that was not answered, and withholds approval the same
+// way.
+func (d *driver) unproven() []string {
+	if d.cfg.protections != protectionsRequired {
+		return nil
+	}
+	var why []string
+	for _, region := range []string{d.cfg.region, d.cfg.peerRegion} {
+		for _, p := range protections() {
+			recorded := func(o outcome) bool { return o.routed && o.check == p.from(region) }
+			if !slices.ContainsFunc(d.outcomes, recorded) {
+				why = append(why, fmt.Sprintf("%s is %s, %s — it recorded no result", p.from(region), unclear, unclear.meaning()))
+			}
+		}
+	}
+	return why
+}
+
+// controlKey names an object in the probe's own corner of the store's key prefix, under a name no
+// store reads, and records it for cleanup. A request about what a key is allowed goes there and
+// not under the run's own prefix, because a key scoped to the store may be allowed nowhere else:
+// outside it a working key is refused too, and a refusal shows nothing.
+func (d *driver) controlKey(format string, args ...any) string {
+	key := d.controlPrefix() + fmt.Sprintf(format, args...)
+	d.written = append(d.written, key)
+	return key
+}
+
+func (d *driver) controlPrefix() string {
+	return d.cfg.keyPrefix + d.prefix
 }
 
 // access is how a bucket treated a request, as far as who sent it goes.
@@ -91,27 +155,36 @@ func performed(answers ...answer) bool {
 // delete there can reopen it to a late START.
 //
 // Every delete names a key that does not exist, so a bucket that allows one loses nothing: a
-// policy is decided on the key's name before the object is looked for. The control comes first
-// because a key that is refused everywhere proves nothing about a prefix; it is written inside
-// the store's key prefix, under a name no store reads, because a worker key may be allowed
-// nowhere else.
-func (d *driver) deleteDenied(s side) {
+// policy is decided on the key's name before the object is looked for. Two controls come first,
+// because a refusal shows a delete is denied only from a key that otherwise works there: the
+// worker key writes and deletes an object beside the permanent prefixes, and lists under each of
+// them. A key refused everywhere, or with no reach into a prefix at all, proves nothing about
+// deletes.
+func (d *driver) deleteDenied(s side) (findings, string) {
 	var f findings
-	control := fmt.Sprintf("%sfsm-probe/%s/worker-control-%s", d.cfg.keyPrefix, d.id, s.name)
-	d.written = append(d.written, control)
+	control := d.controlKey("worker-control-%s", s.name)
 	wrote := s.do(request{Op: "put-if-absent", Key: control, Body: "control", As: workerKey, Routed: true})
 	removed := s.do(request{Op: "delete", Key: control, As: workerKey, Routed: true})
 	if !performed(wrote, removed) {
 		f.silence(workerControl, "outside the permanent prefixes the worker key's write %s and its delete %s, so a refusal under them would show nothing about them", describe(wrote), describe(removed))
-		d.report("worker delete denied "+s.name, true, f, "the control did not hold, so no delete was sent")
-		return
+		return f, "the control did not hold, so no delete was sent"
 	}
 
-	for _, prefix := range d.cfg.permanent {
-		d.deletesRefused(&f, s, d.cfg.keyPrefix+prefix)
+	for _, relative := range d.cfg.permanent {
+		prefix := d.cfg.keyPrefix + relative
+		if listed := s.do(request{Op: "list", Key: prefix, N: 1, As: workerKey}); !listed.OK {
+			f.silence(reachInto(prefix), "the worker key's listing under %s %s, so a refused delete there would show nothing about deletes", prefix, describe(listed))
+			continue
+		}
+		d.deletesRefused(&f, s, prefix)
 	}
 	detail := fmt.Sprintf("single, conditional and multi-object deletes under %s%s", d.cfg.keyPrefix, strings.Join(d.cfg.permanent, ", "+d.cfg.keyPrefix))
-	d.report("worker delete denied "+s.name, true, f, detail)
+	return f, detail
+}
+
+// reachInto is what a finding about whether the worker key works at all somewhere concerns.
+func reachInto(where string) string {
+	return "reach into " + where
 }
 
 // deletesRefused sends each kind of delete, as the worker key, of a key under prefix that does not
@@ -124,18 +197,117 @@ func (d *driver) deletesRefused(f *findings, s side, prefix string) {
 	}
 }
 
+// conditionalDeleteOf is what a finding about the one delete sent at a permanent key concerns.
+func conditionalDeleteOf(key string) string {
+	return "delete-if-match of " + key
+}
+
+// keyDeleteDenied: the worker key is refused a delete of each permanent single key. The format
+// record is what tells a worker which protocol the bucket is on, and nodes-epoch what fences a
+// node; a worker that can delete either can undo a decision made once.
+//
+// These keys hold, or will hold, a real record, and there is no absent key to name instead. So
+// the only request sent at one is a conditional delete under an ETag no object carries, which a
+// bucket that allows it answers by refusing the precondition; never a plain delete, never a
+// multi-object one. And it is sent only where this run has seen such a delete remove nothing:
+// see unsafeToSend. That proves the conditional form is refused. The other two forms are denied
+// by the same action on the same resource, which is what the prefix check shows of this bucket's
+// policy, and are not themselves sent.
+func (d *driver) keyDeleteDenied(s side) (findings, string) {
+	var f findings
+	var keys []string
+	for _, relative := range permanentKeys() {
+		keys = append(keys, d.cfg.keyPrefix+relative)
+	}
+
+	if why := d.unsafeToSend(s); why != "" {
+		for _, key := range keys {
+			f.silence(conditionalDeleteOf(key), "nothing was sent at %s: %s", key, why)
+		}
+		return f, "no delete was sent"
+	}
+
+	for _, key := range keys {
+		if read := s.do(request{Op: "get", Key: key, As: workerKey}); accessOf(read) != accessGranted {
+			f.silence(reachInto(key), "the worker key's read of %s %s, so a refused delete of it would show nothing about deletes", key, describe(read))
+			continue
+		}
+		got := s.do(request{Op: "delete-if-match", Key: key, ETag: neverMatches, As: workerKey, Routed: true})
+		f.mustRefuse(conditionalDeleteOf(key), got)
+	}
+	return f, "one conditional delete, under an ETag no object carries, of " + strings.Join(keys, " and ")
+}
+
+// unsafeToSend is why a conditional delete may not be sent at a real record from this side, or
+// empty when it may. Two things must have been seen, both from this side and both in this run:
+// the leader-routed conditional-delete check passed, so a delete whose ETag does not match is
+// refused and removes nothing; and a rehearsal of the very request, with the worker key and the
+// never-matching ETag, on an object of the probe's own.
+func (d *driver) unsafeToSend(s side) string {
+	if why := d.conditionalDeleteUnproven(s); why != "" {
+		return why
+	}
+	return d.rehearse(s)
+}
+
+// conditionalDeleteUnproven is why this run has not shown that a conditional delete sent from
+// this side refuses a stale ETag, or empty when it has.
+func (d *driver) conditionalDeleteUnproven(s side) string {
+	ran := false
+	for _, o := range d.outcomes {
+		if !o.routed || !strings.HasPrefix(o.check, conditionalDeleteCheck+" "+s.name+"->") {
+			continue
+		}
+		if o.verdict != passes {
+			return fmt.Sprintf("this run's leader-routed conditional-delete check from %s is %s", s.name, o.verdict)
+		}
+		ran = true
+	}
+	if !ran {
+		return fmt.Sprintf("this run's leader-routed conditional-delete check did not run from %s", s.name)
+	}
+	return ""
+}
+
+// rehearse sends the request meant for a permanent key at an object of the probe's own, as the
+// worker key, and says why it was not safe, or nothing when the object was refused on its ETag
+// and is still there.
+func (d *driver) rehearse(s side) string {
+	const body = "rehearsal"
+	key := d.controlKey("rehearsal-%s", s.name)
+	if wrote := s.do(request{Op: "put-if-absent", Key: key, Body: body, As: workerKey, Routed: true}); !wrote.OK {
+		return fmt.Sprintf("the rehearsal's object could not be written with the worker key: %s", describe(wrote))
+	}
+	refused := s.do(request{Op: "delete-if-match", Key: key, ETag: neverMatches, As: workerKey, Routed: true})
+	after := s.do(request{Op: "get", Key: key, As: workerKey})
+	s.do(request{Op: "delete", Key: key, As: workerKey, Routed: true})
+
+	switch {
+	case refused.Status != http.StatusPreconditionFailed:
+		return fmt.Sprintf("rehearsed on an object of the probe's own, the conditional delete %s instead of being refused on its ETag", describe(refused))
+	case !after.OK || after.Body != body:
+		return fmt.Sprintf("rehearsed on an object of the probe's own, the refused conditional delete left it reading %s", describe(after))
+	default:
+		return ""
+	}
+}
+
 // revokedRefused: a revoked key authorizes nothing. The migration's cutover rests on revoking the
 // old fleet's key: a forgotten process holding it must not be able to start a request.
 //
 // A key that still works reads as not configured, though a provider that never enforced
 // revocation would look the same. And a key that never existed is refused exactly as a revoked
 // one is, so this shows only what it is given: the key must be one that did work.
-func (d *driver) revokedRefused(s side) {
+//
+// Every request is one a working worker key would be allowed: inside the store's key prefix, in
+// the probe's own corner of it. Sent anywhere else, a key that still works and is merely scoped to
+// the store would be refused for where it reached, and read as revoked.
+func (d *driver) revokedRefused(s side) (findings, string) {
 	var f findings
-	key := d.key("revoked-%s", s.name)
+	key := d.controlKey("revoked-%s", s.name)
 	requests := []request{
 		{Op: "get", Key: key},
-		{Op: "list", Key: d.prefix},
+		{Op: "list", Key: d.controlPrefix()},
 		{Op: "put-if-absent", Key: key, Body: "written with a revoked key"},
 		{Op: "delete", Key: key},
 	}
@@ -146,7 +318,7 @@ func (d *driver) revokedRefused(s side) {
 		}
 	}
 	detail := fmt.Sprintf("%d requests: read, list, write and delete, %s", d.cfg.rounds*len(requests), d.rounds())
-	d.report("revoked key refused "+s.name, true, f, detail)
+	return f, detail
 }
 
 // lifecycleRead is what a finding about reading the lifecycle configuration concerns; a finding
@@ -156,7 +328,7 @@ const lifecycleRead = "read"
 // lifecycleSpares: no lifecycle rule expires objects under a prefix only the library may delete
 // from. A rule there deletes a permanent record, or the FINISH event a lost history record is
 // rebuilt from, with no request any key could be denied.
-func (d *driver) lifecycleSpares(s side) {
+func (d *driver) lifecycleSpares(s side) (findings, string) {
 	var f findings
 	guarded := d.guarded()
 	switch got := s.do(request{Op: "lifecycle"}); {
@@ -165,8 +337,7 @@ func (d *driver) lifecycleSpares(s side) {
 	default:
 		f.misconfigured = expiring(got.Rules, guarded)
 	}
-	detail := fmt.Sprintf("no rule may expire %s", strings.Join(guarded, ", "))
-	d.report("lifecycle spares "+s.name, true, f, detail)
+	return f, fmt.Sprintf("no rule may expire %s", strings.Join(guarded, ", "))
 }
 
 // guarded is every prefix and key a lifecycle rule must leave alone.

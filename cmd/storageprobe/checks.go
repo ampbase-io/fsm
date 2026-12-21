@@ -387,14 +387,14 @@ func (d *driver) refusals(routed map[verdict]int) []string {
 			why = append(why, fmt.Sprintf("%d of %d leader-routed checks are %s, %s", n, checks(routed), v, v.meaning()))
 		}
 	}
-	return why
+	return append(why, d.unproven()...)
 }
 
 // approval says what a passing run approved. Without the protection checks that is today's format
 // only: nothing was learned about what a worker key may delete.
 func (d *driver) approval() string {
 	if d.cfg.protections == protectionsRequired {
-		return "approved for deployment across regions, and its keys and lifecycle rules for storage format 2"
+		return "approved for deployment across regions, and its keys and lifecycle rules for storage format 2; on the permanent single keys the worker key was refused a conditional delete, and no other delete of them was sent"
 	}
 	return "approved for deployment across regions on today's storage format; the bucket's keys and lifecycle rules were not checked (FSM_PROBE_PROTECTIONS=require), so this does not approve activating format 2"
 }
@@ -927,6 +927,10 @@ func (d *driver) counter(a, b side, routed, aborted bool) {
 	d.record(label, routed, v, detail, notes)
 }
 
+// conditionalDeleteCheck is the name conditionalDelete records under. The protection checks look
+// it up: nothing is sent at a permanent key from a side where it did not pass.
+const conditionalDeleteCheck = "conditional delete"
+
 // conditionalDelete: a delete under If-Match removes the object its etag was read from and
 // refuses one that has changed since. The backend releases a resource lock this way, so a refusal
 // that deleted anyway would let a start take a resource another run holds.
@@ -970,7 +974,7 @@ func (d *driver) conditionalDelete(writer, reader side, routed bool) {
 			notes = append(notes, fmt.Sprintf("round %d: the matching delete %s", round, describe(matched)))
 		}
 	}
-	d.check("conditional delete", writer, reader, routed, verdictOf(notes, fails), d.rounds(), notes)
+	d.check(conditionalDeleteCheck, writer, reader, routed, verdictOf(notes, fails), d.rounds(), notes)
 }
 
 // deleteThenRecreate asks whether an etag read before a delete can remove the object that takes

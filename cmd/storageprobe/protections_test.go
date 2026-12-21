@@ -1,6 +1,7 @@
 package main
 
 import (
+	"maps"
 	"net/http"
 	"slices"
 	"strings"
@@ -9,6 +10,7 @@ import (
 
 	"github.com/ampbase-io/fsm/fsmtest/fake"
 	"github.com/aws/aws-sdk-go-v2/aws"
+	awss3 "github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 )
 
@@ -23,8 +25,35 @@ func isBatchDelete(req *http.Request) bool {
 }
 
 // The permanent prefixes as a bucket holds them, and each kind of delete the check sends.
-func permanentPrefixes() []string {
+func spelledPrefixes() []string {
 	return []string{"fsm/runs/", "fsm/runs-by-resource/", "fsm/runs-by-parent/", "fsm/nodes/"}
+}
+
+// The permanent single keys as a bucket holds them.
+func spelledKeys() []string {
+	return []string{"fsm/format", "fsm/nodes-epoch"}
+}
+
+// TestPermanentSetIsTheLayouts pins the probe's permanent prefixes and keys to the reference's
+// object layout, spelt out here, and to the copy the fake guards writes by. Dropping one from
+// either list fails this.
+func TestPermanentSetIsTheLayouts(t *testing.T) {
+	t.Parallel()
+
+	wantPrefixes := []string{"runs/", "runs-by-resource/", "runs-by-parent/", "nodes/"}
+	wantKeys := []string{"format", "nodes-epoch"}
+	if got := permanentPrefixes(); !slices.Equal(got, wantPrefixes) {
+		t.Errorf("the probe's permanent prefixes are %q, want %q", got, wantPrefixes)
+	}
+	if got := permanentKeys(); !slices.Equal(got, wantKeys) {
+		t.Errorf("the probe's permanent keys are %q, want %q", got, wantKeys)
+	}
+	if got := fake.PermanentPrefixes(); !slices.Equal(got, wantPrefixes) {
+		t.Errorf("the fake's permanent prefixes are %q, want %q", got, wantPrefixes)
+	}
+	if got := fake.PermanentKeys(); !slices.Equal(got, wantKeys) {
+		t.Errorf("the fake's permanent keys are %q, want %q", got, wantKeys)
+	}
 }
 
 // deletesUnder is what the denial check's findings are about: each named op under each prefix.
@@ -86,7 +115,7 @@ func TestEntryStatus(t *testing.T) {
 func TestDeleteDenied(t *testing.T) {
 	t.Parallel()
 
-	all := permanentPrefixes()
+	all := spelledPrefixes()
 	for _, tc := range []struct {
 		name   string
 		bucket func(s3 *fake.S3)
@@ -149,6 +178,19 @@ func TestDeleteDenied(t *testing.T) {
 			want: found{unanswered: []string{workerControl}},
 		},
 		{name: "this side was given no worker key", bucket: protect, strip: true, want: found{unanswered: []string{workerControl}}},
+		{
+			// A key with no reach into a prefix is refused a delete there whatever the policy
+			// says of deletes, so its refusals must not pass.
+			name:   "the worker key cannot so much as list under one prefix",
+			bucket: protect,
+			bend: func(req *http.Request, resp *http.Response) *http.Response {
+				if req.Method == http.MethodGet && req.URL.Query().Get("prefix") == "fsm/nodes/" {
+					return answered(http.StatusForbidden, "")
+				}
+				return resp
+			},
+			want: found{unanswered: []string{"reach into fsm/nodes/"}},
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -161,7 +203,7 @@ func TestDeleteDenied(t *testing.T) {
 			}
 
 			d, here, _ := probeOver(t, s)
-			d.deleteDenied(here)
+			d.protect(prefixDeletes, here)
 
 			assertFound(t, d.last(t), tc.want)
 		})
@@ -181,6 +223,13 @@ func TestRevokedKeyRefused(t *testing.T) {
 	}{
 		{name: "the key was revoked", bucket: protect},
 		{name: "the key still works", bucket: func(*fake.S3) {}, want: found{misconfigured: everyRequest}},
+		{
+			// A working key scoped to the store is refused anywhere outside it. Every request
+			// must go where such a key is allowed, or it reads as revoked.
+			name:   "the key still works and is scoped to the store's prefix",
+			bucket: func(s3 *fake.S3) { s3.Confine(fakeRevoked, "fsm/") },
+			want:   found{misconfigured: everyRequest},
+		},
 		{
 			name:   "the provider answers a revoked key 401 where another answers 403",
 			bucket: protect,
@@ -209,7 +258,7 @@ func TestRevokedKeyRefused(t *testing.T) {
 			}
 
 			d, here, _ := probeOver(t, s)
-			d.revokedRefused(here)
+			d.protect(revocation, here)
 
 			assertFound(t, d.last(t), tc.want)
 		})
@@ -298,7 +347,7 @@ func TestLifecycleSpares(t *testing.T) {
 			s3.SetLifecycle(tc.rules...)
 
 			d, here, _ := probeOver(t, storeOn(s3, &rewrite{next: http.DefaultTransport, bend: tc.bend}))
-			d.lifecycleSpares(here)
+			d.protect(lifecycle, here)
 
 			assertFound(t, d.last(t), tc.want)
 		})
@@ -446,19 +495,24 @@ func TestProtectionsAreAskedOfBothSides(t *testing.T) {
 	delete(far.keys, workerKey)
 
 	d, here, there := probeBetween(t, storeOn(s3, http.DefaultTransport), far)
+	d.proveConditionalDelete(here, there)
+	proved := len(d.outcomes)
 	d.checkProtections(here, there)
 
 	want := []struct {
 		check   string
 		verdict verdict
 	}{
-		{"worker delete denied one", passes}, {"revoked key refused one", passes}, {"lifecycle spares one", passes},
-		{"worker delete denied two", unclear}, {"revoked key refused two", passes}, {"lifecycle spares two", passes},
+		{"worker delete denied one", passes}, {"permanent key delete denied one", passes},
+		{"revoked key refused one", passes}, {"lifecycle spares one", passes},
+		{"worker delete denied two", unclear}, {"permanent key delete denied two", unclear},
+		{"revoked key refused two", passes}, {"lifecycle spares two", passes},
 	}
-	if len(d.outcomes) != len(want) {
-		t.Fatalf("%d outcomes, want %d: %v", len(d.outcomes), len(want), d.outcomes)
+	got := d.outcomes[proved:]
+	if len(got) != len(want) {
+		t.Fatalf("%d outcomes, want %d: %v", len(got), len(want), got)
 	}
-	for i, o := range d.outcomes {
+	for i, o := range got {
 		if o.check != want[i].check || o.verdict != want[i].verdict || !o.routed {
 			t.Errorf("outcome %d is %q %s routed=%t, want %q %s and counted (notes: %v)", i, o.check, o.verdict, o.routed, want[i].check, want[i].verdict, o.notes)
 		}
@@ -608,6 +662,7 @@ func TestNewChecksSendEveryRequestLeaderRouted(t *testing.T) {
 	d.listAfterDelete(here, there, true)
 	d.listOrder(here, there, true)
 	d.listPagination(here, there, true)
+	d.proveConditionalDelete(here, there)
 	d.checkProtections(here, there)
 
 	for _, o := range d.outcomes {
@@ -650,7 +705,7 @@ func TestSettingsReadTheKeysAndPrefixes(t *testing.T) {
 	cfg := settingsFrom(environment(map[string]string{
 		"FSM_PROBE_PROTECTIONS":               "require",
 		"FSM_PROBE_KEY_PREFIX":                "tenant",
-		"FSM_PROBE_PERMANENT_PREFIXES":        "runs/,nodes/",
+		"FSM_PROBE_PERMANENT_PREFIXES":        "runs/,runs-by-resource/,runs-by-parent/,nodes/,tenants/",
 		"FSM_PROBE_WORKER_ACCESS_KEY_ID":      "worker-id",
 		"FSM_PROBE_WORKER_SECRET_ACCESS_KEY":  "worker-secret",
 		"FSM_PROBE_REVOKED_ACCESS_KEY_ID":     "revoked-id",
@@ -664,7 +719,7 @@ func TestSettingsReadTheKeysAndPrefixes(t *testing.T) {
 		t.Fatalf("protections %q", cfg.protections)
 	case cfg.keyPrefix != "tenant/":
 		t.Fatalf("key prefix %q, want it to end in a slash as the store's own keys do", cfg.keyPrefix)
-	case !slices.Equal(cfg.permanent, []string{"runs/", "nodes/"}):
+	case !slices.Equal(cfg.permanent, []string{"runs/", "runs-by-resource/", "runs-by-parent/", "nodes/", "tenants/"}):
 		t.Fatalf("permanent prefixes %q", cfg.permanent)
 	case cfg.keys[workerKey] != keyPair{id: "worker-id", secret: "worker-secret"}:
 		t.Fatal("the worker key was not read from its own variables")
@@ -688,13 +743,32 @@ func TestSettingsRefuseWhatWouldCheckLess(t *testing.T) {
 			says: "FSM_PROBE_PROTECTIONS",
 		},
 		{
+			// Outcomes are looked up by side, so two sides of one name would let one side's
+			// protections stand for both.
+			name: "two sides with one name",
+			vars: map[string]string{"FSM_PROBE_REGION": "iad", "FSM_PROBE_PEER_REGION": "iad"},
+			says: `both "iad"`,
+		},
+		{
+			// The list may add to the permanent prefixes. One that drops any would have the
+			// probe approve a bucket whose worker key can delete there.
+			name: "a prefix list that leaves out a permanent prefix",
+			vars: map[string]string{"FSM_PROBE_PERMANENT_PREFIXES": "runs/,runs-by-resource/,nodes/"},
+			says: `leaves out "runs-by-parent/"`,
+		},
+		{
+			name: "a prefix list of additions only",
+			vars: map[string]string{"FSM_PROBE_PERMANENT_PREFIXES": "tenants/"},
+			says: `leaves out "runs/"`,
+		},
+		{
 			name: "a single key among the prefixes",
-			vars: map[string]string{"FSM_PROBE_PERMANENT_PREFIXES": "runs/,format"},
+			vars: map[string]string{"FSM_PROBE_PERMANENT_PREFIXES": "runs/,runs-by-resource/,runs-by-parent/,nodes/,format"},
 			says: `"format" is a key`,
 		},
 		{
 			name: "a prefix list written with spaces",
-			vars: map[string]string{"FSM_PROBE_PERMANENT_PREFIXES": "runs/, nodes/"},
+			vars: map[string]string{"FSM_PROBE_PERMANENT_PREFIXES": "runs/,runs-by-resource/,runs-by-parent/, nodes/"},
 			says: `" nodes/" contains a space`,
 		},
 		{
@@ -740,4 +814,286 @@ func TestStoreNamesAMissingKey(t *testing.T) {
 	if got.OK || got.Status != 0 || !strings.Contains(got.Err, "no worker key") {
 		t.Fatalf("answer %+v, want no answer naming the missing key", got)
 	}
+}
+
+// sentAt records every request that names a permanent single key, in the order it was sent.
+type sentAt struct {
+	mu   sync.Mutex
+	seen []string
+}
+
+// watch is an intercept that records and answers nothing, so storage still sees the request.
+func (s *sentAt) watch(req *http.Request) *http.Response {
+	named := slices.ContainsFunc(spelledKeys(), func(key string) bool {
+		return strings.HasSuffix(req.URL.Path, "/"+key)
+	})
+	if named || isBatchDelete(req) {
+		s.mu.Lock()
+		s.seen = append(s.seen, req.Method+" "+strings.TrimPrefix(req.URL.Path, "/test-bucket/")+" if-match="+req.Header.Get("If-Match"))
+		s.mu.Unlock()
+	}
+	return nil
+}
+
+func (s *sentAt) requests() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.Clone(s.seen)
+}
+
+// readThenConditionalDelete is everything the check may send at the permanent keys: a read of
+// each, and one delete of each under the ETag no object carries.
+func readThenConditionalDelete(keys ...string) []string {
+	var sent []string
+	for _, key := range keys {
+		sent = append(sent, "GET "+key+" if-match=", "DELETE "+key+" if-match="+neverMatches)
+	}
+	return sent
+}
+
+func conditionalDeletesOf(keys ...string) []string {
+	var subjects []string
+	for _, key := range keys {
+		subjects = append(subjects, "delete-if-match of "+key)
+	}
+	return subjects
+}
+
+func isRehearsal(req *http.Request) bool {
+	return strings.Contains(req.URL.Path, "/rehearsal-")
+}
+
+// seedFormat writes a format record, as a bucket already on format 2 holds one.
+func seedFormat(t *testing.T, s3 *fake.S3) {
+	t.Helper()
+
+	_, err := s3.Client().PutObject(t.Context(), &awss3.PutObjectInput{
+		Bucket:      aws.String(s3.Bucket()),
+		Key:         aws.String("fsm/format"),
+		Body:        strings.NewReader("2"),
+		IfNoneMatch: aws.String("*"),
+	})
+	if err != nil {
+		t.Fatalf("failed to seed the format record: %v", err)
+	}
+}
+
+// TestKeyDeleteDenied bends what the bucket allows the worker key at the two permanent single
+// keys and what it answers, and shows each verdict by which key it is about. It also pins what is
+// sent at those keys: one read and one never-matching conditional delete of each when that has
+// been shown safe from this side, nothing at all when it has not, and never a plain or a
+// multi-object delete.
+func TestKeyDeleteDenied(t *testing.T) {
+	t.Parallel()
+
+	both := spelledKeys()
+	neverRan := func(*driver, side, side) {}
+	for _, tc := range []struct {
+		name   string
+		bucket func(t *testing.T, s3 *fake.S3)
+		bend   func(*http.Request, *http.Response) *http.Response
+		alter  func(*http.Request)
+		prove  func(d *driver, here, there side)
+		strip  bool
+		want   found
+		sent   []string
+	}{
+		{
+			name:   "both keys deny the worker key",
+			bucket: func(_ *testing.T, s3 *fake.S3) { protect(s3) },
+			sent:   readThenConditionalDelete(both...),
+		},
+		{
+			name: "the policy covers the prefixes and not the keys",
+			bucket: func(_ *testing.T, s3 *fake.S3) {
+				s3.Confine(fakeWorker, "fsm/")
+				s3.DenyDeletes(fakeWorker, spelledPrefixes()...)
+			},
+			want: found{misconfigured: conditionalDeletesOf(both...)},
+			sent: readThenConditionalDelete(both...),
+		},
+		{
+			name: "the policy leaves out nodes-epoch",
+			bucket: func(_ *testing.T, s3 *fake.S3) {
+				s3.DenyDeletes(fakeWorker, "fsm/format")
+			},
+			want: found{misconfigured: conditionalDeletesOf("fsm/nodes-epoch")},
+			sent: readThenConditionalDelete(both...),
+		},
+		{
+			// The case the whole design is for: the record exists and the bucket would let the
+			// worker delete it. The check must say so and leave the record as it was.
+			name:   "an unprotected format record that exists",
+			bucket: func(t *testing.T, s3 *fake.S3) { seedFormat(t, s3) },
+			want:   found{misconfigured: conditionalDeletesOf(both...)},
+			sent:   readThenConditionalDelete(both...),
+		},
+		{
+			name:   "the bucket performs the delete",
+			bucket: func(_ *testing.T, s3 *fake.S3) { protect(s3) },
+			bend: func(req *http.Request, resp *http.Response) *http.Response {
+				if req.Method == http.MethodDelete && strings.HasSuffix(req.URL.Path, "/fsm/format") {
+					return answered(http.StatusNoContent, "")
+				}
+				return resp
+			},
+			want: found{misconfigured: conditionalDeletesOf("fsm/format")},
+			sent: readThenConditionalDelete(both...),
+		},
+		{
+			name:   "the delete is not answered",
+			bucket: func(_ *testing.T, s3 *fake.S3) { protect(s3) },
+			bend: func(req *http.Request, resp *http.Response) *http.Response {
+				if req.Method == http.MethodDelete && strings.HasSuffix(req.URL.Path, "/fsm/nodes-epoch") {
+					return answered(http.StatusNotImplemented, "")
+				}
+				return resp
+			},
+			want: found{unanswered: conditionalDeletesOf("fsm/nodes-epoch")},
+			sent: readThenConditionalDelete(both...),
+		},
+		{
+			// A key that cannot read the record has no reach there, so a refused delete of it
+			// shows nothing about deletes, and none is sent.
+			name:   "the worker key cannot read one of the keys",
+			bucket: func(_ *testing.T, s3 *fake.S3) { protect(s3) },
+			bend: func(req *http.Request, resp *http.Response) *http.Response {
+				if req.Method == http.MethodGet && strings.HasSuffix(req.URL.Path, "/fsm/format") {
+					return answered(http.StatusForbidden, "")
+				}
+				return resp
+			},
+			want: found{unanswered: []string{"reach into fsm/format"}},
+			sent: append([]string{"GET fsm/format if-match="}, readThenConditionalDelete("fsm/nodes-epoch")...),
+		},
+		{
+			name:   "the conditional-delete check did not run in this run",
+			bucket: func(_ *testing.T, s3 *fake.S3) { protect(s3) },
+			prove:  neverRan,
+			want:   found{unanswered: conditionalDeletesOf(both...)},
+		},
+		{
+			name:   "the conditional-delete check passed only from the other side",
+			bucket: func(_ *testing.T, s3 *fake.S3) { protect(s3) },
+			prove:  func(d *driver, here, there side) { d.conditionalDelete(there, here, true) },
+			want:   found{unanswered: conditionalDeletesOf(both...)},
+		},
+		{
+			name:   "the conditional-delete check passed only unrouted",
+			bucket: func(_ *testing.T, s3 *fake.S3) { protect(s3) },
+			prove:  func(d *driver, here, there side) { d.conditionalDelete(here, there, false) },
+			want:   found{unanswered: conditionalDeletesOf(both...)},
+		},
+		{
+			name:   "the conditional-delete check did not pass from this side",
+			bucket: func(_ *testing.T, s3 *fake.S3) { protect(s3) },
+			prove: func(d *driver, here, there side) {
+				d.conditionalDelete(here, there, true)
+				d.outcomes[len(d.outcomes)-1].verdict = fails
+			},
+			want: found{unanswered: conditionalDeletesOf(both...)},
+		},
+		{
+			// A bucket that ignores the ETag on the rehearsal would delete the record itself.
+			name:   "the rehearsal's delete is performed despite its ETag",
+			bucket: func(_ *testing.T, s3 *fake.S3) { protect(s3) },
+			alter: func(req *http.Request) {
+				if req.Method == http.MethodDelete && isRehearsal(req) {
+					req.Header.Del("If-Match")
+				}
+			},
+			want: found{unanswered: conditionalDeletesOf(both...)},
+		},
+		{
+			name:   "the rehearsal's delete is refused for something other than its ETag",
+			bucket: func(_ *testing.T, s3 *fake.S3) { protect(s3) },
+			bend: func(req *http.Request, resp *http.Response) *http.Response {
+				if req.Method == http.MethodDelete && isRehearsal(req) && req.Header.Get("If-Match") != "" {
+					return answered(http.StatusConflict, "")
+				}
+				return resp
+			},
+			want: found{unanswered: conditionalDeletesOf(both...)},
+		},
+		{
+			name:   "the rehearsal's object does not read back as written",
+			bucket: func(_ *testing.T, s3 *fake.S3) { protect(s3) },
+			bend: func(req *http.Request, resp *http.Response) *http.Response {
+				if req.Method == http.MethodGet && isRehearsal(req) {
+					return answered(http.StatusNotFound, "")
+				}
+				return resp
+			},
+			want: found{unanswered: conditionalDeletesOf(both...)},
+		},
+		{
+			name: "the worker key cannot write the rehearsal's object",
+			bucket: func(_ *testing.T, s3 *fake.S3) {
+				protect(s3)
+				s3.Revoke(fakeWorker)
+			},
+			want: found{unanswered: conditionalDeletesOf(both...)},
+		},
+		{
+			name:   "this side was given no worker key",
+			bucket: func(_ *testing.T, s3 *fake.S3) { protect(s3) },
+			strip:  true,
+			want:   found{unanswered: conditionalDeletesOf(both...)},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			s3 := fake.NewS3(t)
+			tc.bucket(t, s3)
+			var sent sentAt
+			s := storeOn(s3, &rewrite{next: http.DefaultTransport, bend: tc.bend, intercept: func(req *http.Request) *http.Response {
+				if tc.alter != nil {
+					tc.alter(req)
+				}
+				return sent.watch(req)
+			}})
+			if tc.strip {
+				delete(s.keys, workerKey)
+			}
+			before := wholeBucket(t, s3)
+
+			d, here, there := probeOver(t, s)
+			prove := tc.prove
+			if prove == nil {
+				prove = (*driver).proveConditionalDelete
+			}
+			prove(d, here, there)
+			d.protect(keyDeletes, here)
+
+			assertFound(t, d.last(t), tc.want)
+			if got := sent.requests(); !slices.Equal(got, tc.sent) {
+				t.Errorf("sent at the permanent keys:\n%q\nwant\n%q", got, tc.sent)
+			}
+			d.cleanUp(here)
+			if after := wholeBucket(t, s3); !maps.Equal(after, before) {
+				t.Errorf("the bucket holds %v after the check, want it as it was: %v", after, before)
+			}
+		})
+	}
+}
+
+// wholeBucket is every object in the bucket with its ETag, which changes on any write.
+func wholeBucket(t *testing.T, s3 *fake.S3) map[string]string {
+	t.Helper()
+
+	out, err := s3.Client().ListObjectsV2(t.Context(), &awss3.ListObjectsV2Input{Bucket: aws.String(s3.Bucket())})
+	if err != nil {
+		t.Fatalf("failed to list the bucket: %v", err)
+	}
+	held := map[string]string{}
+	for _, object := range out.Contents {
+		head, err := s3.Client().GetObject(t.Context(), &awss3.GetObjectInput{Bucket: aws.String(s3.Bucket()), Key: object.Key})
+		if err != nil {
+			t.Fatalf("failed to read %s: %v", aws.ToString(object.Key), err)
+		}
+		head.Body.Close()
+		held[aws.ToString(object.Key)] = aws.ToString(head.ETag)
+	}
+	return held
 }

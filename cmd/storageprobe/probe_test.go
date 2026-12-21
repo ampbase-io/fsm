@@ -95,13 +95,21 @@ func storeOn(s3 *fake.S3, transport http.RoundTripper) *store {
 	}
 }
 
-// protect configures s3 as a bucket ready for format 2: the worker key is refused deletes under
-// each permanent prefix, and the revoked key is refused everything.
+// protect configures s3 as a bucket ready for format 2: the worker key is scoped to the store's
+// key prefix and refused deletes under each permanent prefix and of each permanent key, and the
+// revoked key is refused everything. What is permanent is spelt out, not taken from the probe.
 func protect(s3 *fake.S3) {
-	for _, prefix := range strings.Split(defaultPermanent, ",") {
-		s3.DenyDeletes(fakeWorker, "fsm/"+prefix)
-	}
+	s3.Confine(fakeWorker, "fsm/")
+	s3.DenyDeletes(fakeWorker, spelledPrefixes()...)
+	s3.DenyDeletes(fakeWorker, spelledKeys()...)
 	s3.Revoke(fakeRevoked)
+}
+
+// proveConditionalDelete runs, from both sides, the storage check a delete at a permanent key
+// waits on.
+func (d *driver) proveConditionalDelete(here, there side) {
+	d.conditionalDelete(here, there, true)
+	d.conditionalDelete(there, here, true)
 }
 
 // probeOver builds a driver whose two sides are one store reached two ways. The fake is one
@@ -133,7 +141,7 @@ func probeBetween(t *testing.T, s, far *store) (*driver, side, side) {
 			lead:        20 * time.Millisecond,
 			protections: "require",
 			keyPrefix:   "fsm/",
-			permanent:   strings.Split(defaultPermanent, ","),
+			permanent:   permanentPrefixes(),
 		},
 		id:     id,
 		prefix: "fsm-probe/" + id + "/",

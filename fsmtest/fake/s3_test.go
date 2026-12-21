@@ -161,7 +161,10 @@ type writeCheck struct {
 func (c *writeCheck) Errorf(string, ...any) { c.reported.Store(true) }
 
 func TestProtectedWrites(t *testing.T) {
-	for _, key := range []string{"nodes/a", "fsm/nodes-epoch", "custom/prefix/format", "custom/runs/v"} {
+	for _, key := range []string{
+		"nodes/a", "fsm/nodes-epoch", "custom/prefix/format", "custom/runs/v",
+		"fsm/runs-by-resource/machine/1/v/start", "runs-by-parent/p/c",
+	} {
 		t.Run(key, func(t *testing.T) {
 			check := &writeCheck{TB: t}
 			f := NewS3(check)
@@ -336,6 +339,69 @@ func TestDenyDeletesIsScopedToAKeyAndAPrefix(t *testing.T) {
 	if _, err := f.Client().DeleteObject(ctx, &s3.DeleteObjectInput{Bucket: &bucket, Key: &denied}); err != nil {
 		t.Fatalf("another key's delete under the prefix: %v", err)
 	}
+}
+
+// TestConfineRefusesWhatReachesOutsideThePrefix pins a key scoped to one store: it works inside
+// its prefix and is refused an object, a listing or the bucket's configuration anywhere else.
+func TestConfineRefusesWhatReachesOutsideThePrefix(t *testing.T) {
+	t.Parallel()
+
+	f := NewS3(t)
+	f.Confine("scoped", "fsm/")
+	ctx := context.Background()
+	bucket := f.Bucket()
+	scoped := f.ClientAs("scoped")
+	put(t, f, "fsm/locks/in")
+	put(t, f, "other/out")
+
+	get := func(key string) error {
+		_, err := scoped.GetObject(ctx, &s3.GetObjectInput{Bucket: &bucket, Key: &key})
+		return err
+	}
+	list := func(prefix string) error {
+		_, err := scoped.ListObjectsV2(ctx, &s3.ListObjectsV2Input{Bucket: &bucket, Prefix: &prefix})
+		return err
+	}
+	if err := get("fsm/locks/in"); err != nil {
+		t.Fatalf("a read inside the prefix: %v", err)
+	}
+	if err := list("fsm/locks/"); err != nil {
+		t.Fatalf("a listing inside the prefix: %v", err)
+	}
+	for name, err := range map[string]error{
+		"a read outside the prefix":        get("other/out"),
+		"a read of an absent key outside":  get("other/absent"),
+		"a listing of another prefix":      list("other/"),
+		"a listing of the whole bucket":    list(""),
+		"a read of the lifecycle settings": lifecycleOf(ctx, scoped, bucket),
+	} {
+		if status(err) != http.StatusForbidden {
+			t.Errorf("%s: %v, want a 403", name, err)
+		}
+	}
+
+	inside, outside := "fsm/locks/in", "other/out"
+	batch, err := scoped.DeleteObjects(ctx, &s3.DeleteObjectsInput{
+		Bucket: &bucket,
+		Delete: &types.Delete{Objects: []types.ObjectIdentifier{{Key: &inside}, {Key: &outside}}},
+	})
+	if err != nil {
+		t.Fatalf("the multi-object delete: %v", err)
+	}
+	if len(batch.Errors) != 1 || *batch.Errors[0].Key != outside || *batch.Errors[0].Code != "AccessDenied" {
+		t.Fatalf("multi-object errors %+v, want AccessDenied for %s alone", batch.Errors, outside)
+	}
+	if got := keysOf(page(t, f, "", 10, nil)); !slices.Equal(got, []string{outside}) {
+		t.Fatalf("the bucket holds %q, want only the key outside the prefix", got)
+	}
+	if err := get("fsm/absent"); status(err) != http.StatusNotFound {
+		t.Fatalf("a read of an absent key inside the prefix: %v, want a 404", err)
+	}
+}
+
+func lifecycleOf(ctx context.Context, client *s3.Client, bucket string) error {
+	_, err := client.GetBucketLifecycleConfiguration(ctx, &s3.GetBucketLifecycleConfigurationInput{Bucket: &bucket})
+	return err
 }
 
 // TestRevokeRefusesNewRequestsAndLetsAnAcceptedOneComplete pins the two halves of revocation as a

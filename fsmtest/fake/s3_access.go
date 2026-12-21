@@ -35,6 +35,15 @@ func (f *S3) DenyDeletes(keyID string, prefixes ...string) {
 	f.denied[keyID] = append(f.denied[keyID], prefixes...)
 }
 
+// Confine refuses keyID every request that names anything outside prefix: an object elsewhere, a
+// listing of another prefix, or the bucket's own configuration. It is a key scoped to one store's
+// namespace: valid, and refused wherever that store does not reach.
+func (f *S3) Confine(keyID, prefix string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.confined[keyID] = prefix
+}
+
 // Revoke refuses every request keyID signs from now on. A request already parked by Hold was
 // authorized when it arrived, and completes.
 func (f *S3) Revoke(keyID string) {
@@ -121,8 +130,9 @@ func signer(r *http.Request) string {
 	return id
 }
 
-// refuses reports a request the bucket turns away whole: any from a revoked key, and a single
-// delete its key is denied. A DeleteObjects is refused per entry instead, in acceptBatch.
+// refuses reports a request the bucket turns away whole: any from a revoked key, one that names
+// something outside what its key is confined to, and a single delete its key is denied. A
+// DeleteObjects is refused per entry instead, in acceptBatch.
 func (f *S3) refuses(r *http.Request, key string) bool {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -131,11 +141,35 @@ func (f *S3) refuses(r *http.Request, key string) bool {
 	if f.revoked[who] {
 		return true
 	}
+	if isBatchDelete(r) {
+		return false
+	}
+	if f.outside(who, named(r, key)) {
+		return true
+	}
 	return r.Method == http.MethodDelete && f.deniesDelete(who, key)
+}
+
+// named is what a request asks about: its key, or for a listing the prefix it lists. A request
+// about the bucket itself names nothing, which is outside every prefix.
+func named(r *http.Request, key string) string {
+	if key != "" {
+		return key
+	}
+	return r.URL.Query().Get("prefix")
+}
+
+// outside reports a name beyond what who is confined to. Callers hold f.mu.
+func (f *S3) outside(who, name string) bool {
+	prefix, confined := f.confined[who]
+	return confined && !strings.HasPrefix(name, prefix)
 }
 
 // deniesDelete reports whether who may not delete key. Callers hold f.mu.
 func (f *S3) deniesDelete(who, key string) bool {
+	if f.outside(who, key) {
+		return true
+	}
 	for _, prefix := range f.denied[who] {
 		if strings.HasPrefix(key, prefix) {
 			return true

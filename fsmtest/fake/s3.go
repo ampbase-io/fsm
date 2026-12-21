@@ -11,6 +11,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -26,7 +27,7 @@ const bucket = "test-bucket"
 // paginated ListObjectsV2, and a read of the lifecycle configuration. It answers instantly and
 // holds everything in memory. The fault hooks let a test land a write at an exact point inside a
 // CAS loop, or fail one operation, instead of racing on timing; Hold parks any request, and
-// DenyDeletes and Revoke make what an access key may do part of what the bucket answers.
+// DenyDeletes, Confine and Revoke make what an access key may do part of what the bucket answers.
 type S3 struct {
 	t       testing.TB
 	mu      sync.Mutex
@@ -59,6 +60,7 @@ type S3 struct {
 	PageSize int
 
 	denied    map[string][]string
+	confined  map[string]string
 	revoked   map[string]bool
 	holds     []*Held
 	lifecycle []LifecycleRule
@@ -82,11 +84,12 @@ func NewS3(t testing.TB) *S3 {
 	t.Helper()
 
 	f := &S3{
-		t:       t,
-		objects: map[string][]byte{},
-		revs:    map[string]int{},
-		denied:  map[string][]string{},
-		revoked: map[string]bool{},
+		t:        t,
+		objects:  map[string][]byte{},
+		revs:     map[string]int{},
+		denied:   map[string][]string{},
+		confined: map[string]string{},
+		revoked:  map[string]bool{},
 	}
 	f.server = httptest.NewServer(f.Handler(bucket))
 	t.Cleanup(f.server.Close)
@@ -254,14 +257,28 @@ func (f *S3) Handler(bucket string) http.Handler {
 	})
 }
 
-// The fake serves arbitrary configured prefixes. Match whole key components.
+// PermanentPrefixes is what storage format 2 never deletes from, relative to a store's key prefix.
+// The source is the object layout in docs/rfc-object-storage-commit-and-discovery-reference.md;
+// this list and cmd/storageprobe's are two copies of it, because neither package may import the
+// other outside a test, and storageprobe's tests hold the two equal.
+func PermanentPrefixes() []string {
+	return []string{"runs/", "runs-by-resource/", "runs-by-parent/", "nodes/"}
+}
+
+// PermanentKeys is the single keys format 2 never deletes, from the same layout.
+func PermanentKeys() []string {
+	return []string{"format", "nodes-epoch"}
+}
+
+// protectedKey reports a key under a permanent prefix, or a permanent key, beneath whatever key
+// prefix a store was configured with: it matches whole key components.
 func protectedKey(key string) bool {
 	for {
 		part, rest, more := strings.Cut(key, "/")
 		if !more {
-			return part == "format" || part == "nodes-epoch"
+			return slices.Contains(PermanentKeys(), part)
 		}
-		if part == "nodes" || part == "runs" {
+		if slices.Contains(PermanentPrefixes(), part+"/") {
 			return true
 		}
 		key = rest
