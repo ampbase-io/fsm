@@ -276,6 +276,10 @@ type Run struct {
 	// iteration.
 	iterated bool
 
+	// reservation is the lease acquisition this process executes the run under: process-local,
+	// and nil on a backend without leases.
+	reservation *reservation
+
 	// unstarted is set on a run a settle finishes without executing it, so its FINISH is refused
 	// once the run has started.
 	unstarted bool
@@ -516,6 +520,7 @@ func (m *Manager) resumeOne[R, W any](f *fsm) func(ctx context.Context, resource
 			Exclusive:    startOpt.exclusive,
 			Parent:       startOpt.parent,
 			fsmErr:       resource.fsmError,
+			reservation:  resource.reservation,
 		}
 
 		var req R
@@ -773,6 +778,7 @@ func (m *Manager) persistStart(ctx context.Context, f *fsm, id string, runVersio
 	if _, err := m.store.Start(ctx, run, f.startEvent(id), start); err != nil {
 		return Run{}, err
 	}
+	run.reservation = start.reservation
 	return run, nil
 }
 
@@ -881,18 +887,20 @@ func run(ctx context.Context, request AnyRequest, m *Manager, r runner, ri *runI
 		runCtx, stop := context.WithCancelCause(ctx)
 		ctx, cancel := context.WithCancelCause(runCtx)
 
+		defer span.End()
+
 		mb := newMailbox(ri.signals, ri.consumedSignals, logger)
 		defer mb.close()
 		request.withMailbox(mb)
 
-		m.mu.Lock()
-		m.running[runVersion] = runHandle{cancel: cancel, stop: stop, mailbox: mb}
-		m.mu.Unlock()
+		if !m.register(runVersion, runHandle{reservation: run.reservation, cancel: cancel, stop: stop, mailbox: mb}) {
+			logger.WarnContext(ctx, "run is still executing here, not dispatching it again")
+			m.releaseClaim(run)
+			stop(nil)
+			return
+		}
 		defer func() {
-			span.End()
-			m.mu.Lock()
-			delete(m.running, runVersion)
-			m.mu.Unlock()
+			m.deregister(runVersion)
 			stop(nil)
 		}()
 
@@ -971,7 +979,7 @@ func (m *Manager) beginRun(ctx context.Context, request AnyRequest) error {
 	run := request.Run()
 
 	if f, ok := m.store.(fencer); ok {
-		epoch, owned := f.ownedEpoch(run.StartVersion)
+		epoch, owned := f.ownedEpoch(run.reservation)
 		if !owned {
 			return ErrLeaseLost
 		}

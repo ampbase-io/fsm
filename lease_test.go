@@ -36,8 +36,21 @@ func newLeaseHarness(t *testing.T) *leaseHarness {
 // owns reports whether the store currently holds the run's lease. The production owns method was
 // folded into ownedEpoch; tests keep this thin wrapper for readability.
 func owns(s *objectStore, version ulid.ULID) bool {
-	_, ok := s.ownedEpoch(version)
+	_, ok := heldEpoch(s, version)
 	return ok
+}
+
+// heldEpoch is the epoch of whichever lease the store holds on the run now.
+func heldEpoch(s *objectStore, version ulid.ULID) (int64, bool) {
+	r, _ := s.heldReservation(version)
+	return s.ownedEpoch(r)
+}
+
+// heldRun is run as the store would dispatch it now: carrying the reservation its lease is held
+// under. A store that holds no lease on it leaves the run without one, and its writes are refused.
+func heldRun(s *objectStore, run Run) Run {
+	run.reservation, _ = s.heldReservation(run.StartVersion)
+	return run
 }
 
 func mustManifest(t *testing.T, s *objectStore, version ulid.ULID) *fsmv1.RunManifest {
@@ -108,7 +121,7 @@ func startRun(t *testing.T, s *objectStore, id string) Run {
 	if err := appendStarted(s, run); err != nil {
 		t.Fatalf("failed to append start event: %v", err)
 	}
-	return run
+	return heldRun(s, run)
 }
 
 func appendStarted(s *objectStore, run Run) error {
@@ -127,7 +140,7 @@ func appendStartedWith(s *objectStore, run Run, start *startRecord) error {
 }
 
 func appendComplete(s *objectStore, run Run) error {
-	_, err := s.Append(context.Background(), run, &fsmv1.StateEvent{
+	_, err := s.Append(context.Background(), heldRun(s, run), &fsmv1.StateEvent{
 		Type:         fsmv1.EventType_EVENT_TYPE_COMPLETE,
 		Id:           run.ID,
 		ResourceType: run.TypeName,
@@ -138,7 +151,7 @@ func appendComplete(s *objectStore, run Run) error {
 }
 
 func appendFinished(s *objectStore, run Run) error {
-	_, err := s.Append(context.Background(), run, &fsmv1.StateEvent{
+	_, err := s.Append(context.Background(), heldRun(s, run), &fsmv1.StateEvent{
 		Type:         fsmv1.EventType_EVENT_TYPE_FINISH,
 		Id:           run.ID,
 		ResourceType: run.TypeName,
@@ -191,7 +204,7 @@ func TestLeaseStampedAtStart(t *testing.T) {
 	if manifest.GetLeaseExpiry() <= time.Now().UnixMilli() {
 		t.Fatalf("expected lease expiry in the future, got %d", manifest.GetLeaseExpiry())
 	}
-	if epoch, ok := s.ownedEpoch(run.StartVersion); !ok || epoch != 1 {
+	if epoch, ok := heldEpoch(s, run.StartVersion); !ok || epoch != 1 {
 		t.Fatalf("expected lease tracked at epoch 1, got %d (tracked=%v)", epoch, ok)
 	}
 }
@@ -430,7 +443,7 @@ func TestShutdownDuringClaimPass(t *testing.T) {
 	if manifest.Status != fsmv1.RunState_RUN_STATE_PENDING || manifest.OwnerNode != "" {
 		t.Fatalf("expected released pending run, got status=%v owner=%q", manifest.Status, manifest.OwnerNode)
 	}
-	if _, err := peer.claimManifest(t.Context(), run.StartVersion); err != nil {
+	if _, _, err := peer.claimManifest(t.Context(), run.StartVersion); err != nil {
 		t.Fatalf("peer could not recover the run: %v", err)
 	}
 }
@@ -537,7 +550,7 @@ func TestClaimSurvivesLostResponse(t *testing.T) {
 	if got := manifest.GetLeaseEpoch(); got != 3 {
 		t.Fatalf("expected the lost response to double-bump the epoch to 3, got %d", got)
 	}
-	if epoch, ok := b.ownedEpoch(run.StartVersion); !ok || epoch != manifest.GetLeaseEpoch() {
+	if epoch, ok := heldEpoch(b, run.StartVersion); !ok || epoch != manifest.GetLeaseEpoch() {
 		t.Fatalf("expected the tracked epoch to match the manifest's %d, got %d (tracked=%v)", manifest.GetLeaseEpoch(), epoch, ok)
 	}
 	// The claimer's next write must pass its own fence.
@@ -557,7 +570,7 @@ func TestForgetRunReleasesLease(t *testing.T) {
 		t.Fatalf("failed to forget run: %v", err)
 	}
 
-	if _, tracked := a.ownedEpoch(run.StartVersion); tracked {
+	if _, tracked := heldEpoch(a, run.StartVersion); tracked {
 		t.Fatal("expected the lease dropped by ForgetRun")
 	}
 	if owner := mustManifest(t, b, run.StartVersion).GetOwnerNode(); owner != "" {
@@ -600,7 +613,7 @@ func TestForgetRunDefersReclaim(t *testing.T) {
 	if claimed, err := b.claimRuns(ctx, []fsmKey{deployKey}); err != nil || len(claimed) != 1 {
 		t.Fatalf("expected a peer to claim the run at once, got %v (err=%v)", claimed, err)
 	}
-	if err := b.ForgetRun(run); err != nil {
+	if err := b.ForgetRun(heldRun(b, run)); err != nil {
 		t.Fatalf("failed to forget run on the peer: %v", err)
 	}
 
@@ -636,7 +649,7 @@ func TestAdoptRunManifest(t *testing.T) {
 	if err := appendStarted(a2, run); err != nil {
 		t.Fatalf("expected the owning node to adopt its manifest, got %v", err)
 	}
-	if epoch, ok := a2.ownedEpoch(run.StartVersion); !ok || epoch != 7 {
+	if epoch, ok := heldEpoch(a2, run.StartVersion); !ok || epoch != 7 {
 		t.Fatalf("expected the manifest's epoch 7 adopted, got %d (tracked=%v)", epoch, ok)
 	}
 
@@ -715,7 +728,7 @@ func TestStartRetryAfterFinishRejected(t *testing.T) {
 		t.Fatal("expected AlreadyRunningError for a finished run's START retry")
 	}
 
-	if _, tracked := a.ownedEpoch(run.StartVersion); tracked {
+	if _, tracked := heldEpoch(a, run.StartVersion); tracked {
 		t.Fatal("expected no lease adopted from a terminal manifest")
 	}
 	if got := mustManifest(t, a, run.StartVersion).GetStatus(); got != fsmv1.RunState_RUN_STATE_COMPLETE {
@@ -949,7 +962,7 @@ func TestFinishDropsLease(t *testing.T) {
 	run := startRun(t, a, "finish-1")
 	finishRun(t, a, run)
 
-	if _, tracked := a.ownedEpoch(run.StartVersion); tracked {
+	if _, tracked := heldEpoch(a, run.StartVersion); tracked {
 		t.Fatal("expected the lease dropped at finish")
 	}
 	if claimed, err := b.claimRuns(ctx, []fsmKey{deployKey}); err != nil || len(claimed) != 0 {
@@ -1332,7 +1345,7 @@ func TestSetRunningReleasesRunOnFailedWrite(t *testing.T) {
 	if owner := mustManifest(t, a, run.StartVersion).GetOwnerNode(); owner != "" {
 		t.Fatalf("expected the manifest released, still owned by %q", owner)
 	}
-	if _, err := b.claimManifest(context.Background(), run.StartVersion); err != nil {
+	if _, _, err := b.claimManifest(context.Background(), run.StartVersion); err != nil {
 		t.Fatalf("expected a peer to claim the released run, got %v", err)
 	}
 }
@@ -1403,7 +1416,7 @@ func TestStartReservesBeforeManifest(t *testing.T) {
 		t.Fatal("missed manifest create")
 	}
 	manifest := mustManifest(t, s, run.StartVersion)
-	if epoch, ok := s.ownedEpoch(run.StartVersion); !ok || epoch != 1 || manifest.LeaseEpoch != epoch {
+	if epoch, ok := heldEpoch(s, run.StartVersion); !ok || epoch != 1 || manifest.LeaseEpoch != epoch {
 		t.Fatalf("local epoch=%d held=%t, durable epoch=%d", epoch, ok, manifest.LeaseEpoch)
 	}
 }
@@ -1440,11 +1453,11 @@ func TestClaimReservationReplaced(t *testing.T) {
 		t.Fatalf("in-flight claim did not commit at epoch 2, got %d", got)
 	}
 	// A late lease loss must not remove the new reservation either.
-	s.dropLease(version)
+	s.dropLease(old)
 	if _, err := s.claimReserved(t.Context(), current, "", s.claimable); err != nil {
 		t.Fatal(err)
 	}
-	if epoch, ok := s.ownedEpoch(version); !ok || epoch != 3 {
+	if epoch, ok := s.ownedEpoch(current); !ok || epoch != 3 {
 		t.Fatalf("replacement lease epoch=%d held=%t", epoch, ok)
 	}
 	// A retry seeing the same node as owner must not bump the successor's epoch.

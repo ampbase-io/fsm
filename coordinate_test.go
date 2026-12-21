@@ -42,8 +42,8 @@ func (s *stubCoordinator) claimRuns(context.Context, []fsmKey) ([]claimedRun, er
 	return nil, nil
 }
 
-func (s *stubCoordinator) ownedEpoch(version ulid.ULID) (int64, bool) {
-	if !s.held[version] {
+func (s *stubCoordinator) ownedEpoch(r *reservation) (int64, bool) {
+	if r == nil || !s.held[r.version] {
 		return 0, false
 	}
 	return 1, true
@@ -63,8 +63,8 @@ func (s *stubCoordinator) cancelOwnedRun(context.Context, ulid.ULID, error) erro
 // cancelUnleased can be driven with just the ownership seam it uses, not a whole coordinator.
 type heldLeases map[ulid.ULID]bool
 
-func (h heldLeases) ownedEpoch(version ulid.ULID) (int64, bool) {
-	if !h[version] {
+func (h heldLeases) ownedEpoch(r *reservation) (int64, bool) {
+	if r == nil || !h[r.version] {
 		return 0, false
 	}
 	return 1, true
@@ -171,8 +171,8 @@ func TestCancelUnleased(t *testing.T) {
 	unleasedCtx, unleasedCancel := context.WithCancelCause(context.Background())
 	defer leasedCancel(nil)
 	defer unleasedCancel(nil)
-	m.running[leased] = runHandle{stop: leasedCancel}
-	m.running[unleased] = runHandle{stop: unleasedCancel}
+	m.running[leased] = runHandle{reservation: &reservation{version: leased}, stop: leasedCancel}
+	m.running[unleased] = runHandle{reservation: &reservation{version: unleased}, stop: unleasedCancel}
 
 	m.cancelUnleased(heldLeases{leased: true})
 

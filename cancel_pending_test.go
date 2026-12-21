@@ -375,7 +375,7 @@ func TestCancelPendingRacesTheClaim(t *testing.T) {
 		settleErr, claimErr := race(
 			func() error { return canceller.cancelPending(ctx, run.StartVersion, &CancelError{Reason: "racing"}) },
 			func() error {
-				_, err := claimer.claimManifest(ctx, run.StartVersion)
+				_, _, err := claimer.claimManifest(ctx, run.StartVersion)
 				return err
 			})
 		if settleErr != nil {

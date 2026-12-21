@@ -54,7 +54,7 @@ func TestAdmitQueuedCapacity(t *testing.T) {
 	mustAdmit(t, s, "q", v2, true)
 	mustAdmit(t, s, "q", v3, false) // full at capacity 2
 
-	if err := s.releaseQueued(ctx, "q", v1); err != nil {
+	if err := s.releaseQueued(ctx, "q", s.reserveClaim(v1)); err != nil {
 		t.Fatalf("releaseQueued: %v", err)
 	}
 	mustAdmit(t, s, "q", v3, true) // the freed slot admits v3
@@ -73,7 +73,7 @@ func TestAdmitQueuedIdempotentAndOwnerChecked(t *testing.T) {
 	mustAdmit(t, a, "q", v, true) // idempotent: already ours
 
 	mustAdmit(t, b, "q", v, false) // held by node-a with a live heartbeat
-	if err := b.releaseQueued(ctx, "q", v); err != nil {
+	if err := b.releaseQueued(ctx, "q", b.reserveClaim(v)); err != nil {
 		t.Fatalf("releaseQueued: %v", err)
 	}
 
@@ -203,7 +203,7 @@ func TestAdmitQueuedUnconfiguredDefersToRoster(t *testing.T) {
 	mustAdmit(t, unconfigured, "q", ulid.Make(), false) // roster full → not admitted
 
 	// Freeing the slot lets the unconfigured node admit, still within the roster's capacity.
-	if err := configured.releaseQueued(ctx, "q", v); err != nil {
+	if err := configured.releaseQueued(ctx, "q", configured.reserveClaim(v)); err != nil {
 		t.Fatalf("releaseQueued: %v", err)
 	}
 	mustAdmit(t, unconfigured, "q", ulid.Make(), true)
@@ -406,7 +406,7 @@ func TestClaimQueuedReleasesSlotOnLostRace(t *testing.T) {
 	e := scanOne(t, a) // a's claimable snapshot, captured before b takes the manifest
 
 	// b wins the manifest first, so a's later claimReserved loses the race.
-	if _, err := b.claimManifest(ctx, run.StartVersion); err != nil {
+	if _, _, err := b.claimManifest(ctx, run.StartVersion); err != nil {
 		t.Fatalf("node-b claim: %v", err)
 	}
 
@@ -452,11 +452,11 @@ func TestReleaseLeaseFreesQueueSlot(t *testing.T) {
 		t.Fatal("expected node-a to claim the queued run")
 	}
 
-	epoch, ok := a.ownedEpoch(run.StartVersion)
+	r, ok := a.heldReservation(run.StartVersion)
 	if !ok {
 		t.Fatal("expected node-a to hold the lease after claiming")
 	}
-	a.releaseLease(ctx, run.StartVersion, epoch)
+	a.releaseLease(ctx, r)
 
 	q, _, err := a.getQueue(ctx, "deploys")
 	if err != nil {

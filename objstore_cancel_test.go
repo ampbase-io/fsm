@@ -173,7 +173,7 @@ func TestCancelOwnedRunDrivesTerminal(t *testing.T) {
 	if _, err := s.History(ctx, run.StartVersion); err != nil {
 		t.Fatalf("expected a history record, got %v", err)
 	}
-	if _, ok := s.ownedEpoch(run.StartVersion); ok {
+	if _, ok := heldEpoch(s, run.StartVersion); ok {
 		t.Fatal("expected the lease dropped after driving the run terminal")
 	}
 }
@@ -236,7 +236,7 @@ func TestCancelOwnedRunTerminalNoop(t *testing.T) {
 		t.Fatalf("cancelOwnedRun on a terminal run should be a no-op, got %v", err)
 	}
 	// The guard returns before the finish path, so the lease is left as-is (not dropped).
-	if _, ok := s.ownedEpoch(run.StartVersion); !ok {
+	if _, ok := heldEpoch(s, run.StartVersion); !ok {
 		t.Fatal("cancelOwnedRun ran the finish path on an already-terminal run")
 	}
 }
@@ -290,7 +290,7 @@ func TestCancelPendingLeavesStartedRunToTakeover(t *testing.T) {
 	if owns(peer, run.StartVersion) {
 		t.Fatal("the cancel kept a lease on a run it did not settle")
 	}
-	if _, err := peer.claimManifest(ctx, run.StartVersion); err != nil {
+	if _, _, err := peer.claimManifest(ctx, run.StartVersion); err != nil {
 		t.Fatalf("expected the takeover to claim the run, got %v", err)
 	}
 }

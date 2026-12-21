@@ -125,14 +125,14 @@ func (s *objectStore) signal(ctx context.Context, version ulid.ULID, id string) 
 // manifest records them consumed, so a failed delete only leaves a marker the run never offers
 // again, which retention removes with the run. A marker that is gone needs no consumed record,
 // so the IDs it deleted are noted for the next COMPLETE to prune from the manifest.
-func (s *objectStore) deleteConsumedSignals(ctx context.Context, version ulid.ULID, ids []string) {
+func (s *objectStore) deleteConsumedSignals(ctx context.Context, r *reservation, ids []string) {
 	deleted := make([]string, 0, len(ids))
 	for _, id := range ids {
-		if err := s.deleteObject(ctx, s.signalKey(version, id)); err != nil {
-			s.logger.ErrorContext(ctx, "failed to delete consumed signal marker", "error", err, versionAttr(version), "signal", id)
+		if err := s.deleteObject(ctx, s.signalKey(r.version, id)); err != nil {
+			s.logger.ErrorContext(ctx, "failed to delete consumed signal marker", "error", err, versionAttr(r.version), "signal", id)
 			continue
 		}
 		deleted = append(deleted, id)
 	}
-	s.noteDeletedSignals(version, deleted)
+	s.noteDeletedSignals(r, deleted)
 }

@@ -1,6 +1,7 @@
 package fsm
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -365,6 +366,7 @@ func (s *objectStore) appendStart(ctx context.Context, run Run, event *fsmv1.Sta
 			return &AlreadyRunningError{Version: run.StartVersion}
 		}
 		defer s.abandonClaim(r)
+		start.reservation = r
 	}
 
 	// 1. Acquire the resource lock. A 412 means another run holds it.
@@ -500,7 +502,7 @@ func (s *objectStore) linkParent(ctx context.Context, parent, child ulid.ULID) e
 func (s *objectStore) appendMidRun(ctx context.Context, run Run, event *fsmv1.StateEvent, eventKey string, eventBytes []byte) error {
 	// The local ownership guard keeps a fenced writer from creating orphan event objects in
 	// the common case; the fence check inside the CAS is authoritative for the true race.
-	epoch, ok := s.ownedEpoch(run.StartVersion)
+	epoch, ok := s.ownedEpoch(run.reservation)
 	if !ok {
 		return ErrLeaseLost
 	}
@@ -510,7 +512,7 @@ func (s *objectStore) appendMidRun(ctx context.Context, run Run, event *fsmv1.St
 	}
 
 	// A COMPLETE also prunes the consumed IDs whose markers this node has since deleted.
-	pruned := s.deletedSignals(run.StartVersion)
+	pruned := s.deletedSignals(run.reservation)
 	_, err := s.casManifest(ctx, run.StartVersion, func(m *fsmv1.RunManifest) error {
 		if err := s.checkFence(m, epoch); err != nil {
 			return err
@@ -545,15 +547,15 @@ func (s *objectStore) appendMidRun(ctx context.Context, run Run, event *fsmv1.St
 		return nil
 	})
 	if errors.Is(err, ErrLeaseLost) {
-		s.dropLease(run.StartVersion)
+		s.dropLease(run.reservation)
 	}
 	if err != nil {
 		return err
 	}
 	if event.GetType() == fsmv1.EventType_EVENT_TYPE_COMPLETE {
-		s.forgetDeletedSignals(run.StartVersion, pruned)
+		s.forgetDeletedSignals(run.reservation, pruned)
 	}
-	s.deleteConsumedSignals(ctx, run.StartVersion, event.GetConsumedSignals())
+	s.deleteConsumedSignals(ctx, run.reservation, event.GetConsumedSignals())
 	return nil
 }
 
@@ -566,7 +568,7 @@ func (s *objectStore) appendFinish(ctx context.Context, run Run, event *fsmv1.St
 	finish := s.beginFinish(run.StartVersion)
 	defer s.settleFinish(run.StartVersion, finish)
 
-	epoch, ok := s.ownedEpoch(run.StartVersion)
+	epoch, ok := s.ownedEpoch(run.reservation)
 	if !ok {
 		return ErrLeaseLost
 	}
@@ -610,7 +612,7 @@ func (s *objectStore) appendFinish(ctx context.Context, run Run, event *fsmv1.St
 		s.logger.WarnContext(ctx, "manifest not found for finish event", versionAttr(run.StartVersion))
 		return nil
 	case errors.Is(err, ErrLeaseLost):
-		s.dropLease(run.StartVersion)
+		s.dropLease(run.reservation)
 		return err
 	case err != nil:
 		// errRunStarted included: the run keeps its lease, and the FINISH object just put is
@@ -618,7 +620,10 @@ func (s *objectStore) appendFinish(ctx context.Context, run Run, event *fsmv1.St
 		return err
 	}
 
-	s.dropLease(run.StartVersion)
+	// The lease ends at the flip, so the heartbeat stops extending it, but the slot stays this
+	// reservation's until the cleanup has released the queue entry admitted under it.
+	s.deferLease(run.reservation)
+	defer s.clearDeferral(run.reservation)
 
 	// The run is finished from the flip: a waiter is released here, here and on any node, not
 	// after the cleanup. The distributed-execution addendum first published done after it; what a
@@ -665,7 +670,7 @@ func (s *objectStore) cleanUpFinished(ctx context.Context, run Run, manifest *fs
 	// stale reclaim can also bring about, so this is not proof that the call removed anything;
 	// admission reads the roster and counts capacity itself, and needs none.
 	if releaseQueue := admissionQueue(manifest); releaseQueue != "" {
-		switch err := s.releaseQueued(ctx, releaseQueue, run.StartVersion); {
+		switch err := s.releaseQueued(ctx, releaseQueue, run.reservation); {
 		case err != nil:
 			s.logger.ErrorContext(ctx, "failed to release queue slot", "error", err, versionAttr(run.StartVersion), "queue", releaseQueue)
 		case busIsLive(s.bus):
@@ -1042,7 +1047,7 @@ func (s *objectStore) ListActive(ctx context.Context) ([]runSnapshot, error) {
 // A write that fails releases the run and reports ErrLeaseLost, so it is claimed and started again
 // rather than executed unrecorded or stranded under a lease nobody is running.
 func (s *objectStore) SetRunning(ctx context.Context, run Run) error {
-	epoch, ok := s.ownedEpoch(run.StartVersion)
+	epoch, ok := s.ownedEpoch(run.reservation)
 	if !ok {
 		return ErrLeaseLost
 	}
@@ -1069,22 +1074,37 @@ func (s *objectStore) SetRunning(ctx context.Context, run Run) error {
 	// leave to settle it without finalizers — so hand it back to be claimed again instead.
 	releaseCtx, cancel := context.WithTimeout(context.Background(), leaseReleaseTimeout)
 	defer cancel()
-	s.releaseLease(releaseCtx, run.StartVersion, epoch)
+	s.releaseLease(releaseCtx, run.reservation)
 	return fmt.Errorf("%w: run start not recorded: %w", ErrLeaseLost, err)
 }
 
-// ForgetRun releases this node's claim on the run after a failed resume so another node — or
+// ForgetRun relinquishes this node's claim on the run after a failed resume so another node — or
 // this one, after the resume retry interval — can adopt it; the resource lock stays visible
-// until recovery succeeds. The deferral holds whether or not the lease was still held: a lost
-// lease does not make the run decodable.
+// until recovery succeeds. The slot is deferred whether or not the lease was still held: a lost
+// lease does not make the run decodable. Only an empty slot is taken for that: a later
+// acquisition keeps its own, fails the same way, and defers then. Jittered so peers that heard
+// the same wakeup do not retry in lockstep. The timer's clear touches only the map, so one
+// outliving Close is harmless.
 func (s *objectStore) ForgetRun(run Run) error {
-	if epoch, ok := s.ownedEpoch(run.StartVersion); ok {
-		ctx, cancel := context.WithTimeout(context.Background(), leaseReleaseTimeout)
-		defer cancel()
-		s.releaseLease(ctx, run.StartVersion, epoch)
+	r := cmp.Or(run.reservation, &reservation{version: run.StartVersion})
+
+	ctx, cancel := context.WithTimeout(context.Background(), leaseReleaseTimeout)
+	defer cancel()
+	if !s.relinquish(ctx, r) && !s.deferClaim(r) {
+		return nil
 	}
-	s.deferClaim(run.StartVersion)
+	time.AfterFunc(withJitter(s.cfg.resumeRetryInterval()), func() { s.clearDeferral(r) })
 	return nil
+}
+
+// releaseClaim hands back the claim a dispatch was refused under, for the next pass to take.
+func (s *objectStore) releaseClaim(run Run) {
+	if run.reservation == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), leaseReleaseTimeout)
+	defer cancel()
+	s.releaseLease(ctx, run.reservation)
 }
 
 // finishState is this process's knowledge of a run's finish.

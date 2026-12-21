@@ -4,7 +4,6 @@ import (
 	"context"
 	"maps"
 	"math/rand/v2"
-	"slices"
 	"time"
 
 	"github.com/oklog/ulid/v2"
@@ -36,9 +35,15 @@ type runClaimer interface {
 
 // fencer is a backend that fences runs by lease epoch.
 type fencer interface {
-	// ownedEpoch reports the epoch this node holds the run's lease at, and whether it holds it —
-	// the fencing token surfaced to handlers.
-	ownedEpoch(version ulid.ULID) (int64, bool)
+	// ownedEpoch reports the epoch this node holds the lease at under the given reservation, and
+	// whether it still holds it — the fencing token surfaced to handlers.
+	ownedEpoch(r *reservation) (int64, bool)
+}
+
+// claimReleaser is a backend whose dispatches each carry a claim. One that is refused before it
+// executes hands its claim back, or the lease would be extended with nothing running the run.
+type claimReleaser interface {
+	releaseClaim(run Run)
 }
 
 // cancelSweeper is the coordinate loop's cancel-sweep view: find the cancels covering runs this
@@ -219,19 +224,19 @@ func stoppedTimer() *time.Timer {
 // deregistered) may be swept benignly: its durable writes are done, and Append is
 // cancellation-immune regardless.
 func (m *Manager) cancelUnleased(f fencer) {
-	for _, version := range m.runningVersions() {
-		if _, owned := f.ownedEpoch(version); owned {
+	for version, run := range m.runningHandles() {
+		if _, owned := f.ownedEpoch(run.reservation); owned {
 			continue
 		}
 		m.logger.Warn("run lease lost", versionAttr(version))
-		m.stopRunning(version, ErrLeaseLost)
+		run.stop(ErrLeaseLost)
 	}
 }
 
-func (m *Manager) runningVersions() []ulid.ULID {
+func (m *Manager) runningHandles() map[ulid.ULID]runHandle {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	return slices.Collect(maps.Keys(m.running))
+	return maps.Clone(m.running)
 }
 
 // claimPass claims and dispatches eligible runs across every registered FSM.

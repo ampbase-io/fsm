@@ -52,7 +52,10 @@ backend's distributed-execution design is the active work.
   once, through `beginRun` (fsm.go): the one place a run is refused before its first side effect,
   and the loop's only store *write*. It must stay between the `m.running` registration (so a cancel
   arriving in that window reaches the run's context instead of being lost) and the first
-  transition. It stops the run only on a refusal (`ErrLeaseLost`, `errRunSettled`): a stopped run records nothing, so
+  transition. That registration is `Manager.register`, which refuses a run whose earlier dispatch
+  has not returned — one goroutine per run per process, on both backends — and deregistering is
+  the last thing the goroutine does; a refused dispatch hands its claim back (`claimReleaser`,
+  coordinate.go) and is retried on a later pass. It stops the run only on a refusal (`ErrLeaseLost`, `errRunSettled`): a stopped run records nothing, so
   the object `SetRunning` hands back a run whose start it failed to write instead of leaving it to
   a lease nobody runs. **A settle takes only a run that never started** — manifest status PENDING
   (which only ever moves forward), or on BoltDB a row `Active` seeded from a record with no
@@ -65,10 +68,19 @@ backend's distributed-execution design is the active work.
 - `store.go` — the BoltDB implementation. `boltStore` is memdb-backed and private; the object
   impl is `objectStore`.
 - `objstore_store.go` / `objstore_lease.go` / `objstore_cancel.go` / `objstore.go` — the object
-  backend: Append + queries + WaitRun; leases and `lease_epoch` fencing (a run that failed to
-  resume keeps a `leaseDeferred` slot, which `reserveClaim` refuses until a timer clears it —
-  no second map); cancel sentinels, and `cancelPending`, which claims a never-started run's lease
+  backend: Append + queries + WaitRun; leases and `lease_epoch` fencing; cancel sentinels, and `cancelPending`, which claims a never-started run's lease
   without queue admission so it can settle it; the S3 client, key helpers, and conditional writes.
+  **The lease table is keyed by version and acted on by `*reservation`** (objstore_lease.go): the
+  pointer identifies one acquisition of a run's slot, from the claim or START that made it until
+  the slot is freed. The run carries it (`Run.reservation`, process-local, nil on BoltDB), and
+  every read or change of a lease — an append's fence, a drop, a release, a deferral's clear, a
+  queue entry's release (`releaseQueued`) — names it, so a stale operation finds nothing rather
+  than a later acquisition of the same run. Never look a lease up by version to act on it; the
+  sweeps that are addressed by version resolve one first (`heldReservation`). Giving a run back is
+  `relinquish`: held to `leaseDeferred` in one step under `leaseMu` (`deferLease`), so the slot is
+  never empty while the manifest and queue releases are in flight, then cleared by the same
+  reservation — at once (`releaseLease`), or by the retry timer after a failed resume
+  (`ForgetRun`). No second map: a slot's state is the only record.
 - `coordinate.go` — the lease-coordinated background loop (`leaseCoordinator`): heartbeat
   (extend leases, sweep for lost leases and cancels), jittered claim pass, event-driven wakeups.
 - `eventbus.go` — `EventPublisher`/`EventSubscriber`/`EventBus`, the protobuf `fsmv1.RunEvent`

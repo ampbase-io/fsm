@@ -412,6 +412,9 @@ func (s *boltStore) archive(ctx context.Context) {
 type activeResource struct {
 	version ulid.ULID
 
+	// reservation is the claim the run was handed out under; nil from a backend without leases.
+	reservation *reservation
+
 	active *fsmv1.ActiveEvent
 
 	completedTransitions []string
@@ -836,6 +839,9 @@ type startRecord struct {
 	// distributes it across the worker pool rather than the accepting node executing it. Only
 	// the lease-coordinated object backend reads it; BoltDB has no leases and ignores it.
 	Unowned bool
+
+	// reservation is set by a lease-coordinated Start to the claim the run then executes under.
+	reservation *reservation
 }
 
 // delayMillis is the persisted form of DelayUntil: Unix milliseconds, matching lease_expiry, so a

@@ -145,6 +145,9 @@ type Manager struct {
 
 // runHandle is the two ways an executing run can be ended.
 type runHandle struct {
+	// reservation is the lease acquisition the run executes under; nil on a backend without leases.
+	reservation *reservation
+
 	// cancel halts the run's transitions on an operator's cancel; its finalizers still run.
 	cancel context.CancelCauseFunc
 
@@ -560,6 +563,35 @@ func (m *Manager) settlePending(ctx context.Context, version ulid.ULID, cause er
 	}
 }
 
+// register records the run as executing here until deregister, which is the last thing its
+// goroutine does. It reports false, and records nothing, while an earlier dispatch of the same run
+// has not returned: two goroutines must never execute one run in one process, and the earlier one
+// may still be unwinding through its finalizers after losing its lease.
+func (m *Manager) register(version ulid.ULID, run runHandle) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	if _, busy := m.running[version]; busy {
+		return false
+	}
+	m.running[version] = run
+	return true
+}
+
+func (m *Manager) deregister(version ulid.ULID) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	delete(m.running, version)
+}
+
+// releaseClaim hands a refused dispatch's claim back to the backend, where it holds one.
+func (m *Manager) releaseClaim(run Run) {
+	if r, ok := m.store.(claimReleaser); ok {
+		r.releaseClaim(run)
+	}
+}
+
 // cancelRunning halts the run's transitions with an operator's cause, reporting whether this
 // Manager is executing the run.
 func (m *Manager) cancelRunning(version ulid.ULID, cause error) bool {
@@ -569,15 +601,6 @@ func (m *Manager) cancelRunning(version ulid.ULID, cause error) bool {
 	}
 	run.cancel(cause)
 	return true
-}
-
-// stopRunning ends the run with the given cause, if this Manager is executing it.
-func (m *Manager) stopRunning(version ulid.ULID, cause error) {
-	run, ok := m.executing(version)
-	if !ok {
-		return
-	}
-	run.stop(cause)
 }
 
 func (m *Manager) executing(version ulid.ULID) (runHandle, bool) {

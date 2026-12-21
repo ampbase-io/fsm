@@ -56,7 +56,10 @@ func (s *objectStore) requestCancel(ctx context.Context, version ulid.ULID, caus
 // are that node's concern; a sentinel for a terminal run is inert here (its run is unowned) and
 // waits for retention to prune the cancel/ prefix.
 func (s *objectStore) pendingCancellations(ctx context.Context) (map[ulid.ULID]error, error) {
-	owned := s.snapshotOwned()
+	owned := map[ulid.ULID]bool{}
+	for r := range s.snapshotOwned() {
+		owned[r.version] = true
+	}
 	if len(owned) == 0 {
 		return nil, nil
 	}
@@ -72,7 +75,7 @@ func (s *objectStore) pendingCancellations(ctx context.Context) (map[ulid.ULID]e
 			s.logger.WarnContext(ctx, "malformed cancel sentinel key", "error", err, "key", key)
 			continue
 		}
-		if _, ok := owned[version]; !ok {
+		if !owned[version] {
 			continue
 		}
 		body, _, err := s.getObject(ctx, key)
@@ -93,9 +96,16 @@ func (s *objectStore) pendingCancellations(ctx context.Context) (map[ulid.ULID]e
 // started — a takeover not yet dispatched — or gone terminal, or that this node no longer owns,
 // is left alone.
 func (s *objectStore) cancelOwnedRun(ctx context.Context, version ulid.ULID, cause error) error {
-	if _, ok := s.ownedEpoch(version); !ok {
+	r, ok := s.heldReservation(version)
+	if !ok {
 		return nil
 	}
+	return s.settleUnstarted(ctx, r, cause)
+}
+
+// settleUnstarted is cancelOwnedRun for the lease r holds.
+func (s *objectStore) settleUnstarted(ctx context.Context, r *reservation, cause error) error {
+	version := r.version
 	manifest, _, err := s.getManifest(ctx, version)
 	switch {
 	case errors.Is(err, ErrFsmNotFound):
@@ -110,6 +120,7 @@ func (s *objectStore) cancelOwnedRun(ctx context.Context, version ulid.ULID, cau
 	}
 
 	run := runFromManifest(version, manifest)
+	run.reservation = r
 	run.fsmErr = RunErr{Err: halt(cause), State: cancelBeforeExecState}
 	run.unstarted = true
 	event := finishEvent(run, cancelBeforeExecState)
@@ -134,7 +145,7 @@ func (s *objectStore) cancelOwnedRun(ctx context.Context, version ulid.ULID, cau
 // belongs to whichever node takes it over, and either way the sentinel reaches it through its
 // context; or it has gone terminal.
 func (s *objectStore) cancelPending(ctx context.Context, version ulid.ULID, cause error) error {
-	manifest, err := s.claimPending(ctx, version)
+	r, err := s.claimPending(ctx, version)
 	switch {
 	case errors.Is(err, errClaimLost), errors.Is(err, ErrFsmNotFound):
 		return nil
@@ -142,10 +153,10 @@ func (s *objectStore) cancelPending(ctx context.Context, version ulid.ULID, caus
 		return err
 	}
 
-	if err := s.cancelOwnedRun(ctx, version, cause); err != nil {
+	if err := s.settleUnstarted(ctx, r, cause); err != nil {
 		// The lease was taken to settle the run, not to execute it: held, the heartbeat would
 		// extend it for as long as this node lives and no other node could take the run over.
-		s.releaseLease(ctx, version, manifest.GetLeaseEpoch())
+		s.releaseLease(ctx, r)
 		return err
 	}
 	return nil
