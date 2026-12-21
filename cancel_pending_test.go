@@ -465,6 +465,7 @@ func TestSetRunningRefusesSettledRun(t *testing.T) {
 	if err := m.store.SetRunning(ctx, run); !errors.Is(err, errRunSettled) {
 		t.Fatalf("expected errRunSettled dispatching a settled run, got %v", err)
 	}
+	checkRefusedDispatch(t, m.store, run)
 	if err := m.store.cancelPending(ctx, version, &CancelError{Reason: "again"}); !errors.Is(err, ErrFsmNotFound) {
 		t.Fatalf("expected ErrFsmNotFound settling an already-settled run, got %v", err)
 	}
