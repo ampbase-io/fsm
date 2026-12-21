@@ -123,6 +123,10 @@ func canceller(store appender, codec Codec) TransitionInterceptorFunc {
 				// itself succeeded; swallowing it would keep executing without a durable record.
 				logger.WarnContext(ctx, "append fenced, halting run", "error", appendErr)
 				return resp, appendErr
+			case errors.Is(appendErr, errRunSettled):
+				// The run finished under this execution: there is no next transition to run.
+				logger.InfoContext(ctx, "run already finished, halting", "error", appendErr)
+				return resp, appendErr
 			case appendErr != nil:
 				logger.ErrorContext(ctx, "failed to append complete event", "error", appendErr)
 			default:
@@ -195,6 +199,11 @@ func retry(tracer trace.Tracer, instruments *instruments, store appender) Transi
 						observe("lease_lost")
 						logger.WarnContext(transitionCtx, "run lease lost, halting", "error", err)
 						return backoff.Permanent(err)
+					case errors.Is(err, errRunSettled):
+						// The run has its outcome, and it is not this attempt's: another try
+						// would only run the body again to be refused again.
+						logger.InfoContext(transitionCtx, "run already finished, halting", "error", err)
+						return backoff.Permanent(err)
 					case ctx.Err() != nil:
 						// Classified below, once, together with a cancel that lands in the sleep
 						// between attempts.
@@ -257,12 +266,13 @@ func retry(tracer trace.Tracer, instruments *instruments, store appender) Transi
 // endedByContext reports whether the transition's context, not an attempt, ended the retries:
 // err is then a bare error no attempt classified — RetryNotify's own ctx.Err() from its sleep,
 // or the last attempt's — rather than a halt an attempt recorded or a lost lease, which passes
-// through unrecorded. Such an end is the transition's outcome when an operator canceled it.
+// through unrecorded, as does a run found already finished. Such an end is the transition's
+// outcome when an operator canceled it.
 func endedByContext(ctx context.Context, err error) bool {
 	if err == nil || ctx.Err() == nil {
 		return false
 	}
-	return !isHalt(err) && !errors.Is(err, ErrLeaseLost)
+	return !isHalt(err) && !errors.Is(err, ErrLeaseLost) && !errors.Is(err, errRunSettled)
 }
 
 // haltOnCancel turns err into a halt carrying the operator's reason when ctx was ended by

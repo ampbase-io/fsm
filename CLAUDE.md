@@ -92,7 +92,10 @@ backend's distributed-execution design is the active work.
   one writer and one reader: `RunErr.stamp` puts it on an event (`recordOutcome` projects the
   event onto the manifest), `recordedRunErr` rebuilds the typed halt from either (fsm.go), with
   `outcomeKind` / `outcomeError` (error.go) as the classification. Every write and read goes
-  through those, so `Wait` is typed cross-node.
+  through those, so `Wait` is typed cross-node. An append that finds the run finished under
+  another event (`errRunSettled`) stops the run like a lost lease does, in `retry`, `canceller`
+  and `execute`: no retry, no outcome, no run metric. On the object backend the losing FINISH
+  also gives up its lease and roster entry (`endSettled`, objstore_lease.go).
 - `repeat.go` — `RepeatWhile`: a repeated transition's predicate is a gate inside retry and
   outside the caller's interceptors; the run loop iterates it (`iterate`), each
   iteration's COMPLETE carries `iterations_completed`, a RepeatDone records a COMPLETE with zero
