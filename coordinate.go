@@ -268,8 +268,14 @@ func (m *Manager) claimPass(ctx context.Context, claimer runClaimer) {
 
 // withJitter spreads periodic work across nodes: d scaled uniformly into [0.75d, 1.25d).
 func withJitter(d time.Duration) time.Duration {
-	if d < 2 {
+	return spread(d, d/4)
+}
+
+// spread returns a duration drawn uniformly from [d-by, d+by), and d itself when by is not
+// positive.
+func spread(d, by time.Duration) time.Duration {
+	if by <= 0 {
 		return d
 	}
-	return 3*d/4 + rand.N(d/2)
+	return d - by + rand.N(2*by)
 }

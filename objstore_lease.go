@@ -9,7 +9,6 @@ import (
 
 	fsmv1 "github.com/ampbase-io/fsm/gen/fsm/v1"
 
-	"github.com/cenkalti/backoff/v4"
 	"github.com/oklog/ulid/v2"
 )
 
@@ -637,13 +636,8 @@ func (s *objectStore) releaseLease(ctx context.Context, token *acquisition, retr
 // resume's, because the failure is storage's and passes, and long enough to be a new attempt
 // rather than the same blip casManifest already retried through. Peers are not held back at all.
 func (s *objectStore) finishRetryInterval() time.Duration {
-	return backoff.NewExponentialBackOff(
-		backoff.WithInitialInterval(s.cfg.heartbeatPeriod()),
-		backoff.WithRandomizationFactor(0.5),
-		// No elapsed-time budget: with one, a first interval longer than the budget comes back
-		// as Stop, and the slot would be freed at once.
-		backoff.WithMaxElapsedTime(0),
-	).NextBackOff()
+	period := s.cfg.heartbeatPeriod()
+	return spread(period, period/2)
 }
 
 // endSettled ends the lease on a run that another FINISH settled, and frees the queue admission

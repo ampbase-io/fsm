@@ -545,3 +545,49 @@ func TestRosterReleaseOutlivingItsCall(t *testing.T) {
 		t.Error("the queue heartbeat did not restore the held run's roster entry")
 	}
 }
+
+// TestUnconfirmedFinishUnderEndedContext verifies a FINISH appended under a context that has
+// ended, as a shutdown or an operator's cancel leaves the run's, still gives the run back when
+// storage fails it: an append does not inherit its caller's cancellation (record), so the
+// release that follows the failure reaches storage and the manifest is left unowned, not owned
+// behind a slot nothing will release.
+func TestUnconfirmedFinishUnderEndedContext(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		ended func() (context.Context, context.CancelFunc)
+	}{
+		{name: "canceled", ended: func() (context.Context, context.CancelFunc) {
+			ctx, cancel := context.WithCancel(context.Background())
+			cancel()
+			return ctx, cancel
+		}},
+		{name: "past its deadline", ended: func() (context.Context, context.CancelFunc) {
+			return context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newLeaseHarness(t)
+			s := h.store("worker", 10*time.Second)
+			ctx, cancel := tc.ended()
+			defer cancel()
+
+			run := executingRun(t, s, "ended-1")
+			failManifestPut(h.s3, 1)
+			_, err := s.Append(ctx, run, finishEvent(run, "done"))
+			h.s3.SetPrePut(nil)
+			h.s3.SetFailPut("")
+			if !errors.Is(err, ErrLeaseLost) {
+				t.Fatalf("the unconfirmed FINISH returned %v, want ErrLeaseLost", err)
+			}
+			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+				t.Errorf("the FINISH failed on its caller's context, not on storage: %v", err)
+			}
+			if m := mustManifest(t, s, run.StartVersion); m.GetOwnerNode() != "" || manifestTerminal(m) {
+				t.Errorf("manifest is status %v owned by %q, want unowned and not terminal", m.GetStatus(), m.GetOwnerNode())
+			}
+			if got := slot(s, run.StartVersion); got != leaseReleasingUnwinding {
+				t.Errorf("slot is %v, want leaseReleasingUnwinding", got)
+			}
+		})
+	}
+}
