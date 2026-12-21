@@ -13,6 +13,40 @@
 //
 // Credentials and the endpoint come from the standard AWS environment. The driver exits non-zero
 // if any check fails, and names the first few failures of each.
+//
+// A check that does not pass says which of three things went wrong, and none of them approves a
+// bucket: FAIL, the provider does not do it; NOT-CONFIGURED, the provider can and this bucket is
+// not set up so; INCONCLUSIVE, the probe could not tell.
+//
+// FSM_PROBE_PROTECTIONS=require adds the checks of what a bucket's keys and rules must be before
+// storage format 2 is activated on it, and they need more than the probe's own credentials, on
+// both machines:
+//
+//	FSM_PROBE_WORKER_ACCESS_KEY_ID, FSM_PROBE_WORKER_SECRET_ACCESS_KEY
+//	    the key workers will run with. It must be refused a delete under each permanent prefix
+//	    and of each permanent key.
+//	FSM_PROBE_REVOKED_ACCESS_KEY_ID, FSM_PROBE_REVOKED_SECRET_ACCESS_KEY
+//	    a key that worked and has been revoked. Every request it signs must be refused.
+//	FSM_PROBE_KEY_PREFIX
+//	    the store's ObjectStorageConfig.Prefix, "fsm/" by default.
+//	FSM_PROBE_PERMANENT_PREFIXES
+//	    the prefixes under it that nothing may delete from, comma-separated. It may add to
+//	    format 2's own, which are fixed here, and may not leave one of them out.
+//
+// A protection check that was skipped, not sent or not answered withholds the format 2 approval
+// like one that failed: an approval says every one of them was seen to hold, from both sides.
+//
+// The serving side performs whatever its port is asked, as the probe's own key and as the worker
+// key, so that port must be reachable only over the private network between the two machines.
+//
+// The probe never writes under a permanent prefix, and the deletes it sends there name a key that
+// does not exist, so a bucket that fails to refuse one loses nothing. A permanent single key, the
+// format record or nodes-epoch, cannot be named that way. What is sent at each is one conditional
+// delete under an ETag no object carries, as the worker key, and only once this run has shown
+// from that side that such a delete removes nothing. So an approval says the worker key was
+// refused a conditional delete of those two keys; a plain or a multi-object delete of them is
+// never sent, and that they too are refused rests on the policy denying the action whatever
+// headers it arrives with.
 package main
 
 import (
@@ -25,6 +59,7 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -32,13 +67,55 @@ import (
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	awsconfig "github.com/aws/aws-sdk-go-v2/config"
+	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
+	"github.com/aws/aws-sdk-go-v2/service/s3/types"
+	"github.com/aws/smithy-go"
 	smithyhttp "github.com/aws/smithy-go/transport/http"
 )
 
 // casAttempts bounds one counter increment's compare-and-swap loop, as the backend's own
 // conditional writes are bounded.
 const casAttempts = 60
+
+// The credentials a request can be sent as, besides the probe's own.
+const (
+	workerKey  = "worker"
+	revokedKey = "revoked"
+)
+
+// What FSM_PROBE_PROTECTIONS may be.
+const (
+	protectionsRequired = "require"
+	protectionsSkipped  = "skip"
+)
+
+// keyPair is one of the other credentials, as the environment gave it.
+type keyPair struct {
+	id     string
+	secret string
+}
+
+func (k keyPair) unset() bool {
+	return k.id == "" && k.secret == ""
+}
+
+func (k keyPair) complete() bool {
+	return k.id != "" && k.secret != ""
+}
+
+// permanentPrefixes is format 2's prefixes that are never deleted from, relative to the store's
+// key prefix, and permanentKeys its single keys that never are. The source is the object layout in
+// docs/rfc-object-storage-commit-and-discovery-reference.md. fsmtest/fake keeps its own copy for
+// the writes it guards, which this command cannot import outside its tests; a test holds the two
+// equal. Configuration may add a prefix and can remove neither.
+func permanentPrefixes() []string {
+	return []string{"runs/", "runs-by-resource/", "runs-by-parent/", "nodes/"}
+}
+
+func permanentKeys() []string {
+	return []string{"format", "nodes-epoch"}
+}
 
 type settings struct {
 	region     string
@@ -55,35 +132,98 @@ type settings struct {
 	// lead is how far ahead a simultaneous pair of writes is scheduled: long enough for the far
 	// side's request to arrive and park, short enough that clock drift over it is immaterial.
 	lead time.Duration
+
+	// protections is "require" to check the bucket's keys and rules, and "skip" otherwise.
+	protections string
+
+	// keyPrefix is the store's key namespace, ending in a slash; permanent is the prefixes under
+	// it a worker key must not be able to delete from.
+	keyPrefix string
+	permanent []string
+
+	// keys is the other credentials this side was given, by the name a request asks for them as.
+	keys map[string]keyPair
 }
 
 func settingsFromEnv() settings {
-	return settings{
-		region:     env("FSM_PROBE_REGION", "here"),
-		peer:       os.Getenv("FSM_PROBE_PEER"),
-		peerRegion: env("FSM_PROBE_PEER_REGION", "there"),
-		listen:     env("FSM_PROBE_LISTEN", ":8080"),
-		mode:       env("FSM_PROBE_MODE", "verify"),
-		rounds:     envInt("FSM_PROBE_ROUNDS", 10),
-		burst:      envInt("FSM_PROBE_BURST", 12),
-		lead:       1200 * time.Millisecond,
-	}
+	return settingsFrom(os.Getenv)
 }
 
-func env(name, def string) string {
-	if v := os.Getenv(name); v != "" {
+// environ looks a variable up, so settings can be read from something other than the process.
+type environ func(name string) string
+
+func (e environ) or(name, def string) string {
+	if v := e(name); v != "" {
 		return v
 	}
 	return def
 }
 
-func envInt(name string, def int) int {
-	switch v, err := strconv.Atoi(os.Getenv(name)); {
+func (e environ) positive(name string, def int) int {
+	switch v, err := strconv.Atoi(e(name)); {
 	case err == nil && v > 0:
 		return v
 	default:
 		return def
 	}
+}
+
+func (e environ) keyPair(who string) keyPair {
+	name := "FSM_PROBE_" + strings.ToUpper(who)
+	return keyPair{id: e(name + "_ACCESS_KEY_ID"), secret: e(name + "_SECRET_ACCESS_KEY")}
+}
+
+func settingsFrom(e environ) settings {
+	return settings{
+		region:     e.or("FSM_PROBE_REGION", "here"),
+		peer:       e("FSM_PROBE_PEER"),
+		peerRegion: e.or("FSM_PROBE_PEER_REGION", "there"),
+		listen:     e.or("FSM_PROBE_LISTEN", ":8080"),
+		mode:       e.or("FSM_PROBE_MODE", "verify"),
+		rounds:     e.positive("FSM_PROBE_ROUNDS", 10),
+		burst:      e.positive("FSM_PROBE_BURST", 12),
+		lead:       1200 * time.Millisecond,
+
+		protections: e.or("FSM_PROBE_PROTECTIONS", protectionsSkipped),
+		keyPrefix:   strings.TrimSuffix(e.or("FSM_PROBE_KEY_PREFIX", "fsm/"), "/") + "/",
+		permanent:   strings.Split(e.or("FSM_PROBE_PERMANENT_PREFIXES", strings.Join(permanentPrefixes(), ",")), ","),
+		keys:        map[string]keyPair{workerKey: e.keyPair(workerKey), revokedKey: e.keyPair(revokedKey)},
+	}
+}
+
+// validate refuses settings that would quietly check less than was asked for.
+func (cfg settings) validate() error {
+	switch cfg.protections {
+	case protectionsSkipped, protectionsRequired:
+	default:
+		return fmt.Errorf("FSM_PROBE_PROTECTIONS is %q, want skip or require", cfg.protections)
+	}
+	if cfg.region == cfg.peerRegion {
+		return fmt.Errorf("FSM_PROBE_REGION and FSM_PROBE_PEER_REGION are both %q: a check is recorded by the side it ran from, so one side's result would stand for the other's", cfg.region)
+	}
+	for who, pair := range cfg.keys {
+		if halfSet := !pair.unset() && !pair.complete(); halfSet {
+			return fmt.Errorf("the %s key is half set: FSM_PROBE_%s_ACCESS_KEY_ID and FSM_PROBE_%s_SECRET_ACCESS_KEY go together", who, strings.ToUpper(who), strings.ToUpper(who))
+		}
+	}
+	for _, prefix := range cfg.permanent {
+		if strings.ContainsAny(prefix, " \t") {
+			return fmt.Errorf("FSM_PROBE_PERMANENT_PREFIXES entry %q contains a space: a prefix that names nothing would be reported as unprotected", prefix)
+		}
+		if !strings.HasSuffix(prefix, "/") {
+			return fmt.Errorf("FSM_PROBE_PERMANENT_PREFIXES entry %q is a key, not a prefix ending in a slash: the permanent single keys are fixed, and a delete of any other key is not one the probe will send", prefix)
+		}
+	}
+	for _, mandatory := range permanentPrefixes() {
+		if !slices.Contains(cfg.permanent, mandatory) {
+			return fmt.Errorf("FSM_PROBE_PERMANENT_PREFIXES leaves out %q: it may add to format 2's permanent prefixes, never remove one", mandatory)
+		}
+	}
+	return nil
+}
+
+func env(name, def string) string {
+	return environ(os.Getenv).or(name, def)
 }
 
 // request is one operation, performed locally or asked of the far side.
@@ -105,6 +245,13 @@ type request struct {
 	// Routed asks for the write itself to be leader-routed, as every read already is. Whether a
 	// write needs it too is what this command exists to settle.
 	Routed bool `json:"routed"`
+
+	// As names the credentials the operation is sent with: empty for the probe's own, otherwise
+	// workerKey or revokedKey.
+	As string `json:"as"`
+
+	// Token continues a listing from the page that returned it.
+	Token string `json:"token"`
 }
 
 type answer struct {
@@ -123,6 +270,28 @@ type answer struct {
 	// than refused. Only this answers the question an aborted write is asked: a 500 or a 412 is a
 	// response, and proves nothing about what an interrupted write leaves behind.
 	Aborted bool `json:"aborted"`
+
+	// Keys is one page of a listing, in the order the bucket returned it. Truncated says more
+	// follow, and Next is the token that continues to them.
+	Keys      []string `json:"keys"`
+	Truncated bool     `json:"truncated"`
+	Next      string   `json:"next"`
+
+	// Rules is the bucket's lifecycle configuration.
+	Rules []lifecycleRule `json:"rules"`
+}
+
+// lifecycleRule is one lifecycle rule, reduced to what decides whether it can delete an object.
+type lifecycleRule struct {
+	ID      string `json:"id"`
+	Prefix  string `json:"prefix"`
+	Enabled bool   `json:"enabled"`
+	Expires bool   `json:"expires"`
+}
+
+// deletes reports a rule that is on and removes objects.
+func (r lifecycleRule) deletes() bool {
+	return r.Enabled && r.Expires
 }
 
 // leaderRouted routes a request to the leader on Tigris. Other S3 implementations ignore it.
@@ -160,9 +329,24 @@ func nowMs() int64 { return time.Now().UnixMilli() }
 type store struct {
 	client *s3.Client
 	bucket string
+
+	// keys holds a client for each of the other credentials this side was given.
+	keys map[string]*s3.Client
 }
 
-func newStore(ctx context.Context, bucket string) (*store, error) {
+// as is the store sending with the named credentials, or false when this side was not given them.
+func (s *store) as(who string) (*store, bool) {
+	if who == "" {
+		return s, true
+	}
+	client, ok := s.keys[who]
+	if !ok {
+		return nil, false
+	}
+	return &store{client: client, bucket: s.bucket}, true
+}
+
+func newStore(ctx context.Context, bucket string, keys map[string]keyPair) (*store, error) {
 	if bucket == "" {
 		return nil, errors.New("FSM_PROBE_BUCKET is not set")
 	}
@@ -170,10 +354,17 @@ func newStore(ctx context.Context, bucket string) (*store, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &store{
-		client: s3.NewFromConfig(cfg, func(o *s3.Options) { o.UsePathStyle = true }),
-		bucket: bucket,
-	}, nil
+	pathStyle := func(o *s3.Options) { o.UsePathStyle = true }
+	s := &store{client: s3.NewFromConfig(cfg, pathStyle), bucket: bucket, keys: map[string]*s3.Client{}}
+	for who, pair := range keys {
+		if pair.unset() {
+			continue
+		}
+		s.keys[who] = s3.NewFromConfig(cfg, pathStyle, func(o *s3.Options) {
+			o.Credentials = credentials.NewStaticCredentialsProvider(pair.id, pair.secret, "")
+		})
+	}
+	return s, nil
 }
 
 func (s *store) do(ctx context.Context, r request) answer {
@@ -195,23 +386,33 @@ func cutOff(ctx context.Context, a answer) answer {
 }
 
 func (s *store) run(ctx context.Context, r request) answer {
+	acting, ok := s.as(r.As)
+	if !ok {
+		return answer{Err: fmt.Sprintf("no %s key is set on this side", r.As), Now: nowMs()}
+	}
 	switch r.Op {
 	case "get":
-		return s.get(ctx, r.Key)
+		return acting.get(ctx, r.Key)
 	case "put":
-		return s.put(ctx, r, func(*s3.PutObjectInput) {})
+		return acting.put(ctx, r, func(*s3.PutObjectInput) {})
 	case "put-if-match":
-		return s.put(ctx, r, func(in *s3.PutObjectInput) { in.IfMatch = aws.String(r.ETag) })
+		return acting.put(ctx, r, func(in *s3.PutObjectInput) { in.IfMatch = aws.String(r.ETag) })
 	case "put-if-absent":
-		return s.put(ctx, r, func(in *s3.PutObjectInput) { in.IfNoneMatch = aws.String("*") })
+		return acting.put(ctx, r, func(in *s3.PutObjectInput) { in.IfNoneMatch = aws.String("*") })
 	case "delete":
-		return s.remove(ctx, r)
+		return acting.remove(ctx, r)
 	case "delete-if-match":
-		return s.removeUnchanged(ctx, r)
+		return acting.removeUnchanged(ctx, r)
+	case "delete-batch":
+		return acting.removeBatch(ctx, r.Key)
+	case "list":
+		return acting.list(ctx, r)
+	case "lifecycle":
+		return acting.lifecycle(ctx)
 	case "burst":
-		return s.burst(ctx, r)
+		return acting.burst(ctx, r)
 	case "where":
-		return s.where(ctx)
+		return acting.where(ctx)
 	default:
 		return answer{Err: "unknown op " + r.Op, Now: nowMs()}
 	}
@@ -254,6 +455,115 @@ func (s *store) removeUnchanged(ctx context.Context, r request) answer {
 	in := &s3.DeleteObjectInput{Bucket: &s.bucket, Key: &r.Key, IfMatch: &r.ETag}
 	_, err := s.client.DeleteObject(ctx, in, routing(r.Routed)...)
 	return answer{OK: err == nil, Status: statusOf(err), Err: errText(err), Now: nowMs()}
+}
+
+// removeBatch deletes one key through DeleteObjects, which answers per key inside a 200: a policy
+// that refuses the single-object call and lets this one through protects nothing.
+func (s *store) removeBatch(ctx context.Context, key string) answer {
+	in := &s3.DeleteObjectsInput{
+		Bucket: &s.bucket,
+		Delete: &types.Delete{Objects: []types.ObjectIdentifier{{Key: &key}}},
+	}
+	out, err := s.client.DeleteObjects(ctx, in, leaderRouted)
+	if err != nil {
+		return answer{Status: statusOf(err), Err: errText(err), Now: nowMs()}
+	}
+	if len(out.Errors) == 0 {
+		return answer{OK: true, Now: nowMs()}
+	}
+	refused := out.Errors[0]
+	return answer{
+		Status: entryStatus(aws.ToString(refused.Code)),
+		Err:    aws.ToString(refused.Code) + ": " + aws.ToString(refused.Message),
+		Now:    nowMs(),
+	}
+}
+
+// entryStatus is the status a DeleteObjects entry's error code would have carried as a response of
+// its own. A code it does not know has none, and reads as no answer.
+func entryStatus(code string) int {
+	switch code {
+	case "AccessDenied":
+		return http.StatusForbidden
+	case "PreconditionFailed":
+		return http.StatusPreconditionFailed
+	default:
+		return 0
+	}
+}
+
+// list reads one page of a listing, leader-routed as the backend's own listings are.
+func (s *store) list(ctx context.Context, r request) answer {
+	in := &s3.ListObjectsV2Input{Bucket: &s.bucket, Prefix: &r.Key}
+	if r.N > 0 {
+		in.MaxKeys = aws.Int32(int32(r.N))
+	}
+	if r.Token != "" {
+		in.ContinuationToken = &r.Token
+	}
+	out, err := s.client.ListObjectsV2(ctx, in, leaderRouted)
+	if err != nil {
+		return answer{Status: statusOf(err), Err: errText(err), Now: nowMs()}
+	}
+
+	keys := make([]string, 0, len(out.Contents))
+	for _, object := range out.Contents {
+		keys = append(keys, aws.ToString(object.Key))
+	}
+	return answer{
+		OK:        true,
+		Keys:      keys,
+		Truncated: aws.ToBool(out.IsTruncated),
+		Next:      aws.ToString(out.NextContinuationToken),
+		Now:       nowMs(),
+	}
+}
+
+// lifecycle reads the bucket's lifecycle rules. A bucket with none answers a 404 of its own code,
+// which is an answer; any other 404 is a bucket or an API that is not there, and is not.
+func (s *store) lifecycle(ctx context.Context) answer {
+	in := &s3.GetBucketLifecycleConfigurationInput{Bucket: &s.bucket}
+	switch out, err := s.client.GetBucketLifecycleConfiguration(ctx, in, leaderRouted); {
+	case noLifecycle(err):
+		return answer{OK: true, Now: nowMs()}
+	case err != nil:
+		return answer{Status: statusOf(err), Err: errText(err), Now: nowMs()}
+	default:
+		rules := make([]lifecycleRule, 0, len(out.Rules))
+		for _, rule := range out.Rules {
+			rules = append(rules, reduce(rule))
+		}
+		return answer{OK: true, Rules: rules, Now: nowMs()}
+	}
+}
+
+func noLifecycle(err error) bool {
+	apiErr, ok := errors.AsType[smithy.APIError](err)
+	return ok && apiErr.ErrorCode() == "NoSuchLifecycleConfiguration"
+}
+
+// reduce keeps what decides whether a rule can delete an object. Expiring old versions counts: on
+// a versioned bucket that is how a record that was overwritten stops being recoverable.
+func reduce(rule types.LifecycleRule) lifecycleRule {
+	return lifecycleRule{
+		ID:      aws.ToString(rule.ID),
+		Prefix:  rulePrefix(rule),
+		Enabled: rule.Status == types.ExpirationStatusEnabled,
+		Expires: rule.Expiration != nil || rule.NoncurrentVersionExpiration != nil,
+	}
+}
+
+// rulePrefix is where a rule applies, wherever its shape put the prefix. A rule that also filters
+// on a tag or a size is read as covering its whole prefix: narrower is not something to rely on.
+func rulePrefix(rule types.LifecycleRule) string {
+	switch filter := rule.Filter; {
+	case filter == nil:
+		return aws.ToString(rule.Prefix)
+	case filter.And != nil:
+		return aws.ToString(filter.And.Prefix)
+	default:
+		return aws.ToString(filter.Prefix)
+	}
 }
 
 // where reports the bucket's location type and what this side is talking to, so a result is
@@ -395,7 +705,10 @@ func main() {
 
 func run(ctx context.Context) error {
 	cfg := settingsFromEnv()
-	s, err := newStore(ctx, os.Getenv("FSM_PROBE_BUCKET"))
+	if err := cfg.validate(); err != nil {
+		return err
+	}
+	s, err := newStore(ctx, os.Getenv("FSM_PROBE_BUCKET"), cfg.keys)
 	if err != nil {
 		return err
 	}

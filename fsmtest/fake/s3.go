@@ -11,13 +11,11 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"sort"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
 
-	"github.com/aws/aws-sdk-go-v2/aws"
-	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 )
 
@@ -25,10 +23,11 @@ import (
 const bucket = "test-bucket"
 
 // S3 is a minimal path-style S3 server covering the operations the object storage backend uses:
-// conditional PUT (If-None-Match: * and If-Match compare-and-swap), GET, DELETE, and
-// ListObjectsV2. It answers instantly and holds everything in memory. The fault hooks let a test
-// land a write at an exact point inside a CAS loop, or fail one operation, instead of racing on
-// timing.
+// conditional PUT (If-None-Match: * and If-Match compare-and-swap), GET, DELETE, DeleteObjects,
+// paginated ListObjectsV2, and a read of the lifecycle configuration. It answers instantly and
+// holds everything in memory. The fault hooks let a test land a write at an exact point inside a
+// CAS loop, or fail one operation, instead of racing on timing; Hold parks any request, and
+// DenyDeletes, Confine and Revoke make what an access key may do part of what the bucket answers.
 type S3 struct {
 	t       testing.TB
 	mu      sync.Mutex
@@ -56,6 +55,16 @@ type S3 struct {
 	// removal that succeeds server-side while its response is lost.
 	LostDeletes int
 
+	// PageSize caps how many keys one listing page returns, whatever max-keys asks for, so a test
+	// can make a handful of objects span several pages. Zero leaves S3's own cap of 1000.
+	PageSize int
+
+	denied    map[string][]string
+	confined  map[string]string
+	revoked   map[string]bool
+	holds     []*Held
+	lifecycle []LifecycleRule
+
 	failDelete string
 	failPut    string
 	failGet    string
@@ -74,7 +83,14 @@ type S3 struct {
 func NewS3(t testing.TB) *S3 {
 	t.Helper()
 
-	f := &S3{t: t, objects: map[string][]byte{}, revs: map[string]int{}}
+	f := &S3{
+		t:        t,
+		objects:  map[string][]byte{},
+		revs:     map[string]int{},
+		denied:   map[string][]string{},
+		confined: map[string]string{},
+		revoked:  map[string]bool{},
+	}
 	f.server = httptest.NewServer(f.Handler(bucket))
 	t.Cleanup(f.server.Close)
 	return f
@@ -94,12 +110,7 @@ func (f *S3) Bucket() string {
 // what ObjectStorageConfig.Client takes. Nothing reads the environment, so tests using it may
 // run in parallel.
 func (f *S3) Client() *s3.Client {
-	return s3.New(s3.Options{
-		Region:       "auto",
-		BaseEndpoint: aws.String(f.server.URL),
-		UsePathStyle: true,
-		Credentials:  credentials.NewStaticCredentialsProvider("test", "test", ""),
-	})
+	return f.ClientAs(ownerKey)
 }
 
 // SetFailDelete makes a DELETE of exactly key be refused, to exercise a cleanup that fails partway
@@ -208,9 +219,19 @@ func (f *S3) etag(key string) string {
 }
 
 // Handler serves the fake for the named bucket, for a consumer that runs its own server.
+//
+// A request is authorized as it arrives, before any hold parks it: a request accepted under a key
+// that is then revoked still completes, as one a real bucket has already accepted does.
 func (f *S3) Handler(bucket string) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		key := strings.TrimPrefix(strings.TrimPrefix(r.URL.Path, "/"+bucket), "/")
+		if f.refuses(r, key) {
+			accessDenied(w)
+			return
+		}
+		accepted := f.acceptBatch(r)
+		f.park(r)
+
 		switch r.Method {
 		case http.MethodPut:
 			f.firePrePut(key)
@@ -228,20 +249,36 @@ func (f *S3) Handler(bucket string) http.Handler {
 			f.del(w, r, key)
 		case http.MethodGet:
 			f.get(w, r, bucket, key)
+		case http.MethodPost:
+			f.deleteMany(w, accepted)
 		default:
 			w.WriteHeader(http.StatusNotImplemented)
 		}
 	})
 }
 
-// The fake serves arbitrary configured prefixes. Match whole key components.
+// PermanentPrefixes is what storage format 2 never deletes from, relative to a store's key prefix.
+// The source is the object layout in docs/rfc-object-storage-commit-and-discovery-reference.md;
+// this list and cmd/storageprobe's are two copies of it, because neither package may import the
+// other outside a test, and storageprobe's tests hold the two equal.
+func PermanentPrefixes() []string {
+	return []string{"runs/", "runs-by-resource/", "runs-by-parent/", "nodes/"}
+}
+
+// PermanentKeys is the single keys format 2 never deletes, from the same layout.
+func PermanentKeys() []string {
+	return []string{"format", "nodes-epoch"}
+}
+
+// protectedKey reports a key under a permanent prefix, or a permanent key, beneath whatever key
+// prefix a store was configured with: it matches whole key components.
 func protectedKey(key string) bool {
 	for {
 		part, rest, more := strings.Cut(key, "/")
 		if !more {
-			return part == "format" || part == "nodes-epoch"
+			return slices.Contains(PermanentKeys(), part)
 		}
-		if part == "nodes" || part == "runs" {
+		if slices.Contains(PermanentPrefixes(), part+"/") {
 			return true
 		}
 		key = rest
@@ -333,15 +370,20 @@ func (f *S3) del(w http.ResponseWriter, r *http.Request, key string) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
-// get answers a ListObjectsV2 or a single object read. Callers hold f.mu.
+// get answers a lifecycle read, a ListObjectsV2 or a single object read. Callers hold f.mu.
 func (f *S3) get(w http.ResponseWriter, r *http.Request, bucket, key string) {
 	f.countRead(r)
 	if f.failGet != "" && key == f.failGet {
 		w.WriteHeader(http.StatusInternalServerError)
 		return
 	}
-	if r.URL.Query().Get("list-type") == "2" {
-		f.list(w, bucket, r.URL.Query().Get("prefix"))
+	query := r.URL.Query()
+	switch {
+	case query.Has("lifecycle"):
+		f.readLifecycle(w)
+		return
+	case query.Get("list-type") == "2":
+		f.list(w, bucket, query)
 		return
 	}
 	body, ok := f.objects[key]
@@ -353,32 +395,102 @@ func (f *S3) get(w http.ResponseWriter, r *http.Request, bucket, key string) {
 	w.Write(body)
 }
 
-// list answers ListObjectsV2 for a prefix with every matching key, sorted, in one page.
-// Callers hold f.mu.
-func (f *S3) list(w http.ResponseWriter, bucket, prefix string) {
-	keys := make([]string, 0, len(f.objects))
-	for k := range f.objects {
-		if strings.HasPrefix(k, prefix) {
-			keys = append(keys, k)
-		}
-	}
-	sort.Strings(keys)
+// batchEntry is one key of a DeleteObjects, with the decision made on it as the request arrived.
+type batchEntry struct {
+	Key  string `xml:"Key"`
+	ETag string `xml:"ETag"`
 
-	type contents struct {
+	denied bool
+}
+
+// batch is a DeleteObjects as it arrived.
+type batch struct {
+	Quiet   bool         `xml:"Quiet"`
+	Entries []batchEntry `xml:"Object"`
+
+	malformed bool
+}
+
+func isBatchDelete(r *http.Request) bool {
+	return r.Method == http.MethodPost && r.URL.Query().Has("delete")
+}
+
+// acceptBatch reads a DeleteObjects and decides, entry by entry, what its key may delete — as the
+// request arrives, like every other authorization, so a hold does not move the decision.
+func (f *S3) acceptBatch(r *http.Request) *batch {
+	if !isBatchDelete(r) {
+		return nil
+	}
+	var b batch
+	if err := xml.NewDecoder(r.Body).Decode(&b); err != nil {
+		return &batch{malformed: true}
+	}
+
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	who := signer(r)
+	for i := range b.Entries {
+		b.Entries[i].denied = f.deniesDelete(who, b.Entries[i].Key)
+	}
+	return &b
+}
+
+// deleteMany removes each named key and answers per key, as DeleteObjects does: a key the caller
+// may not delete, or whose ETag no longer matches, is an entry in a 200 and not a refused request.
+// The pre-delete hook and the conditional-delete faults belong to single deletes and do not fire
+// here. Callers hold f.mu.
+func (f *S3) deleteMany(w http.ResponseWriter, b *batch) {
+	if b == nil {
+		w.WriteHeader(http.StatusNotImplemented)
+		return
+	}
+	if b.malformed {
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+
+	type deleted struct {
 		Key string `xml:"Key"`
 	}
+	type failed struct {
+		Key     string `xml:"Key"`
+		Code    string `xml:"Code"`
+		Message string `xml:"Message"`
+	}
 	result := struct {
-		XMLName     xml.Name   `xml:"ListBucketResult"`
-		Name        string     `xml:"Name"`
-		IsTruncated bool       `xml:"IsTruncated"`
-		KeyCount    int        `xml:"KeyCount"`
-		Contents    []contents `xml:"Contents"`
-	}{Name: bucket, KeyCount: len(keys)}
-	for _, k := range keys {
-		result.Contents = append(result.Contents, contents{Key: k})
+		XMLName xml.Name  `xml:"DeleteResult"`
+		Deleted []deleted `xml:"Deleted"`
+		Errors  []failed  `xml:"Error"`
+	}{}
+	for _, entry := range b.Entries {
+		f.deletes++
+		if code := f.entryRefusal(entry); code != "" {
+			result.Errors = append(result.Errors, failed{Key: entry.Key, Code: code, Message: code})
+			continue
+		}
+		delete(f.objects, entry.Key)
+		if !b.Quiet {
+			result.Deleted = append(result.Deleted, deleted{Key: entry.Key})
+		}
 	}
 	w.Header().Set("Content-Type", "application/xml")
 	xml.NewEncoder(w).Encode(result)
+}
+
+// entryRefusal is the error code one entry of a DeleteObjects is answered with, or empty when it
+// is deleted. Callers hold f.mu.
+func (f *S3) entryRefusal(entry batchEntry) string {
+	_, exists := f.objects[entry.Key]
+	switch {
+	case entry.denied:
+		return "AccessDenied"
+	case f.failDelete != "" && entry.Key == f.failDelete:
+		return "AccessDenied"
+	case entry.ETag != "" && (!exists || entry.ETag != f.etag(entry.Key)):
+		return "PreconditionFailed"
+	default:
+		return ""
+	}
 }
 
 // countRead tallies a read by whether it asked for the leader-routed consistent read. Callers

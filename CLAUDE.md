@@ -104,7 +104,9 @@ backend's distributed-execution design is the active work.
   same one. Proto sources in `proto/fsm/v1/`; generated code in `gen/`.
 - `metrics.go` — the OTel `instruments`, built once in `New` from the Meter and threaded like
   the tracer (`Manager`, `retry`, `objectStore`); attribute keys and bucket advice live there.
-- `fsmtest/fake` — the in-memory S3 (`fake.S3`, with fault hooks and counters) and EventBus
+- `fsmtest/fake` — the in-memory S3 (`fake.S3`, with fault hooks and counters; paginated
+  listings and `PageSize`; `DenyDeletes`/`Confine`/`Revoke`/`ClientAs` for what one access key may do;
+  `Hold` to park a request in flight, authorized as it arrived; `SetLifecycle`) and EventBus
   (`fake.Bus`); a leaf package that never imports `fsm`. `fsmtest` — the consumer-facing harness
   over it: `Backend`, `RunBackends`, `NewObjectBackend` options, `AsymmetricTimings`,
   `Eventually`.
@@ -138,8 +140,34 @@ backend's distributed-execution design is the active work.
   bucket to deploy across regions, because what it did under one load is not what it promises
   under the next. Run it before deploying across regions and whenever the bucket's type changes. `FSM_PROBE_MODE` is `verify`
   (leader-routed only, the deployment gate), `compare` (both routing modes, routed decides the
-  exit status) or `control` (same, labelling the unrouted runs as controls). Its own tests run it
-  against `fake.S3` and bend what storage answers; they prove the harness, never the bucket.
+  exit status) or `control` (same, labelling the unrouted runs as controls). A check that does not
+  pass reports one of **three failing verdicts, none of which approves a bucket** — `FAIL` (the
+  provider does not do it), `NOT-CONFIGURED` (it can, and this bucket is not set up so),
+  `INCONCLUSIVE` (the probe could not tell); keep them apart wherever a result surfaces (`findings`
+  and `verdict.meaning`, checks.go). Every run checks LIST from both regions: list-after-create and
+  -delete, byte order and `max-keys=1`, and pagination under concurrent creates and deletes.
+  `FSM_PROBE_PROTECTIONS=require` adds what storage format 2 needs of the bucket's settings, and
+  is off by default because today's format deletes under `runs/`: a worker key
+  (`FSM_PROBE_WORKER_*`) refused single, conditional and multi-object deletes under each
+  permanent prefix and a conditional delete of each permanent key, a revoked key
+  (`FSM_PROBE_REVOKED_*`) refused everything, and no expiring lifecycle rule reaching a prefix
+  only the library may delete from. Both machines need the keys. **A protection that was skipped,
+  not sent or not answered withholds the format 2 approval** exactly as one that failed does:
+  every check in `protections()` (protections.go) must record a pass from both sides (`unproven`),
+  so add a new one to that list and nowhere else. What is permanent is fixed in code
+  (`permanentPrefixes`, `permanentKeys`, main.go, from the reference's object layout, and held
+  equal to `fake.PermanentPrefixes`/`PermanentKeys` by a test); `FSM_PROBE_PERMANENT_PREFIXES`
+  may add a prefix and is refused at startup if it drops one. A request that asks what a key is
+  allowed goes **inside `FSM_PROBE_KEY_PREFIX`** (`controlKey`), where a correctly scoped key
+  works, because outside it a working key is refused too and reads as revoked or denied. The
+  probe never writes under a permanent prefix and its deletes there name a key that does not
+  exist. At `format` and `nodes-epoch`, which hold real records, it sends **only a conditional
+  delete under an ETag no object carries**, and only from a side where this run's conditional-delete
+  check passed and a rehearsal of that request on the probe's own object was refused on its ETag
+  (`unsafeToSend`); otherwise it sends nothing and the check is `INCONCLUSIVE`. Never send a plain
+  or multi-object delete at those two keys, so that those forms are refused there is inferred from
+  the policy, not measured. Its own tests run it against `fake.S3` and bend what storage answers;
+  they prove the harness, never the bucket.
 - **Resource locks are deleted conditionally** (`releaseLock`, `reapTerminalLock`, through
   `deleteUnchanged`), which deviates from the RFC's unconditional DELETE and fixes a race the
   unconditional form loses. It holds only once every worker against the bucket runs a version
