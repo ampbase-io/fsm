@@ -611,7 +611,8 @@ func (s *objectStore) appendFinish(ctx context.Context, run Run, event *fsmv1.St
 		s.publishControl(doneSubject(run.StartVersion), fsmv1.RunEventKind_RUN_EVENT_KIND_DONE, run.StartVersion, "")
 	}
 
-	return s.cleanUpFinished(ctx, run, manifest, event)
+	s.cleanUpFinished(ctx, run, manifest, event)
+	return nil
 }
 
 // unrecordable disposes of an event that does not serialize, and returns the error its append
@@ -728,13 +729,22 @@ func (s *objectStore) settledAfter(ctx context.Context, run Run, token *acquisit
 	return manifest
 }
 
-// cleanUpFinished removes what a finished run no longer needs and writes its history record. A
-// crash anywhere in it leaves only what a lock scan, a start or the archive loop repairs.
-func (s *objectStore) cleanUpFinished(ctx context.Context, run Run, manifest *fsmv1.RunManifest, event *fsmv1.StateEvent) error {
+// cleanUpFinished removes what a finished run no longer needs and writes its history record. It
+// returns nothing, because the run is finished whatever becomes of it: an error from here would
+// reach the finisher's retry, which answers one by running the finalizers again. A step that
+// fails is logged and counted, and left to what repairs a crash at the same point — a lock scan
+// or a start for the lock, the archive loop for the sentinel and the history record, the stale
+// reclaim for the roster entry.
+func (s *objectStore) cleanUpFinished(ctx context.Context, run Run, manifest *fsmv1.RunManifest, event *fsmv1.StateEvent) {
+	failed := func(step, msg string, err error, attrs ...any) {
+		s.instruments.cleanupFailure(ctx, step)
+		s.logger.ErrorContext(ctx, msg, append([]any{"error", err, versionAttr(run.StartVersion)}, attrs...)...)
+	}
+
 	// Deviates from the RFC's unconditional lock DELETE: see releaseLock.
 	lockKey := s.lockKey(lockedRun(run.StartVersion, manifest))
 	if err := s.releaseLock(ctx, lockKey, run.StartVersion); err != nil {
-		s.logger.ErrorContext(ctx, "failed to delete resource lock", "error", err, "key", lockKey)
+		failed(cleanupLock, "failed to delete resource lock", err, "key", lockKey)
 	}
 
 	// A canceled run's sentinel is inert once the manifest is terminal; deleting it here keeps
@@ -743,14 +753,17 @@ func (s *objectStore) cleanUpFinished(ctx context.Context, run Run, manifest *fs
 	// is the backstop for a sentinel whose cancel lost the race with FINISH.
 	if _, canceled := errors.AsType[*CancelError](run.fsmErr.Err); canceled {
 		if err := s.deleteObject(ctx, s.cancelKey(run.StartVersion)); err != nil {
-			s.logger.ErrorContext(ctx, "failed to delete cancel sentinel", "error", err, versionAttr(run.StartVersion))
+			failed(cleanupCancelSentinel, "failed to delete cancel sentinel", err)
 		}
 	}
 
 	// History is written before the queue slot is freed but does not gate it: this run is over
 	// either way, and a slot held back by a failed history write blocks the next run on a
-	// capacity-one queue until the roster entry goes stale.
-	historyErr := s.writeHistory(ctx, run.StartVersion, historyFromManifest(manifest, event))
+	// capacity-one queue until the roster entry goes stale. Until the archive loop rewrites a
+	// record that failed here, History answers from the terminal manifest (terminalHistory).
+	if err := s.writeHistory(ctx, run.StartVersion, historyFromManifest(manifest, event)); err != nil {
+		failed(cleanupHistory, "failed to write history record", err)
+	}
 
 	// Free the queue slot this run held, then wake peers so a run pending on this queue is admitted
 	// at once instead of on the next periodic pass. Gated on admission-controlled runs — a
@@ -763,12 +776,11 @@ func (s *objectStore) cleanUpFinished(ctx context.Context, run Run, manifest *fs
 	if releaseQueue := admissionQueue(manifest); releaseQueue != "" {
 		switch err := s.releaseQueued(ctx, releaseQueue, run.StartVersion); {
 		case err != nil:
-			s.logger.ErrorContext(ctx, "failed to release queue slot", "error", err, versionAttr(run.StartVersion), "queue", releaseQueue)
+			failed(cleanupQueueSlot, "failed to release queue slot", err, "queue", releaseQueue)
 		case busIsLive(s.bus):
 			s.publishControl(subjectPending, fsmv1.RunEventKind_RUN_EVENT_KIND_PENDING, run.StartVersion, "")
 		}
 	}
-	return historyErr
 }
 
 func appendUniqueState(states []string, state string) []string {

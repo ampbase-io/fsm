@@ -95,6 +95,9 @@ backend's distributed-execution design is the active work.
   place. A settle (`run.unstarted`) only reads: the lease it holds may by then belong to an
   execution that began under it. A FINISH that does not serialize is given back on the
   failed-resume interval (`unrecordable`).
+  Once a FINISH commits, nothing after it returns an error to the finisher, whose retry would run
+  the finalizers again: a failed step of `cleanUpFinished` is logged, counted
+  (`fsm.run.cleanup.failures`) and left to what repairs a crash there.
 - `coordinate.go` — the lease-coordinated background loop (`leaseCoordinator`): heartbeat
   (extend leases, sweep for lost leases and cancels), jittered claim pass, event-driven wakeups.
 - `eventbus.go` — `EventPublisher`/`EventSubscriber`/`EventBus`, the protobuf `fsmv1.RunEvent`

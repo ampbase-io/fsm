@@ -232,6 +232,40 @@ func TestUnconfirmedFinishFindsItCommitted(t *testing.T) {
 	}
 }
 
+// TestReconciledFinishSurvivesFailedHistory verifies a FINISH that learns it won from the
+// reconciling read is finished for its finisher as one confirmed by its CAS is: a history record
+// it then cannot write is not an error for the finisher's retry to run the finalizers on.
+func TestReconciledFinishSurvivesFailedHistory(t *testing.T) {
+	h := newLeaseHarness(t)
+	reads := &manifestReads{}
+	s := h.faultyStore("worker", fake.NewBus(), nil, reads)
+
+	run := executingRun(t, s, "reconciled-1")
+	historyWrites, restore := failHistoryWrites(h.s3)
+	defer restore()
+
+	var refused bool
+	cause, err := committedFinish(h, s, reads, run, func(n int) bool {
+		refused = refused || n == 1
+		return n == 1
+	})
+	if err != nil {
+		t.Errorf("the committed FINISH returned %v", err)
+	}
+	if !refused {
+		t.Fatal("the confirming read was not refused, so nothing was reconciled")
+	}
+	if got := historyWrites.Load(); got != 1 {
+		t.Errorf("the history record was attempted %d times, want 1", got)
+	}
+	switch finish, state := s.localFinish(run.StartVersion); {
+	case state != finishDone:
+		t.Errorf("the attempt left a local finish in state %v, want finishDone", state)
+	case !errors.Is(finish.Err, cause):
+		t.Errorf("the local finish holds %v, want the original error by identity", finish.Err)
+	}
+}
+
 // TestUnconfirmedFinishGivesUp verifies a FINISH that committed and can read nothing afterwards
 // gives up: the append reports the lease lost and the attempt leaves no local finish behind, so
 // a waiter that comes later is answered from the manifest, with the halt's kind and message
