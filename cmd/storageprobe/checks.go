@@ -27,16 +27,60 @@ const (
 	counterAbort = 2
 )
 
-// verdict is what a check concluded. A check is inconclusive when the bucket answered in a way
-// that neither proves nor disproves the property — a timeout, a 500, a 409 — which must not read
-// as a pass.
+// verdict is what a check concluded. There are three ways not to pass, and they are kept apart
+// because each sends its reader somewhere different: to another provider or bucket type, to the
+// bucket's settings, or back to the probe. None of them approves a bucket.
+//
+// A check is inconclusive when the bucket answered in a way that neither proves nor disproves the
+// property — a timeout, a 500, a 409 — which must not read as a pass.
 type verdict string
 
 const (
-	passes  verdict = "PASS"
-	fails   verdict = "FAIL"
-	unclear verdict = "INCONCLUSIVE"
+	passes        verdict = "PASS"
+	fails         verdict = "FAIL"
+	misconfigured verdict = "NOT-CONFIGURED"
+	unclear       verdict = "INCONCLUSIVE"
 )
+
+// meaning is the verdict in words, for a summary read without this file open.
+func (v verdict) meaning() string {
+	switch v {
+	case passes:
+		return "it holds"
+	case fails:
+		return "the provider does not do it"
+	case misconfigured:
+		return "the bucket is not configured so"
+	default:
+		return "the probe could not tell"
+	}
+}
+
+// findings sorts what a check saw by the failing verdict each observation supports, so a check
+// that met both a wrong answer and a missing one reports the wrong answer, and one that met only
+// missing answers does not report a property as absent.
+type findings struct {
+	broken        []string
+	misconfigured []string
+	unanswered    []string
+}
+
+func (f findings) verdict() verdict {
+	switch {
+	case len(f.broken) > 0:
+		return fails
+	case len(f.misconfigured) > 0:
+		return misconfigured
+	case len(f.unanswered) > 0:
+		return unclear
+	default:
+		return passes
+	}
+}
+
+func (f findings) notes() []string {
+	return slices.Concat(f.broken, f.misconfigured, f.unanswered)
+}
 
 // outcome is one check's result. Only routed outcomes decide the exit status; an unrouted one is
 // a control or an observation, so a bucket that needs leader routing still verifies.
@@ -61,6 +105,8 @@ type driver struct {
 	peer  *peer
 	cfg   settings
 
+	// id names this run, and is part of every key it writes or names.
+	id       string
 	prefix   string
 	written  []string
 	outcomes []outcome
@@ -80,12 +126,14 @@ type driver struct {
 }
 
 func drive(ctx context.Context, s *store, cfg settings) error {
+	id := ulid.Make().String()
 	d := &driver{
 		ctx:    ctx,
 		store:  s,
 		peer:   &peer{addr: cfg.peer, client: &http.Client{Timeout: 90 * time.Second}},
 		cfg:    cfg,
-		prefix: "fsm-probe/" + ulid.Make().String() + "/",
+		id:     id,
+		prefix: "fsm-probe/" + id + "/",
 		abort:  abortFloor,
 	}
 
@@ -106,6 +154,7 @@ func drive(ctx context.Context, s *store, cfg settings) error {
 	default:
 		d.allChecks(here, there, true)
 	}
+	d.checkProtections(here, there)
 
 	d.cleanUp(here)
 	return d.summarize()
@@ -114,7 +163,8 @@ func drive(ctx context.Context, s *store, cfg settings) error {
 // locationVerdict judges a bucket's location constraint against what the backend needs: that two
 // regions cannot each win the same conditional write. Tigris promises that of its Multi-region
 // and Single-region types and explicitly not of Global or Dual-region, which are strongly
-// consistent only within a region. A constraint this does not recognise is not approved: an
+// consistent only within a region: the provider has an eligible type and this bucket is not one,
+// so those are a matter of configuration. A constraint this does not recognise is not approved: an
 // unknown promise is not a promise.
 func locationVerdict(here, there string) (verdict, string) {
 	switch {
@@ -123,9 +173,9 @@ func locationVerdict(here, there string) (verdict, string) {
 	case here == "":
 		return unclear, "the bucket reports no location constraint: on Tigris that is the Global default, which is not eligible, and on S3 it is us-east-1, which is — determine which before deploying"
 	case here == "global", here == "auto":
-		return fails, fmt.Sprintf("%q is strongly consistent only within a region, so two regions can each win one conditional write", here)
+		return misconfigured, fmt.Sprintf("%q is strongly consistent only within a region, so two regions can each win one conditional write", here)
 	case strings.Contains(here, ","):
-		return fails, fmt.Sprintf("%q is a dual-region bucket, strongly consistent only within a region", here)
+		return misconfigured, fmt.Sprintf("%q is a dual-region bucket, strongly consistent only within a region", here)
 	default:
 		return passes, fmt.Sprintf("%q is a single location, which is promised strongly consistent globally", here)
 	}
@@ -144,7 +194,7 @@ func (d *driver) checkLocation(here, there side) {
 		v, detail = unclear, fmt.Sprintf("the location could not be read: %s, %s", describe(hereIs), describe(thereIs))
 	}
 	d.eligibility = outcome{check: "bucket location type", routed: true, verdict: v, detail: detail}
-	say("%-12s %-34s %-16s %s", v, d.eligibility.check, "eligibility", detail)
+	say("%-14s %-34s %-16s %s", v, d.eligibility.check, "eligibility", detail)
 }
 
 // allChecks runs every check at one routing mode. Leader-routed runs first in every mode, so no
@@ -162,6 +212,10 @@ func (d *driver) allChecks(here, there side, routed bool) {
 		d.deleteVisible(writer, reader, routed)
 		d.conditionalDelete(writer, reader, routed)
 		d.deleteThenRecreate(writer, reader, routed)
+		d.listAfterCreate(writer, reader, routed)
+		d.listAfterDelete(writer, reader, routed)
+		d.listOrder(writer, reader, routed)
+		d.listPagination(writer, reader, routed)
 	}
 	d.exclusiveUpdate(here, there, routed)
 	d.exclusiveCreate(here, there, routed)
@@ -187,13 +241,13 @@ func (d *driver) record(check string, routed bool, v verdict, detail string, not
 			routing = "plain (control)"
 		}
 	}
-	say("%-12s %-34s %-16s %s", v, check, routing, detail)
+	say("%-14s %-34s %-16s %s", v, check, routing, detail)
 	for i, note := range notes {
 		if i == 5 {
-			say("             ... and %d more", len(notes)-5)
+			say("               ... and %d more", len(notes)-5)
 			return
 		}
-		say("             %s", note)
+		say("               %s", note)
 	}
 }
 
@@ -227,48 +281,68 @@ func (d *driver) check(name string, writer, reader side, routed bool, v verdict,
 // deliberately unrouted check failing is the expected finding on a bucket that needs routing, and
 // must not make a successful verification look like a failure.
 func (d *driver) summarize() error {
-	var routed, routedBad, routedUnclear, plain, plainBad int
+	routed, plain := map[verdict]int{}, map[verdict]int{}
 	for _, o := range d.outcomes {
-		switch {
-		case !o.routed:
-			plain++
-			if o.verdict != passes {
-				plainBad++
-			}
-		case o.verdict == fails:
-			routed++
-			routedBad++
-		case o.verdict == unclear:
-			routed++
-			routedUnclear++
-		default:
-			routed++
+		if o.routed {
+			routed[o.verdict]++
+			continue
+		}
+		plain[o.verdict]++
+	}
+
+	if n := checks(plain); n > 0 {
+		say("plain writes: %d of %d checks did not pass", n-plain[passes], n)
+	}
+	say("bucket location type: %s — %s", d.eligibility.verdict, d.eligibility.detail)
+	say("leader-routed verification: %d of %d checks passed", routed[passes], checks(routed))
+	for _, v := range failing() {
+		say("  %-14s %d — %s", v, routed[v], v.meaning())
+	}
+
+	if why := d.refusals(routed); len(why) > 0 {
+		return fmt.Errorf("not approved: %s", strings.Join(why, "; "))
+	}
+	say("%s", d.approval())
+	return nil
+}
+
+// failing is every verdict that withholds approval, in the order a summary names them.
+func failing() []verdict {
+	return []verdict{fails, misconfigured, unclear}
+}
+
+func checks(tally map[verdict]int) int {
+	n := 0
+	for _, count := range tally {
+		n += count
+	}
+	return n
+}
+
+// refusals is every reason the bucket is not approved, one per requirement and per failing
+// verdict, so a bucket that is misconfigured is never reported as one the provider cannot serve.
+// The location type and the measurements are separate requirements and both must hold: a bucket
+// whose type is not eligible is not approved by having passed today's measurements.
+func (d *driver) refusals(routed map[verdict]int) []string {
+	var why []string
+	if v := d.eligibility.verdict; v != passes {
+		why = append(why, fmt.Sprintf("the bucket's location type is %s, %s — %s", v, v.meaning(), d.eligibility.detail))
+	}
+	for _, v := range failing() {
+		if n := routed[v]; n > 0 {
+			why = append(why, fmt.Sprintf("%d of %d leader-routed checks are %s, %s", n, checks(routed), v, v.meaning()))
 		}
 	}
+	return why
+}
 
-	if plain > 0 {
-		say("plain writes: %d of %d checks did not pass", plainBad, plain)
+// approval says what a passing run approved. Without the protection checks that is today's format
+// only: nothing was learned about what a worker key may delete.
+func (d *driver) approval() string {
+	if d.cfg.protections == "require" {
+		return "approved for deployment across regions, and its keys and lifecycle rules for storage format 2"
 	}
-
-	// The two requirements are reported separately, and both must hold. A bucket whose type is
-	// not eligible is not approved by having passed today's measurements.
-	eligible := d.eligibility.verdict == passes
-	verified := routedBad == 0 && routedUnclear == 0
-	say("bucket location type: %s — %s", d.eligibility.verdict, d.eligibility.detail)
-	say("leader-routed verification: %d of %d checks passed, %d inconclusive", routed-routedBad-routedUnclear, routed, routedUnclear)
-
-	switch {
-	case eligible && verified:
-		say("approved for deployment across regions")
-		return nil
-	case !eligible && !verified:
-		return fmt.Errorf("not approved: the bucket's location type is %s, and %d of %d leader-routed checks failed with %d inconclusive",
-			d.eligibility.verdict, routedBad, routed, routedUnclear)
-	case !eligible:
-		return fmt.Errorf("not approved: verification passed, but the bucket's location type is not eligible — %s", d.eligibility.detail)
-	default:
-		return fmt.Errorf("not approved: the location type is eligible, but %d of %d leader-routed checks failed and %d were inconclusive", routedBad, routed, routedUnclear)
-	}
+	return "approved for deployment across regions on today's storage format; the bucket's keys and lifecycle rules were not checked (FSM_PROBE_PROTECTIONS=require), so this does not approve activating format 2"
 }
 
 // await waits for the far side, so a machine still booting does not fail the run.

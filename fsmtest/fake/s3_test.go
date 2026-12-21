@@ -2,13 +2,17 @@ package fake
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net/http"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
 
 	"github.com/aws/aws-sdk-go-v2/service/s3"
+	"github.com/aws/aws-sdk-go-v2/service/s3/types"
+	"github.com/aws/smithy-go"
 )
 
 // shortBody promises more than it sends and then fails, as a request whose context is cancelled
@@ -186,4 +190,221 @@ func TestProtectedWrites(t *testing.T) {
 			}
 		})
 	}
+}
+
+// put creates key through the owner's client.
+func put(t *testing.T, f *S3, key string) {
+	t.Helper()
+
+	bucket, absent := f.Bucket(), "*"
+	in := &s3.PutObjectInput{Bucket: &bucket, Key: &key, Body: strings.NewReader(key), IfNoneMatch: &absent}
+	if _, err := f.Client().PutObject(context.Background(), in); err != nil {
+		t.Fatalf("writing %s: %v", key, err)
+	}
+}
+
+// page reads one listing page of prefix.
+func page(t *testing.T, f *S3, prefix string, maxKeys int32, token *string) *s3.ListObjectsV2Output {
+	t.Helper()
+
+	bucket := f.Bucket()
+	out, err := f.Client().ListObjectsV2(context.Background(), &s3.ListObjectsV2Input{
+		Bucket:            &bucket,
+		Prefix:            &prefix,
+		MaxKeys:           &maxKeys,
+		ContinuationToken: token,
+	})
+	if err != nil {
+		t.Fatalf("listing %s: %v", prefix, err)
+	}
+	return out
+}
+
+func keysOf(out *s3.ListObjectsV2Output) []string {
+	keys := make([]string, 0, len(out.Contents))
+	for _, object := range out.Contents {
+		keys = append(keys, *object.Key)
+	}
+	return keys
+}
+
+// TestListPaginates pins the listing to what a continuation owes: byte order, at most max-keys a
+// page, and a resume strictly after the last key returned against the keys as they are then — so
+// a key that survives the walk is returned once whatever is created or deleted around the cursor.
+func TestListPaginates(t *testing.T) {
+	f := NewS3(t)
+	for _, key := range []string{"p/b", "p/B", "p/a", "p/d", "p/c", "q/other"} {
+		put(t, f, key)
+	}
+
+	first := page(t, f, "p/", 2, nil)
+	if got := keysOf(first); !slices.Equal(got, []string{"p/B", "p/a"}) {
+		t.Fatalf("first page %q, want the two least keys in byte order", got)
+	}
+	if !*first.IsTruncated || first.NextContinuationToken == nil {
+		t.Fatal("a page that left keys behind is not truncated with a token")
+	}
+
+	// Behind the cursor: not returned. Ahead of it: returned. Deleted ahead of it: gone.
+	put(t, f, "p/A")
+	put(t, f, "p/bb")
+	bucket, doomed := f.Bucket(), "p/c"
+	if _, err := f.Client().DeleteObject(context.Background(), &s3.DeleteObjectInput{Bucket: &bucket, Key: &doomed}); err != nil {
+		t.Fatalf("deleting %s: %v", doomed, err)
+	}
+
+	rest := page(t, f, "p/", 10, first.NextContinuationToken)
+	if got := keysOf(rest); !slices.Equal(got, []string{"p/b", "p/bb", "p/d"}) {
+		t.Fatalf("second page %q, want every surviving key after the cursor and nothing behind it", got)
+	}
+	if *rest.IsTruncated {
+		t.Fatal("the last page is truncated")
+	}
+}
+
+func TestListPageSizeCapsWhatMaxKeysAsks(t *testing.T) {
+	f := NewS3(t)
+	f.PageSize = 2
+	for _, key := range []string{"a", "b", "c", "d", "e"} {
+		put(t, f, key)
+	}
+
+	bucket := f.Bucket()
+	var got []string
+	pages := 0
+	paginator := s3.NewListObjectsV2Paginator(f.Client(), &s3.ListObjectsV2Input{Bucket: &bucket})
+	for paginator.HasMorePages() {
+		out, err := paginator.NextPage(context.Background())
+		if err != nil {
+			t.Fatalf("page %d: %v", pages, err)
+		}
+		pages++
+		got = append(got, keysOf(out)...)
+	}
+	if pages != 3 || !slices.Equal(got, []string{"a", "b", "c", "d", "e"}) {
+		t.Fatalf("%d pages holding %q, want every key once over 3 pages of at most 2", pages, got)
+	}
+}
+
+// TestDenyDeletesIsScopedToAKeyAndAPrefix pins the denial to the policy it stands for: every kind
+// of delete under the prefix is refused that key, existing object or not, and nothing else is.
+func TestDenyDeletesIsScopedToAKeyAndAPrefix(t *testing.T) {
+	f := NewS3(t)
+	f.DenyDeletes("worker", "runs/")
+	ctx := context.Background()
+	bucket := f.Bucket()
+	worker := f.ClientAs("worker")
+	put(t, f, "runs/kept")
+	put(t, f, "locks/free")
+
+	for _, key := range []string{"runs/kept", "runs/absent"} {
+		if _, err := worker.DeleteObject(ctx, &s3.DeleteObjectInput{Bucket: &bucket, Key: &key}); status(err) != http.StatusForbidden {
+			t.Fatalf("the worker's delete of %s: %v, want a 403", key, err)
+		}
+		etag := `"any"`
+		if _, err := worker.DeleteObject(ctx, &s3.DeleteObjectInput{Bucket: &bucket, Key: &key, IfMatch: &etag}); status(err) != http.StatusForbidden {
+			t.Fatalf("the worker's conditional delete of %s: %v, want a 403 before the etag is looked at", key, err)
+		}
+	}
+
+	denied, allowed := "runs/kept", "locks/free"
+	batch, err := worker.DeleteObjects(ctx, &s3.DeleteObjectsInput{
+		Bucket: &bucket,
+		Delete: &types.Delete{Objects: []types.ObjectIdentifier{{Key: &denied}, {Key: &allowed}}},
+	})
+	if err != nil {
+		t.Fatalf("the worker's multi-object delete: %v", err)
+	}
+	if len(batch.Errors) != 1 || *batch.Errors[0].Key != denied || *batch.Errors[0].Code != "AccessDenied" {
+		t.Fatalf("multi-object errors %+v, want AccessDenied for %s alone", batch.Errors, denied)
+	}
+	if len(batch.Deleted) != 1 || *batch.Deleted[0].Key != allowed {
+		t.Fatalf("multi-object deleted %+v, want %s alone", batch.Deleted, allowed)
+	}
+
+	if got := keysOf(page(t, f, "", 10, nil)); !slices.Equal(got, []string{"runs/kept"}) {
+		t.Fatalf("the bucket holds %q, want the denied key kept and the allowed one gone", got)
+	}
+	if _, err := f.Client().DeleteObject(ctx, &s3.DeleteObjectInput{Bucket: &bucket, Key: &denied}); err != nil {
+		t.Fatalf("another key's delete under the prefix: %v", err)
+	}
+}
+
+// TestRevokeRefusesNewRequestsAndLetsAnAcceptedOneComplete pins the two halves of revocation as a
+// bucket gives it: no new request is authorized, and one already accepted is not recalled.
+func TestRevokeRefusesNewRequestsAndLetsAnAcceptedOneComplete(t *testing.T) {
+	f := NewS3(t)
+	ctx := context.Background()
+	bucket, key := f.Bucket(), "late"
+	old := f.ClientAs("old-fleet")
+
+	held := f.Hold(func(r *http.Request) bool {
+		return r.Method == http.MethodPut && strings.HasSuffix(r.URL.Path, "/"+key)
+	})
+	defer held.Release()
+
+	landed := make(chan error, 1)
+	go func() {
+		_, err := old.PutObject(ctx, &s3.PutObjectInput{Bucket: &bucket, Key: &key, Body: strings.NewReader("accepted")})
+		landed <- err
+	}()
+	<-held.Arrived()
+
+	f.Revoke("old-fleet")
+	if _, err := old.GetObject(ctx, &s3.GetObjectInput{Bucket: &bucket, Key: &key}); status(err) != http.StatusForbidden {
+		t.Fatalf("a read with the revoked key: %v, want a 403", err)
+	}
+
+	held.Release()
+	if err := <-landed; err != nil {
+		t.Fatalf("the write accepted before the revocation: %v, want it to complete", err)
+	}
+	if got := keysOf(page(t, f, "", 10, nil)); !slices.Equal(got, []string{key}) {
+		t.Fatalf("the bucket holds %q, want the accepted write", got)
+	}
+}
+
+func TestLifecycleReadsBackWhatWasSet(t *testing.T) {
+	f := NewS3(t)
+	ctx := context.Background()
+	bucket := f.Bucket()
+
+	_, err := f.Client().GetBucketLifecycleConfiguration(ctx, &s3.GetBucketLifecycleConfigurationInput{Bucket: &bucket})
+	if apiErr, ok := errors.AsType[smithy.APIError](err); !ok || apiErr.ErrorCode() != "NoSuchLifecycleConfiguration" {
+		t.Fatalf("a bucket with no rules answered %v, want NoSuchLifecycleConfiguration", err)
+	}
+
+	f.SetLifecycle(
+		LifecycleRule{ID: "history", Prefix: "history/", ExpireDays: 30},
+		LifecycleRule{ID: "off", Prefix: "events/", ExpireDays: 7, Disabled: true},
+		LifecycleRule{ID: "uploads"},
+	)
+	out, err := f.Client().GetBucketLifecycleConfiguration(ctx, &s3.GetBucketLifecycleConfigurationInput{Bucket: &bucket})
+	if err != nil {
+		t.Fatalf("reading the configuration: %v", err)
+	}
+	if len(out.Rules) != 3 {
+		t.Fatalf("%d rules, want 3", len(out.Rules))
+	}
+
+	history, off, uploads := out.Rules[0], out.Rules[1], out.Rules[2]
+	switch {
+	case *history.Filter.Prefix != "history/" || history.Status != types.ExpirationStatusEnabled || *history.Expiration.Days != 30:
+		t.Fatalf("the expiring rule read back as %+v", history)
+	case off.Status != types.ExpirationStatusDisabled:
+		t.Fatalf("the disabled rule read back %s", off.Status)
+	case uploads.Expiration != nil || uploads.AbortIncompleteMultipartUpload == nil:
+		t.Fatalf("the rule that expires nothing read back as %+v", uploads)
+	}
+}
+
+func status(err error) int {
+	httpErr, ok := errors.AsType[interface {
+		error
+		HTTPStatusCode() int
+	}](err)
+	if !ok {
+		return 0
+	}
+	return httpErr.HTTPStatusCode()
 }

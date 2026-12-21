@@ -780,10 +780,10 @@ that plan on paper and touches neither the addendum nor the pull request.
 |---|---|
 | Conditional create and update are exclusive; reads observe acknowledged writes, across regions | **Measured** on eligible bucket types |
 | A conditional delete is refused once the bytes differ | **Measured** (#63) |
-| A LIST, and each page, observes every acknowledged create and delete; a continuation skips no surviving key; byte order; `max-keys=1` | **Measured from one region**, 2026-12-20, by hand: 50 of 50 creates and 50 of 50 deletes reflected in the next listing; byte order; pages of 7 under concurrent creates and deletes returned every untouched key exactly once in 5 of 5 trials. **Across regions: not measured** |
-| An access key can be denied deletes under a prefix | **Measured** on a Single-region bucket, 2026-12-20, by hand and not yet by `storageprobe`. An explicit deny of `DeleteObject` over a broad allow refused single, conditional and multi-object deletes under each permanent prefix and on `format`, including a delete of a key that did not exist; deletes elsewhere and conditional creates and replaces on protected keys succeeded |
+| A LIST, and each page, observes every acknowledged create and delete; a continuation skips no surviving key; byte order; `max-keys=1` | **Measured from one region**, 2026-12-20, by hand: 50 of 50 creates and 50 of 50 deletes reflected in the next listing; byte order; pages of 7 under concurrent creates and deletes returned every untouched key exactly once in 5 of 5 trials. **Across regions: not measured.** `storageprobe` now makes each of these checks from both regions (see *Storage verification*); it has been run only against the in-process fake, so no result here has changed |
+| An access key can be denied deletes under a prefix | **Measured** on a Single-region bucket, 2026-12-20, by hand. `storageprobe` now automates part of it and has not yet been run against a bucket: with a worker key it sends a single, a conditional and a multi-object delete of a key that does not exist under each permanent prefix, after one write and delete elsewhere as a control. It does not target `format` or any other single key, delete an existing object, or try a conditional create or replace on a protected key; those remain by hand. An explicit deny of `DeleteObject` over a broad allow refused single, conditional and multi-object deletes under each permanent prefix and on `format`, including a delete of a key that did not exist; deletes elsewhere and conditional creates and replaces on protected keys succeeded |
 | An access key can be denied an **unconditional overwrite** of a protected key | **Not provided by that policy.** The same key replaced a protected object with an empty body, and copied another object over one. P therefore rests on no code path sending an unconditional write there, not on the credential |
-| A revoked key authorizes no new request | **Measured**, 2026-12-20, by hand: a deleted key was refused within seconds and did not work again in the following 40 requests. One trial, one region |
+| A revoked key authorizes no new request | **Measured**, 2026-12-20, by hand: a deleted key was refused within seconds and did not work again in the following 40 requests. One trial, one region. `storageprobe` now sends reads, listings, writes and deletes with a key it is told was revoked, from both regions, and has not yet been run against a bucket. It cannot tell a revoked key from one that never existed, and does not measure how long revocation takes |
 | An overwritten record can be recovered | **Measured** on a snapshots-enabled bucket with object lock on and no retention set: conditional creates, replaces and deletes behave as on a plain bucket; an unconditional overwrite still succeeds and the earlier version reads back; a worker key is refused a delete of a version. Every rewrite keeps a version: one create and 20 rewrites left 21 |
 | A bound on server-side completion of an accepted request | **Not documented.** Nothing is proved from it |
 
@@ -823,7 +823,8 @@ that plan on paper and touches neither the addendum nor the pull request.
 ### Remaining concerns
 
 - LIST behaviour across regions is assumed until measured. The single-region and revocation
-  results are from one manual run each and are to be automated in `storageprobe`.
+  results are from one manual run each. `storageprobe` automates them; its run from two regions
+  against a real bucket is still owed.
 - A worker credential can still overwrite a protected key unconditionally. Whether a policy
   condition cannot require a precondition on writes: the provider's policy editor rejected the
   condition, and its documentation lists only address and date conditions. The liveness
@@ -1044,6 +1045,15 @@ creates and deletes; byte order and `max-keys=1`; a DELETE under each permanent 
 worker key, which must be denied; a request with a revoked key, which must be refused; and the
 lifecycle configuration. It reports three failing verdicts, none of which permits activation: the
 provider cannot do it, the bucket is not configured so, or the probe could not tell.
+
+As built: the LIST checks run on every invocation; the key and lifecycle checks run under
+`FSM_PROBE_PROTECTIONS=require`, because format 1 deletes under `runs/` and a bucket set up for
+it cannot pass them. The probe writes nothing under a permanent prefix, and its deletes there
+name a key that does not exist, so a bucket that fails to refuse one loses nothing. The cost is
+that a rule on a single key — `format`, `nodes-epoch` — is **not probed**: the only request that
+would test it is a delete of the record. *Verification*'s "refused a delete under each permanent
+prefix and `format`" is therefore covered for the prefixes only. The lifecycle check does cover
+both keys, with `events/` and `archive-due/`.
 
 ### Benchmark acceptance
 

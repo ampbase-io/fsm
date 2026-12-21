@@ -11,13 +11,10 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"sort"
 	"strings"
 	"sync"
 	"testing"
 
-	"github.com/aws/aws-sdk-go-v2/aws"
-	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 )
 
@@ -25,10 +22,11 @@ import (
 const bucket = "test-bucket"
 
 // S3 is a minimal path-style S3 server covering the operations the object storage backend uses:
-// conditional PUT (If-None-Match: * and If-Match compare-and-swap), GET, DELETE, and
-// ListObjectsV2. It answers instantly and holds everything in memory. The fault hooks let a test
-// land a write at an exact point inside a CAS loop, or fail one operation, instead of racing on
-// timing.
+// conditional PUT (If-None-Match: * and If-Match compare-and-swap), GET, DELETE, DeleteObjects,
+// paginated ListObjectsV2, and a read of the lifecycle configuration. It answers instantly and
+// holds everything in memory. The fault hooks let a test land a write at an exact point inside a
+// CAS loop, or fail one operation, instead of racing on timing; Hold parks any request, and
+// DenyDeletes and Revoke make what an access key may do part of what the bucket answers.
 type S3 struct {
 	t       testing.TB
 	mu      sync.Mutex
@@ -55,6 +53,15 @@ type S3 struct {
 	// LostDeletes is the number of conditional DELETEs to apply but answer with 409, simulating a
 	// removal that succeeds server-side while its response is lost.
 	LostDeletes int
+
+	// PageSize caps how many keys one listing page returns, whatever max-keys asks for, so a test
+	// can make a handful of objects span several pages. Zero leaves S3's own cap of 1000.
+	PageSize int
+
+	denied    map[string][]string
+	revoked   map[string]bool
+	holds     []*Held
+	lifecycle []LifecycleRule
 
 	failDelete string
 	failPut    string
@@ -94,12 +101,7 @@ func (f *S3) Bucket() string {
 // what ObjectStorageConfig.Client takes. Nothing reads the environment, so tests using it may
 // run in parallel.
 func (f *S3) Client() *s3.Client {
-	return s3.New(s3.Options{
-		Region:       "auto",
-		BaseEndpoint: aws.String(f.server.URL),
-		UsePathStyle: true,
-		Credentials:  credentials.NewStaticCredentialsProvider("test", "test", ""),
-	})
+	return f.ClientAs(ownerKey)
 }
 
 // SetFailDelete makes a DELETE of exactly key be refused, to exercise a cleanup that fails partway
@@ -208,9 +210,18 @@ func (f *S3) etag(key string) string {
 }
 
 // Handler serves the fake for the named bucket, for a consumer that runs its own server.
+//
+// A request is authorized as it arrives, before any hold parks it: a request accepted under a key
+// that is then revoked still completes, as one a real bucket has already accepted does.
 func (f *S3) Handler(bucket string) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		key := strings.TrimPrefix(strings.TrimPrefix(r.URL.Path, "/"+bucket), "/")
+		if f.refuses(r, key) {
+			accessDenied(w)
+			return
+		}
+		f.park(r)
+
 		switch r.Method {
 		case http.MethodPut:
 			f.firePrePut(key)
@@ -228,6 +239,8 @@ func (f *S3) Handler(bucket string) http.Handler {
 			f.del(w, r, key)
 		case http.MethodGet:
 			f.get(w, r, bucket, key)
+		case http.MethodPost:
+			f.post(w, r)
 		default:
 			w.WriteHeader(http.StatusNotImplemented)
 		}
@@ -333,15 +346,20 @@ func (f *S3) del(w http.ResponseWriter, r *http.Request, key string) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
-// get answers a ListObjectsV2 or a single object read. Callers hold f.mu.
+// get answers a lifecycle read, a ListObjectsV2 or a single object read. Callers hold f.mu.
 func (f *S3) get(w http.ResponseWriter, r *http.Request, bucket, key string) {
 	f.countRead(r)
 	if f.failGet != "" && key == f.failGet {
 		w.WriteHeader(http.StatusInternalServerError)
 		return
 	}
-	if r.URL.Query().Get("list-type") == "2" {
-		f.list(w, bucket, r.URL.Query().Get("prefix"))
+	query := r.URL.Query()
+	switch {
+	case query.Has("lifecycle"):
+		f.readLifecycle(w)
+		return
+	case query.Get("list-type") == "2":
+		f.list(w, bucket, query)
 		return
 	}
 	body, ok := f.objects[key]
@@ -353,29 +371,51 @@ func (f *S3) get(w http.ResponseWriter, r *http.Request, bucket, key string) {
 	w.Write(body)
 }
 
-// list answers ListObjectsV2 for a prefix with every matching key, sorted, in one page.
-// Callers hold f.mu.
-func (f *S3) list(w http.ResponseWriter, bucket, prefix string) {
-	keys := make([]string, 0, len(f.objects))
-	for k := range f.objects {
-		if strings.HasPrefix(k, prefix) {
-			keys = append(keys, k)
-		}
+// post answers DeleteObjects, the one POST the fake serves. Callers hold f.mu.
+func (f *S3) post(w http.ResponseWriter, r *http.Request) {
+	if !r.URL.Query().Has("delete") {
+		w.WriteHeader(http.StatusNotImplemented)
+		return
 	}
-	sort.Strings(keys)
+	f.deleteMany(w, r)
+}
 
-	type contents struct {
+// deleteMany removes each named key and answers per key, as DeleteObjects does: a key the caller
+// may not delete is an AccessDenied entry in a 200, not a refused request. The pre-delete hook and
+// the conditional-delete faults belong to single deletes and do not fire here. Callers hold f.mu.
+func (f *S3) deleteMany(w http.ResponseWriter, r *http.Request) {
+	var asked struct {
+		Objects []struct {
+			Key string `xml:"Key"`
+		} `xml:"Object"`
+	}
+	if err := xml.NewDecoder(r.Body).Decode(&asked); err != nil {
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+
+	type deleted struct {
 		Key string `xml:"Key"`
 	}
+	type failed struct {
+		Key     string `xml:"Key"`
+		Code    string `xml:"Code"`
+		Message string `xml:"Message"`
+	}
 	result := struct {
-		XMLName     xml.Name   `xml:"ListBucketResult"`
-		Name        string     `xml:"Name"`
-		IsTruncated bool       `xml:"IsTruncated"`
-		KeyCount    int        `xml:"KeyCount"`
-		Contents    []contents `xml:"Contents"`
-	}{Name: bucket, KeyCount: len(keys)}
-	for _, k := range keys {
-		result.Contents = append(result.Contents, contents{Key: k})
+		XMLName xml.Name  `xml:"DeleteResult"`
+		Deleted []deleted `xml:"Deleted"`
+		Errors  []failed  `xml:"Error"`
+	}{}
+	who := accessKey(r)
+	for _, object := range asked.Objects {
+		f.deletes++
+		if (f.failDelete != "" && object.Key == f.failDelete) || f.deniesDelete(who, object.Key) {
+			result.Errors = append(result.Errors, failed{Key: object.Key, Code: "AccessDenied", Message: "Access Denied"})
+			continue
+		}
+		delete(f.objects, object.Key)
+		result.Deleted = append(result.Deleted, deleted{Key: object.Key})
 	}
 	w.Header().Set("Content-Type", "application/xml")
 	xml.NewEncoder(w).Encode(result)

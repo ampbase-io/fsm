@@ -22,9 +22,18 @@ type rewrite struct {
 	next  http.RoundTripper
 	bend  func(*http.Request, *http.Response) *http.Response
 	delay func(*http.Request) time.Duration
+
+	// intercept sees a request before storage does. It may change it, or answer it so that storage
+	// never sees it: an acknowledgement of something that did not happen.
+	intercept func(*http.Request) *http.Response
 }
 
 func (w *rewrite) RoundTrip(req *http.Request) (*http.Response, error) {
+	if w.intercept != nil {
+		if resp := w.intercept(req); resp != nil {
+			return resp, nil
+		}
+	}
 	if w.delay != nil {
 		select {
 		case <-time.After(w.delay(req)):
@@ -59,12 +68,40 @@ func bentStore(t *testing.T, bend func(*http.Request, *http.Response) *http.Resp
 
 func storeWith(t *testing.T, transport http.RoundTripper) *store {
 	t.Helper()
+	return storeOn(fake.NewS3(t), transport)
+}
 
-	s3 := fake.NewS3(t)
-	client := awss3.New(s3.Client().Options(), func(o *awss3.Options) {
-		o.HTTPClient = &http.Client{Transport: transport}
-	})
-	return &store{client: client, bucket: s3.Bucket()}
+// The access keys the fake knows the probe's other credentials by.
+const (
+	fakeWorker  = "worker-key"
+	fakeRevoked = "revoked-key"
+)
+
+// storeOn reaches s3 through transport with all three of the probe's credentials, for a test that
+// also sets what the fake allows each.
+func storeOn(s3 *fake.S3, transport http.RoundTripper) *store {
+	over := func(client *awss3.Client) *awss3.Client {
+		return awss3.New(client.Options(), func(o *awss3.Options) {
+			o.HTTPClient = &http.Client{Transport: transport}
+		})
+	}
+	return &store{
+		client: over(s3.Client()),
+		bucket: s3.Bucket(),
+		keys: map[string]*awss3.Client{
+			workerKey:  over(s3.ClientAs(fakeWorker)),
+			revokedKey: over(s3.ClientAs(fakeRevoked)),
+		},
+	}
+}
+
+// protect configures s3 as a bucket ready for format 2: the worker key is refused deletes under
+// each permanent prefix, and the revoked key is refused everything.
+func protect(s3 *fake.S3) {
+	for _, prefix := range strings.Split(defaultPermanent, ",") {
+		s3.DenyDeletes(fakeWorker, "fsm/"+prefix)
+	}
+	s3.Revoke(fakeRevoked)
 }
 
 // probeOver builds a driver whose two sides are one store reached two ways. The fake is one
@@ -75,19 +112,24 @@ func probeOver(t *testing.T, s *store) (*driver, side, side) {
 	server := httptest.NewServer(handler(s))
 	t.Cleanup(server.Close)
 
+	id := ulid.Make().String()
 	d := &driver{
 		ctx:   context.Background(),
 		store: s,
 		peer:  &peer{addr: strings.TrimPrefix(server.URL, "http://"), client: server.Client()},
 		cfg: settings{
-			region:     "one",
-			peerRegion: "two",
-			mode:       "verify",
-			rounds:     2,
-			burst:      3,
-			lead:       20 * time.Millisecond,
+			region:      "one",
+			peerRegion:  "two",
+			mode:        "verify",
+			rounds:      2,
+			burst:       3,
+			lead:        20 * time.Millisecond,
+			protections: "require",
+			keyPrefix:   "fsm/",
+			permanent:   strings.Split(defaultPermanent, ","),
 		},
-		prefix: "fsm-probe/" + ulid.Make().String() + "/",
+		id:     id,
+		prefix: "fsm-probe/" + id + "/",
 		abort:  abortFloor,
 	}
 	here := side{name: d.cfg.region, do: func(r request) answer { return s.do(d.ctx, r) }}
@@ -109,11 +151,13 @@ func (d *driver) last(t *testing.T) outcome {
 // check runs, reaches a verdict it can justify, and that the run deletes every key it wrote.
 func TestProbeAgainstFake(t *testing.T) {
 	s3 := fake.NewS3(t)
-	s := &store{client: s3.Client(), bucket: s3.Bucket()}
+	protect(s3)
+	s := storeOn(s3, http.DefaultTransport)
 
 	d, here, there := probeOver(t, s)
 	d.allChecks(here, there, true)
 	d.allChecks(here, there, false)
+	d.checkProtections(here, there)
 
 	for _, o := range d.outcomes {
 		// The fake answers in microseconds, so no write of its own can be interrupted in flight
@@ -127,9 +171,10 @@ func TestProbeAgainstFake(t *testing.T) {
 	}
 
 	d.cleanUp(here)
+	// Everything: the protection checks name keys inside the store's own prefix, and must have
+	// written none of them but the control.
 	left, err := s.client.ListObjectsV2(context.Background(), &awss3.ListObjectsV2Input{
 		Bucket: aws.String(s.bucket),
-		Prefix: aws.String("fsm-probe/"),
 	})
 	if err != nil {
 		t.Fatalf("failed to list what the probe left: %v", err)
@@ -209,9 +254,9 @@ func TestLocationVerdict(t *testing.T) {
 	}{
 		{name: "a multi-region geography", here: "usa", there: "usa", want: passes},
 		{name: "a single region", here: "iad", there: "iad", want: passes},
-		{name: "the tigris global default", here: "global", there: "global", want: fails},
-		{name: "global by its other name", here: "auto", there: "auto", want: fails},
-		{name: "a dual-region pair", here: "iad,sjc", there: "iad,sjc", want: fails},
+		{name: "the tigris global default", here: "global", there: "global", want: misconfigured},
+		{name: "global by its other name", here: "auto", there: "auto", want: misconfigured},
+		{name: "a dual-region pair", here: "iad,sjc", there: "iad,sjc", want: misconfigured},
 		{name: "no constraint at all", here: "", there: "", want: unclear},
 		{name: "the two regions disagree", here: "usa", there: "global", want: fails},
 	} {
