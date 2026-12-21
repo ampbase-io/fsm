@@ -166,9 +166,10 @@ func retry(tracer trace.Tracer, instruments *instruments, store appender) Transi
 				retryCount = RetryFromContext(ctx)
 				lastErr    = errors.New("initial error")
 				resp       AnyResponse
-			)
-			err := backoff.RetryNotify(
-				func() (err error) {
+
+				// attempt runs the transition once. Its error is permanent when the retries end
+				// with it.
+				attempt = func() (err error) {
 					defer func() {
 						if r := recover(); r != nil {
 							observe("panic")
@@ -213,27 +214,54 @@ func retry(tracer trace.Tracer, instruments *instruments, store appender) Transi
 						logger.WarnContext(transitionCtx, "transition failed, retrying", "error", err)
 						return err
 					}
+				}
+				// recordError records a failed attempt's error when it differs from the last one
+				// recorded, and reports whether the run is still this execution's to retry: an
+				// append refused because the run was taken over or has finished is not.
+				recordError = func(err error) error {
+					if lastErr.Error() == err.Error() {
+						return nil
+					}
+					logger.DebugContext(transitionCtx, "recording transition error")
+					_, appendErr := store.Append(ctx, run, &fsmv1.StateEvent{
+						Type:         fsmv1.EventType_EVENT_TYPE_ERROR,
+						Id:           run.ID,
+						ResourceType: run.TypeName,
+						Action:       run.Action,
+						State:        run.CurrentState,
+						Error:        err.Error(),
+						RetryCount:   retryCount,
+					})
+					switch {
+					case errors.Is(appendErr, ErrLeaseLost):
+						logger.WarnContext(transitionCtx, "run lease lost, halting", "error", appendErr)
+						return appendErr
+					case errors.Is(appendErr, errRunSettled):
+						logger.InfoContext(transitionCtx, "run already finished, halting", "error", appendErr)
+						return appendErr
+					case appendErr != nil:
+						logger.WarnContext(transitionCtx, "failed to record transition error", "error", appendErr)
+					}
+					return nil
+				}
+			)
+			err := backoff.RetryNotify(
+				// The error is recorded here, not in the notifier: the notifier cannot stop the
+				// retries, and it runs before a sleep a stopped run should not wait out.
+				func() error {
+					err := attempt()
+					if _, permanent := errors.AsType[*backoff.PermanentError](err); err == nil || permanent {
+						return err
+					}
+					if stop := recordError(err); stop != nil {
+						return backoff.Permanent(stop)
+					}
+					return err
 				},
 				boff,
 				func(err error, _ time.Duration) {
 					switch {
 					case lastErr.Error() != err.Error(), retryCount%10 == 0:
-						logger.DebugContext(transitionCtx, "recording transition error")
-						if lastErr.Error() != err.Error() {
-							store.Append(ctx,
-								run,
-								&fsmv1.StateEvent{
-									Type:         fsmv1.EventType_EVENT_TYPE_ERROR,
-									Id:           run.ID,
-									ResourceType: run.TypeName,
-									Action:       run.Action,
-									State:        run.CurrentState,
-									Error:        err.Error(),
-									RetryCount:   retryCount,
-								},
-							)
-						}
-
 						transitionSpan.SetAttributes(attribute.Int("fsm.retry_count", int(retryCount)))
 						transitionSpan.SetStatus(codes.Error, err.Error())
 						transitionSpan.End()

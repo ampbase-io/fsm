@@ -352,3 +352,74 @@ func TestSettledRunStopsMidRun(t *testing.T) {
 		t.Errorf("the node observed %d run outcomes, want none", got)
 	}
 }
+
+// TestRefusedErrorAppendStopsRetries verifies a transition whose failed attempt cannot record
+// its ERROR event, because the run finished elsewhere or its lease is gone, is not attempted
+// again: the run stops on this node as it does for any other refused write, with no finalizer,
+// no further transition and no run outcome observed.
+func TestRefusedErrorAppendStopsRetries(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// refuse arranges, from inside the body, for the run's next append to be refused.
+		refuse func(t *testing.T, s *objectStore, run Run)
+	}{
+		{name: "the run finished elsewhere", refuse: func(t *testing.T, s *objectStore, run Run) {
+			twin, twinRun := sameNodeStore(t, s, nil, run.StartVersion)
+			if err := finishWith(twin, twinRun, Abort(errors.New("the winner's outcome"))); err != nil {
+				t.Errorf("the other writer's FINISH: %v", err)
+			}
+		}},
+		{name: "the lease is lost", refuse: func(t *testing.T, s *objectStore, run Run) {
+			s.advance(run.token.(*acquisition), leaseLost)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := newObjectBackendWith(t, quietLeases)
+			reader := metricsReader(b)
+			m, _ := b.newManager(nil)
+			s := m.store.(*objectStore)
+			ctx := context.Background()
+
+			var attempts, next, finalized atomic.Int32
+			start, _, err := m.Register[orderReq, orderResp]("refused").
+				Start("created", func(ctx context.Context, req *Request[orderReq, orderResp]) (*Response[orderResp], error) {
+					if attempts.Add(1) == 1 {
+						tc.refuse(t, s, req.Run())
+					}
+					return nil, errors.New("try again")
+				}).
+				To("next", func(ctx context.Context, req *Request[orderReq, orderResp]) (*Response[orderResp], error) {
+					next.Add(1)
+					return nil, nil
+				}).
+				End("done", WithFinalizers(func(ctx context.Context, req *Request[orderReq, orderResp], _ RunErr) {
+					finalized.Add(1)
+				})).
+				Build(ctx)
+			if err != nil {
+				t.Fatalf("failed to build FSM: %v", err)
+			}
+			version, err := start(ctx, "refused-1", NewRequest(&orderReq{}, &orderResp{}))
+			if err != nil {
+				t.Fatalf("failed to start FSM: %v", err)
+			}
+
+			eventually(t, 5*time.Second, func() bool { return !executing(m, version) },
+				"the run's goroutine did not stop")
+			// Long enough for the first backoff, had the retries gone on.
+			time.Sleep(300 * time.Millisecond)
+			if got := attempts.Load(); got != 1 {
+				t.Errorf("the body ran %d times, want exactly 1", got)
+			}
+			if got := next.Load(); got != 0 {
+				t.Errorf("the next transition ran %d times", got)
+			}
+			if got := finalized.Load(); got != 0 {
+				t.Errorf("finalizers ran %d times on a node the run is not on", got)
+			}
+			if got := runsObserved(t, collect(t, reader)); got != 0 {
+				t.Errorf("the node observed %d run outcomes, want none", got)
+			}
+		})
+	}
+}
