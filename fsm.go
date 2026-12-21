@@ -1056,6 +1056,10 @@ func execute(runCtx, ctx context.Context, req AnyRequest, t *transition, iterati
 		// new owner runs them at its own finish.
 		logger.WarnContext(ctx, "run lease lost, halting")
 		return stepStop
+	case errors.Is(err, errRunSettled):
+		// Another FINISH is the run's outcome, and its writer observed it and cleaned up.
+		logger.InfoContext(ctx, "run already finished, halting")
+		return stepStop
 	case errors.Is(err, errRepeatDone):
 		return stepNext
 	case err == nil && t.repeats:
