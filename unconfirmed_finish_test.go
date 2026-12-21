@@ -122,12 +122,18 @@ func TestUnconfirmedFinishIsFinishedByPeer(t *testing.T) {
 		t.Errorf("the first node's slot is %v, want leaseReleasing", got)
 	}
 
-	// History's FINISH carries the response too once resumeOne sets it on the request, which is
-	// its own change with its own test (TestResponseSurvivesResumeIntoFinisher).
+	// The peer resumed straight into its finisher, so the response in both came off the manifest.
 	const want = `{"Status":"ok"}`
 	for _, m := range []*Manager{m1, m2} {
 		if result, err := m.RunResult(ctx, version); err != nil || string(result) != want {
 			t.Errorf("RunResult = %q, %v; want %q", result, err, want)
+		}
+		he, err := m.store.History(ctx, version)
+		if err != nil {
+			t.Fatalf("History: %v", err)
+		}
+		if got := he.GetLastEvent().GetResponse(); string(got) != want {
+			t.Errorf("History's FINISH response = %q, want %q", got, want)
 		}
 	}
 }
