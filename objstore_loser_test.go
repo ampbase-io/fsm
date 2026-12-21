@@ -232,6 +232,15 @@ func executing(m *Manager, version ulid.ULID) bool {
 	return ok
 }
 
+// awaitStopped waits for the goroutine that executes version to return. A run is not registered
+// until some time after its start returns, so its absence alone may mean it has yet to begin:
+// ran, which the run's own body raises, is what tells the two apart.
+func awaitStopped(t *testing.T, m *Manager, version ulid.ULID, ran *atomic.Int32) {
+	t.Helper()
+	eventually(t, 5*time.Second, func() bool { return ran.Load() > 0 && !executing(m, version) },
+		"the run did not execute and stop")
+}
+
 // runsObserved is how many runs the fsm.run.completed counter has counted, whatever their status.
 func runsObserved(t *testing.T, metrics map[string]metricdata.Metrics) int64 {
 	t.Helper()
@@ -318,11 +327,13 @@ func TestSettledRunStopsMidRun(t *testing.T) {
 
 	var (
 		winner    = Abort(errors.New("the winner's outcome"))
+		created   atomic.Int32
 		next      atomic.Int32
 		finalized atomic.Int32
 	)
 	start, _, err := m.Register[orderReq, orderResp]("settled").
 		Start("created", func(ctx context.Context, req *Request[orderReq, orderResp]) (*Response[orderResp], error) {
+			created.Add(1)
 			twin, run := sameNodeStore(t, s, nil, req.Run().StartVersion)
 			return nil, finishWith(twin, run, winner)
 		}).
@@ -342,8 +353,7 @@ func TestSettledRunStopsMidRun(t *testing.T) {
 		t.Fatalf("failed to start FSM: %v", err)
 	}
 
-	eventually(t, 5*time.Second, func() bool { return !executing(m, version) },
-		"the settled run's goroutine did not stop")
+	awaitStopped(t, m, version, &created)
 	if got := next.Load(); got != 0 {
 		t.Errorf("the next transition ran %d times after the run was found finished", got)
 	}
@@ -406,10 +416,7 @@ func TestRefusedErrorAppendStopsRetries(t *testing.T) {
 				t.Fatalf("failed to start FSM: %v", err)
 			}
 
-			eventually(t, 5*time.Second, func() bool { return !executing(m, version) },
-				"the run's goroutine did not stop")
-			// Long enough for the first backoff, had the retries gone on.
-			time.Sleep(300 * time.Millisecond)
+			awaitStopped(t, m, version, &attempts)
 			if got := attempts.Load(); got != 1 {
 				t.Errorf("the body ran %d times, want exactly 1", got)
 			}
@@ -449,8 +456,8 @@ func TestCancelDoesNotOverrideSettledRun(t *testing.T) {
 	s := m.store.(*objectStore)
 
 	var (
-		attempts, finalized, later atomic.Int32
-		isEvent                    = func(key string) bool { return strings.Contains(key, "/events/") }
+		attempts, refused, finalized, later atomic.Int32
+		isEvent                             = func(key string) bool { return strings.Contains(key, "/events/") }
 	)
 	// The next event the run records is its ERROR. While it is on its way in, the cancel reaches
 	// the run's context and then the other writer finishes the run. The first event after that,
@@ -468,6 +475,7 @@ func TestCancelDoesNotOverrideSettledRun(t *testing.T) {
 			if err := finishWith(twin, run, Abort(errors.New("the winner's outcome"))); err != nil {
 				t.Errorf("the other writer's FINISH: %v", err)
 			}
+			refused.Add(1)
 			s3.SetPrePut(func(key string) {
 				if !isEvent(key) {
 					return
@@ -498,8 +506,10 @@ func TestCancelDoesNotOverrideSettledRun(t *testing.T) {
 		t.Fatalf("failed to start FSM: %v", err)
 	}
 
-	eventually(t, 5*time.Second, func() bool { return !executing(m, version) },
-		"the run's goroutine did not stop")
+	awaitStopped(t, m, version, &attempts)
+	if got := refused.Load(); got != 1 {
+		t.Fatalf("the run was canceled and finished under its ERROR event %d times, want 1", got)
+	}
 	if got := attempts.Load(); got != 1 {
 		t.Errorf("the body ran %d times, want 1", got)
 	}
