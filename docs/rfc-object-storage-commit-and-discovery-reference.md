@@ -11,7 +11,7 @@ table, case, test and cost figure. Read the RFC first; come here for the detail 
 |**Owner**      |JP                                                                                 |
 |**Parent**     |[Object Storage Backend](rfc-object-storage-backend.md), [Distributed Execution](rfc-object-storage-addendum-distributed-execution.md), [Node Liveness](rfc-addendum-node-liveness.md)|
 |**Target**     |ampbase-io/fsm v2                                                                  |
-|**Baseline**   |`main` at `442b76a` (#65 to #70 merged). #54, #59 and #64 are open and are not baseline. #71 to #75 are in flight for rows 1 to 3|
+|**Baseline**   |`main` at `e1d2915` (#65 to #71 and #73 merged). #54, #59 and #64 are open and are not baseline. #72 and #75 are in flight for rows 2 and 3|
 
 This document follows the HashiCorp RFC template: Overview, Background, Proposal, Abandoned
 Ideas, then the implementation sections, grouped under **correctness**, **scalability** and
@@ -1242,10 +1242,10 @@ and `verify` on a copy of the real bucket, which sets the window.
 ## Implementation Plan
 
 Each row is its own pull request, reviewable alone, updating the documents it touches. This list
-authorizes none. As of revision 7, rows 1 to 3 are in flight: row 1 is #73; row 2 is #71 (the
-acquisition model) with #75 (execution registration) on top of it; row 3's design note is #72 and
-its code waits for row 2. No format 2 row is begun, and none begins before the findings this
-revision answers are agreed.
+authorizes none. As of revision 7: row 1 is merged as #73, with its run against a real bucket from
+two regions still owed; row 2 is #71 (the acquisition model, merged) with #75 (execution
+registration) open on top of it; row 3's design note is #72 and its code waits for row 2. No
+format 2 row is begun, and none begins before this revision is approved.
 
 | # | Pull request | Kind | Depends on |
 |---|---|---|---|

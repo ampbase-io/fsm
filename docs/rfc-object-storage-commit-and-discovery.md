@@ -6,7 +6,7 @@
 |**Revision**   |7, condensed                                                              |
 |**Status**     |Draft, for review. Design only: nothing here is implemented               |
 |**Owner**      |JP                                                                        |
-|**Baseline**   |`main` at `442b76a`. #54, #59 and #64 are open and are not baseline       |
+|**Baseline**   |`main` at `e1d2915`. #54, #59 and #64 are open and are not baseline       |
 |**Detail**     |[Reference](rfc-object-storage-commit-and-discovery-reference.md): every table, case, test and cost figure|
 
 This is the whole proposal at reading length. Each section ends with the name of the reference
@@ -206,7 +206,7 @@ Risks that remain and are accepted or need a decision:
 
 ## Implementation Plan
 
-Thirteen pull requests, each separate. Rows 1 to 3 are in flight; no format 2 row is started.
+Thirteen pull requests, each separate. Row 1 is merged, rows 2 and 3 are in flight, and no format 2 row is started.
 
 | # | Pull request |
 |---|---|
