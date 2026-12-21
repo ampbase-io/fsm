@@ -140,10 +140,26 @@ after it still run, and the repair is the one that already serves a crash at tha
 
 | Step | What repairs it | Until then |
 |---|---|---|
-| Lock | `acquireRunLock`, when a start meets a lock whose holder is terminal, and the lock scan behind the claim pass and `Active` (`reapTerminalLock`) | Nothing is blocked: a start reaps it and proceeds |
+| Lock | `acquireRunLock`, when a start meets a lock whose holder is terminal, and the lock scan behind the claim pass and `Active` (`reapTerminalLock`) | While the manifest exists nothing is blocked: a start reaps the lock and proceeds, provided its own delete works. **Once the archive loop has reaped the manifest, a start is refused** as already running until a lock scan removes the lock (below) |
 | Cancel sentinel | Only the archive loop (`reapRun`), after `ArchiveRetention` (seven days by default) | Inert, but every heartbeat sweep lists it |
 | History record | Only the archive loop: `ensureHistory` rebuilds it from the terminal manifest and the FINISH event before `reapRun` deletes anything. **Nothing rewrites it sooner** | `History` and `RunResult` answer from the terminal manifest. A reader of `history/` objects themselves does not see the run. If the FINISH event is gone too the record cannot be rebuilt, and `reapRun` skips the run on every pass rather than delete it |
 | Roster entry | `reclaimStaleJobs`, on any node's next admission or heartbeat of that queue once the entry is a lease timeout old | The queue runs one short of its capacity, and no `pending` event wakes a peer |
+
+**A lock that outlives its manifest.** An earlier revision said a leftover lock never blocks a start.
+That holds only while the manifest exists. `reapRun` does not delete locks, and `takeLock` reads a
+lock with no manifest as a holder still mid-start, so it answers `AlreadyRunningError` and leaves the
+lock alone. No start or later archive pass clears it. Only `resolveLock`, in a lock scan, does, once
+the run version is older than two lease timeouts, which any run past the default retention is.
+
+| | |
+|---|---|
+| How a run gets there | The lock has to survive every scan from the FINISH to the reap, seven days by default: its deletes keep failing, or no worker has the resource type registered. One claim pass with a working delete removes it while the manifest is there |
+| What removes it | Any lock scan that covers it: a claim pass on a node with the type registered, `Active`, `ActiveRuns`, `ListActive`. A refused start does not trigger one |
+| How long a start is refused | At most until the node's own next claim pass: `claimInterval`, half a lease timeout, jittered ±25%, so 11 to 19 s at the defaults. Measured from a manager's creation: 12.6 to 18.6 s over 24 runs. A start needs its FSM registered, so the node it is made on scans that type itself. While the delete keeps failing the refusal has no end |
+| Which runs | Those whose lock key is the resource's. A queued run that stacks has a key of its own and blocks nobody |
+| Since when | It predates the pull request that made cleanup failures return nothing (#85): `main` at `8751cd1` only logged a failed lock delete too, and behaves the same |
+
+Row 3 does not fix it.
 
 BoltDB has no such step: its FINISH is one bolt transaction, and what follows the commit is an
 in-memory commit that cannot fail.
@@ -437,9 +453,14 @@ What `main` at `5fad496` has of the reference's rows 2 and 3 (item 7):
 | Cross review P2 and documentation: merged lease states | §3, §4 | By reading `objstore_lease.go` at `5fad496`; no boolean hold, `freeSlot` or `clearLease` is named in this note | |
 | Mine: the finisher is retried in place | §1, §7, §8 item 11 | **By test on `5fad496`**: seven finalizer runs in 3 s under a failing manifest PUT | The loser's retry loop: by reading; with a 100 ms heartbeat the run stopped after one finalizer run |
 | Owner's review P1: a failure after the commit repeats the finalizers | §1; test 24 | **By test on `5967a3a`**: two finalizer runs with the history PUT failing, one with the fix | The queue-slot cost in §3; a real bucket |
+| Mine: a lock that outlives its manifest refuses starts | §1, after a confirmed FINISH. Corrects "nothing is blocked" | **By test on `8751cd1` and on #85 at `f790fac`**, the same on both | A real bucket. Not fixed |
+| Owner's code review: a refused ERROR append must stop the retries | #81. `retry` records the ERROR event inside the retried operation. An append refused with `errRunSettled` or `ErrLeaseLost` ends the retries before the back-off sleep; one that merely failed is logged and the retries go on | By test, in #81 | |
+| Owner's code review: a cancel must not replace a settled run's outcome | #81. `endedByContext` lets `errRunSettled` through as it does `ErrLeaseLost`, so a cancel landing during the refused append does not have the loser run finalizers | By test, in #81 | |
+| Owner's code review: an empty response is not an absent one | #80, merged. Refines §3's response fix: the COMPLETE event's `response` and the manifest's `latest_response` carry presence, and `marshalResponse` never returns nil, so a codec that encodes an empty response as nil still replaces the earlier one | By test on both backends, in #80 | The Wait RPC's `result` still has no presence |
+| Owner's code review: History during archival | #86. The fallback to the terminal manifest (§1) can find nothing because the archive loop has just written the record and reaped the run, so `History` then reads the record once more. An unknown run costs three reads, not two | By test, in #86 | |
 
-The reproductions were throwaway tests, run with `-race` and deleted, except the last row's, which
-is in the pull request that fixes it; none is in this one. No verify loop was run, since nothing but this file changed.
+The reproductions were throwaway tests, run with `-race` and deleted, except where a row names the
+pull request that has the test and for test 24, which is in #85; none is in this one. No verify loop was run, since nothing but this file changed.
 
 Style: I found no conflict between fsm's `CLAUDE.md` and ampbase's `STYLE.md` that affects this
 design. Stage 2 will report any it meets.
