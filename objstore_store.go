@@ -621,8 +621,9 @@ func (s *objectStore) appendFinish(ctx context.Context, run Run, event *fsmv1.St
 
 	// The lease ends at the flip, so the heartbeat stops extending it, but the slot stays this
 	// reservation's until the cleanup has released the queue entry admitted under it.
-	s.deferLease(run.reservation)
-	defer s.clearDeferral(run.reservation)
+	if _, deferred := s.deferLease(run.reservation); deferred {
+		defer s.clearDeferral(run.reservation)
+	}
 
 	// The run is finished from the flip: a waiter is released here, here and on any node, not
 	// after the cleanup. The distributed-execution addendum first published done after it; what a
@@ -1046,7 +1047,7 @@ func (s *objectStore) ListActive(ctx context.Context) ([]runSnapshot, error) {
 // A write that fails releases the run and reports ErrLeaseLost, so it is claimed and started again
 // rather than executed unrecorded or stranded under a lease nobody is running.
 func (s *objectStore) SetRunning(ctx context.Context, run Run) error {
-	epoch, ok := s.ownedEpoch(run.reservation)
+	epoch, ok := s.beginExecution(run.reservation)
 	if !ok {
 		return ErrLeaseLost
 	}
@@ -1080,8 +1081,7 @@ func (s *objectStore) SetRunning(ctx context.Context, run Run) error {
 // ForgetRun relinquishes this node's claim on the run after a failed resume so another node — or
 // this one, after the resume retry interval — can adopt it; the resource lock stays visible
 // until recovery succeeds. The slot is deferred whether or not the lease was still held: a lost
-// lease does not make the run decodable. Jittered so peers that heard the same wakeup do not
-// retry in lockstep. The timer's clear touches only the map, so one outliving Close is harmless.
+// lease does not make the run decodable. The retry interval starts once the release has returned.
 func (s *objectStore) ForgetRun(run Run) error {
 	r := run.reservation
 	if r == nil {
@@ -1090,10 +1090,10 @@ func (s *objectStore) ForgetRun(run Run) error {
 
 	ctx, cancel := context.WithTimeout(context.Background(), leaseReleaseTimeout)
 	defer cancel()
-	if !s.relinquish(ctx, r) && !s.deferClaim(r) {
+	if _, relinquished := s.relinquish(ctx, r); !relinquished && !s.deferClaim(r) {
 		return nil
 	}
-	time.AfterFunc(withJitter(s.cfg.resumeRetryInterval()), func() { s.clearDeferral(r) })
+	s.retryLater(r)
 	return nil
 }
 
@@ -1105,6 +1105,11 @@ func (s *objectStore) releaseClaim(run Run) {
 	ctx, cancel := context.WithTimeout(context.Background(), leaseReleaseTimeout)
 	defer cancel()
 	s.releaseLease(ctx, run.reservation)
+}
+
+// endRun frees what the run's goroutine held of its slot, now that it has returned.
+func (s *objectStore) endRun(run Run) {
+	s.endExecution(run.reservation)
 }
 
 // finishState is this process's knowledge of a run's finish.

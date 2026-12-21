@@ -592,6 +592,15 @@ func (m *Manager) releaseClaim(run Run) {
 	}
 }
 
+// endRun deregisters the run and then lets the backend claim it again, in that order: a claim
+// made first would be dispatched into a registration that still stands.
+func (m *Manager) endRun(run Run) {
+	m.deregister(run.StartVersion)
+	if r, ok := m.store.(claimReleaser); ok {
+		r.endRun(run)
+	}
+}
+
 // cancelRunning halts the run's transitions with an operator's cause, reporting whether this
 // Manager is executing the run.
 func (m *Manager) cancelRunning(version ulid.ULID, cause error) bool {

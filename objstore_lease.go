@@ -25,7 +25,7 @@ type leaseState int
 const (
 	leaseClaiming leaseState = iota // START or claim in flight
 	leaseHeld                       // lease held at epoch; extended by the heartbeat
-	leaseDeferred                   // given up; reserved until its reservation clears it
+	leaseDeferred                   // given up; reserved until both of its holds are gone
 )
 
 type lease struct {
@@ -36,6 +36,14 @@ type lease struct {
 	reservation *reservation
 
 	epoch int64
+
+	// executing and retrying are what keep a deferred slot from being claimed here, and it comes
+	// free when both are gone. executing is set from the moment the run's goroutine begins (on
+	// the held lease, which carries it into the deferral) until that goroutine has returned.
+	// retrying is set by whoever gave the lease up, until its release has returned and any retry
+	// interval it asked for has passed.
+	executing bool
+	retrying  bool
 
 	// queue is the admission queue the run occupies a slot in, or "" for a run not gated by a
 	// queue's cluster-wide capacity. It lets the heartbeat refresh (heartbeatQueues) and the
@@ -139,12 +147,60 @@ func (s *objectStore) heldReservation(version ulid.ULID) (*reservation, bool) {
 	return l.reservation, true
 }
 
+// dropLease ends r's lease without a release: it was lost, or its run is over. The slot is freed
+// unless the run's goroutine is still executing under it.
 func (s *objectStore) dropLease(r *reservation) {
 	s.leaseMu.Lock()
 	defer s.leaseMu.Unlock()
-	if _, ok := s.held(r); ok {
-		delete(s.leases, r.version)
+	l, ok := s.held(r)
+	if !ok {
+		return
 	}
+	s.deferSlot(r, lease{executing: l.executing})
+}
+
+// deferSlot leaves r's slot deferred under the holds given, or free when there are none. The
+// caller holds leaseMu.
+func (s *objectStore) deferSlot(r *reservation, holds lease) {
+	if !holds.executing && !holds.retrying {
+		delete(s.leases, r.version)
+		return
+	}
+	s.leases[r.version] = lease{state: leaseDeferred, reservation: r, executing: holds.executing, retrying: holds.retrying}
+}
+
+// beginExecution marks r's lease as having the run's goroutine executing under it, and returns
+// its epoch. From here until endExecution the slot is never empty, so no claim on this node takes
+// the run while that goroutine has yet to return, whatever becomes of the lease.
+func (s *objectStore) beginExecution(r *reservation) (int64, bool) {
+	s.leaseMu.Lock()
+	defer s.leaseMu.Unlock()
+	l, ok := s.held(r)
+	if !ok {
+		return 0, false
+	}
+	l.executing = true
+	s.leases[r.version] = l
+	return l.epoch, true
+}
+
+// endExecution records that the goroutine executing under r has returned.
+func (s *objectStore) endExecution(r *reservation) {
+	if r == nil {
+		return
+	}
+	s.leaseMu.Lock()
+	defer s.leaseMu.Unlock()
+	l := s.leases[r.version]
+	if l.reservation != r {
+		return
+	}
+	l.executing = false
+	if l.state != leaseDeferred {
+		s.leases[r.version] = l
+		return
+	}
+	s.deferSlot(r, l)
 }
 
 // snapshotOwned returns the held leases and their epochs; mid-claim entries are excluded.
@@ -439,7 +495,7 @@ func claimedResource(r *reservation, manifest *fsmv1.RunManifest) *activeResourc
 
 // deferLease gives up r's lease and keeps its slot, in one step: the slot is never empty between
 // the two, so no claim on this node takes the run while its release is still in flight. It returns
-// the lease given up. The slot stays reserved until clearDeferral.
+// the lease given up. The slot is held for the caller until clearDeferral.
 func (s *objectStore) deferLease(r *reservation) (lease, bool) {
 	s.leaseMu.Lock()
 	defer s.leaseMu.Unlock()
@@ -447,7 +503,7 @@ func (s *objectStore) deferLease(r *reservation) (lease, bool) {
 	if !ok {
 		return lease{}, false
 	}
-	s.leases[r.version] = lease{state: leaseDeferred, reservation: r}
+	s.deferSlot(r, lease{executing: l.executing, retrying: true})
 	return l, true
 }
 
@@ -459,17 +515,28 @@ func (s *objectStore) deferClaim(r *reservation) bool {
 	if _, taken := s.leases[r.version]; taken {
 		return false
 	}
-	s.leases[r.version] = lease{state: leaseDeferred, reservation: r}
+	s.deferSlot(r, lease{retrying: true})
 	return true
 }
 
-// clearDeferral frees the slot r deferred, leaving any other holder alone.
+// clearDeferral ends the hold whoever gave r's lease up has on its slot, leaving any other
+// holder's slot alone.
 func (s *objectStore) clearDeferral(r *reservation) {
 	s.leaseMu.Lock()
 	defer s.leaseMu.Unlock()
-	if l := s.leases[r.version]; l.reservation == r && l.state == leaseDeferred {
-		delete(s.leases, r.version)
+	l := s.leases[r.version]
+	if l.reservation != r || l.state != leaseDeferred {
+		return
 	}
+	l.retrying = false
+	s.deferSlot(r, l)
+}
+
+// retryLater clears r's deferral after the resume retry interval. Jittered so peers that heard
+// the same wakeup do not retry in lockstep. The timer's clear touches only the map, so one
+// outliving Close is harmless.
+func (s *objectStore) retryLater(r *reservation) {
+	time.AfterFunc(withJitter(s.cfg.resumeRetryInterval()), func() { s.clearDeferral(r) })
 }
 
 // claimQueued claims a queued run only if its queue admits it under the cluster-wide capacity
@@ -513,16 +580,20 @@ func (s *objectStore) claimQueued(ctx context.Context, key fsmKey, e lockEntry, 
 // slot kept (deferLease), ownership is cleared under the fence, and the queue slot is freed. The
 // epoch is left unchanged; a concurrent claimant's new lease fails the fence check and is left
 // intact. Best-effort: an unreleased manifest waits out its expiry and an unreleased queue slot
-// its roster heartbeat. The slot is left deferred for the caller to clear, and it reports false
-// when r held no lease to give back.
-func (s *objectStore) relinquish(ctx context.Context, r *reservation) bool {
+// its roster heartbeat. The slot is left deferred for the caller to clear, and relinquished is
+// false when r held no lease to give back. A terminal manifest has no owner to clear: it is left
+// as it is and returned, for the caller to tell a finished run from a released one.
+func (s *objectStore) relinquish(ctx context.Context, r *reservation) (terminal *fsmv1.RunManifest, relinquished bool) {
 	held, ok := s.deferLease(r)
 	if !ok {
-		return false
+		return nil, false
 	}
-	_, err := s.casManifest(ctx, r.version, func(m *fsmv1.RunManifest) error {
+	manifest, err := s.casManifest(ctx, r.version, func(m *fsmv1.RunManifest) error {
 		if err := s.checkFence(m, held.epoch); err != nil {
 			return err
+		}
+		if manifestTerminal(m) {
+			return errManifestNoChange
 		}
 		m.OwnerNode = ""
 		m.LeaseExpiry = 0
@@ -531,16 +602,19 @@ func (s *objectStore) relinquish(ctx context.Context, r *reservation) bool {
 	if err != nil && !errors.Is(err, ErrLeaseLost) && !errors.Is(err, ErrFsmNotFound) {
 		s.logger.ErrorContext(ctx, "failed to release lease", "error", err, versionAttr(r.version))
 	}
+	if !manifestTerminal(manifest) {
+		manifest = nil
+	}
 
 	// Free the queue slot alongside the lease so a peer re-admits immediately rather than waiting
 	// out the roster heartbeat timeout.
 	if held.queue == "" {
-		return true
+		return manifest, true
 	}
 	if err := s.releaseQueued(ctx, held.queue, r); err != nil {
 		s.logger.ErrorContext(ctx, "failed to release queue slot", "error", err, versionAttr(r.version), "queue", held.queue)
 	}
-	return true
+	return manifest, true
 }
 
 // releaseLease relinquishes the run and frees its slot at once, so this node may claim it again

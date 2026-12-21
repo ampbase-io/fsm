@@ -54,8 +54,9 @@ backend's distributed-execution design is the active work.
   arriving in that window reaches the run's context instead of being lost) and the first
   transition. That registration is `Manager.register`, which refuses a run whose earlier dispatch
   has not returned — one goroutine per run per process, on both backends — and deregistering is
-  the last thing the goroutine does; a refused dispatch hands its claim back (`claimReleaser`,
-  coordinate.go) and is retried on a later pass. It stops the run only on a refusal (`ErrLeaseLost`, `errRunSettled`): a stopped run records nothing, so
+  the last thing the goroutine does. On the object backend the lease slot refuses such a run at
+  claim time first, so a refused dispatch is the rare race; it hands its claim back
+  (`claimReleaser`, coordinate.go) and is retried on a later pass. It stops the run only on a refusal (`ErrLeaseLost`, `errRunSettled`): a stopped run records nothing, so
   the object `SetRunning` hands back a run whose start it failed to write instead of leaving it to
   a lease nobody runs. **A settle takes only a run that never started** — manifest status PENDING
   (which only ever moves forward), or on BoltDB a row `Active` seeded from a record with no
@@ -78,9 +79,13 @@ backend's distributed-execution design is the active work.
   than a later acquisition of the same run. Never look a lease up by version to act on it; the
   sweeps that are addressed by version resolve one first (`heldReservation`). Giving a run back is
   `relinquish`: held to `leaseDeferred` in one step under `leaseMu` (`deferLease`), so the slot is
-  never empty while the manifest and queue releases are in flight, then cleared by the same
-  reservation — at once (`releaseLease`), or by the retry timer after a failed resume
-  (`ForgetRun`). No second map: a slot's state is the only record.
+  never empty while the manifest and queue releases are in flight. A deferred slot has two holds,
+  both fields on the slot, and comes free when both are gone: `retrying`, which whoever gave the
+  lease up clears with `clearDeferral` — at once (`releaseLease`) or after the retry interval
+  (`ForgetRun`, `retryLater`) — and `executing`, set when the run's goroutine begins
+  (`beginExecution`, in `SetRunning`) and cleared as it returns (`endRun`). A lease lost under a
+  live goroutine is therefore deferred, not dropped, and `reserveClaim` refuses the run without a
+  write until that goroutine has gone. No second map: the slot is the only record.
 - `coordinate.go` — the lease-coordinated background loop (`leaseCoordinator`): heartbeat
   (extend leases, sweep for lost leases and cancels), jittered claim pass, event-driven wakeups.
 - `eventbus.go` — `EventPublisher`/`EventSubscriber`/`EventBus`, the protobuf `fsmv1.RunEvent`

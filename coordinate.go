@@ -40,10 +40,15 @@ type fencer interface {
 	ownedEpoch(r *reservation) (int64, bool)
 }
 
-// claimReleaser is a backend whose dispatches each carry a claim. One that is refused before it
-// executes hands its claim back, or the lease would be extended with nothing running the run.
+// claimReleaser is a backend whose dispatches each carry a claim, which outlives neither a
+// refusal nor the run's goroutine.
 type claimReleaser interface {
+	// releaseClaim hands back the claim of a dispatch refused before it executed, or the lease
+	// would be extended with nothing running the run.
 	releaseClaim(run Run)
+	// endRun tells the backend the run's goroutine has returned. Until then the backend claims
+	// the run for no other dispatch on this node, even after the lease is lost.
+	endRun(run Run)
 }
 
 // cancelSweeper is the coordinate loop's cancel-sweep view: find the cancels covering runs this
@@ -245,7 +250,11 @@ func (m *Manager) claimPass(ctx context.Context, claimer runClaimer) {
 	if err != nil {
 		m.logger.ErrorContext(ctx, "claim pass failed", "error", err)
 	}
+	m.resumeClaimed(ctx, claimed)
+}
 
+// resumeClaimed dispatches the runs a claim pass won.
+func (m *Manager) resumeClaimed(ctx context.Context, claimed []claimedRun) {
 	for _, c := range claimed {
 		logger := m.logger.With(versionAttr(c.resource.version))
 		f, ok := m.registeredFSM(c.key)

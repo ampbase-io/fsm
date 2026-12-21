@@ -900,7 +900,7 @@ func run(ctx context.Context, request AnyRequest, m *Manager, r runner, ri *runI
 			return
 		}
 		defer func() {
-			m.deregister(runVersion)
+			m.endRun(run)
 			stop(nil)
 		}()
 
