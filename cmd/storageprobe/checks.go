@@ -895,7 +895,9 @@ func counterVerdict(ra, rb answer, burst int, aborted bool, final string) (verdi
 	}
 
 	detail := fmt.Sprintf("%d increments from each side, %d acknowledged (%d and %d), counter %q", burst, len(claimed), len(ra.Values), len(rb.Values), strings.TrimSpace(final))
-	if aborted && err == nil {
+	// Only where the counter and the acknowledged values agree so far: a counter that failed
+	// either test above must not be described as holding to anything.
+	if aborted && err == nil && len(notes) == 0 {
 		detail += "; " + surplus(last, len(claimed))
 	}
 	if !aborted {
@@ -916,20 +918,17 @@ func counterVerdict(ra, rb answer, burst int, aborted bool, final string) (verdi
 	return verdictOf(notes, fails), notes, detail
 }
 
-// surplus says how a counter under aborts compares with what was acknowledged. An increment cut
-// off in flight may have been applied without its side learning so, which leaves the counter above
-// the acknowledged count: that is the ambiguity the check injects, not a discrepancy. What must
-// hold is that the counter is never below it.
+// surplus says how a counter under aborts compares with what was acknowledged, for a counter no
+// value was allocated twice from and that is not below the highest one acknowledged. Those two
+// make it at least the acknowledged count. An increment cut off in flight may have been applied
+// without its side learning so, which leaves the counter above that count: that is the ambiguity
+// the check injects, not a discrepancy.
 func surplus(counter int64, acknowledged int) string {
 	beyond := counter - int64(acknowledged)
-	switch {
-	case beyond < 0:
-		return fmt.Sprintf("the counter must never be below the acknowledged count, and is %d below it", -beyond)
-	case beyond == 0:
+	if beyond == 0 {
 		return "the counter must never be below the acknowledged count, and equals it: no aborted increment was applied"
-	default:
-		return fmt.Sprintf("the counter must never be below the acknowledged count, and is %d above it: that many aborted increments were applied without being acknowledged, which is the ambiguity this check injects", beyond)
 	}
+	return fmt.Sprintf("the counter must never be below the acknowledged count, and is %d above it: that many aborted increments were applied without being acknowledged, which is the ambiguity this check injects", beyond)
 }
 
 func (d *driver) counter(a, b side, routed, aborted bool) {

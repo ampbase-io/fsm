@@ -550,8 +550,21 @@ func TestCounterDetailNamesTheSurplus(t *testing.T) {
 			name: "a counter below what was acknowledged still fails",
 			a:    values(1, 2, 3), b: values(4, 5, 6), aborted: true, final: "4",
 			want:  fails,
-			says:  []string{invariant, "is 2 below it"},
-			omits: []string{"above it", "equals it"},
+			omits: []string{invariant, "above it", "equals it"},
+		},
+		{
+			// Above the acknowledged count and below the highest acknowledged value: the check
+			// fails on the second, and the detail must not say the first holds.
+			name: "a counter below the highest acknowledged value and above the count",
+			a:    values(1), b: values(9), aborted: true, final: "5",
+			want:  fails,
+			omits: []string{invariant, "above it", "equals it"},
+		},
+		{
+			name: "a value allocated twice",
+			a:    values(1, 2), b: values(2, 3), aborted: true, final: "5",
+			want:  fails,
+			omits: []string{invariant, "above it", "equals it"},
 		},
 		{
 			name: "with no aborts injected there is no surplus to explain",
