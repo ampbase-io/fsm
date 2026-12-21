@@ -25,19 +25,29 @@ type leaseState int
 const (
 	leaseClaiming leaseState = iota // START or claim in flight
 	leaseHeld                       // lease held at epoch; extended by the heartbeat
-	leaseDeferred                   // released after a failed resume; reserved until the retry timer clears it
+	leaseDeferred                   // releasing or waiting to retry a failed resume
 )
 
+// An acquisition starts as a reservation. Installation sets leaseEpoch and
+// queue once, before publishing the token to the dispatcher or heartbeat.
+type acquisition struct {
+	version    ulid.ULID
+	leaseEpoch int64
+	queue      string
+}
+
+func (a *acquisition) fence() FencingToken {
+	return FencingToken{RunVersion: a.version, LeaseEpoch: a.leaseEpoch}
+}
+
+func acquisitionOf(f fenceable) *acquisition {
+	token, _ := f.(*acquisition)
+	return token
+}
+
 type lease struct {
-	state       leaseState
-	reservation *reservation
-
-	epoch int64
-
-	// queue is the admission queue the run occupies a slot in, or "" for a run not gated by a
-	// queue's cluster-wide capacity. It lets the heartbeat refresh (heartbeatQueues) and the
-	// release paths find the run's queue roster after the fact.
-	queue string
+	state leaseState
+	token *acquisition
 
 	// deletedSignals are consumed signals whose markers this node has deleted, so the manifest
 	// need not keep their IDs: the next COMPLETE drops them from consumed_signals. They go with
@@ -48,97 +58,102 @@ type lease struct {
 // checkFence returns ErrLeaseLost unless the manifest still records this node as owner at the
 // epoch it claimed with. The epoch is the fencing token: a stale owner whose lease was taken
 // over fails this check on every manifest CAS, no matter what its local clock believes.
-func (s *objectStore) checkFence(m *fsmv1.RunManifest, epoch int64) error {
-	if m.GetOwnerNode() != s.node || m.GetLeaseEpoch() != epoch {
+func (s *objectStore) checkFence(m *fsmv1.RunManifest, leaseEpoch int64) error {
+	if m.GetOwnerNode() != s.node || m.GetLeaseEpoch() != leaseEpoch {
 		return ErrLeaseLost
 	}
 	return nil
 }
 
-// leaseQueue returns the admission queue this node holds the run's lease under, or "" if the run
-// is not queue-gated or this node no longer holds the lease.
-func (s *objectStore) leaseQueue(version ulid.ULID) string {
-	s.leaseMu.Lock()
-	defer s.leaseMu.Unlock()
-	return s.leases[version].queue
+func (l lease) holds(token *acquisition) bool {
+	return l.state == leaseHeld && l.token == token
 }
 
-// ownedByQueue groups the run versions this node holds admitted-queue leases on by queue name, for
-// the piggybacked queue-roster heartbeat.
-func (s *objectStore) ownedByQueue() map[string][]ulid.ULID {
+func (s *objectStore) holds(f fenceable) bool {
+	token := acquisitionOf(f)
 	s.leaseMu.Lock()
 	defer s.leaseMu.Unlock()
-	byQueue := map[string][]ulid.ULID{}
-	for version, l := range s.leases {
-		if l.state != leaseHeld || l.queue == "" {
+	return token != nil && s.leases[token.version].holds(token)
+}
+
+func acquisitionFor(run Run) *acquisition {
+	token := acquisitionOf(run.token)
+	if token == nil || token.version != run.StartVersion {
+		return nil
+	}
+	return token
+}
+
+// ownedByQueue groups the acquisitions this node holds admitted-queue leases on by queue name, for
+// the piggybacked queue-roster heartbeat.
+func (s *objectStore) ownedByQueue() map[string][]*acquisition {
+	s.leaseMu.Lock()
+	defer s.leaseMu.Unlock()
+	byQueue := map[string][]*acquisition{}
+	for _, l := range s.leases {
+		if l.state != leaseHeld || l.token.queue == "" {
 			continue
 		}
-		byQueue[l.queue] = append(byQueue[l.queue], version)
+		byQueue[l.token.queue] = append(byQueue[l.token.queue], l.token)
 	}
 	return byQueue
 }
 
 // noteDeletedSignals records consumed signals whose markers this node deleted, for the next
 // COMPLETE to prune from the manifest. A run whose lease is gone has nothing to prune.
-func (s *objectStore) noteDeletedSignals(version ulid.ULID, ids []string) {
+func (s *objectStore) noteDeletedSignals(token *acquisition, ids []string) {
 	s.leaseMu.Lock()
 	defer s.leaseMu.Unlock()
-	l, ok := s.leases[version]
-	if !ok {
+	l := s.leases[token.version]
+	if !l.holds(token) {
 		return
 	}
 	l.deletedSignals = append(l.deletedSignals, ids...)
-	s.leases[version] = l
+	s.leases[token.version] = l
 }
 
 // deletedSignals returns the consumed signals whose markers this node has deleted.
-func (s *objectStore) deletedSignals(version ulid.ULID) []string {
+func (s *objectStore) deletedSignals(token *acquisition) []string {
 	s.leaseMu.Lock()
 	defer s.leaseMu.Unlock()
-	return slices.Clone(s.leases[version].deletedSignals)
+	l := s.leases[token.version]
+	if !l.holds(token) {
+		return nil
+	}
+	return slices.Clone(l.deletedSignals)
 }
 
 // forgetDeletedSignals drops ids from the run's deleted signals once the manifest no longer keeps
 // them.
-func (s *objectStore) forgetDeletedSignals(version ulid.ULID, ids []string) {
+func (s *objectStore) forgetDeletedSignals(token *acquisition, ids []string) {
 	s.leaseMu.Lock()
 	defer s.leaseMu.Unlock()
-	l, ok := s.leases[version]
-	if !ok {
+	l := s.leases[token.version]
+	if !l.holds(token) {
 		return
 	}
 	l.deletedSignals = withoutIDs(l.deletedSignals, ids)
-	s.leases[version] = l
+	s.leases[token.version] = l
 }
 
-func (s *objectStore) ownedEpoch(version ulid.ULID) (int64, bool) {
+// Deferred cleanup must match both the attempt and its phase. A successful
+// installation keeps the same token as the reservation it replaced.
+func (s *objectStore) clearLease(token *acquisition, state leaseState) {
 	s.leaseMu.Lock()
 	defer s.leaseMu.Unlock()
-	l, ok := s.leases[version]
-	if !ok || l.state != leaseHeld {
-		return 0, false
-	}
-	return l.epoch, true
-}
-
-func (s *objectStore) dropLease(version ulid.ULID) {
-	s.leaseMu.Lock()
-	defer s.leaseMu.Unlock()
-	if s.leases[version].state == leaseHeld {
-		delete(s.leases, version)
+	if l := s.leases[token.version]; l.state == state && l.token == token {
+		delete(s.leases, token.version)
 	}
 }
 
-// snapshotOwned returns the held leases and their epochs; mid-claim entries are excluded.
-func (s *objectStore) snapshotOwned() map[ulid.ULID]int64 {
+func (s *objectStore) snapshotOwned() map[ulid.ULID]*acquisition {
 	s.leaseMu.Lock()
 	defer s.leaseMu.Unlock()
-	owned := make(map[ulid.ULID]int64, len(s.leases))
+	owned := make(map[ulid.ULID]*acquisition, len(s.leases))
 	for version, l := range s.leases {
-		if l.state != leaseHeld {
-			continue
+		if l.state == leaseHeld {
+			owned[version] = l.token
 		}
-		owned[version] = l.epoch
 	}
 	return owned
 }
@@ -151,18 +166,18 @@ func (s *objectStore) coordinationIntervals() (heartbeatEvery, claimEvery time.D
 // buffer is the bound on in-flight object storage operations. Both the heartbeat and release
 // passes go through it: serially, a node owning many runs could outrun the heartbeat interval
 // and expire the very leases it was extending.
-func (s *objectStore) forEachOwned(fn func(version ulid.ULID, epoch int64)) {
+func (s *objectStore) forEachOwned(fn func(token *acquisition)) {
 	var (
 		sem = make(chan struct{}, scanFanout)
 		wg  sync.WaitGroup
 	)
-	for version, epoch := range s.snapshotOwned() {
+	for _, token := range s.snapshotOwned() {
 		sem <- struct{}{}
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			defer func() { <-sem }()
-			fn(version, epoch)
+			fn(token)
 		}()
 	}
 	wg.Wait()
@@ -174,9 +189,16 @@ func (s *objectStore) forEachOwned(fn func(version ulid.ULID, epoch int64)) {
 // storage errors keep the lease and retry next tick; liveness only degrades to the lease
 // timeout.
 func (s *objectStore) extendLeases(ctx context.Context) {
-	s.forEachOwned(func(version ulid.ULID, epoch int64) {
+	s.forEachOwned(func(token *acquisition) {
+		version := token.version
 		_, err := s.casManifest(ctx, version, func(m *fsmv1.RunManifest) error {
-			if err := s.checkFence(m, epoch); err != nil {
+			if manifestTerminal(m) {
+				return errRunSettled
+			}
+			if !s.holds(token) {
+				return ErrLeaseLost
+			}
+			if err := s.checkFence(m, token.leaseEpoch); err != nil {
 				return err
 			}
 			m.LeaseExpiry = time.Now().Add(s.cfg.leaseTimeout()).UnixMilli()
@@ -185,9 +207,11 @@ func (s *objectStore) extendLeases(ctx context.Context) {
 		switch {
 		case err == nil:
 			s.instruments.leaseRenewal(ctx, "extended")
+		case errors.Is(err, errRunSettled):
+			s.clearLease(token, leaseHeld)
 		case errors.Is(err, ErrLeaseLost), errors.Is(err, ErrFsmNotFound):
 			s.instruments.leaseRenewal(ctx, "lost")
-			s.dropLease(version)
+			s.clearLease(token, leaseHeld)
 		case errors.Is(err, context.Canceled):
 			// Shutdown mid-pass; Close releases the leases.
 		default:
@@ -219,69 +243,66 @@ func (s *objectStore) claimable(m *fsmv1.RunManifest, now time.Time) bool {
 	}
 }
 
-// A reservation's address identifies one attempt, even if another attempt
-// reserves the same version while a storage response is outstanding.
-type reservation struct {
-	version ulid.ULID
-}
-
-func (s *objectStore) reserveClaim(version ulid.ULID) *reservation {
+func (s *objectStore) reserveClaim(version ulid.ULID) *acquisition {
 	s.leaseMu.Lock()
 	defer s.leaseMu.Unlock()
 	if _, ok := s.leases[version]; ok {
 		return nil
 	}
-	r := &reservation{version: version}
-	s.leases[version] = lease{state: leaseClaiming, reservation: r}
+	r := &acquisition{version: version}
+	s.leases[version] = lease{state: leaseClaiming, token: r}
 	return r
 }
 
-func (s *objectStore) reserved(r *reservation) bool {
+func (s *objectStore) reserved(r *acquisition) bool {
 	s.leaseMu.Lock()
 	defer s.leaseMu.Unlock()
-	return s.leases[r.version].reservation == r
+	l := s.leases[r.version]
+	return l.state == leaseClaiming && l.token == r
 }
 
-func (s *objectStore) abandonClaim(r *reservation) {
+func (s *objectStore) installLease(r *acquisition, leaseEpoch int64, queue string) bool {
 	s.leaseMu.Lock()
 	defer s.leaseMu.Unlock()
-	if s.leases[r.version].reservation == r {
-		delete(s.leases, r.version)
-	}
-}
-
-func (s *objectStore) installLease(r *reservation, leaseEpoch int64, queue string) bool {
-	s.leaseMu.Lock()
-	defer s.leaseMu.Unlock()
-	if s.leases[r.version].reservation != r {
+	if l := s.leases[r.version]; l.state != leaseClaiming || l.token != r {
 		return false
 	}
-	s.leases[r.version] = lease{state: leaseHeld, epoch: leaseEpoch, queue: queue}
+	r.leaseEpoch, r.queue = leaseEpoch, queue
+	s.leases[r.version] = lease{state: leaseHeld, token: r}
 	return true
 }
 
 // claimManifest reserves the run against same-store competitors then takes ownership via manifest
 // CAS — the non-queued claim path. A queued run reserves and claims through claimQueued, which
 // interposes queue admission between the reservation and the manifest CAS.
-func (s *objectStore) claimManifest(ctx context.Context, version ulid.ULID) (*fsmv1.RunManifest, error) {
+func (s *objectStore) claimManifest(ctx context.Context, version ulid.ULID) (*activeResource, error) {
 	r := s.reserveClaim(version)
 	if r == nil {
 		return nil, errClaimLost
 	}
-	defer s.abandonClaim(r)
-	return s.claimReserved(ctx, r, "", s.claimable)
+	defer s.clearLease(r, leaseClaiming)
+	m, err := s.claimReserved(ctx, r, "", s.claimable)
+	if err != nil {
+		return nil, err
+	}
+	resource := manifestResource(version, m)
+	resource.token = r
+	return resource, nil
 }
 
 // claimPending is claimManifest for a run no node has started, the only run a cancel may settle: a
 // run that has started belongs to whichever node takes it over, which applies the cancel through
 // its context and runs its finalizers, so a manifest past PENDING is refused with errClaimLost.
-func (s *objectStore) claimPending(ctx context.Context, version ulid.ULID) (*fsmv1.RunManifest, error) {
+func (s *objectStore) claimPending(ctx context.Context, version ulid.ULID) (*acquisition, error) {
 	r := s.reserveClaim(version)
 	if r == nil {
 		return nil, errClaimLost
 	}
-	defer s.abandonClaim(r)
-	return s.claimReserved(ctx, r, "", s.unstarted)
+	defer s.clearLease(r, leaseClaiming)
+	if _, err := s.claimReserved(ctx, r, "", s.unstarted); err != nil {
+		return nil, err
+	}
+	return r, nil
 }
 
 // unstarted reports whether a claimable manifest records a run no node has started.
@@ -290,7 +311,7 @@ func (s *objectStore) unstarted(m *fsmv1.RunManifest, now time.Time) bool {
 }
 
 // Recheck both the local reservation and the durable claim condition on each CAS attempt.
-func (s *objectStore) claimReserved(ctx context.Context, r *reservation, queue string, may func(*fsmv1.RunManifest, time.Time) bool) (*fsmv1.RunManifest, error) {
+func (s *objectStore) claimReserved(ctx context.Context, r *acquisition, queue string, may func(*fsmv1.RunManifest, time.Time) bool) (*fsmv1.RunManifest, error) {
 	manifest, err := s.casManifest(ctx, r.version, func(m *fsmv1.RunManifest) error {
 		if !s.reserved(r) || !may(m, time.Now()) {
 			return errClaimLost
@@ -388,7 +409,7 @@ func (s *objectStore) claimEntry(ctx context.Context, key fsmKey, e lockEntry) (
 		return s.claimQueued(ctx, key, e, queue)
 	}
 
-	manifest, err := s.claimManifest(ctx, e.version)
+	resource, err := s.claimManifest(ctx, e.version)
 	switch {
 	case errors.Is(err, errClaimLost), errors.Is(err, ErrFsmNotFound):
 		return claimedRun{}, false
@@ -397,31 +418,7 @@ func (s *objectStore) claimEntry(ctx context.Context, key fsmKey, e lockEntry) (
 		return claimedRun{}, false
 	}
 
-	return claimedRun{key: key, resource: manifestResource(e.version, manifest)}, true
-}
-
-// deferClaim holds the run's lease slot as deferred for the resume retry interval, so
-// reserveClaim refuses it and this node's claim passes skip it without a CAS; peers keep their
-// own slots. Only an empty slot is taken: a claim that raced the release keeps its reservation,
-// fails the same way, and defers then. Jittered so peers that heard the same wakeup do not
-// retry in lockstep. The timer's clear touches only the map, so one outliving Close is harmless.
-func (s *objectStore) deferClaim(version ulid.ULID) {
-	s.leaseMu.Lock()
-	defer s.leaseMu.Unlock()
-	if _, ok := s.leases[version]; ok {
-		return
-	}
-	s.leases[version] = lease{state: leaseDeferred}
-	time.AfterFunc(withJitter(s.cfg.resumeRetryInterval()), func() { s.clearDeferral(version) })
-}
-
-// clearDeferral frees a deferred slot, leaving any other state it has since taken alone.
-func (s *objectStore) clearDeferral(version ulid.ULID) {
-	s.leaseMu.Lock()
-	defer s.leaseMu.Unlock()
-	if l, ok := s.leases[version]; ok && l.state == leaseDeferred {
-		delete(s.leases, version)
-	}
+	return claimedRun{key: key, resource: resource}, true
 }
 
 // claimQueued claims a queued run only if its queue admits it under the cluster-wide capacity
@@ -438,7 +435,7 @@ func (s *objectStore) claimQueued(ctx context.Context, key fsmKey, e lockEntry, 
 
 	// Keep the slot reserved through compensation so a local successor cannot
 	// be admitted while the old roster release is in flight.
-	defer s.abandonClaim(r)
+	defer s.clearLease(r, leaseClaiming)
 	switch admitted, err := s.admitQueued(ctx, queue, e.version); {
 	case err != nil:
 		s.logger.ErrorContext(ctx, "failed to admit queued run", "error", err, versionAttr(e.version), "queue", queue)
@@ -449,7 +446,9 @@ func (s *objectStore) claimQueued(ctx context.Context, key fsmKey, e lockEntry, 
 
 	manifest, err := s.claimReserved(ctx, r, queue, s.claimable)
 	if err == nil {
-		return claimedRun{key: key, resource: manifestResource(e.version, manifest)}, true
+		resource := manifestResource(e.version, manifest)
+		resource.token = r
+		return claimedRun{key: key, resource: resource}, true
 	}
 	if !s.reserved(r) {
 		return claimedRun{}, false
@@ -464,14 +463,29 @@ func (s *objectStore) claimQueued(ctx context.Context, key fsmKey, e lockEntry, 
 	return claimedRun{}, false
 }
 
-// releaseLease clears this node's ownership under the fence so peers can claim the run
-// immediately. The epoch is left unchanged; a concurrent claimant's new lease fails the fence
-// check and is left intact. Best-effort: an unreleased lease just waits out its expiry.
-func (s *objectStore) releaseLease(ctx context.Context, version ulid.ULID, epoch int64) {
-	queue := s.leaseQueue(version)
-	s.dropLease(version)
+// Keep the local slot through both releases so a successor cannot reuse
+// a roster admission while this operation can still remove it.
+func (s *objectStore) beginRelease(token *acquisition) bool {
+	s.leaseMu.Lock()
+	defer s.leaseMu.Unlock()
+	if !s.leases[token.version].holds(token) {
+		return false
+	}
+	s.leases[token.version] = lease{state: leaseDeferred, token: token}
+	return true
+}
+
+func (s *objectStore) releaseLease(ctx context.Context, token *acquisition, retryAfter time.Duration) {
+	if !s.beginRelease(token) {
+		return
+	}
+	version := token.version
+
 	_, err := s.casManifest(ctx, version, func(m *fsmv1.RunManifest) error {
-		if err := s.checkFence(m, epoch); err != nil {
+		if manifestTerminal(m) {
+			return errManifestNoChange
+		}
+		if err := s.checkFence(m, token.leaseEpoch); err != nil {
 			return err
 		}
 		m.OwnerNode = ""
@@ -482,18 +496,22 @@ func (s *objectStore) releaseLease(ctx context.Context, version ulid.ULID, epoch
 		s.logger.ErrorContext(ctx, "failed to release lease", "error", err, versionAttr(version))
 	}
 
-	// Free the queue slot alongside the lease so a peer re-admits immediately rather than waiting
-	// out the roster heartbeat timeout — the graceful-shutdown (Close) and failed-resume
-	// (ForgetRun) paths, where the released job's heartbeat is otherwise still fresh.
-	if queue != "" {
-		if rerr := s.releaseQueued(ctx, queue, version); rerr != nil {
-			s.logger.ErrorContext(ctx, "failed to release queue slot", "error", rerr, versionAttr(version), "queue", queue)
+	// Free the captured admission before allowing a local retry.
+	if token.queue != "" {
+		err = s.releaseQueued(ctx, token.queue, version)
+		if err != nil {
+			s.logger.ErrorContext(ctx, "failed to release queue slot", "error", err, versionAttr(version), "queue", token.queue)
 		}
 	}
+	if retryAfter > 0 {
+		time.AfterFunc(retryAfter, func() { s.clearLease(token, leaseDeferred) })
+		return
+	}
+	s.clearLease(token, leaseDeferred)
 }
 
 func (s *objectStore) releaseLeases(ctx context.Context) {
-	s.forEachOwned(func(version ulid.ULID, epoch int64) {
-		s.releaseLease(ctx, version, epoch)
+	s.forEachOwned(func(token *acquisition) {
+		s.releaseLease(ctx, token, 0)
 	})
 }

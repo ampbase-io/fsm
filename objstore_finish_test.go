@@ -246,7 +246,7 @@ func TestStartRetriesLockFreedUnderIt(t *testing.T) {
 	})
 	starter := h.storeWith("node-b", 10*time.Second, client)
 
-	if err := appendStarted(starter, run); err != nil {
+	if err := appendStarted(starter, &run); err != nil {
 		t.Fatalf("expected the start to take the freed lock, got %v", err)
 	}
 	if owner, _, err := starter.lockOwner(ctx, lockKey); err != nil || owner != run.StartVersion {

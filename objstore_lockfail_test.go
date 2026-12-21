@@ -166,7 +166,7 @@ func TestStaleReleaseLeavesTheSuccessorsLock(t *testing.T) {
 
 	third := Run{ID: "handoff", StartVersion: ulid.Make(), Action: "deploy", TypeName: "orderReq"}
 	var running *AlreadyRunningError
-	switch err := appendStarted(c, third); {
+	switch err := appendStarted(c, &third); {
 	case !errors.As(err, &running):
 		t.Fatalf("expected a third start refused as already running, got %v", err)
 	case running.Version != second.StartVersion:
@@ -223,7 +223,7 @@ func TestStartRetriesALockDeleteRefusedByAConflict(t *testing.T) {
 
 	h.s3.DeleteConflicts = 1
 	second := Run{ID: "conflicted", StartVersion: ulid.Make(), Action: "deploy", TypeName: "orderReq"}
-	if err := appendStarted(b, second); err != nil {
+	if err := appendStarted(b, &second); err != nil {
 		t.Fatalf("expected the start to take the lock after a refused reap, got %v", err)
 	}
 	if owner, _, err := b.lockOwner(ctx, lockKey); err != nil || owner != second.StartVersion {
