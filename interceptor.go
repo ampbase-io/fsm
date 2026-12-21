@@ -72,6 +72,19 @@ type appender interface {
 	Append(ctx context.Context, run Run, event *fsmv1.StateEvent) (ulid.ULID, error)
 }
 
+// marshalResponse encodes a response a transition supplied. The encoding is never nil: nil is a
+// transition that supplied none, and a codec may encode an empty response that way.
+func marshalResponse(codec Codec, resp AnyResponse) ([]byte, error) {
+	b, err := codec.Marshal(resp.Any())
+	if err != nil {
+		return nil, err
+	}
+	if b == nil {
+		return []byte{}, nil
+	}
+	return b, nil
+}
+
 func canceller(store appender, codec Codec) TransitionInterceptorFunc {
 	return TransitionInterceptorFunc(func(next TransitionFunc) TransitionFunc {
 		return TransitionFunc(func(ctx context.Context, req AnyRequest) (AnyResponse, error) {
@@ -105,7 +118,7 @@ func canceller(store appender, codec Codec) TransitionInterceptorFunc {
 				event.IterationsCompleted = run.iterationsCompleted()
 				event.ConsumedSignals = req.mailbox().received()
 				if resp != nil && resp.Any() != nil {
-					b, err := codec.Marshal(resp.Any())
+					b, err := marshalResponse(codec, resp)
 					if err != nil {
 						logger.ErrorContext(ctx, "failed to marshal response", "error", err)
 						return nil, err
@@ -229,7 +242,7 @@ func retry(tracer trace.Tracer, instruments *instruments, store appender) Transi
 						ResourceType: run.TypeName,
 						Action:       run.Action,
 						State:        run.CurrentState,
-						Error:        err.Error(),
+						Error:        errorText(err),
 						RetryCount:   retryCount,
 					})
 					switch {

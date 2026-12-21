@@ -62,7 +62,8 @@ backend's distributed-execution design is the active work.
   A slot's whole state is one `leaseState` — the unheld ones are `leaseUnwinding` (the goroutine
   has yet to return), `leaseReleasing` (a release in flight or its retry timer) and both — and
   every change to it is an event through `leaseState.on` (`advance`, objstore_lease.go): never
-  assign a state or add a flag beside it. It stops the run only on a refusal (`ErrLeaseLost`, `errRunSettled`): a stopped run records nothing, so
+  assign a state or add a flag beside it. It stops the run only on a refusal (`ErrLeaseLost`, `errRunSettled`, and `errRunUnverified`
+  when BoltDB cannot read the ACTIVE entry that would say whose the run is): a stopped run records nothing, so
   the object `SetRunning` hands back a run whose start it failed to write instead of leaving it to
   a lease nobody runs. **A settle takes only a run that never started** — manifest status PENDING
   (which only ever moves forward), or on BoltDB a row `Active` seeded from a record with no
@@ -73,7 +74,12 @@ backend's distributed-execution design is the active work.
   (manager.go), `nodeIdentified` (fsm.go). BoltDB implements none of the lease-shaped ones, so it
   is excluded structurally rather than by a nil check.
 - `store.go` — the BoltDB implementation. `boltStore` is memdb-backed and private; the object
-  impl is `objectStore`.
+  impl is `objectStore`. A dispatch can be stale — a Resume's scan outlived the run — so `SetRunning`
+  and FINISH both ask whether the run is still the one its ACTIVE entry names (`activeIn`), read
+  under the index writer: `SetRunning` refuses any other run, and a FINISH from one writes nothing
+  and drops only an incomplete row. A missing row is never the evidence — `ForgetRun` leaves one
+  for a run whose start is still to dispatch it. `Active` holds the index writer across its scan,
+  so it cannot seed a row for a run that finished meanwhile.
 - `objstore_store.go` / `objstore_lease.go` / `objstore_cancel.go` / `objstore.go` — the object
   backend: Append + queries + WaitRun; leases and `lease_epoch` fencing (a run that failed to
   resume keeps a `leaseReleasing` slot, which `reserveClaim` refuses until a timer clears it —
@@ -92,10 +98,19 @@ backend's distributed-execution design is the active work.
   one writer and one reader: `RunErr.stamp` puts it on an event (`recordOutcome` projects the
   event onto the manifest), `recordedRunErr` rebuilds the typed halt from either (fsm.go), with
   `outcomeKind` / `outcomeError` (error.go) as the classification. Every write and read goes
-  through those, so `Wait` is typed cross-node. An append that finds the run finished under
-  another event (`errRunSettled`) stops the run like a lost lease does, in `retry`, `canceller`
-  and `execute`: no retry, no outcome, no run metric. On the object backend the losing FINISH
-  also gives up its lease and roster entry (`endSettled`, objstore_lease.go).
+  through those, so `Wait` is typed cross-node. An error's message reaches an event or an RPC
+  response only through `errorText` (`stamp`, retry's ERROR event, the Wait and ListActive replies
+  in admin.go): a string that is not valid UTF-8 does not marshal.
+  A run's response is the last one a transition supplied: the COMPLETE event's `response` carries
+  presence (`optional bytes`), as does the manifest's `latest_response`, so a response that
+  marshals to no bytes replaces an earlier one and a transition that supplies none leaves it
+  standing. Nil means none supplied: `marshalResponse` is the one place a response is encoded and
+  never returns nil. Test a response for nil, never for length, and in a test never with
+  `bytes.Equal` alone (`sameResponse`).
+  An append that finds the run finished under another event (`errRunSettled`) stops the run like a
+  lost lease does, in `retry`, `canceller` and `execute`: no retry, no outcome, no run metric. On
+  the object backend the losing FINISH also gives up its lease and roster entry (`endSettled`,
+  objstore_lease.go).
 - `repeat.go` — `RepeatWhile`: a repeated transition's predicate is a gate inside retry and
   outside the caller's interceptors; the run loop iterates it (`iterate`), each
   iteration's COMPLETE carries `iterations_completed`, a RepeatDone records a COMPLETE with zero
@@ -164,7 +179,10 @@ backend's distributed-execution design is the active work.
   (`FSM_PROBE_WORKER_*`) refused single, conditional and multi-object deletes under each
   permanent prefix and a conditional delete of each permanent key, a revoked key
   (`FSM_PROBE_REVOKED_*`) refused everything, and no expiring lifecycle rule reaching a prefix
-  only the library may delete from. Both machines need the keys. **A protection that was skipped,
+  only the library may delete from. Both machines need the keys. **A worker key is Allow-only and holds no bucket role**: on Tigris
+  a `Deny` was measured not to override a bucket role, so a deny-based policy reads as correct and
+  protects nothing, and only the probe's refusals are evidence. A key change takes about 20
+  seconds to take effect; a run started sooner fails every check. **A protection that was skipped,
   not sent or not answered withholds the format 2 approval** exactly as one that failed does:
   every check in `protections()` (protections.go) must record a pass from both sides (`unproven`),
   so add a new one to that list and nowhere else. What is permanent is fixed in code

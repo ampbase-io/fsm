@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strings"
 	"time"
 
 	fsmv1 "github.com/ampbase-io/fsm/gen/fsm/v1"
@@ -205,9 +206,17 @@ func (e RunErr) stamp(event *fsmv1.StateEvent) {
 	if e.Err == nil {
 		return
 	}
-	event.Error = e.Err.Error()
+	event.Error = errorText(e.Err)
 	event.HaltKind = outcomeKind(e.Err)
 	event.ErrorState = e.State
+}
+
+// errorText is err's message as an event carries it. A proto3 string must be valid UTF-8, and an
+// event holding one that is not fails to marshal: the halt would go unrecorded and the run's
+// FINISH could never be written. The bytes that are not valid become U+FFFD; the error a waiter
+// in this process gets is still the original.
+func errorText(err error) string {
+	return strings.ToValidUTF8(err.Error(), "\uFFFD")
 }
 
 // outcomeRecord is the error triple a stamped StateEvent and the RunManifest both carry.
@@ -546,6 +555,9 @@ func (m *Manager) resumeOne[R, W any](f *fsm) func(ctx context.Context, resource
 
 		request := NewRequest(&req, &w)
 		request.run = r
+		// The finisher records the run's response from the request, not from W: a run resumed
+		// past its last transition has no canceller left to stash it.
+		request.setResponse(resource.response)
 
 		run(ctx, request, m, runner, &runInstance{
 			initializers:    f.initializers,
@@ -980,7 +992,8 @@ func run(ctx context.Context, request AnyRequest, m *Manager, r runner, ri *runI
 // canceled while it waited for a runner. It runs before any side effects, so a refusal stops the
 // run rather than surfacing as a fenced write part-way through a transition. Only a refusal stops
 // it: a stopped run records nothing, so stopping on a failure to record the start would leave the
-// run to nobody.
+// run to nobody. A backend that cannot tell whether the run is its to execute refuses it as well
+// (errRunUnverified), since the run may be one that already finished.
 func (m *Manager) beginRun(ctx context.Context, request AnyRequest) error {
 	run := request.Run()
 
@@ -990,6 +1003,9 @@ func (m *Manager) beginRun(ctx context.Context, request AnyRequest) error {
 
 	switch err := m.store.SetRunning(ctx, run); {
 	case errors.Is(err, ErrLeaseLost), errors.Is(err, errRunSettled):
+		return err
+	case errors.Is(err, errRunUnverified):
+		m.logger.ErrorContext(ctx, "refusing a run that could not be verified as active", "error", err, runAttr(run))
 		return err
 	case err != nil:
 		m.logger.ErrorContext(ctx, "failed to record run started", "error", err, runAttr(run))

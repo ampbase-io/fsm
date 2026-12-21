@@ -56,7 +56,7 @@ func (s *adminServer) ListActive(ctx context.Context, _ *connect.Request[fsmv1.L
 		}
 		// TODO - What should we do about Error.State here?
 		if rs.Error.Err != nil {
-			af.Error = rs.Error.Err.Error()
+			af.Error = errorText(rs.Error.Err)
 		}
 		active = append(active, af)
 	}
@@ -127,7 +127,7 @@ func (s *adminServer) Wait(ctx context.Context, req *connect.Request[fsmv1.WaitR
 	if err != nil {
 		return nil, connect.NewError(connect.CodeInternal, err)
 	}
-	resp.Error = waitErr.Error()
+	resp.Error = errorText(waitErr)
 	resp.ErrorState = history.GetLastEvent().GetErrorState()
 	return connect.NewResponse(resp), nil
 }
