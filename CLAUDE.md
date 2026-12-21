@@ -56,11 +56,13 @@ backend's distributed-execution design is the active work.
   has not returned — one goroutine per run per process, on both backends — so the entry a goroutine
   removes as it returns (`deregister`) is always its own. It is BoltDB's only guard. On the object
   backend the lease slot refuses such a run at claim time (`executionHolder`, coordinate.go): the
-  goroutine marks its held lease `executing` before it registers (`beginExecution`) and clears it
+  goroutine takes its held lease's slot before it registers (`beginExecution`) and gives it back
   after it deregisters (`endExecution`), and a lease lost or released in between leaves the slot
-  deferred, so `reserveClaim` refuses the run without a write and `register` never refuses there.
-  A deferred slot has two holds, both fields on it, and comes free when both are gone:
-  `executing`, and `releasing` — a release in flight or its retry timer. It stops the run only on a refusal (`ErrLeaseLost`, `errRunSettled`): a stopped run records nothing, so
+  taken, so `reserveClaim` refuses the run without a write and `register` never refuses there.
+  A slot's whole state is one `leaseState` — the unheld ones are `leaseUnwinding` (the goroutine
+  has yet to return), `leaseReleasing` (a release in flight or its retry timer) and both — and
+  every change to it is an event through `leaseState.on` (`advance`, objstore_lease.go): never
+  assign a state or add a flag beside it. It stops the run only on a refusal (`ErrLeaseLost`, `errRunSettled`): a stopped run records nothing, so
   the object `SetRunning` hands back a run whose start it failed to write instead of leaving it to
   a lease nobody runs. **A settle takes only a run that never started** — manifest status PENDING
   (which only ever moves forward), or on BoltDB a row `Active` seeded from a record with no
@@ -74,7 +76,7 @@ backend's distributed-execution design is the active work.
   impl is `objectStore`.
 - `objstore_store.go` / `objstore_lease.go` / `objstore_cancel.go` / `objstore.go` — the object
   backend: Append + queries + WaitRun; leases and `lease_epoch` fencing (a run that failed to
-  resume keeps a `leaseDeferred` slot, which `reserveClaim` refuses until a timer clears it —
+  resume keeps a `leaseReleasing` slot, which `reserveClaim` refuses until a timer clears it —
   no second map); cancel sentinels, and `cancelPending`, which claims a never-started run's lease
   without queue admission so it can settle it; the S3 client, key helpers, and conditional writes.
 - `coordinate.go` — the lease-coordinated background loop (`leaseCoordinator`): heartbeat

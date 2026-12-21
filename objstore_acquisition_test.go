@@ -139,7 +139,7 @@ func TestStaleLeaseCleanup(t *testing.T) {
 	if !s.beginRelease(current) {
 		t.Fatal("current acquisition no longer held")
 	}
-	s.clearLease(old, leaseDeferred)
+	s.advance(old, releaseEnded)
 	if _, err := s.claimManifest(t.Context(), run.StartVersion); !errors.Is(err, errClaimLost) {
 		t.Fatalf("old timer cleared a newer deferral: %v", err)
 	}

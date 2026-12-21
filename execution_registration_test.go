@@ -252,7 +252,7 @@ func TestLeaseLostBeforeStartIsNotClaimed(t *testing.T) {
 // this node and only the slot keeps a claim pass from taking the run.
 func TestDeferredSlotHasTwoHolds(t *testing.T) {
 	t.Parallel()
-	retryCleared := func(s *objectStore, token fenceable) { s.clearLease(acquisitionOf(token), leaseDeferred) }
+	retryCleared := func(s *objectStore, token fenceable) { s.advance(acquisitionOf(token), releaseEnded) }
 	for _, tc := range []struct {
 		name        string
 		first, last func(*objectStore, fenceable)
@@ -307,9 +307,9 @@ func TestDeferredSlotHasTwoHolds(t *testing.T) {
 			if !s.beginExecution(successor) {
 				t.Fatal("expected the successor to begin executing")
 			}
-			s.clearLease(successor, leaseHeld)
+			s.advance(successor, leaseLost)
 			s.endExecution(run.token)
-			s.clearLease(acquisitionFor(run), leaseDeferred)
+			s.advance(acquisitionFor(run), releaseEnded)
 			unclaimed("after an exit from an earlier acquisition")
 		})
 	}
@@ -366,7 +366,7 @@ func TestRefusedDispatchGivesBackItsClaim(t *testing.T) {
 	}
 	// The release's retry timer is the slot's only remaining hold.
 	eventually(t, 5*time.Second, func() bool {
-		s.clearLease(refused, leaseDeferred)
+		s.advance(refused, releaseEnded)
 		return slotFree(s, version)
 	}, "the refused dispatch left its slot marked executing")
 
@@ -462,7 +462,7 @@ func TestSlotHeldThroughFinish(t *testing.T) {
 			t.Error("expected the run registered while its cleanup is in flight")
 		}
 		if r := s.reserveClaim(version); r != nil {
-			s.clearLease(r, leaseClaiming)
+			s.advance(r, claimAbandoned)
 			t.Error("expected the slot to refuse a claim while the run's goroutine has not returned")
 		}
 	}
@@ -630,5 +630,41 @@ func TestUnwindingRunIsNotClaimedThroughSpanEnd(t *testing.T) {
 	}
 	if got := peak.Load(); got != 1 {
 		t.Fatalf("expected one execution at a time, saw %d at once", got)
+	}
+}
+
+// TestLeaseStateTransitions pins the slot's whole transition table: every state and event pair
+// either moves as listed here or changes nothing.
+func TestLeaseStateTransitions(t *testing.T) {
+	t.Parallel()
+	type step struct {
+		from leaseState
+		ev   leaseEvent
+	}
+	moves := map[step]leaseState{
+		{leaseFree, slotReserved}:                 leaseClaiming,
+		{leaseClaiming, leaseInstalled}:           leaseHeld,
+		{leaseClaiming, claimAbandoned}:           leaseFree,
+		{leaseHeld, executionBegun}:               leaseExecuting,
+		{leaseHeld, releaseBegun}:                 leaseReleasing,
+		{leaseHeld, leaseLost}:                    leaseFree,
+		{leaseExecuting, executionEnded}:          leaseHeld,
+		{leaseExecuting, releaseBegun}:            leaseReleasingUnwinding,
+		{leaseExecuting, leaseLost}:               leaseUnwinding,
+		{leaseUnwinding, executionEnded}:          leaseFree,
+		{leaseReleasing, releaseEnded}:            leaseFree,
+		{leaseReleasingUnwinding, executionEnded}: leaseReleasing,
+		{leaseReleasingUnwinding, releaseEnded}:   leaseUnwinding,
+	}
+	for from := leaseFree; from <= leaseReleasingUnwinding; from++ {
+		for ev := slotReserved; ev <= releaseEnded; ev++ {
+			want, moved := moves[step{from, ev}]
+			if !moved {
+				want = from
+			}
+			if got, ok := from.on(ev); got != want || ok != moved {
+				t.Errorf("state %d on event %d: got %d (moved=%v), want %d (moved=%v)", from, ev, got, ok, want, moved)
+			}
+		}
 	}
 }
