@@ -1098,11 +1098,12 @@ func wholeBucket(t *testing.T, s3 *fake.S3) map[string]string {
 	return held
 }
 
-// TestSettlingHintIsAdviceOnly pins where a finding says that a key or policy changed in the last
-// minute may not have taken effect: on a control refused for who sent it, and on a request that
-// should have been refused and was not. It pins too that the hint decides nothing: each row's
-// verdict is the one the same answers reached before the hint existed, and a control that failed
-// for any other reason does not carry it.
+// TestSettlingHintIsAdviceOnly pins which checks say that a key or policy changed in the last
+// minute may not have taken effect: one with a control refused for who sent it, or with a request
+// that should have been refused and was not. The check says it exactly once, on its own line,
+// however many findings it has, and no finding repeats it. It pins too that the hint decides
+// nothing: each row's verdict is the one the same answers reached before the hint existed, and a
+// check that failed for any other reason does not carry it.
 func TestSettlingHintIsAdviceOnly(t *testing.T) {
 	t.Parallel()
 
@@ -1226,9 +1227,16 @@ func TestSettlingHintIsAdviceOnly(t *testing.T) {
 			if tc.want != passes && len(got.notes) == 0 {
 				t.Fatal("a check that did not pass has no findings")
 			}
+			wantHints := 0
+			if tc.hinted {
+				wantHints = 1
+			}
+			if n := strings.Count(got.detail, hint); n != wantHints {
+				t.Errorf("the check's line carries the hint %d times, want %d: %s", n, wantHints, got.detail)
+			}
 			for _, note := range got.notes {
-				if said := strings.Contains(note, hint); said != tc.hinted {
-					t.Errorf("hint present %t, want %t: %s", said, tc.hinted, note)
+				if strings.Contains(note, hint) {
+					t.Errorf("a finding repeats the hint: %s", note)
 				}
 			}
 		})

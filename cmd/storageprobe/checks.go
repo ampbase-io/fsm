@@ -71,6 +71,10 @@ type findings struct {
 	broken        []finding
 	misconfigured []finding
 	unanswered    []finding
+
+	// unsettled marks findings a key or policy changed moments ago would also produce. It is
+	// advice for whoever reads the check and takes no part in its verdict.
+	unsettled bool
 }
 
 // fault records storage answering wrongly.
