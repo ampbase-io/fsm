@@ -9,6 +9,7 @@ import (
 
 	fsmv1 "github.com/ampbase-io/fsm/gen/fsm/v1"
 
+	"github.com/cenkalti/backoff/v4"
 	"github.com/oklog/ulid/v2"
 )
 
@@ -586,13 +587,18 @@ func (s *objectStore) beginRelease(token *acquisition) bool {
 	return s.advance(token, releaseBegun)
 }
 
-func (s *objectStore) releaseLease(ctx context.Context, token *acquisition, retryAfter time.Duration) {
+// releaseLease gives token's lease back: the manifest's owner cleared under the fence, then the
+// queue admission, then the slot, which stays taken for retryAfter so this node does not claim
+// the run again at once. It reports whether the release was this call's to make, and hands back
+// the manifest when the run turned out to be finished: nothing is written to it then, and no
+// retry is paced, since a finished run is claimable by nobody.
+func (s *objectStore) releaseLease(ctx context.Context, token *acquisition, retryAfter time.Duration) (settled *fsmv1.RunManifest, began bool) {
 	if !s.beginRelease(token) {
-		return
+		return nil, false
 	}
 	version := token.version
 
-	_, err := s.casManifest(ctx, version, func(m *fsmv1.RunManifest) error {
+	manifest, err := s.casManifest(ctx, version, func(m *fsmv1.RunManifest) error {
 		if manifestTerminal(m) {
 			return errManifestNoChange
 		}
@@ -614,11 +620,30 @@ func (s *objectStore) releaseLease(ctx context.Context, token *acquisition, retr
 			s.logger.ErrorContext(ctx, "failed to release queue slot", "error", err, versionAttr(version), "queue", token.queue)
 		}
 	}
+	if manifestTerminal(manifest) {
+		s.advance(token, releaseEnded)
+		return manifest, true
+	}
 	if retryAfter > 0 {
 		time.AfterFunc(retryAfter, func() { s.advance(token, releaseEnded) })
-		return
+		return nil, true
 	}
 	s.advance(token, releaseEnded)
+	return nil, true
+}
+
+// finishRetryInterval is how long a node leaves a run whose FINISH it could not confirm before
+// claiming it again: one heartbeat period, randomized by half either way. Shorter than a failed
+// resume's, because the failure is storage's and passes, and long enough to be a new attempt
+// rather than the same blip casManifest already retried through. Peers are not held back at all.
+func (s *objectStore) finishRetryInterval() time.Duration {
+	return backoff.NewExponentialBackOff(
+		backoff.WithInitialInterval(s.cfg.heartbeatPeriod()),
+		backoff.WithRandomizationFactor(0.5),
+		// No elapsed-time budget: with one, a first interval longer than the budget comes back
+		// as Stop, and the slot would be freed at once.
+		backoff.WithMaxElapsedTime(0),
+	).NextBackOff()
 }
 
 // endSettled ends the lease on a run that another FINISH settled, and frees the queue admission

@@ -1,0 +1,547 @@
+package fsm
+
+import (
+	"context"
+	"errors"
+	"log/slog"
+	"net/http"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/ampbase-io/fsm/fsmtest/fake"
+	fsmv1 "github.com/ampbase-io/fsm/gen/fsm/v1"
+	"github.com/aws/aws-sdk-go-v2/service/s3"
+	smithyhttp "github.com/aws/smithy-go/transport/http"
+	"github.com/oklog/ulid/v2"
+	"google.golang.org/protobuf/proto"
+)
+
+// manifestReads acts on one store's reads of run manifests, counted from arm. At each read it
+// calls at with the read's number, first is 1, and answers the read 403 when at says to refuse
+// it: a client error, so the SDK's retryer does not send it again and the store sees one failed
+// GET. Reads at make themselves pass through uncounted.
+type manifestReads struct {
+	armed  atomic.Bool
+	inside atomic.Bool
+	n      atomic.Int32
+	at     func(n int) (refuse bool)
+}
+
+func (r *manifestReads) arm(at func(n int) (refuse bool)) {
+	r.at = at
+	r.n.Store(0)
+	r.armed.Store(true)
+}
+
+func (r *manifestReads) do(req *http.Request) (*http.Response, error) {
+	isRead := req.Method == http.MethodGet && strings.Contains(req.URL.Path, "/runs/")
+	if !isRead || !r.armed.Load() || !r.inside.CompareAndSwap(false, true) {
+		return http.DefaultClient.Do(req)
+	}
+	refuse := r.at(int(r.n.Add(1)))
+	r.inside.Store(false)
+	if !refuse {
+		return http.DefaultClient.Do(req)
+	}
+	return &http.Response{
+		Status:     "403 Forbidden",
+		StatusCode: http.StatusForbidden,
+		Header:     http.Header{},
+		Body:       http.NoBody,
+		Request:    req,
+	}, nil
+}
+
+// faultyStore is a store whose manifest reads go through reads.
+func (h *leaseHarness) faultyStore(nodeID string, bus EventBus, queues map[string]int, reads *manifestReads) *objectStore {
+	h.t.Helper()
+
+	client := s3.New(h.s3.Client().Options(), func(o *s3.Options) {
+		o.HTTPClient = smithyhttp.ClientDoFunc(reads.do)
+	})
+	store, err := newObjectStore(context.Background(), slog.Default(), testInstruments(h.t), &ObjectStorageConfig{
+		Bucket:       h.s3.Bucket(),
+		Client:       client,
+		LeaseTimeout: 10 * time.Second,
+	}, nodeID, bus, queues)
+	if err != nil {
+		h.t.Fatalf("failed to create object store: %v", err)
+	}
+	h.t.Cleanup(func() { store.Close() })
+	return store
+}
+
+// slot is the state of version's lease slot on s.
+func slot(s *objectStore, version ulid.ULID) leaseState {
+	s.leaseMu.Lock()
+	defer s.leaseMu.Unlock()
+	return s.leases[version].state
+}
+
+// executingRun starts a run on s, records it started and takes its slot for the run's
+// goroutine: the state a finisher appends its FINISH from.
+func executingRun(t *testing.T, s *objectStore, id string) Run {
+	t.Helper()
+	run := startRun(t, s, id)
+	if err := s.SetRunning(context.Background(), run); err != nil {
+		t.Fatalf("SetRunning: %v", err)
+	}
+	if !s.beginExecution(run.token) {
+		t.Fatal("failed to take the slot for the execution")
+	}
+	return run
+}
+
+// TestUnconfirmedFinishRelinquishes verifies a FINISH whose manifest write fails gives the run
+// back: the append reports the lease lost, the slot is not claimable here while the goroutine
+// unwinds and the retry is paced, and the manifest is unowned, so a peer claims it at once.
+func TestUnconfirmedFinishRelinquishes(t *testing.T) {
+	h := newLeaseHarness(t)
+	ctx := context.Background()
+	a := h.store("node-a", 10*time.Second)
+	b := h.store("node-b", 10*time.Second)
+
+	run := executingRun(t, a, "unconfirmed-1")
+	failManifestPut(h.s3, 1)
+	err := finishWith(a, run, Abort(errors.New("not recorded")))
+	h.s3.SetPrePut(nil)
+	h.s3.SetFailPut("")
+	if !errors.Is(err, ErrLeaseLost) {
+		t.Fatalf("the unconfirmed FINISH returned %v, want ErrLeaseLost", err)
+	}
+
+	if got := slot(a, run.StartVersion); got != leaseReleasingUnwinding {
+		t.Errorf("slot is %v after the unconfirmed FINISH, want leaseReleasingUnwinding", got)
+	}
+	m := mustManifest(t, a, run.StartVersion)
+	if manifestTerminal(m) || m.GetOwnerNode() != "" {
+		t.Errorf("manifest is status %v owned by %q, want unowned and not terminal", m.GetStatus(), m.GetOwnerNode())
+	}
+	if _, state := a.localFinish(run.StartVersion); state != finishUnknown {
+		t.Errorf("the failed attempt left a local finish in state %v", state)
+	}
+
+	// Not here: the goroutine has yet to return, and after it the retry timer holds the slot.
+	if a.reserveClaim(run.StartVersion) != nil {
+		t.Error("the node claimed the run back while its goroutine was unwinding")
+	}
+	a.endExecution(run.token)
+	if got := slot(a, run.StartVersion); got != leaseReleasing {
+		t.Errorf("slot is %v after the goroutine returned, want leaseReleasing", got)
+	}
+	if a.reserveClaim(run.StartVersion) != nil {
+		t.Error("the node claimed the run back before its retry interval passed")
+	}
+
+	claimed, err := b.claimRuns(ctx, []fsmKey{deployKey})
+	if err != nil || len(claimed) != 1 {
+		t.Fatalf("expected the peer to claim the relinquished run at once, got %v (err=%v)", claimed, err)
+	}
+}
+
+// committedFinish drives a FINISH on s whose manifest CAS lands and loses its response, and
+// calls at for each manifest read from the confirming re-read on, numbered from 1. It returns
+// the cause the FINISH carried and the append's error.
+func committedFinish(h *leaseHarness, s *objectStore, reads *manifestReads, run Run, at func(n int) (refuse bool)) (cause, err error) {
+	cause = Abort(errors.New("the original outcome"))
+	// Both the event PUT and the manifest CAS land and lose their responses. The CAS reads the
+	// manifest once before its PUT; every read after that comes after the commit.
+	h.s3.LostPuts = 2
+	reads.arm(func(n int) bool {
+		if n == 1 {
+			return false
+		}
+		return at(n - 1)
+	})
+	err = finishWith(s, run, cause)
+	reads.armed.Store(false)
+	return cause, err
+}
+
+// checkWon asserts everything a FINISH that committed does once it knows it won, however it
+// came to know: the typed outcome for a local waiter, done, history from its own event, and the
+// lock gone.
+func checkWon(t *testing.T, s *objectStore, bus *fake.Bus, run Run, cause error) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	if err := s.WaitRun(ctx, run.StartVersion); !errors.Is(err, cause) {
+		t.Errorf("WaitRun = %v, want the original error by identity", err)
+	}
+	var dones int
+	for _, e := range bus.Published() {
+		if e.Subject == doneSubject(run.StartVersion) {
+			dones++
+		}
+	}
+	if dones != 1 {
+		t.Errorf("done was published %d times, want once", dones)
+	}
+	he, err := s.readHistory(ctx, run.StartVersion)
+	if err != nil {
+		t.Fatalf("history: %v", err)
+	}
+	if got := he.GetLastEvent().GetError(); got != cause.Error() {
+		t.Errorf("history's last event carries %q, want %q", got, cause.Error())
+	}
+	if _, _, err := s.getObject(ctx, s.lockKey(run)); !errors.Is(err, ErrFsmNotFound) {
+		t.Errorf("lock after the finish: %v", err)
+	}
+}
+
+// TestUnconfirmedFinishFindsItCommitted verifies a FINISH whose CAS landed, but whose response
+// was lost and whose confirming read failed, still completes as the winner: the release that
+// follows meets the terminal manifest, writes nothing to it and hands it back.
+func TestUnconfirmedFinishFindsItCommitted(t *testing.T) {
+	h := newLeaseHarness(t)
+	bus := fake.NewBus()
+	reads := &manifestReads{}
+	s := h.faultyStore("worker", bus, nil, reads)
+	observer := h.store("observer", 10*time.Second)
+
+	run := executingRun(t, s, "committed-1")
+	var committed *fsmv1.RunManifest
+	cause, err := committedFinish(h, s, reads, run, func(n int) bool {
+		if n != 1 {
+			return false
+		}
+		committed = mustManifest(t, observer, run.StartVersion)
+		return true
+	})
+	if err != nil {
+		t.Fatalf("the committed FINISH returned %v", err)
+	}
+	if committed == nil || !manifestTerminal(committed) {
+		t.Fatalf("the confirming read was not refused after the commit: %v", committed)
+	}
+
+	checkWon(t, s, bus, run, cause)
+	if !proto.Equal(committed, mustManifest(t, observer, run.StartVersion)) {
+		t.Error("the release changed the terminal manifest")
+	}
+	// The winner arms no retry: the slot waits only for the goroutine.
+	if got := slot(s, run.StartVersion); got != leaseUnwinding {
+		t.Errorf("slot is %v, want leaseUnwinding", got)
+	}
+	s.endExecution(run.token)
+	if got := slot(s, run.StartVersion); got != leaseFree {
+		t.Errorf("slot is %v after the goroutine returned, want leaseFree", got)
+	}
+}
+
+// TestUnconfirmedFinishGivesUp verifies a FINISH that committed and can read nothing afterwards
+// gives up: the append reports the lease lost and the attempt leaves no local finish behind, so
+// a waiter that comes later is answered from the manifest, with the halt's kind and message
+// and not the original error.
+func TestUnconfirmedFinishGivesUp(t *testing.T) {
+	h := newLeaseHarness(t)
+	bus := fake.NewBus()
+	reads := &manifestReads{}
+	s := h.faultyStore("worker", bus, nil, reads)
+
+	run := executingRun(t, s, "gave-up-1")
+	cause, err := committedFinish(h, s, reads, run, func(int) bool { return true })
+	if !errors.Is(err, ErrLeaseLost) {
+		t.Fatalf("the FINISH that could read nothing returned %v, want ErrLeaseLost", err)
+	}
+
+	if _, state := s.localFinish(run.StartVersion); state != finishUnknown {
+		t.Errorf("the attempt that gave up left a local finish in state %v", state)
+	}
+	if got := slot(s, run.StartVersion); got != leaseReleasingUnwinding {
+		t.Errorf("slot is %v, want leaseReleasingUnwinding: a give-up still paces its retry", got)
+	}
+	if published(bus, doneSubject(run.StartVersion)) {
+		t.Error("the attempt that gave up published done")
+	}
+	if m := mustManifest(t, s, run.StartVersion); !manifestTerminal(m) {
+		t.Fatalf("manifest is %v, want terminal by this node's event", m.GetStatus())
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	switch err := s.WaitRun(ctx, run.StartVersion); {
+	case errors.Is(err, cause):
+		t.Error("a late waiter got the original error, which the attempt that gave up no longer holds")
+	case !isA[*AbortError](err) || err.Error() != cause.Error():
+		t.Errorf("a late waiter got %v, want an abort carrying %q", err, cause.Error())
+	}
+}
+
+// TestHeartbeatBeforeFinishConfirmed verifies a heartbeat that ends the lease of a run it finds
+// finished, between a FINISH's commit and its confirmation, does not cost the FINISH its
+// cleanup: the winner is known by its event key, not by the slot.
+func TestHeartbeatBeforeFinishConfirmed(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// refuse fails the confirming read, after the heartbeat has run.
+		refuse bool
+	}{
+		{name: "the CAS re-reads", refuse: false},
+		{name: "the re-read fails", refuse: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newLeaseHarness(t)
+			ctx := context.Background()
+			bus := fake.NewBus()
+			reads := &manifestReads{}
+			queues := map[string]int{"deploys": 1}
+			s := h.faultyStore("worker", bus, queues, reads)
+			observer := h.store("observer", 10*time.Second)
+
+			queued := startQueuedRun(t, s, "heartbeat-1", "deploys")
+			claimed, won := s.claimEntry(ctx, deployKey, scanOne(t, s))
+			if !won {
+				t.Fatal("expected the queued run claimed")
+			}
+			run := queued
+			run.token = claimed.resource.token
+			if err := s.SetRunning(ctx, run); err != nil {
+				t.Fatalf("SetRunning: %v", err)
+			}
+			if !s.beginExecution(run.token) {
+				t.Fatal("failed to take the slot for the execution")
+			}
+
+			var (
+				committed *fsmv1.RunManifest
+				during    leaseState
+			)
+			cause, err := committedFinish(h, s, reads, run, func(n int) bool {
+				if n != 1 {
+					return false
+				}
+				s.extendLeases(ctx)
+				during = slot(s, run.StartVersion)
+				committed = mustManifest(t, observer, run.StartVersion)
+				return tc.refuse
+			})
+			if err != nil {
+				t.Fatalf("the committed FINISH returned %v", err)
+			}
+			if during != leaseUnwinding {
+				t.Fatalf("slot was %v after the heartbeat, want leaseUnwinding", during)
+			}
+
+			checkWon(t, s, bus, run, cause)
+			if !proto.Equal(committed, mustManifest(t, observer, run.StartVersion)) {
+				t.Error("the terminal manifest changed after the commit")
+			}
+			q, _, err := s.getQueue(ctx, "deploys")
+			if err != nil {
+				t.Fatalf("getQueue: %v", err)
+			}
+			if findJob(q, run.StartVersion) != nil {
+				t.Errorf("the finished run kept its roster entry: %+v", q.GetJobs())
+			}
+			// Never a releasing state: the lease was already gone, so nothing was released
+			// and no retry is paced.
+			if got := slot(s, run.StartVersion); got != leaseUnwinding {
+				t.Errorf("slot is %v, want leaseUnwinding", got)
+			}
+			s.endExecution(run.token)
+			if got := slot(s, run.StartVersion); got != leaseFree {
+				t.Errorf("slot is %v after the goroutine returned, want leaseFree", got)
+			}
+		})
+	}
+}
+
+// TestFailedSettleKeepsExecutionsLease verifies a settle whose FINISH fails before its CAS
+// decides anything leaves the lease alone. The run it meant to settle may have begun executing
+// under it, on the same acquisition, and that execution must not lose its lease to a failure
+// that was never its own.
+func TestFailedSettleKeepsExecutionsLease(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// fail arms the failure of the settle's FINISH, once the execution has begun.
+		fail func(h *leaseHarness, s *objectStore, reads *manifestReads, run Run)
+	}{
+		{
+			name: "the event PUT fails",
+			fail: func(h *leaseHarness, s *objectStore, reads *manifestReads, run Run) {
+				var failed atomic.Bool
+				h.s3.SetPrePut(func(key string) {
+					if strings.Contains(key, "events/") && failed.CompareAndSwap(false, true) {
+						h.s3.SetFailPut(key)
+					}
+				})
+			},
+		},
+		{
+			name: "the manifest GET fails",
+			fail: func(h *leaseHarness, s *objectStore, reads *manifestReads, run Run) {
+				reads.arm(func(n int) bool { return n == 1 })
+			},
+		},
+	} {
+		for _, executing := range []bool{true, false} {
+			name := tc.name + ", no execution"
+			if executing {
+				name = tc.name + ", execution begun"
+			}
+			t.Run(name, func(t *testing.T) {
+				h := newLeaseHarness(t)
+				ctx := context.Background()
+				reads := &manifestReads{}
+				s := h.faultyStore("worker", nil, nil, reads)
+
+				run := startRun(t, s, "settle-1")
+				epoch := mustManifest(t, s, run.StartVersion).GetLeaseEpoch()
+				// cancelOwnedRun reads the manifest, finds it PENDING and builds its settle;
+				// the runner fires in the window before the settle's FINISH reaches storage.
+				want := leaseHeld
+				reads.arm(func(n int) bool {
+					reads.armed.Store(false)
+					if executing {
+						want = leaseExecuting
+						if !s.beginExecution(run.token) {
+							t.Error("failed to take the slot for the execution")
+						}
+					}
+					tc.fail(h, s, reads, run)
+					return false
+				})
+
+				err := s.cancelOwnedRun(ctx, run.token, &CancelError{Reason: "raced"})
+				h.s3.SetPrePut(nil)
+				h.s3.SetFailPut("")
+				reads.armed.Store(false)
+				if err == nil || errors.Is(err, ErrLeaseLost) {
+					t.Fatalf("the failed settle returned %v, want its storage error", err)
+				}
+
+				if got := slot(s, run.StartVersion); got != want {
+					t.Fatalf("slot is %v after the failed settle, want %v", got, want)
+				}
+				m := mustManifest(t, s, run.StartVersion)
+				if m.GetOwnerNode() != "worker" || m.GetLeaseEpoch() != epoch || manifestTerminal(m) {
+					t.Errorf("manifest is owned by %q at epoch %d, status %v; want this node at epoch %d, not terminal",
+						m.GetOwnerNode(), m.GetLeaseEpoch(), m.GetStatus(), epoch)
+				}
+				if !executing {
+					return
+				}
+				if err := s.SetRunning(ctx, run); err != nil {
+					t.Errorf("the execution could not record its start: %v", err)
+				}
+				if err := appendComplete(s, run); err != nil {
+					t.Errorf("the execution's next append: %v", err)
+				}
+			})
+		}
+	}
+}
+
+// TestUnserializableFinishIsNotRetriedInPlace verifies a FINISH that does not serialize, from
+// the run's own goroutine, gives the run back on the failed-resume interval and reports the
+// lease lost, so the finisher is not run again; a settle with the same event keeps its lease.
+func TestUnserializableFinishIsNotRetriedInPlace(t *testing.T) {
+	h := newLeaseHarness(t)
+	ctx := context.Background()
+	s := h.store("worker", 10*time.Second)
+	// A FINISH retry would come within 15 ms; a failed resume's is 100 s away.
+	s.cfg.HeartbeatPeriod = 10 * time.Millisecond
+
+	garbled := func(run Run) *fsmv1.StateEvent {
+		event := finishEvent(run, "done")
+		event.Error = "bad \xff bytes"
+		return event
+	}
+
+	run := executingRun(t, s, "garbled-1")
+	puts := h.s3.Puts()
+	if _, err := s.Append(ctx, run, garbled(run)); !errors.Is(err, ErrLeaseLost) {
+		t.Fatalf("the unserializable FINISH returned %v, want ErrLeaseLost", err)
+	}
+	// One PUT, the manifest's release: no event object.
+	if got := h.s3.Puts() - puts; got != 1 {
+		t.Errorf("the unserializable FINISH made %d PUTs, want the release alone", got)
+	}
+	if m := mustManifest(t, s, run.StartVersion); m.GetOwnerNode() != "" || manifestTerminal(m) {
+		t.Errorf("manifest is status %v owned by %q, want unowned and not terminal", m.GetStatus(), m.GetOwnerNode())
+	}
+	s.endExecution(run.token)
+	time.Sleep(100 * time.Millisecond)
+	if got := slot(s, run.StartVersion); got != leaseReleasing {
+		t.Errorf("slot is %v long after the FINISH retry interval, want leaseReleasing on the failed-resume one", got)
+	}
+
+	settle := startRun(t, s, "garbled-2")
+	settle.unstarted = true
+	if _, err := s.Append(ctx, settle, garbled(settle)); err == nil || errors.Is(err, ErrLeaseLost) {
+		t.Fatalf("the unserializable settle returned %v, want the marshal error", err)
+	}
+	if got := slot(s, settle.StartVersion); got != leaseHeld {
+		t.Errorf("slot is %v after the unserializable settle, want leaseHeld", got)
+	}
+}
+
+// TestFinishRetryInterval verifies the hold after an unconfirmed FINISH is one heartbeat period
+// randomized by half either way, whatever the period: a long one is not cut to nothing.
+func TestFinishRetryInterval(t *testing.T) {
+	for _, period := range []time.Duration{10 * time.Millisecond, 10 * time.Second, time.Hour} {
+		s := &objectStore{cfg: &ObjectStorageConfig{HeartbeatPeriod: period}}
+		for range 200 {
+			if got := s.finishRetryInterval(); got < period/2 || got > 3*period/2 {
+				t.Fatalf("finishRetryInterval with a %v heartbeat = %v, want within %v and %v", period, got, period/2, 3*period/2)
+			}
+		}
+	}
+}
+
+// TestRosterReleaseOutlivingItsCall pins a limit of today's roster format, not a rule. A slot is
+// kept through its own release call, so the node cannot admit the run again while that call
+// runs (TestReleaseLeaseFreesQueueSlot). A release request that outlives its call is not
+// covered: it lands after the node has claimed the run again, whose admission found the entry
+// present and wrote nothing, and removes the entry the new acquisition relies on. The lease is
+// still held, and the next queue heartbeat puts the entry back.
+func TestRosterReleaseOutlivingItsCall(t *testing.T) {
+	h := newLeaseHarness(t)
+	ctx := context.Background()
+	a := h.queueStore("node-a", 10*time.Second, map[string]int{"deploys": 1})
+
+	run := startQueuedRun(t, a, "outlived-1", "deploys")
+	entry := scanOne(t, a)
+	claimed, won := a.claimEntry(ctx, deployKey, entry)
+	if !won {
+		t.Fatal("expected node-a to claim the queued run")
+	}
+
+	// The roster PUT of the release is parked in storage past its caller's deadline.
+	held := h.s3.Hold(func(r *http.Request) bool {
+		return r.Method == http.MethodPut && strings.HasSuffix(r.URL.Path, a.queueKey("deploys"))
+	})
+	releaseCtx, cancel := context.WithTimeout(ctx, 200*time.Millisecond)
+	defer cancel()
+	a.releaseLease(releaseCtx, acquisitionOf(claimed.resource.token), 0)
+	within(t, held.Arrived(), 5*time.Second, "the roster release to reach storage")
+	if got := slot(a, run.StartVersion); got != leaseFree {
+		t.Fatalf("slot is %v after the release call returned, want leaseFree", got)
+	}
+
+	if _, won := a.claimEntry(ctx, deployKey, entry); !won {
+		t.Fatal("expected node-a to claim the run again after its release call returned")
+	}
+	held.Release()
+
+	eventually(t, 5*time.Second, func() bool {
+		q, _, err := a.getQueue(ctx, "deploys")
+		return err == nil && findJob(q, run.StartVersion) == nil
+	}, "the late roster release did not land")
+	if !owns(a, run.StartVersion) {
+		t.Fatal("the new acquisition lost its lease to the late roster release")
+	}
+
+	a.heartbeatQueues(ctx)
+	q, _, err := a.getQueue(ctx, "deploys")
+	if err != nil {
+		t.Fatalf("getQueue: %v", err)
+	}
+	if findJob(q, run.StartVersion) == nil {
+		t.Error("the queue heartbeat did not restore the held run's roster entry")
+	}
+}

@@ -168,7 +168,7 @@ func (s *objectStore) record(ctx context.Context, run Run, event *fsmv1.StateEve
 
 	eventBytes, err := proto.Marshal(event)
 	if err != nil {
-		return ulid.ULID{}, err
+		return ulid.ULID{}, s.unrecordable(ctx, run, event, err)
 	}
 
 	switch event.GetType() {
@@ -579,11 +579,64 @@ func (s *objectStore) appendFinish(ctx context.Context, run Run, event *fsmv1.St
 		return ErrLeaseLost
 	}
 
-	if err := s.putIdempotent(ctx, eventKey, eventBytes); err != nil {
+	manifest, err := s.commitFinish(ctx, run, token, event, eventKey, eventBytes)
+	if unconfirmed(err) {
+		manifest, err = s.reconcileFinish(ctx, run, token, eventKey, err)
+	}
+	switch {
+	case errors.Is(err, ErrFsmNotFound):
+		s.logger.WarnContext(ctx, "manifest not found for finish event", versionAttr(run.StartVersion))
+		s.advance(token, leaseLost)
+		return nil
+	case errors.Is(err, ErrLeaseLost):
+		s.advance(token, leaseLost)
+		return err
+	case errors.Is(err, errRunSettled):
+		s.endSettled(ctx, token)
+		return err
+	case err != nil:
+		// errRunStarted, or a settle that could not be confirmed: the run keeps its lease, and
+		// the FINISH object just put is named by no manifest, as a fenced owner's can be.
 		return err
 	}
 
-	manifest, err := s.casManifest(ctx, run.StartVersion, func(m *fsmv1.RunManifest) error {
+	s.advance(token, leaseLost)
+
+	// The run is finished from the flip: a waiter is released here, here and on any node, not
+	// after the cleanup. The distributed-execution addendum first published done after it; what a
+	// released waiter can meet instead is repaired where it is met — a start reaps a terminal
+	// run's lock (acquireRunLock), and History answers from the terminal manifest.
+	s.completeFinish(finish, run.fsmErr)
+	if busIsLive(s.bus) {
+		s.publishControl(doneSubject(run.StartVersion), fsmv1.RunEventKind_RUN_EVENT_KIND_DONE, run.StartVersion, "")
+	}
+
+	return s.cleanUpFinished(ctx, run, manifest, event)
+}
+
+// unrecordable disposes of an event that does not serialize, and returns the error its append
+// reports. Nothing was written, so there is nothing to reconcile, and the next attempt fails the
+// same way. A FINISH from the run's own goroutine therefore gives the run back as a failed
+// resume does, on that interval, and reports the lease lost so the finisher and its finalizers
+// are not retried in place. Any other event, and a settle, report cause and keep the lease.
+func (s *objectStore) unrecordable(ctx context.Context, run Run, event *fsmv1.StateEvent, cause error) error {
+	if event.GetType() != fsmv1.EventType_EVENT_TYPE_FINISH || run.unstarted {
+		return cause
+	}
+	s.logger.ErrorContext(ctx, "finish event does not serialize, releasing the run", "error", cause, versionAttr(run.StartVersion))
+	s.ForgetRun(run)
+	return fmt.Errorf("%w: finish not recordable: %w", ErrLeaseLost, cause)
+}
+
+// commitFinish writes the FINISH event and flips the manifest to terminal under the fence. It
+// returns the terminal manifest when this event is the one that settled the run, whether this
+// call's write did it or an earlier send of the same write.
+func (s *objectStore) commitFinish(ctx context.Context, run Run, token *acquisition, event *fsmv1.StateEvent, eventKey string, eventBytes []byte) (*fsmv1.RunManifest, error) {
+	if err := s.putIdempotent(ctx, eventKey, eventBytes); err != nil {
+		return nil, err
+	}
+
+	return s.casManifest(ctx, run.StartVersion, func(m *fsmv1.RunManifest) error {
 		if err := s.checkFence(m, token.leaseEpoch); err != nil {
 			return err
 		}
@@ -615,35 +668,64 @@ func (s *objectStore) appendFinish(ctx context.Context, run Run, event *fsmv1.St
 		}
 		return nil
 	})
+}
+
+// unconfirmed reports whether err leaves a FINISH's fate unknown: storage failed, so the
+// manifest may or may not have been flipped by it. Every other error is an answer.
+func unconfirmed(err error) bool {
 	switch {
-	case errors.Is(err, ErrFsmNotFound):
-		s.logger.WarnContext(ctx, "manifest not found for finish event", versionAttr(run.StartVersion))
-		s.advance(token, leaseLost)
+	case err == nil,
+		errors.Is(err, ErrFsmNotFound),
+		errors.Is(err, ErrLeaseLost),
+		errors.Is(err, errRunSettled),
+		errors.Is(err, errRunStarted):
+		return false
+	}
+	return true
+}
+
+// reconcileFinish decides a FINISH that failed with cause from what the manifest says now. A
+// manifest settled under eventKey makes this attempt the winner, and it is handed back for the
+// cleanup; one settled under another key makes it a loser. That is read off the manifest alone,
+// never the slot: a heartbeat may already have ended the lease of a run it found finished.
+// Otherwise the run is not finished, or nothing could be read: the run's own goroutine has
+// given its lease back and reports it lost, and a settle reports why it failed.
+func (s *objectStore) reconcileFinish(ctx context.Context, run Run, token *acquisition, eventKey string, cause error) (*fsmv1.RunManifest, error) {
+	settled := s.settledAfter(ctx, run, token)
+	switch {
+	case settled != nil && string(settled.GetEndEventKey()) == eventKey:
+		return settled, nil
+	case settled != nil:
+		return nil, errRunSettled
+	case run.unstarted:
+		return nil, cause
+	}
+	return nil, fmt.Errorf("%w: finish not confirmed: %w", ErrLeaseLost, cause)
+}
+
+// settledAfter returns the terminal manifest of a run whose FINISH could not be confirmed, or
+// nil when the run is not finished or its manifest cannot be read. Only the run's own goroutine
+// gives the lease back on the way, so a peer can finish the run, and the release is then the
+// read. A settle only reads: its run never started, and the lease it holds may by now belong
+// to an execution that began under it, which a failure of the settle must not end.
+func (s *objectStore) settledAfter(ctx context.Context, run Run, token *acquisition) *fsmv1.RunManifest {
+	ctx, cancel := context.WithTimeout(ctx, leaseReleaseTimeout)
+	defer cancel()
+
+	if !run.unstarted {
+		if settled, began := s.releaseLease(ctx, token, s.finishRetryInterval()); began {
+			return settled
+		}
+	}
+	manifest, _, err := s.getManifest(ctx, run.StartVersion)
+	if err != nil {
+		s.logger.WarnContext(ctx, "failed to read the manifest after an unconfirmed finish", "error", err, versionAttr(run.StartVersion))
 		return nil
-	case errors.Is(err, ErrLeaseLost):
-		s.advance(token, leaseLost)
-		return err
-	case errors.Is(err, errRunSettled):
-		s.endSettled(ctx, token)
-		return err
-	case err != nil:
-		// errRunStarted included: the run keeps its lease, and the FINISH object just put is
-		// named by no manifest, as a fenced owner's can be.
-		return err
 	}
-
-	s.advance(token, leaseLost)
-
-	// The run is finished from the flip: a waiter is released here, here and on any node, not
-	// after the cleanup. The distributed-execution addendum first published done after it; what a
-	// released waiter can meet instead is repaired where it is met — a start reaps a terminal
-	// run's lock (acquireRunLock), and History answers from the terminal manifest.
-	s.completeFinish(finish, run.fsmErr)
-	if busIsLive(s.bus) {
-		s.publishControl(doneSubject(run.StartVersion), fsmv1.RunEventKind_RUN_EVENT_KIND_DONE, run.StartVersion, "")
+	if !manifestTerminal(manifest) {
+		return nil
 	}
-
-	return s.cleanUpFinished(ctx, run, manifest, event)
+	return manifest
 }
 
 // cleanUpFinished removes what a finished run no longer needs and writes its history record. A
