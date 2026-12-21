@@ -1,0 +1,225 @@
+# [RFC] Object Storage Commit and Discovery Model
+
+|               |                                                                          |
+|---------------|--------------------------------------------------------------------------|
+|**Created**    |2026-12-19                                                                |
+|**Revision**   |6, condensed                                                              |
+|**Status**     |Draft, for review. Design only: nothing here is implemented               |
+|**Owner**      |JP                                                                        |
+|**Baseline**   |`main` at `4a0a445`. #54, #59 and #64 are open and are not baseline       |
+|**Detail**     |[Reference](rfc-object-storage-commit-and-discovery-reference.md): every table, case, test and cost figure|
+
+This is the whole proposal at reading length. Each section ends with the name of the reference
+section that holds its detail.
+
+## Overview
+
+Today a run's index marker and parent link are written *before* the manifest that commits the
+run. When a START fails partway, those records describe a run that never existed, and every
+query has to either trust them or read one object per run in history to check.
+
+This RFC defines **storage format 2**, which fixes that by making one object decide whether a
+run exists and by writing discovery records only for runs that are committed. It also adopts
+node-epoch ownership, so idle runs stop writing heartbeats. A bucket moves to format 2 in one
+offline maintenance operation.
+
+## Background
+
+What goes wrong on `main` today:
+
+1. `WaitByID` can resolve to a start that failed, hiding the last real outcome.
+2. `Runs(id)` and `Children` list starts that never happened.
+3. Checking each listed run costs one or two reads per run, forever growing with history.
+4. A paused START can commit after its lock was reaped: two runs on one exclusive resource, and
+   nothing can find the second.
+5. A failed START blocks its resource for about a minute.
+6. A failed FINISH can leave a run that nothing is executing.
+7. Every idle run costs six writes a minute in heartbeats.
+
+*Reference: Background, Defects.*
+
+## Proposal
+
+### The model
+
+Six rules:
+
+1. **`runs/<version>` is decided once and never emptied.** Creating the manifest there commits
+   the run. Giving up on a START means creating an *abort record* at the same key, so a late
+   START is refused by the storage layer, not by a timer. Archiving shrinks the manifest in
+   place to a small permanent record.
+2. **An active run is found through its lock. A finished run is found through a permanent
+   index entry**, written just before the run is marked finished, keyed so the newest lists
+   first.
+3. **A child is found through its link while it runs, and through a permanent completion entry
+   after.** A parent being archived no longer loses its children.
+4. **The finished manifest decides a run's outcome.** A finisher that loses a race records
+   nothing.
+5. **Archive work is listed in the order it falls due**, so a pass reads only what is ready
+   instead of every manifest in the bucket.
+6. **A run is owned by a node, not by a per-run lease.** Each node renews one object; idle runs
+   write nothing.
+
+What stays in storage:
+
+| Record | Kept |
+|---|---|
+| `runs/<version>`: manifest, then a ~200-byte outcome record | forever |
+| `runs-by-resource/…`, `runs-by-parent/…`: empty index entries | forever |
+| `locks/`, `children/`, `archive-due/`: working records | until the run finishes or is archived |
+| `history/`: the detailed record and response | your lifecycle rule |
+| `events/` | until the run is archived |
+
+*Reference: Object layouts, Lifecycle, Reads, Invariants.*
+
+### What callers see
+
+| | Today | Format 2 |
+|---|---|---|
+| `Runs(id)`, `Children` | can include failed starts | only runs that exist; optional "newest n" |
+| `WaitByID(id)` | can return a failed start; slower as history grows | a real run; cost does not grow |
+| `Wait(version)` | not-found once history expires | the outcome, permanently |
+| `Start` that fails | resource blocked for a minute, or an error with no version | "not started", "aborted", or "unknown" with the version to check |
+| A waiting run | 6 writes a minute | none |
+| Storage errors in a query | sometimes a short list | always an error |
+
+Not provided: a retried `Start` whose first attempt's outcome was unknown can run the work
+twice. Preventing that needs an idempotency key, which is a separate proposal.
+
+*Reference: START outcomes, FINISH outcome and recovery, UX.*
+
+### What it costs
+
+| | `main` | Format 2 |
+|---|---|---|
+| START | 4 writes, 4 round trips | 3 writes, 3 round trips |
+| FINISH | 3 writes | 5 writes, same round trips |
+| A run that waits an hour | 369 writes | 10 writes |
+| `Runs` for an id with 1,000 past runs | 1 list, wrong; or ~2,000 reads, right | 2 lists |
+| Archive pass at 100,000 runs a day | reads 700,000 manifests | reads 694 |
+| Permanent storage | none | ~3 small objects per run, never deleted |
+
+The permanent records are the trade: about 7 GB a year at 100,000 runs a day. Past roughly 100
+million records a future format change gets slow, and that is the point to plan compaction.
+
+*Reference: Scalability.*
+
+## Migration
+
+One offline operation, in place, with every worker stopped. No binary runs both formats, and
+there is no rollback other than restoring a backup.
+
+Three programs: the existing binary (unchanged), a migration tool, and the upgraded binary
+(format 2 only). A small `format` record in the bucket tells the upgraded binary whether it may
+start.
+
+The procedure:
+
+1. At least an hour ahead, set `ArchiveRetention` longer than the bucket has existed, so the old fleet
+   stops deleting things. (Longer than the wait is not enough: runs already older than the new
+   value would still be collected.)
+2. Run `inspect` against the live bucket. It reports size, an estimated window, and conflicts.
+3. Stop everything. Revoke the old credentials. Take a backup and check it.
+4. Run `apply`: it validates, converts every record, and stops on anything it cannot resolve.
+5. Set the new worker credentials and bucket protections.
+6. Run `verify`: a separate, read-only check of every record in both directions.
+7. Activate, revoke the migration credential, start one worker, check it, start the rest.
+
+What conversion does: every archived run gets its permanent outcome record and index entries
+(a finished run whose manifest still exists keeps the manifest);
+every active run is made unowned so an upgraded worker picks it up where it left off; stale
+locks and links are cleaned; queue capacity is kept and admissions are cleared.
+
+Estimated window, not yet measured, for conversion plus verification:
+
+| Runs with a surviving record | At 1,000 requests/s | At 5,000 requests/s |
+|---|---|---|
+| 100,000 | about 9 min | 2 min |
+| 1 million | about 1.5 h | 18 min |
+| 10 million | about 15 h | 3 h |
+
+Add the stop, the backup and the start. The number of records is bounded by your history
+lifecycle rule; `inspect` reports it.
+
+**Effect on node liveness:** its mixed-version rollout, sentinel value and rollback preflight
+are no longer needed. #64 would be reworked by its owner onto the single representation.
+
+*Reference: Migration (Procedure, Quiescence, Conversion, Queues, Verification, Recovery
+boundaries, Node liveness).*
+
+## Abandoned Ideas
+
+- A rolling, mixed-version migration: four releases and many guards, to avoid a maintenance
+  window that is acceptable.
+- Preparing part of the migration online: reintroduces the concurrency the offline design
+  removes.
+- Checking each listed run on read (#59): correct, but the cost grows with history.
+- Deleting the manifest at archival: reopens the key to a late START.
+
+*Reference: Abandoned Ideas.*
+
+## Correctness
+
+What was measured on 2026-12-20, by hand, against scratch Single-region buckets:
+
+| Property the design relies on | Result |
+|---|---|
+| A worker key can be denied deletes under the permanent prefixes | **Works** |
+| A worker key can be forced to make only conditional writes there | **Not available on Tigris** |
+| A revoked key stops working | **Works**, within seconds (one trial) |
+| LIST sees every write, in order, across pages | **Works** from one region; across regions not yet measured |
+| An overwritten record can be recovered | **Works** on a snapshots-enabled bucket, at the cost of one kept version per rewrite |
+
+Risks that remain and are accepted or need a decision:
+
+- **Overwrites are not blocked by credential.** Our own code never overwrites a permanent
+  record unconditionally, but a stray old binary or an operator with a worker key could. That
+  would be detected, not prevented. The node-liveness addendum assumed this was preventable.
+- **A late delete from the old fleet.** The provider gives no bound on how long an accepted
+  request can take. Step 1 of the procedure makes the dangerous kind at least an hour old
+  before the cutover; it cannot be made impossible. Accepted.
+- **A stray old binary after cutover** cannot read the new lock format, which stops its claim
+  scan, but it can still act on a run addressed by version, such as cancelling one that never
+  started. Revoking the old credentials is mandatory, not a backstop. Format 2 also stores a
+  run's completion time in a new field, so the old binary's archive loop finds nothing to
+  delete.
+- **Two live runs on one resource** left by defect 4 stop the migration until an operator ends
+  one by name. The tool never chooses.
+
+*Reference: Correctness (storage properties, Cases), Regression tests.*
+
+## Implementation Plan
+
+Twelve pull requests, each separate. None is started.
+
+| # | Pull request |
+|---|---|
+| 1 | Storage probe checks for LIST, delete denial, revocation |
+| 2 | Local execution identity (with the liveness workstream) |
+| 3 | FINISH outcome and recovery |
+| 4 | The format record |
+| 5 | Node-epoch ownership (liveness workstream) |
+| 6 | Permanent occupation and START arbitration |
+| 7 | Committed discovery |
+| 8 | Bounded `Runs` |
+| 9 | Archive |
+| 10 | Administrative `settle` (`release` accepted, may be left out) |
+| 11 | Migration tool, verification, runbook |
+| 12 | Activation: switch to format 2 and delete format 1 |
+
+Rows 1–3 are useful on today's format. Rows 4–11 build format 2 as a separate store that only
+tests can reach, so `main` stays releasable until row 12.
+
+*Reference: Implementation Plan.*
+
+## Decisions
+
+Decided: offline in-place migration shared with node liveness; backup as the only way back;
+permanent records; archived runs converted; conflicts resolved by an operator; the offline
+`settle` command; late deletes from the old fleet accepted with a quiet period of about an hour;
+no queue order promised after cutover; administrative `release` accepted and optional in the
+first delivery; key revocation and LIST completeness probed before implementation starts; no
+Object Lock, with a test-suite guard plus detection covering overwrites.
+
+Open: none. Cross-region LIST behaviour is the one storage property still unmeasured; the first
+pull request automates it with the other probes.
