@@ -23,8 +23,10 @@ func registerDeploy(t *testing.T, m *fsm.Manager, allowComplete *atomic.Bool, en
 	t.Helper()
 	start, resume, err := m.Register[deployReq, deployResp]("deploy").
 		Start("created", func(ctx context.Context, req *fsm.Request[deployReq, deployResp]) (*fsm.Response[deployResp], error) {
+			// Read before signalling: the test sets the flag as soon as it hears of the entry.
+			complete := allowComplete.Load()
 			entered <- struct{}{}
-			if allowComplete.Load() {
+			if complete {
 				return fsm.NewResponse(&deployResp{Status: "deployed"}), nil
 			}
 			<-ctx.Done()
