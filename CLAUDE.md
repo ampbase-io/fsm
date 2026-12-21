@@ -62,7 +62,8 @@ backend's distributed-execution design is the active work.
   A slot's whole state is one `leaseState` — the unheld ones are `leaseUnwinding` (the goroutine
   has yet to return), `leaseReleasing` (a release in flight or its retry timer) and both — and
   every change to it is an event through `leaseState.on` (`advance`, objstore_lease.go): never
-  assign a state or add a flag beside it. It stops the run only on a refusal (`ErrLeaseLost`, `errRunSettled`): a stopped run records nothing, so
+  assign a state or add a flag beside it. It stops the run only on a refusal (`ErrLeaseLost`, `errRunSettled`, and `errRunUnverified`
+  when BoltDB cannot read the ACTIVE entry that would say whose the run is): a stopped run records nothing, so
   the object `SetRunning` hands back a run whose start it failed to write instead of leaving it to
   a lease nobody runs. **A settle takes only a run that never started** — manifest status PENDING
   (which only ever moves forward), or on BoltDB a row `Active` seeded from a record with no
@@ -73,7 +74,12 @@ backend's distributed-execution design is the active work.
   (manager.go), `nodeIdentified` (fsm.go). BoltDB implements none of the lease-shaped ones, so it
   is excluded structurally rather than by a nil check.
 - `store.go` — the BoltDB implementation. `boltStore` is memdb-backed and private; the object
-  impl is `objectStore`.
+  impl is `objectStore`. A dispatch can be stale — a Resume's scan outlived the run — so `SetRunning`
+  and FINISH both ask whether the run is still the one its ACTIVE entry names (`activeIn`), read
+  under the index writer: `SetRunning` refuses any other run, and a FINISH from one writes nothing
+  and drops only an incomplete row. A missing row is never the evidence — `ForgetRun` leaves one
+  for a run whose start is still to dispatch it. `Active` holds the index writer across its scan,
+  so it cannot seed a row for a run that finished meanwhile.
 - `objstore_store.go` / `objstore_lease.go` / `objstore_cancel.go` / `objstore.go` — the object
   backend: Append + queries + WaitRun; leases and `lease_epoch` fencing (a run that failed to
   resume keeps a `leaseReleasing` slot, which `reserveClaim` refuses until a timer clears it —

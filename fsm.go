@@ -980,7 +980,8 @@ func run(ctx context.Context, request AnyRequest, m *Manager, r runner, ri *runI
 // canceled while it waited for a runner. It runs before any side effects, so a refusal stops the
 // run rather than surfacing as a fenced write part-way through a transition. Only a refusal stops
 // it: a stopped run records nothing, so stopping on a failure to record the start would leave the
-// run to nobody.
+// run to nobody. A backend that cannot tell whether the run is its to execute refuses it as well
+// (errRunUnverified), since the run may be one that already finished.
 func (m *Manager) beginRun(ctx context.Context, request AnyRequest) error {
 	run := request.Run()
 
@@ -990,6 +991,9 @@ func (m *Manager) beginRun(ctx context.Context, request AnyRequest) error {
 
 	switch err := m.store.SetRunning(ctx, run); {
 	case errors.Is(err, ErrLeaseLost), errors.Is(err, errRunSettled):
+		return err
+	case errors.Is(err, errRunUnverified):
+		m.logger.ErrorContext(ctx, "refusing a run that could not be verified as active", "error", err, runAttr(run))
 		return err
 	case err != nil:
 		m.logger.ErrorContext(ctx, "failed to record run started", "error", err, runAttr(run))
