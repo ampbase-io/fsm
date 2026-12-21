@@ -882,6 +882,7 @@ func run(ctx context.Context, request AnyRequest, m *Manager, r runner, ri *runI
 			logger.WarnContext(ctx, "run lease lost before dispatch")
 			return
 		}
+		defer m.endExecution(run)
 
 		// What stops the run and what halts its transitions are different events: runCtx ends on
 		// a shutdown or a lost lease, ctx additionally on an operator's cancel.
@@ -893,12 +894,12 @@ func run(ctx context.Context, request AnyRequest, m *Manager, r runner, ri *runI
 		request.withMailbox(mb)
 
 		if !m.register(runVersion, runHandle{token: run.token, cancel: cancel, stop: stop, mailbox: mb}) {
-			logger.WarnContext(ctx, "run is still executing here, not dispatching it again")
+			m.refuseDispatch(ctx, logger, run)
 			stop(nil)
 			return
 		}
 		defer func() {
-			m.endRun(run)
+			m.deregister(runVersion)
 			stop(nil)
 		}()
 

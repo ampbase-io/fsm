@@ -299,3 +299,184 @@ func TestDeferredSlotHasTwoHolds(t *testing.T) {
 		})
 	}
 }
+
+// slotFree reports whether the store's lease table has no slot for the run.
+func slotFree(s *objectStore, version ulid.ULID) bool {
+	s.leaseMu.Lock()
+	defer s.leaseMu.Unlock()
+	_, taken := s.leases[version]
+	return !taken
+}
+
+// TestRefusedDispatchGivesBackItsClaim verifies what follows a dispatch that register refuses on
+// the object backend, which the slot should have made impossible: the executing run's handle is
+// left in place, and the refused claim is released and its slot unmarked instead of being held
+// with nobody running it. The test breaks the invariant by clearing the executing run's hold.
+func TestRefusedDispatchGivesBackItsClaim(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	b := newObjectBackendWith(t, func(cfg *ObjectStorageConfig) {
+		cfg.HeartbeatPeriod = time.Hour
+		cfg.ClaimInterval = time.Hour
+	})
+	m, _ := b.newManager(nil)
+	s := m.store.(*objectStore)
+
+	entered, unblock := make(chan struct{}, 1), make(chan struct{})
+	start, _, entries, _ := countingFSM(t, m, "refused", entered, unblock)
+	version, err := start(ctx, "refused-1", NewRequest(&orderReq{}, &orderResp{}))
+	if err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	within(t, entered, 5*time.Second, "the run's first execution")
+	first, _ := m.executing(version)
+
+	peerTakesOver(t, s, version)
+	s.extendLeases(ctx)
+	peerHandsBack(t, s, version)
+	s.endExecution(first.token)
+
+	claimed, err := s.claimRuns(ctx, m.registeredKeys())
+	if err != nil || len(claimed) != 1 {
+		t.Fatalf("expected the freed slot to admit a claim, got %v (err=%v)", claimed, err)
+	}
+	refused := claimed[0].resource.token
+	m.claimPass(ctx, claimedRuns(claimed))
+
+	eventually(t, 5*time.Second, func() bool {
+		return mustManifest(t, s, version).GetOwnerNode() == ""
+	}, "the refused claim was left holding the run's lease")
+	if now, _ := m.executing(version); now.token != first.token {
+		t.Fatal("the refused dispatch replaced or removed the executing run's handle")
+	}
+	// The release's retry timer is the slot's only remaining hold.
+	eventually(t, 5*time.Second, func() bool {
+		s.clearLease(refused, leaseDeferred)
+		return slotFree(s, version)
+	}, "the refused dispatch left its slot marked executing")
+
+	close(unblock)
+	eventually(t, 5*time.Second, func() bool {
+		_, executing := m.executing(version)
+		return !executing
+	}, "the first execution never returned")
+	if got := entries.Load(); got != 1 {
+		t.Fatalf("expected the refused dispatch not to execute, got %d executions", got)
+	}
+}
+
+// claimedRuns is a claim pass's result, handed to the Manager to dispatch.
+type claimedRuns []claimedRun
+
+func (c claimedRuns) claimRuns(context.Context, []fsmKey) ([]claimedRun, error) { return c, nil }
+
+// TestRegistrationSurvivesTransitionPanic verifies a run stays registered across a transition
+// that panics, which the retry interceptor recovers and retries, and that its registration and
+// its slot are both gone once it has finished.
+func TestRegistrationSurvivesTransitionPanic(t *testing.T) {
+	t.Parallel()
+	runBackends(t, testRegistrationSurvivesTransitionPanic)
+}
+
+func testRegistrationSurvivesTransitionPanic(t *testing.T, b *backend) {
+	t.Parallel()
+	ctx := context.Background()
+	m, _ := b.newManager(nil)
+
+	var (
+		attempts   atomic.Int32
+		registered atomic.Bool
+	)
+	start, _, err := m.Register[orderReq, orderResp]("panics").
+		Start("work", func(_ context.Context, req *Request[orderReq, orderResp]) (*Response[orderResp], error) {
+			if attempts.Add(1) == 1 {
+				panic("first attempt")
+			}
+			_, ok := m.executing(req.Run().StartVersion)
+			registered.Store(ok)
+			return nil, nil
+		}).
+		End("done").
+		Build(ctx)
+	if err != nil {
+		t.Fatalf("failed to build FSM: %v", err)
+	}
+
+	version, err := start(ctx, "panics-1", NewRequest(&orderReq{}, &orderResp{}))
+	if err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	if err := m.Wait(ctx, version); err != nil {
+		t.Fatalf("wait: %v", err)
+	}
+	if !registered.Load() {
+		t.Fatal("expected the run still registered on the attempt after its panic")
+	}
+	eventually(t, 5*time.Second, func() bool {
+		_, executing := m.executing(version)
+		return !executing
+	}, "the run stayed registered after its goroutine returned")
+	s, leased := m.store.(*objectStore)
+	if !leased {
+		return
+	}
+	eventually(t, 5*time.Second, func() bool { return slotFree(s, version) },
+		"the run's slot was still held after its goroutine returned")
+}
+
+// TestSlotHeldThroughFinish verifies the registration and the slot outlive the run's final
+// write: while the finished run's cleanup is still deleting its resource lock, the run is
+// registered and its slot refuses a claim. Object backend only.
+func TestSlotHeldThroughFinish(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	var (
+		m       *Manager
+		version ulid.ULID
+		started = make(chan struct{})
+		checked atomic.Bool
+	)
+	duringCleanup := func() {
+		<-started
+		s := m.store.(*objectStore)
+		if !manifestTerminal(mustManifest(t, s, version)) {
+			t.Error("expected the lock deleted only after the manifest is terminal")
+		}
+		if _, executing := m.executing(version); !executing {
+			t.Error("expected the run registered while its cleanup is in flight")
+		}
+		if r := s.reserveClaim(version); r != nil {
+			s.clearLease(r, leaseClaiming)
+			t.Error("expected the slot to refuse a claim while the run's goroutine has not returned")
+		}
+	}
+	b := newObjectBackendWith(t, func(cfg *ObjectStorageConfig) {
+		cfg.Client = s3.New(cfg.Client.Options(), func(o *s3.Options) {
+			o.HTTPClient = smithyhttp.ClientDoFunc(func(req *http.Request) (*http.Response, error) {
+				if req.Method == http.MethodDelete && checked.CompareAndSwap(false, true) {
+					duringCleanup()
+				}
+				return http.DefaultClient.Do(req)
+			})
+		})
+	})
+	m, _ = b.newManager(nil)
+
+	unblock := make(chan struct{})
+	close(unblock)
+	start, _, _, _ := countingFSM(t, m, "finishing", make(chan struct{}, 1), unblock)
+
+	var err error
+	version, err = start(ctx, "finishing-1", NewRequest(&orderReq{}, &orderResp{}))
+	if err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	close(started)
+	if err := m.Wait(ctx, version); err != nil {
+		t.Fatalf("wait: %v", err)
+	}
+	s := m.store.(*objectStore)
+	eventually(t, 5*time.Second, func() bool { return checked.Load() && slotFree(s, version) },
+		"the finished run's slot was never freed")
+}

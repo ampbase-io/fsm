@@ -54,7 +54,7 @@ backend's distributed-execution design is the active work.
   arriving in that window reaches the run's context instead of being lost) and the first
   transition. That registration is `Manager.register`, which refuses a run whose earlier dispatch
   has not returned — one goroutine per run per process, on both backends — so the entry a goroutine
-  removes as it returns (`endRun`) is always its own. It is BoltDB's only guard. On the object
+  removes as it returns (`deregister`) is always its own. It is BoltDB's only guard. On the object
   backend the lease slot refuses such a run at claim time (`executionHolder`, coordinate.go): the
   goroutine marks its held lease `executing` before it registers (`beginExecution`) and clears it
   after it deregisters (`endExecution`), and a lease lost or released in between leaves the slot
