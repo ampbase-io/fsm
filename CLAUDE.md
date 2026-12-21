@@ -54,13 +54,13 @@ backend's distributed-execution design is the active work.
   arriving in that window reaches the run's context instead of being lost) and the first
   transition. That registration is `Manager.register`, which refuses a run whose earlier dispatch
   has not returned — one goroutine per run per process, on both backends — so the entry a goroutine
-  removes as it returns (`endRun`) is always its own. On the object backend the lease slot refuses
-  such a run at claim time first (`executionHolder`, coordinate.go): `beginRun` marks the held
-  lease `executing`, and a lease lost or released under a live goroutine leaves the slot deferred
-  until `endExecution`, so `reserveClaim` refuses it without a write. A deferred slot has two
-  holds, both fields on it, and comes free when both are gone: `executing`, and `releasing` — a
-  release in flight or its retry timer. A dispatch refused at registration is the rare race; its
-  claim is handed back (`releaseClaim`). It stops the run only on a refusal (`ErrLeaseLost`, `errRunSettled`): a stopped run records nothing, so
+  removes as it returns (`endRun`) is always its own. It is BoltDB's only guard. On the object
+  backend the lease slot refuses such a run at claim time (`executionHolder`, coordinate.go): the
+  goroutine marks its held lease `executing` before it registers (`beginExecution`) and clears it
+  after it deregisters (`endExecution`), and a lease lost or released in between leaves the slot
+  deferred, so `reserveClaim` refuses the run without a write and `register` never refuses there.
+  A deferred slot has two holds, both fields on it, and comes free when both are gone:
+  `executing`, and `releasing` — a release in flight or its retry timer. It stops the run only on a refusal (`ErrLeaseLost`, `errRunSettled`): a stopped run records nothing, so
   the object `SetRunning` hands back a run whose start it failed to write instead of leaving it to
   a lease nobody runs. **A settle takes only a run that never started** — manifest status PENDING
   (which only ever moves forward), or on BoltDB a row `Active` seeded from a record with no

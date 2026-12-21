@@ -3,12 +3,15 @@ package fsm
 import (
 	"context"
 	"errors"
+	"net/http"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	fsmv1 "github.com/ampbase-io/fsm/gen/fsm/v1"
 
+	"github.com/aws/aws-sdk-go-v2/service/s3"
+	smithyhttp "github.com/aws/smithy-go/transport/http"
 	"github.com/oklog/ulid/v2"
 	"google.golang.org/protobuf/proto"
 )
@@ -163,6 +166,67 @@ func TestUnwindingRunIsNotClaimed(t *testing.T) {
 	}
 	if got := entries.Load(); got != 2 {
 		t.Fatalf("expected the run executed again after its first goroutine returned, got %d executions", got)
+	}
+}
+
+// TestLeaseLostBeforeStartIsNotClaimed verifies the slot is the goroutine's from before the run
+// registers: a lease lost while the run's start is being recorded is not claimed here, and the
+// claim pass writes nothing, until the refused goroutine has returned. The loss is staged inside
+// the start's own conditional PUT, before it reaches storage. Object backend only.
+func TestLeaseLostBeforeStartIsNotClaimed(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	var (
+		m       *Manager
+		version ulid.ULID
+		started = make(chan struct{})
+		staged  atomic.Bool
+	)
+	loseLease := func() {
+		<-started
+		s := m.store.(*objectStore)
+		peerTakesOver(t, s, version)
+		s.extendLeases(ctx)
+		peerHandsBack(t, s, version)
+		released := mustManifest(t, s, version)
+
+		m.claimPass(ctx, s)
+		if got := mustManifest(t, s, version); !proto.Equal(got, released) {
+			t.Errorf("the claim pass wrote the manifest of a run whose goroutine had not returned: owner %q at epoch %d", got.GetOwnerNode(), got.GetLeaseEpoch())
+		}
+	}
+	b := newObjectBackendWith(t, func(cfg *ObjectStorageConfig) {
+		cfg.HeartbeatPeriod = time.Hour
+		cfg.ClaimInterval = time.Hour
+		cfg.Client = s3.New(cfg.Client.Options(), func(o *s3.Options) {
+			o.HTTPClient = smithyhttp.ClientDoFunc(func(req *http.Request) (*http.Response, error) {
+				if req.Method == http.MethodPut && req.Header.Get("If-Match") != "" && staged.CompareAndSwap(false, true) {
+					loseLease()
+				}
+				return http.DefaultClient.Do(req)
+			})
+		})
+	})
+	m, _ = b.newManager(nil)
+
+	unblock := make(chan struct{})
+	close(unblock)
+	start, _, entries, _ := countingFSM(t, m, "prestart", make(chan struct{}, 1), unblock)
+
+	var err error
+	version, err = start(ctx, "prestart-1", NewRequest(&orderReq{}, &orderResp{}))
+	if err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	close(started)
+
+	eventually(t, 5*time.Second, func() bool {
+		m.claimPass(ctx, m.store.(*objectStore))
+		return entries.Load() == 1
+	}, "the run was never claimed and executed after its refused goroutine returned")
+	if err := m.Wait(ctx, version); err != nil {
+		t.Fatalf("wait: %v", err)
 	}
 }
 

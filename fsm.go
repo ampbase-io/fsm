@@ -877,6 +877,12 @@ func run(ctx context.Context, request AnyRequest, m *Manager, r runner, ri *runI
 	logger := m.logger.With(runAttr(run))
 
 	runFn := func() {
+		defer span.End()
+		if !m.beginExecution(run) {
+			logger.WarnContext(ctx, "run lease lost before dispatch")
+			return
+		}
+
 		// What stops the run and what halts its transitions are different events: runCtx ends on
 		// a shutdown or a lost lease, ctx additionally on an operator's cancel.
 		runCtx, stop := context.WithCancelCause(ctx)
@@ -886,10 +892,8 @@ func run(ctx context.Context, request AnyRequest, m *Manager, r runner, ri *runI
 		defer mb.close()
 		request.withMailbox(mb)
 
-		defer span.End()
 		if !m.register(runVersion, runHandle{token: run.token, cancel: cancel, stop: stop, mailbox: mb}) {
 			logger.WarnContext(ctx, "run is still executing here, not dispatching it again")
-			m.releaseClaim(run)
 			stop(nil)
 			return
 		}
@@ -972,9 +976,6 @@ func run(ctx context.Context, request AnyRequest, m *Manager, r runner, ri *runI
 func (m *Manager) beginRun(ctx context.Context, request AnyRequest) error {
 	run := request.Run()
 
-	if h, ok := m.store.(executionHolder); ok && !h.beginExecution(run.token) {
-		return ErrLeaseLost
-	}
 	if run.token != nil {
 		trace.SpanFromContext(ctx).SetAttributes(attribute.Int64("fsm.lease_epoch", run.token.fence().LeaseEpoch))
 	}

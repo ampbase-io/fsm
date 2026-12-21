@@ -25,7 +25,7 @@ type leaseState int
 const (
 	leaseClaiming leaseState = iota // START or claim in flight
 	leaseHeld                       // lease held at epoch; extended by the heartbeat
-	leaseDeferred                   // releasing or waiting to retry a failed resume
+	leaseDeferred                   // not held, and not claimable here until its holds are gone
 )
 
 // An acquisition starts as a reservation. Installation sets leaseEpoch and
@@ -171,7 +171,7 @@ func (s *objectStore) beginExecution(token *acquisition) bool {
 		return false
 	}
 	l := s.leases[token.version]
-	if !l.holds(token) {
+	if !l.holds(token) || l.executing {
 		return false
 	}
 	l.executing = true

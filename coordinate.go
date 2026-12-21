@@ -40,12 +40,10 @@ type fencer interface {
 // live, so the run is not claimed again here until that goroutine has returned.
 type executionHolder interface {
 	// beginExecution marks the held lease as executing, and reports false for a lease this node
-	// no longer holds.
+	// no longer holds or one already marked.
 	beginExecution(token *acquisition) bool
 	// endExecution records that the goroutine has returned.
 	endExecution(token *acquisition)
-	// releaseClaim gives back a claim whose dispatch was refused, to be retried later.
-	releaseClaim(run Run)
 }
 
 // cancelSweeper is the coordinate loop's cancel-sweep view: find the cancels covering runs this

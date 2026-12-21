@@ -1092,13 +1092,6 @@ func (s *objectStore) SetRunning(ctx context.Context, run Run) error {
 	return fmt.Errorf("%w: run start not recorded: %w", ErrLeaseLost, err)
 }
 
-// releaseClaim gives a refused dispatch's claim back as ForgetRun gives back a failed resume's.
-func (s *objectStore) releaseClaim(run Run) {
-	if err := s.ForgetRun(run); err != nil {
-		s.logger.Error("failed to release refused claim", "error", err, runAttr(run))
-	}
-}
-
 // ForgetRun releases a failed resume to peers and delays local retries.
 func (s *objectStore) ForgetRun(run Run) error {
 	token := acquisitionFor(run)

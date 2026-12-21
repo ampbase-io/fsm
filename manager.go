@@ -573,9 +573,20 @@ func (m *Manager) cancelRunning(version ulid.ULID, cause error) bool {
 	return true
 }
 
+// beginExecution has a lease-coordinated backend hold the run's slot until its goroutine
+// returns, and reports false for a run whose lease this node no longer holds. It comes before
+// register and endRun frees the slot after the registry, so a slot is never free while its run is
+// registered: on such a backend the claim is what refuses a second dispatch, and register never
+// does.
+func (m *Manager) beginExecution(run Run) bool {
+	h, ok := m.store.(executionHolder)
+	return !ok || h.beginExecution(run.token)
+}
+
 // register records the run as executing here and reports whether it did: a run whose earlier
 // dispatch has not returned is refused, so there is one goroutine per run per process and the
-// entry a goroutine removes as it returns is always its own.
+// entry a goroutine removes as it returns is always its own. BoltDB's only guard: its Resume
+// hands out every incomplete run, executing or not.
 func (m *Manager) register(version ulid.ULID, handle runHandle) bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -594,13 +605,6 @@ func (m *Manager) endRun(run Run) {
 	m.mu.Unlock()
 	if h, ok := m.store.(executionHolder); ok {
 		h.endExecution(run.token)
-	}
-}
-
-// releaseClaim hands back the claim a refused dispatch arrived with.
-func (m *Manager) releaseClaim(run Run) {
-	if h, ok := m.store.(executionHolder); ok {
-		h.releaseClaim(run)
 	}
 }
 
