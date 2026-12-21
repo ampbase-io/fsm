@@ -285,3 +285,97 @@ func testStaleFinishReleasesItsWaiters(t *testing.T, opts ...StartOptionsFn) {
 
 	checkSuccessorUntouched(t, m, start, first, second, history)
 }
+
+// undecodable is a request codec whose every decode fails, as a resume's does once a run's
+// recorded resource no longer fits its type.
+type undecodable struct{ Codec }
+
+func (undecodable) Unmarshal([]byte, any) error { return errors.New("undecodable resource") }
+
+// TestFailedResumeLeavesStartToItsDispatch verifies a Resume that could not decode a run, and so
+// forgot it, does not take the run from the dispatch its start already made: that dispatch still
+// executes it. Refusing it would strand the run, its record holding the id against any new start.
+func TestFailedResumeLeavesStartToItsDispatch(t *testing.T) {
+	runBackends(t, testFailedResumeLeavesStartToItsDispatch)
+}
+
+func testFailedResumeLeavesStartToItsDispatch(t *testing.T, b *backend) {
+	ctx := context.Background()
+	m, _ := b.newManager(nil)
+
+	// The run under test waits on this one, which holds its dispatch short of SetRunning.
+	startHolder, _, holderEntered := heldFSM(t, m, "resume-holder")
+	holder := hold(t, startHolder, holderEntered, "resume-holder-1")
+
+	start, resume, entered := heldFSM(t, m, "forgotten")
+	version, err := start(ctx, "forgotten-1", NewRequest(&orderReq{}, &orderResp{}), WithRunAfter(holder.run.StartVersion))
+	if err != nil {
+		t.Fatalf("start: %v", err)
+	}
+
+	f, ok := m.registeredFSM(fsmKey{typeName: holder.run.TypeName, action: "forgotten"})
+	if !ok {
+		t.Fatal("FSM not registered")
+	}
+	decodes := f.rCodec
+	f.rCodec = undecodable{decodes}
+	t.Logf("%s resume answered: %v", b.name, resume(ctx))
+	f.rCodec = decodes
+
+	close(holder.release)
+	e := within(t, entered, 10*time.Second, "the started run's transition")
+	if e.run.StartVersion != version {
+		t.Fatalf("expected %s in its transition, got %s", version, e.run.StartVersion)
+	}
+	close(e.release)
+	if err := m.Wait(ctx, version); err != nil {
+		t.Errorf("wait: %v", err)
+	}
+}
+
+var errStaleFinishOutcome = errors.New("the run's own outcome")
+
+// TestDuplicateFinishKeepsRecordedOutcome verifies a second FINISH for a run that already
+// finished, arriving while the run's row still holds its outcome, leaves that outcome as it was:
+// a waiter after it gets the same error a waiter before it did.
+func TestDuplicateFinishKeepsRecordedOutcome(t *testing.T) {
+	runBackends(t, testDuplicateFinishKeepsRecordedOutcome)
+}
+
+func testDuplicateFinishKeepsRecordedOutcome(t *testing.T, b *backend) {
+	ctx := context.Background()
+	m, _ := b.newManager(nil)
+
+	ran := make(chan Run, 1)
+	start, _, err := m.Register[orderReq, orderResp]("duplicate-finish").
+		Start("created", func(ctx context.Context, req *Request[orderReq, orderResp]) (*Response[orderResp], error) {
+			ran <- req.Run()
+			return nil, Abort(errStaleFinishOutcome)
+		}).
+		End("done").
+		Build(ctx)
+	if err != nil {
+		t.Fatalf("build: %v", err)
+	}
+	version, err := start(ctx, "duplicate-finish-1", NewRequest(&orderReq{}, &orderResp{}))
+	if err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	run := within(t, ran, 10*time.Second, "the run's transition")
+
+	before := m.Wait(ctx, version)
+	if before == nil {
+		t.Fatal("expected the aborted run's wait to report its error")
+	}
+	_, err = m.store.Append(ctx, run, finishEvent(run, "done"))
+	t.Logf("%s answered the duplicate FINISH with: %v", b.name, err)
+
+	after := m.Wait(ctx, version)
+	if after == nil || after.Error() != before.Error() {
+		t.Errorf("wait after the duplicate FINISH: got %v, want %v", after, before)
+	}
+	if was, is := errors.Is(before, errStaleFinishOutcome), errors.Is(after, errStaleFinishOutcome); was != is {
+		t.Errorf("errors.Is(wait, the run's error) was %t before the duplicate FINISH and %t after", was, is)
+	}
+	t.Logf("%s wait matches the run's error: %t", b.name, errors.Is(after, errStaleFinishOutcome))
+}

@@ -735,7 +735,7 @@ func (s *boltStore) ListActive(ctx context.Context) ([]runSnapshot, error) {
 
 // errRunSettled reports that the run is not one this node may begin executing: it reached its
 // outcome first — a cancel that arrived while it waited for a runner settled it, or it finished
-// under an earlier dispatch — or the backend holds no record of it waiting.
+// under an earlier dispatch.
 var errRunSettled = errors.New("run settled before it started")
 
 // SetRunning claims the run for execution, refusing one already settled. It and takePending are
@@ -743,9 +743,11 @@ var errRunSettled = errors.New("run settled before it started")
 // check and the write cannot straddle the settle, and exactly one of them finds the run still to
 // be started.
 //
-// Only a run the index holds as incomplete is claimed. Start and Active put that row there before
-// any dispatch, so a dispatch that finds none is stale — the run finished and a later start of
-// its id evicted the row — and executing it would repeat a finished run's side effects.
+// A dispatch can also be stale: a Resume's scan can outlive the run, whose row a later start of
+// its id then evicts. So the run must still be the one its ACTIVE entry names, or executing it
+// would repeat a finished run's side effects. The row cannot say so — a missing one is also what
+// a failed resume leaves (ForgetRun) of a run whose own start is still to dispatch it — and the
+// entry is read under the index writer, as record writes it, so no FINISH lands in between.
 func (s *boltStore) SetRunning(ctx context.Context, run Run) error {
 	txn := s.memDB.Txn(true)
 	defer txn.Abort()
@@ -754,7 +756,13 @@ func (s *boltStore) SetRunning(ctx context.Context, run Run) error {
 	if err != nil {
 		return err
 	}
-	if rs.State != fsmv1.RunState_RUN_STATE_PENDING && rs.State != fsmv1.RunState_RUN_STATE_RUNNING {
+	if rs.State == fsmv1.RunState_RUN_STATE_COMPLETE {
+		return errRunSettled
+	}
+	switch active, err := s.active(run); {
+	case err != nil:
+		return err
+	case !active:
 		return errRunSettled
 	}
 
@@ -765,8 +773,18 @@ func (s *boltStore) SetRunning(ctx context.Context, run Run) error {
 	return nil
 }
 
+// active reports whether run is still the one its ACTIVE entry names.
+func (s *boltStore) active(run Run) (bool, error) {
+	var active bool
+	err := s.db.View(func(tx *bbolt.Tx) (err error) {
+		active, err = activeIn(tx, run)
+		return err
+	})
+	return active, err
+}
+
 // runRow reads a run's row within txn. A run the index does not hold comes back as the zero
-// snapshot, whose state is none of pending, running and complete, so callers need no second check.
+// snapshot, whose state is neither pending nor complete, so callers need no second check.
 func runRow(txn *memdb.Txn, version ulid.ULID) (runSnapshot, error) {
 	item, err := txn.First(fsmTable, idIndex, version.String())
 	if err != nil {
@@ -1087,18 +1105,26 @@ func (s *boltStore) record(ctx context.Context, run Run, event *fsmv1.StateEvent
 	}
 	if stale {
 		s.logger.WarnContext(ctx, "run is not the active one, its finish records nothing", "key", string(aeEventKey), versionAttr(run.StartVersion))
-		return ulid.ULID{}, forgetRow(txn, run)
+		return ulid.ULID{}, dropIncompleteRow(txn, run)
 	}
 	txn.Commit()
 
 	return eventVersion, nil
 }
 
-// forgetRow drops a run's row and commits, leaving the run's waiters to its history. It is how a
-// FINISH from a run that is no longer the active one ends: that run's outcome is the one its own
-// FINISH archived, and the row a stale dispatch left behind would otherwise hold them forever.
-func forgetRow(txn *memdb.Txn, run Run) error {
-	if err := txn.Delete(fsmTable, runSnapshot{Run: run}); err != nil && !errors.Is(err, memdb.ErrNotFound) {
+// dropIncompleteRow removes the row a stale dispatch left for a run that is no longer the active
+// one, leaving its waiters to its history: nothing else would ever complete that row. A row that
+// already records the run's outcome stands, since it is what the run's own FINISH wrote and holds
+// the outcome as the run returned it.
+func dropIncompleteRow(txn *memdb.Txn, run Run) error {
+	rs, err := runRow(txn, run.StartVersion)
+	if err != nil {
+		return err
+	}
+	if rs.State != fsmv1.RunState_RUN_STATE_PENDING && rs.State != fsmv1.RunState_RUN_STATE_RUNNING {
+		return nil
+	}
+	if err := txn.Delete(fsmTable, rs); err != nil {
 		return err
 	}
 	txn.Commit()

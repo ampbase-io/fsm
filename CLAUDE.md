@@ -74,9 +74,11 @@ backend's distributed-execution design is the active work.
   is excluded structurally rather than by a nil check.
 - `store.go` — the BoltDB implementation. `boltStore` is memdb-backed and private; the object
   impl is `objectStore`. A dispatch can be stale — a Resume's scan outlived the run — so `SetRunning`
-  claims only a run the index holds as incomplete (`Start` and `Active` put the row there; `Active`
-  holds the index writer across its scan), and a FINISH records only for the run its ACTIVE entry
-  names (`activeIn`): one from any other run writes nothing and drops its row.
+  and FINISH both ask whether the run is still the one its ACTIVE entry names (`activeIn`), read
+  under the index writer: `SetRunning` refuses any other run, and a FINISH from one writes nothing
+  and drops only an incomplete row. A missing row is never the evidence — `ForgetRun` leaves one
+  for a run whose start is still to dispatch it. `Active` holds the index writer across its scan,
+  so it cannot seed a row for a run that finished meanwhile.
 - `objstore_store.go` / `objstore_lease.go` / `objstore_cancel.go` / `objstore.go` — the object
   backend: Append + queries + WaitRun; leases and `lease_epoch` fencing (a run that failed to
   resume keeps a `leaseReleasing` slot, which `reserveClaim` refuses until a timer clears it —
