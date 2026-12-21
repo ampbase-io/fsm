@@ -196,8 +196,9 @@ Risks that remain and are accepted or need a decision:
   one by name. The tool never chooses.
 - **Queue capacity limits admissions, not running work.** A paused worker can lose its queue
   slot to another run and keep executing its own. Format 2 stops a stale worker from damaging
-  the roster; it does not stop the overlap. Accepted, as today.
-- **One run can briefly execute in two processes** between a node being fenced and noticing.
+  the roster; it does not stop the overlap. Accepted, as today, and counted in a metric.
+- **One run can execute in two processes** between a node being fenced and noticing, which a
+  storage partition can stretch without limit.
   Every write to the run's record is refused for the stale one; what a transition does outside
   the bucket needs to be idempotent or to check the fencing token.
 
@@ -240,11 +241,12 @@ Object Lock, with a test-suite guard plus detection covering overwrites.
 Decided on 2026-12-21: row 2 is #71 plus #75; a protection check that could not complete
 withholds approval.
 
-Proposed in revision 7, awaiting the owner: fencing tokens preserved through conversion; a
-durable queue admission identity as its own row, with execution capacity a soft limit; an
-independent source inventory required for verification; a narrow recovery rule for late format 1
-locks; the shared lock, manifest and roster schema reviewed jointly before START arbitration;
-joint approval of activation.
+Accepted on 2026-12-21, from revision 7: fencing tokens preserved through conversion and
+incremented only by an acquisition; a durable queue admission identity as its own row, with
+execution capacity a soft limit and unadmitted execution measured; an independent source
+inventory required for verification, checked in both directions; a narrow recovery rule for late
+format 1 locks; the shared lock, manifest and roster schema reviewed jointly before START
+arbitration; joint approval of activation.
 
 Open: cross-region LIST behaviour is still unmeasured; the first pull request automates it and
 the real-bucket run is owed.
