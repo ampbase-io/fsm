@@ -10,8 +10,8 @@
 **Summary.** #66 and #67 already deliver three of the four finisher rows and most of local
 precedence. What is missing is the fourth row: a FINISH that cannot be confirmed leaves its run
 under a lease that this node heartbeats and nothing executes (defect 7). Closing it needs three
-small pieces of row 2 that are not on `main`. Recommendation: carry that narrowed slice as its own
-pull request, stacked under row 3 (§4).
+small pieces of row 2 that are not on `main`. Row 2 is now being built on `main` by its own
+session; §4 lists exactly what row 3 needs from it.
 
 ## 1. The finisher table against `main`
 
@@ -74,10 +74,11 @@ manifest. That is today's contract and stays.
 ## 3. Relinquishing
 
 "The existing failed-resume path" is `objstore_store.go:ForgetRun`: `releaseLease`, then
-`deferClaim`. On `main` it does not meet the reference's table. Row 3 makes one helper,
-`relinquish(version, acquisition)`, that both `ForgetRun` and the unconfirmed FINISH call.
+`deferClaim`. On `main` it does not meet the reference's table. It becomes one helper,
+`relinquish(version, acquisition)`, that both `ForgetRun` and the unconfirmed FINISH call. Row 2
+builds the helper (§4, R4); the last column is what row 3 relies on.
 
-| Operation | `main` | Gap | Row 3 |
+| Operation | `main` | Gap | Needed |
 |---|---|---|---|
 | Lease slot: owned → deferred | `releaseLease` calls `dropLease` (slot empty), runs the CAS and the roster release, and only then `deferClaim` fills an empty slot | Two steps. A claim pass can reserve the run between them, win its own manifest back and dispatch while the first goroutine is still returning | One critical section of `leaseMu`: a slot held at the captured epoch becomes `leaseDeferred` carrying a `reservation`. The retry timer is armed after the two releases return and clears with `abandonClaim(r)`, so an older deferral's timer cannot clear a newer one (`clearDeferral` clears by version today) |
 | Manifest release | `releaseLease`: `checkFence`, clear `owner_node` and `lease_expiry`. Errors are logged | None for a live run. Clears the owner of a terminal manifest | Add the terminal check after the fence and return the manifest. A failed release leaves the manifest naming this node; `claimable` already takes a run whose `owner_node` is this node once the local slot is free, and peers take it at `lease_expiry`, which the deferred slot no longer extends |
@@ -104,27 +105,30 @@ runs again only when its halt was never recorded (§8, item 5).
 PR 64 is based on `4ab2d3f`, before #65 to #68, and implements the mixed-format rollout the RFC
 removes. It cannot be a base.
 
-| Option | What it delivers | Cost |
-|---|---|---|
-| A. Row 3 on `main`, nothing from row 2 | Superseded, winner, loser, precedence. The unconfirmed row would call `ForgetRun` as it is | The relinquish contract's rows 1, 3 and 4 are not met; the tests for them cannot be written honestly |
-| **B. Row 3 on `main` over a narrowed slice of row 2** | The whole of *FINISH outcome and recovery* | Two stacked pull requests. The liveness owner later extends the slice instead of writing it |
-| C. Wait for row 2 | The same, later | Blocks rows 7 and 9 on a pull request that has to be rebuilt first |
+**Update, 2026-12-21.** After this note was drafted the lead assigned row 2 to its own session,
+building on `main` as one pull request that merges before row 3's stage 2. The "`main`" column
+above therefore reads "being built", and the options that were weighed here (row 3 with nothing
+from row 2; a narrowed slice carried by row 3; waiting) are settled: row 3 builds on row 2 as
+merged and carries none of it. What follows is the interface row 3 needs from that pull request.
 
-**Recommendation: B.** The slice, as its own pull request under row 3:
+| | Row 3 needs | Behaviour it relies on | Used by |
+|---|---|---|---|
+| R1 | **A captured acquisition on the run.** PR 64 calls it `Run.token acquisition`; any name will do | Set when the lease is installed (START, claim, cancel claim) and carried through dispatch. On `main` the lease epoch alone identifies it | Every row of §1 |
+| R2 | **An authority check by acquisition**, `owns(version, token)` in PR 64 | True only while the slot is held at exactly that acquisition. `appendMidRun`, `appendFinish` and `SetRunning` use it in place of `ownedEpoch(version)`. `ownedEpoch` may stay for `beginRun`'s fencing token and `cancelUnleased` | Superseded; test 11 |
+| R3 | **A drop by acquisition** | Removes the slot only if it is held at that acquisition, and reports whether it did and which queue the slot held | Superseded, winner and loser; "releases only its own" |
+| R4 | **The relinquish step**, one store method taking a version and an acquisition (`retire(v, a, deferRetry)` plus `releaseRetired` in PR 64) | (a) Held → deferred in one critical section of `leaseMu`, and a no-op when the slot is not held at that acquisition. (b) The deferred slot carries a reservation identity and its timer clears only its own. (c) The manifest release and the roster release run while the slot is still occupied, and the retry timer is armed after they return. (d) It returns the manifest it met, or a distinguishable error, when that manifest is terminal. Row 3 can add (d) itself if row 2 leaves `releaseLease` unchanged | Unconfirmed; `ForgetRun`; tests 5 to 9 |
+| R5 | **Queue release tied to the slot** | The roster entry is released only by the operation that took the slot out. Whether the roster also gains a receipt is row 2's and the liveness workstream's choice; row 3 does not read the entry | Loser, unconfirmed; test 9 |
+| R6 | **The running registration** (`Manager.dispatch` and `endExecution` in PR 64) | A second registration of a version is refused. Removal takes out only its own handle and is the last thing the goroutine does. A refused dispatch gives back the claim it arrived with through R4 on the object backend, and does nothing on BoltDB | §3 row 4; test 10 |
+| R7 | **Unchanged from `main`:** `checkFence` before the terminal check, the event-key winner rule, `finishes`, and re-claim of this node's own manifest once the local slot is free | Row 3 edits `appendFinish` around these | All |
 
-1. **N1.** `Run` carries a private `token acquisition` holding the lease epoch, set where the
-   lease is installed and passed through dispatch. The append paths ask whether the slot is held
-   at that token. The names are PR 64's on purpose: the liveness work adds the registration epoch
-   to the struct and does not have to rename anything. On `main` the lease epoch alone identifies
-   an acquisition, because every claim increments it and nothing resets it.
-2. **N2 and N3.** `relinquish`, as in §3, reusing #68's `reservation`.
-3. **N4, the Manager half only.** `Manager.register` and removal by handle identity. Not the
-   store's pin states: they need the epoch-scoped lease table.
+Row 3 does **not** need from row 2: registration epochs in the acquisition, the store's pin
+states, install-under-the-invalidating-lock, or shutdown admission.
 
-Left to the liveness workstream: the registration epoch in the acquisition, the pin states, the
-roster receipt, install-under-the-invalidating-lock, shutdown admission. The one case my N5
-substitute does not cover is two processes sharing a node id, which is that workstream's *One
-process per node id*.
+Row 3 then owns: the loser's and the unconfirmed attempt's handling in `appendFinish`, the
+re-entry, the terminal checks in `extendLeases` and `releaseLease` (unless R4 takes the second),
+the stop on `errRunSettled` in `execute` and `canceller`, and tests 1 to 6 and 12 to 15. Tests 7
+to 11 pin row 2's behaviour and belong with whichever pull request lands it; I will add any that
+row 2 does not.
 
 ## 5. BoltDB and the object backend
 
@@ -213,7 +217,7 @@ returns only for a terminal run, which row 3 keeps.
 
 | # | The text | My reading |
 |---|---|---|
-| 1 | "Relinquishing uses the existing failed-resume path" | The path exists; its guarantees do not (§3). Row 3 rebuilds it once and `ForgetRun` uses the result. A failed resume gains the same one-step deferral |
+| 1 | "Relinquishing uses the existing failed-resume path" | The path exists; its guarantees do not (§3). Row 2 rebuilds it once and `ForgetRun` uses the result. A failed resume gains the same one-step deferral |
 | 2 | (silent) how long the relinquishing node waits | The failed-resume interval, `resumeRetryInterval`: ten lease timeouts, five minutes by default. It was sized for a run that cannot be decoded. Peers are not held back. A one-worker deployment waits five minutes to retry a FINISH that failed on a blip. I keep one interval and flag it; a shorter one for this case is a one-line change if wanted |
 | 3 | A loser "releases only its own lease slot and queue entry" | With the fence passing, a loser and the winner hold the same acquisition unless two processes share a node id. "Its own" is the slot held at its captured epoch. The roster cannot carry an identity without defining the admission shape, so identity here is process-local (§3, row 3) |
 | 4 | "cannot read → unconfirmed" | Every FINISH failure that is not one of the other three rows, including a failed event PUT. Not `errRunStarted` |
