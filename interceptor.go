@@ -219,7 +219,7 @@ func retry(tracer trace.Tracer, instruments *instruments, store appender) Transi
 									ResourceType: run.TypeName,
 									Action:       run.Action,
 									State:        run.CurrentState,
-									Error:        err.Error(),
+									Error:        errorText(err),
 									RetryCount:   retryCount,
 								},
 							)

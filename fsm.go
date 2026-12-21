@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strings"
 	"time"
 
 	fsmv1 "github.com/ampbase-io/fsm/gen/fsm/v1"
@@ -205,9 +206,17 @@ func (e RunErr) stamp(event *fsmv1.StateEvent) {
 	if e.Err == nil {
 		return
 	}
-	event.Error = e.Err.Error()
+	event.Error = errorText(e.Err)
 	event.HaltKind = outcomeKind(e.Err)
 	event.ErrorState = e.State
+}
+
+// errorText is err's message as an event carries it. A proto3 string must be valid UTF-8, and an
+// event holding one that is not fails to marshal: the halt would go unrecorded and the run's
+// FINISH could never be written. The bytes that are not valid become U+FFFD; the error a waiter
+// in this process gets is still the original.
+func errorText(err error) string {
+	return strings.ToValidUTF8(err.Error(), "\uFFFD")
 }
 
 // outcomeRecord is the error triple a stamped StateEvent and the RunManifest both carry.
@@ -546,6 +555,9 @@ func (m *Manager) resumeOne[R, W any](f *fsm) func(ctx context.Context, resource
 
 		request := NewRequest(&req, &w)
 		request.run = r
+		// The finisher records the run's response from the request, not from W: a run resumed
+		// past its last transition has no canceller left to stash it.
+		request.setResponse(resource.response)
 
 		run(ctx, request, m, runner, &runInstance{
 			initializers:    f.initializers,

@@ -92,7 +92,8 @@ backend's distributed-execution design is the active work.
   one writer and one reader: `RunErr.stamp` puts it on an event (`recordOutcome` projects the
   event onto the manifest), `recordedRunErr` rebuilds the typed halt from either (fsm.go), with
   `outcomeKind` / `outcomeError` (error.go) as the classification. Every write and read goes
-  through those, so `Wait` is typed cross-node.
+  through those, so `Wait` is typed cross-node. An error's message reaches an event only through
+  `errorText` (`stamp`, and retry's ERROR event): a string that is not valid UTF-8 does not marshal.
 - `repeat.go` — `RepeatWhile`: a repeated transition's predicate is a gate inside retry and
   outside the caller's interceptors; the run loop iterates it (`iterate`), each
   iteration's COMPLETE carries `iterations_completed`, a RepeatDone records a COMPLETE with zero
