@@ -42,9 +42,9 @@ type cancelSweeper interface {
 	// pendingCancellations returns the cancel sentinels covering runs this node owns — keyed by
 	// acquisition, valued by cause — from one keys-only listing of the cancel prefix
 	// intersected with the owned set.
-	pendingCancellations(ctx context.Context) (map[*acquisition]error, error)
+	pendingCancellations(ctx context.Context) (map[fenceable]error, error)
 	// cancelOwnedRun drives an owned-but-not-executing run to a terminal canceled state.
-	cancelOwnedRun(ctx context.Context, token *acquisition, cause error) error
+	cancelOwnedRun(ctx context.Context, token fenceable, cause error) error
 }
 
 // claimWakeDelay is the small, jittered pause before an idle worker scans on a pending-event
@@ -188,7 +188,7 @@ func (m *Manager) sweepCancellations(ctx context.Context, sweeper cancelSweeper)
 		return
 	}
 	for token, cause := range cancels {
-		version := token.version
+		version := token.fence().RunVersion
 		if m.cancelRunning(version, cause) {
 			continue
 		}

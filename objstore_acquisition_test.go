@@ -34,7 +34,7 @@ func TestStaleAcquisition(t *testing.T) {
 				err = s.ForgetRun(old)
 			case "cancel":
 				want = nil
-				err = s.cancelOwnedRun(t.Context(), acquisitionFor(old), errors.New("stale cancel"))
+				err = s.cancelOwnedRun(t.Context(), old.token, errors.New("stale cancel"))
 			}
 			if !errors.Is(err, want) {
 				t.Errorf("stale operation returned %v", err)

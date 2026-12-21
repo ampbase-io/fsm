@@ -55,7 +55,7 @@ func (s *objectStore) requestCancel(ctx context.Context, version ulid.ULID, caus
 // list plus a GET per owned cancel, never a GET per run. Sentinels for runs another node owns
 // are that node's concern; a sentinel for a terminal run is inert here (its run is unowned) and
 // waits for retention to prune the cancel/ prefix.
-func (s *objectStore) pendingCancellations(ctx context.Context) (map[*acquisition]error, error) {
+func (s *objectStore) pendingCancellations(ctx context.Context) (map[fenceable]error, error) {
 	owned := s.snapshotOwned()
 	if len(owned) == 0 {
 		return nil, nil
@@ -65,7 +65,7 @@ func (s *objectStore) pendingCancellations(ctx context.Context) (map[*acquisitio
 		return nil, err
 	}
 
-	cancels := map[*acquisition]error{}
+	cancels := map[fenceable]error{}
 	for _, key := range keys {
 		version, err := versionFromKey(key)
 		if err != nil {
@@ -93,11 +93,11 @@ func (s *objectStore) pendingCancellations(ctx context.Context) (map[*acquisitio
 // run and no finalizers fire, because nothing has happened that needs finalizing. A run that has
 // started — a takeover not yet dispatched — or gone terminal, or that this node no longer owns,
 // is left alone.
-func (s *objectStore) cancelOwnedRun(ctx context.Context, token *acquisition, cause error) error {
+func (s *objectStore) cancelOwnedRun(ctx context.Context, token fenceable, cause error) error {
 	if !s.holds(token) {
 		return nil
 	}
-	version := token.version
+	version := token.fence().RunVersion
 	manifest, _, err := s.getManifest(ctx, version)
 	switch {
 	case errors.Is(err, ErrFsmNotFound):

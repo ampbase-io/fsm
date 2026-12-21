@@ -48,11 +48,15 @@ func (s *stubCoordinator) coordinationIntervals() (time.Duration, time.Duration)
 	return time.Hour, time.Hour
 }
 
-func (s *stubCoordinator) pendingCancellations(context.Context) (map[*acquisition]error, error) {
+func (s *stubCoordinator) pendingCancellations(context.Context) (map[fenceable]error, error) {
 	return nil, nil
 }
 
-func (s *stubCoordinator) cancelOwnedRun(context.Context, *acquisition, error) error { return nil }
+func (s *stubCoordinator) cancelOwnedRun(context.Context, fenceable, error) error { return nil }
+
+type stubFence FencingToken
+
+func (f *stubFence) fence() FencingToken { return FencingToken(*f) }
 
 type leaseCheck func(fenceable) bool
 
@@ -159,8 +163,8 @@ func TestCancelUnleased(t *testing.T) {
 	unleasedCtx, unleasedCancel := context.WithCancelCause(context.Background())
 	defer leasedCancel(nil)
 	defer unleasedCancel(nil)
-	m.running[leased] = runHandle{token: &acquisition{version: leased}, stop: leasedCancel}
-	m.running[unleased] = runHandle{token: &acquisition{version: unleased}, stop: unleasedCancel}
+	m.running[leased] = runHandle{token: &stubFence{RunVersion: leased}, stop: leasedCancel}
+	m.running[unleased] = runHandle{token: &stubFence{RunVersion: unleased}, stop: unleasedCancel}
 
 	m.cancelUnleased(leaseCheck(func(token fenceable) bool { return token.fence().RunVersion == leased }))
 
@@ -179,18 +183,18 @@ func TestCancelUnleased(t *testing.T) {
 // run driven through cancelOwnedRun, and an optional set whose cancellation fails — enough to
 // assert the sweep's routing and its resilience without an object store.
 type cancelStub struct {
-	pending      map[*acquisition]error
+	pending      map[fenceable]error
 	failOn       map[ulid.ULID]bool
-	ownedCancels []ulid.ULID
+	ownedCancels []fenceable
 }
 
-func (c *cancelStub) pendingCancellations(context.Context) (map[*acquisition]error, error) {
+func (c *cancelStub) pendingCancellations(context.Context) (map[fenceable]error, error) {
 	return c.pending, nil
 }
 
-func (c *cancelStub) cancelOwnedRun(_ context.Context, token *acquisition, _ error) error {
-	version := token.version
-	c.ownedCancels = append(c.ownedCancels, version)
+func (c *cancelStub) cancelOwnedRun(_ context.Context, token fenceable, _ error) error {
+	version := token.fence().RunVersion
+	c.ownedCancels = append(c.ownedCancels, token)
 	if c.failOn[version] {
 		return errors.New("cancel owned run failed")
 	}
@@ -210,9 +214,10 @@ func TestSweepCancellationsRoutesByExecution(t *testing.T) {
 		logger:  slog.Default(),
 		running: map[ulid.ULID]runHandle{executing: {cancel: execCancel}},
 	}
-	stub := &cancelStub{pending: map[*acquisition]error{
-		{version: executing}: errors.New("stop executing"),
-		{version: queued}:    errors.New("stop queued"),
+	queuedToken := &stubFence{RunVersion: queued}
+	stub := &cancelStub{pending: map[fenceable]error{
+		&stubFence{RunVersion: executing}: errors.New("stop executing"),
+		queuedToken:                       errors.New("stop queued"),
 	}}
 
 	m.sweepCancellations(context.Background(), stub)
@@ -223,7 +228,7 @@ func TestSweepCancellationsRoutesByExecution(t *testing.T) {
 	if cause := context.Cause(execCtx); cause == nil || cause.Error() != "stop executing" {
 		t.Fatalf("expected the executing run canceled with its cause, got %v", cause)
 	}
-	if len(stub.ownedCancels) != 1 || stub.ownedCancels[0] != queued {
+	if len(stub.ownedCancels) != 1 || stub.ownedCancels[0] != queuedToken {
 		t.Fatalf("expected only the non-executing run driven via cancelOwnedRun, got %v", stub.ownedCancels)
 	}
 }
@@ -238,8 +243,11 @@ func TestSweepCancellationsContinuesPastFailure(t *testing.T) {
 		running: map[ulid.ULID]runHandle{}, // neither is executing → both go through cancelOwnedRun
 	}
 	stub := &cancelStub{
-		pending: map[*acquisition]error{{version: first}: errors.New("stop first"), {version: second}: errors.New("stop second")},
-		failOn:  map[ulid.ULID]bool{first: true, second: true},
+		pending: map[fenceable]error{
+			&stubFence{RunVersion: first}:  errors.New("stop first"),
+			&stubFence{RunVersion: second}: errors.New("stop second"),
+		},
+		failOn: map[ulid.ULID]bool{first: true, second: true},
 	}
 
 	m.sweepCancellations(context.Background(), stub)
@@ -328,8 +336,8 @@ func TestCoordinateStopsPromptly(t *testing.T) {
 
 func TestLeaseLossStopsCapturedExecution(t *testing.T) {
 	version := ulid.Make()
-	old := &acquisition{version: version, leaseEpoch: 1}
-	next := &acquisition{version: version, leaseEpoch: 2}
+	old := &stubFence{RunVersion: version, LeaseEpoch: 1}
+	next := &stubFence{RunVersion: version, LeaseEpoch: 2}
 	first, stopFirst := context.WithCancelCause(t.Context())
 	defer stopFirst(nil)
 	second, stopSecond := context.WithCancelCause(t.Context())

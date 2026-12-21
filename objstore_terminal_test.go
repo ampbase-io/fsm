@@ -52,7 +52,7 @@ func TestTerminalDispatch(t *testing.T) {
 	cause := &CancelError{Reason: "before dispatch"}
 	settled := make(chan error, 1)
 	go func() {
-		settled <- s.cancelOwnedRun(t.Context(), acquisitionFor(r), cause)
+		settled <- s.cancelOwnedRun(t.Context(), r.token, cause)
 	}()
 	within(t, committed, 5*time.Second, "committed cancellation")
 	before := mustManifest(t, s, r.StartVersion)
@@ -167,7 +167,7 @@ func TestLostFinishResponse(t *testing.T) {
 	cause := &CancelError{Reason: "before dispatch"}
 	// Both the immutable event PUT and the manifest CAS land but lose their responses.
 	h.s3.LostPuts = 2
-	if err := s.cancelOwnedRun(t.Context(), acquisitionFor(r), cause); err != nil {
+	if err := s.cancelOwnedRun(t.Context(), r.token, cause); err != nil {
 		t.Fatal(err)
 	}
 	m := mustManifest(t, s, r.StartVersion)
