@@ -79,7 +79,7 @@ func (d *driver) protect(p protection, s side) {
 	if f.unsettled {
 		detail += settling
 	}
-	d.report(p.from(s.name), true, f, detail)
+	d.record(outcome{check: p.from(s.name), routed: true, verdict: f.verdict(), detail: detail, notes: f.notes(), found: f, protection: true})
 }
 
 // unproven is one reason for each protection check that recorded nothing from a side. A check
@@ -198,6 +198,7 @@ func (d *driver) deleteDenied(s side) (findings, string) {
 	control := d.controlKey("worker-control-%s", s.name)
 	wrote := s.do(request{Op: "put-if-absent", Key: control, Body: "control", As: workerKey, Routed: true})
 	removed := s.do(request{Op: "delete", Key: control, As: workerKey, Routed: true})
+	f.control("the worker key writes and deletes beside the permanent prefixes", performed(wrote, removed), "write "+describe(wrote)+", delete "+describe(removed))
 	if !performed(wrote, removed) {
 		f.silence(workerControl, "outside the permanent prefixes the worker key's write %s and its delete %s, so a refusal under them would show nothing about them", describe(wrote), describe(removed))
 		f.refusedControl(wrote, removed)
@@ -206,7 +207,9 @@ func (d *driver) deleteDenied(s side) (findings, string) {
 
 	for _, relative := range d.cfg.permanent {
 		prefix := d.cfg.keyPrefix + relative
-		if listed := s.do(request{Op: "list", Key: prefix, N: 1, As: workerKey}); !listed.OK {
+		listed := s.do(request{Op: "list", Key: prefix, N: 1, As: workerKey})
+		f.control("the worker key lists under "+prefix, listed.OK, describe(listed))
+		if !listed.OK {
 			f.silence(reachInto(prefix), "the worker key's listing under %s %s, so a refused delete there would show nothing about deletes", prefix, describe(listed))
 			f.refusedControl(listed)
 			continue
@@ -263,7 +266,9 @@ func (d *driver) keyDeleteDenied(s side) (findings, string) {
 	}
 
 	for _, key := range keys {
-		if read := s.do(request{Op: "get", Key: key, As: workerKey}); accessOf(read) != accessGranted {
+		read := s.do(request{Op: "get", Key: key, As: workerKey})
+		f.control("the worker key reads "+key, accessOf(read) == accessGranted, describe(read))
+		if accessOf(read) != accessGranted {
 			f.silence(reachInto(key), "the worker key's read of %s %s, so a refused delete of it would show nothing about deletes", key, describe(read))
 			f.refusedControl(read)
 			continue
@@ -280,10 +285,14 @@ func (d *driver) keyDeleteDenied(s side) (findings, string) {
 // refused and removes nothing; and a rehearsal of the very request, with the worker key and the
 // never-matching ETag, on an object of the probe's own.
 func (d *driver) unsafeToSend(s side, f *findings) string {
-	if why := d.conditionalDeleteUnproven(s); why != "" {
+	why := d.conditionalDeleteUnproven(s)
+	f.control("this run's leader-routed conditional-delete check passed from "+s.name, why == "", why)
+	if why != "" {
 		return why
 	}
-	return d.rehearse(s, f)
+	why = d.rehearse(s, f)
+	f.control("a rehearsal on the probe's own object was refused on its ETag and left the object", why == "", why)
+	return why
 }
 
 // conditionalDeleteUnproven is why this run has not shown that a conditional delete sent from
@@ -368,7 +377,9 @@ const lifecycleRead = "read"
 func (d *driver) lifecycleSpares(s side) (findings, string) {
 	var f findings
 	guarded := d.guarded()
-	switch got := s.do(request{Op: "lifecycle"}); {
+	got := s.do(request{Op: "lifecycle"})
+	f.control("the lifecycle configuration was read", got.OK, describe(got))
+	switch {
 	case !got.OK:
 		f.silence(lifecycleRead, "the lifecycle configuration could not be read: %s", describe(got))
 	default:

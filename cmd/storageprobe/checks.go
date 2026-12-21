@@ -75,6 +75,16 @@ type findings struct {
 	// unsettled marks findings a key or policy changed moments ago would also produce. It is
 	// advice for whoever reads the check and takes no part in its verdict.
 	unsettled bool
+
+	// controls is what the check established before trusting an answer, whether or not it held.
+	// A control that did not hold is also a finding; this is the record of each one that was
+	// tried.
+	controls []control
+}
+
+// control records one thing the check established first, and how it came out.
+func (f *findings) control(name string, held bool, saw string) {
+	f.controls = append(f.controls, control{Name: name, Held: held, Saw: saw})
 }
 
 // fault records storage answering wrongly.
@@ -124,6 +134,25 @@ type outcome struct {
 
 	// found is what the notes were written from, for a check that sorts its observations.
 	found findings
+
+	// protection marks a check of the bucket's keys and rules rather than of its behaviour.
+	protection bool
+
+	// measures is the numbers a detail was written from, for a check that injects a failure.
+	measures map[string]int64
+}
+
+// kind is what sort of check an outcome is, as a report names it. An unrouted check is a control
+// or an observation, and is not counted.
+func (o outcome) kind() string {
+	switch {
+	case o.protection:
+		return kindProtection
+	case !o.routed:
+		return kindControl
+	default:
+		return kindVerification
+	}
 }
 
 // side is one end of the pair, reached the same way whichever end it is.
@@ -153,6 +182,12 @@ type driver struct {
 	// round trip so it lands inside an increment rather than before one has begun.
 	abort time.Duration
 
+	// sides is what each end of the run said it is, this side first. now is the run's one clock,
+	// and started when it began.
+	sides   [2]identity
+	now     func() time.Time
+	started time.Time
+
 	// eligibility is the bucket's location type judged on its own. A deployment needs both this
 	// and the verification below: measurements say what this bucket did under this load, and the
 	// location type says what it is promised to do under any.
@@ -169,7 +204,9 @@ func drive(ctx context.Context, s *store, cfg settings) error {
 		id:     id,
 		prefix: "fsm-probe/" + id + "/",
 		abort:  abortFloor,
+		now:    time.Now,
 	}
+	d.started = d.now()
 
 	here := side{name: cfg.region, do: func(r request) answer { return d.store.do(ctx, r) }}
 	there := side{name: cfg.peerRegion, do: func(r request) answer { return d.peer.do(ctx, r) }}
@@ -191,7 +228,7 @@ func drive(ctx context.Context, s *store, cfg settings) error {
 	d.checkProtections(here, there)
 
 	d.cleanUp(here)
-	return d.summarize()
+	return d.conclude()
 }
 
 // locationVerdict judges a bucket's location constraint against what the backend needs: that two
@@ -227,8 +264,26 @@ func (d *driver) checkLocation(here, there side) {
 	if !hereIs.OK || !thereIs.OK {
 		v, detail = unclear, fmt.Sprintf("the location could not be read: %s, %s", describe(hereIs), describe(thereIs))
 	}
-	d.eligibility = outcome{check: "bucket location type", routed: true, verdict: v, detail: detail}
+	d.sides = [2]identity{identified(here, hereIs), identified(there, thereIs)}
+	d.eligibility = outcome{check: "bucket location type", routed: true, verdict: v, detail: d.cfg.secrets.clean(detail)}
 	say("%-14s %-34s %-16s %s", v, d.eligibility.check, "eligibility", detail)
+}
+
+// identified is what a side said it is. A side that did not say is known by its name alone, which
+// leaves its build and its bucket unknown and so withholds approval.
+func identified(s side, where answer) identity {
+	if where.Identity == nil {
+		return identity{Region: s.name, Revision: unknownRevision, Location: where.Location}
+	}
+	said := *where.Identity
+	said.Location = where.Location
+	if said.Region != s.name {
+		// The driver names its checks by the region it was told the peer is in. A peer that calls
+		// itself something else is not the side those names describe.
+		said.Region = fmt.Sprintf("%s (expected %s)", said.Region, s.name)
+		said.Revision = unknownRevision
+	}
+	return said
 }
 
 // allChecks runs every check at one routing mode. Leader-routed runs first in every mode, so no
@@ -265,20 +320,32 @@ func (d *driver) key(format string, args ...any) string {
 	return key
 }
 
-func (d *driver) record(check string, routed bool, v verdict, detail string, notes []string) {
-	d.outcomes = append(d.outcomes, outcome{check: check, routed: routed, verdict: v, detail: detail, notes: notes})
+// record keeps one check's outcome and prints it. Whatever it carries is cleaned of credentials
+// first, so neither the line nor the report can hold one.
+func (d *driver) record(o outcome) {
+	o.detail = d.cfg.secrets.clean(o.detail)
+	o.notes = d.cfg.secrets.cleanAll(o.notes)
+	for _, found := range [][]finding{o.found.broken, o.found.misconfigured, o.found.unanswered} {
+		for i := range found {
+			found[i].text = d.cfg.secrets.clean(found[i].text)
+		}
+	}
+	for i := range o.found.controls {
+		o.found.controls[i].Saw = d.cfg.secrets.clean(o.found.controls[i].Saw)
+	}
+	d.outcomes = append(d.outcomes, o)
 
 	routing := "leader-routed"
-	if !routed {
+	if !o.routed {
 		routing = "plain"
 		if d.cfg.mode == "control" {
 			routing = "plain (control)"
 		}
 	}
-	say("%-14s %-34s %-16s %s", v, check, routing, detail)
-	for i, note := range notes {
+	say("%-14s %-34s %-16s %s", o.verdict, o.check, routing, o.detail)
+	for i, note := range o.notes {
 		if i == 5 {
-			say("               ... and %d more", len(notes)-5)
+			say("               ... and %d more", len(o.notes)-5)
 			return
 		}
 		say("               %s", note)
@@ -308,13 +375,12 @@ func verdictOf(notes []string, onNotes verdict) verdict {
 }
 
 func (d *driver) check(name string, writer, reader side, routed bool, v verdict, detail string, notes []string) {
-	d.record(name+" "+writer.name+"->"+reader.name, routed, v, detail, notes)
+	d.record(outcome{check: pairName(name, writer, reader), routed: routed, verdict: v, detail: detail, notes: notes})
 }
 
 // report records a check by what it found.
 func (d *driver) report(check string, routed bool, f findings, detail string) {
-	d.record(check, routed, f.verdict(), detail, f.notes())
-	d.outcomes[len(d.outcomes)-1].found = f
+	d.record(outcome{check: check, routed: routed, verdict: f.verdict(), detail: detail, notes: f.notes(), found: f})
 }
 
 // scope is one check's own corner of the run's prefix: where it lists, and where its keys go.
@@ -339,15 +405,7 @@ func (s scope) key(format string, args ...any) string {
 // deliberately unrouted check failing is the expected finding on a bucket that needs routing, and
 // must not make a successful verification look like a failure.
 func (d *driver) summarize() error {
-	routed, plain := map[verdict]int{}, map[verdict]int{}
-	for _, o := range d.outcomes {
-		if o.routed {
-			routed[o.verdict]++
-			continue
-		}
-		plain[o.verdict]++
-	}
-
+	routed, plain := d.tallies()
 	if n := checks(plain); n > 0 {
 		say("plain writes: %d of %d checks did not pass", n-plain[passes], n)
 	}
@@ -357,11 +415,24 @@ func (d *driver) summarize() error {
 		say("  %-14s %d — %s", v, routed[v], v.meaning())
 	}
 
-	if why := d.refusals(routed); len(why) > 0 {
+	if why := d.refusals(); len(why) > 0 {
 		return fmt.Errorf("not approved: %s", strings.Join(why, "; "))
 	}
 	say("%s", d.approval())
 	return nil
+}
+
+// tallies counts the outcomes by verdict: those that decide the result, and those that do not.
+func (d *driver) tallies() (routed, plain map[verdict]int) {
+	routed, plain = map[verdict]int{}, map[verdict]int{}
+	for _, o := range d.outcomes {
+		if o.routed {
+			routed[o.verdict]++
+			continue
+		}
+		plain[o.verdict]++
+	}
+	return routed, plain
 }
 
 // failing is every verdict that withholds approval, in the order a summary names them.
@@ -380,8 +451,10 @@ func checks(tally map[verdict]int) int {
 // refusals is every reason the bucket is not approved, one per requirement and per failing
 // verdict, so a bucket that is misconfigured is never reported as one the provider cannot serve.
 // The location type and the measurements are separate requirements and both must hold: a bucket
-// whose type is not eligible is not approved by having passed today's measurements.
-func (d *driver) refusals(routed map[verdict]int) []string {
+// whose type is not eligible is not approved by having passed today's measurements. Nor is a
+// result approved that cannot say what produced it, or that its two sides probed one bucket.
+func (d *driver) refusals() []string {
+	routed, _ := d.tallies()
 	var why []string
 	if v := d.eligibility.verdict; v != passes {
 		why = append(why, fmt.Sprintf("the bucket's location type is %s, %s — %s", v, v.meaning(), d.eligibility.detail))
@@ -391,7 +464,7 @@ func (d *driver) refusals(routed map[verdict]int) []string {
 			why = append(why, fmt.Sprintf("%d of %d leader-routed checks are %s, %s", n, checks(routed), v, v.meaning()))
 		}
 	}
-	return append(why, d.unproven()...)
+	return slices.Concat(why, d.unproven(), unidentified(d.sides))
 }
 
 // approval says what a passing run approved. Without the protection checks that is today's format
@@ -641,7 +714,18 @@ func (d *driver) ambiguousWrite(writer, reader side, routed bool) {
 	if v == passes && interrupted == 0 {
 		v, detail = unclear, detail+"; no write was interrupted, so ambiguity was not exercised"
 	}
-	d.check("ambiguous write", writer, reader, routed, v, detail, append(notes, unexpected...))
+	d.record(outcome{
+		check: pairName("ambiguous write", writer, reader), routed: routed, verdict: v, detail: detail,
+		notes: append(notes, unexpected...),
+		measures: map[string]int64{
+			"rounds":         int64(d.cfg.rounds),
+			"interrupted":    int64(interrupted),
+			"landed":         int64(landed),
+			"untouched":      int64(untouched),
+			"finished_first": int64(finished),
+			"final_abort_ms": abort.Milliseconds(),
+		},
+	})
 }
 
 // staleETag: a conditional write on an ETag several writes out of date is refused and leaves the
@@ -813,7 +897,7 @@ func (d *driver) exclusiveUpdate(a, b side, routed bool) {
 		}
 		notes = append(notes, d.agreeOnWinner(round, key, a, b, won)...)
 	}
-	d.record("if-match exclusivity "+a.name+"|"+b.name, routed, tallyVerdict(tally, notes), d.pairs(tally), notes)
+	d.record(outcome{check: "if-match exclusivity " + a.name + "|" + b.name, routed: routed, verdict: tallyVerdict(tally, notes), detail: d.pairs(tally), notes: notes})
 }
 
 // exclusiveCreate: of two If-None-Match creates of one key, issued from both regions at one
@@ -836,7 +920,7 @@ func (d *driver) exclusiveCreate(a, b side, routed bool) {
 		}
 		notes = append(notes, d.agreeOnWinner(round, key, a, b, won)...)
 	}
-	d.record("create exclusivity "+a.name+"|"+b.name, routed, tallyVerdict(tally, notes), d.pairs(tally), notes)
+	d.record(outcome{check: "create exclusivity " + a.name + "|" + b.name, routed: routed, verdict: tallyVerdict(tally, notes), detail: d.pairs(tally), notes: notes})
 }
 
 // agreeOnWinner checks that both regions read the same surviving body under the same ETag, and
@@ -946,7 +1030,28 @@ func (d *driver) counter(a, b side, routed, aborted bool) {
 
 	final := a.do(request{Op: "get", Key: key})
 	v, notes, detail := counterVerdict(ra, rb, d.cfg.burst, aborted, final.Body)
-	d.record(label, routed, v, detail, notes)
+	d.record(outcome{
+		check: label, routed: routed, verdict: v, detail: detail, notes: notes,
+		measures: counted(ra, rb, d.cfg.burst, abort, final.Body),
+	})
+}
+
+// counted is the numbers a counter check's detail is written from. A counter that does not read as
+// a number has none to give, and is left out.
+func counted(ra, rb answer, burst, abortMs int, final string) map[string]int64 {
+	measures := map[string]int64{
+		"increments_sent_each_side": int64(burst),
+		"acknowledged_first_side":   int64(len(ra.Values)),
+		"acknowledged_second_side":  int64(len(rb.Values)),
+		"abort_ms":                  int64(abortMs),
+	}
+	if claimed := slices.Concat(ra.Values, rb.Values); len(claimed) > 0 {
+		measures["highest_acknowledged"] = slices.Max(claimed)
+	}
+	if last, err := strconv.ParseInt(strings.TrimSpace(final), 10, 64); err == nil {
+		measures["counter"] = last
+	}
+	return measures
 }
 
 // conditionalDeleteCheck is the name conditionalDelete records under. The protection checks look

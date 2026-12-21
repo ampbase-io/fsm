@@ -561,7 +561,7 @@ the format, counts, an estimate of the window, and any conflict visible. `apply`
 | 6 | Resolve what step 5 reported; repeat step 5 until clean. **If anything in the source was changed** to resolve it, an administrative `settle` above all, repeat step 4 as well: a fresh recovery point and a fresh inventory, under the same identifier, replacing the earlier ones | A `settle` turns a non-terminal run terminal and adds its FINISH event. An inventory from before it would have verification reject a correct conversion, after the point of no return; a recovery point from before it would restore the conflict |
 | 7 | `verify` confirms the source still matches the inventory, record for record. Then `apply` creates `2 / MIGRATING` with the migration identifier chosen at step 4 | The source check is read-only and is the last thing before the first write; a difference sends the operator back to step 4. Conditional create. **The point of no return for format 1** |
 | 8 | `apply` converts | *Conversion* |
-| 9 | Issue format 2 worker credentials, Allow-only and with no bucket role; set bucket protections and lifecycle exclusions; `storageprobe` approves the bucket under `FSM_PROBE_PROTECTIONS=require`, one process in each of two regions | Before verification, so verification covers the bucket workers will meet |
+| 9 | Issue format 2 worker credentials, Allow-only and with no bucket role; set bucket protections and lifecycle exclusions; `storageprobe` approves the deployment bucket itself under `FSM_PROBE_PROTECTIONS=require`, one process in each of two regions, and its report is kept with the recovery point. An approval of another bucket, or of this one before its keys, key prefix, lifecycle rules or location type changed, does not carry over | Before verification, so verification covers the bucket workers will meet |
 | 10 | `verify` | Read-only, independent of the conversion |
 | 11 | The operator acknowledges the reported limitations by count | |
 | 12 | `apply` replaces the record with `2 / ACTIVE` under `If-Match` | The activation |
@@ -998,7 +998,8 @@ that plan on paper and touches neither the addendum nor the pull request.
 - LIST behaviour across regions, key-scoped delete denial and revocation have each been measured
   from two regions once, on 2026-12-21, against a Single-region bucket made for the purpose and
   since destroyed. That validates the probe and the location type. No bucket fsm is deployed on
-  has been approved, and the probe's run against the one format 2 activates on is still owed.
+  has been approved, and the probe's run against the one format 2 activates on is still owed: the
+  two-region run validated the configuration it tested and approves no other bucket.
 - A `Deny` in a worker key's policy protects nothing where the key also holds a bucket role. A
   policy written from AWS habit reads as correct and is not; only the probe's refusals are
   evidence (see *Storage verification*).
@@ -1273,6 +1274,43 @@ refused if it leaves one out. Requests that ask what a key is allowed are sent i
 key prefix, where a correctly scoped key works: outside it a working key is refused as well, and
 would read as revoked. As controls, the worker key must write and delete beside the permanent
 prefixes, list under each of them and read each permanent key before a refused delete counts.
+
+#### The probe report
+
+Every run writes one JSON report, approved or not, to `FSM_PROBE_REPORT` or, with none given, to
+`storageprobe-<run id>.approved.json` or `storageprobe-<run id>.not-approved.json` in the working
+directory. A run whose report cannot be written exits non-zero whatever it found. The report is
+the record an activation keeps: it names the bucket, the keys by role, the prefix and the build,
+so an approval can be matched to the bucket it was given for. It approves that bucket as it was
+during the run, with those keys and that prefix, and nothing else. The tests of the report run
+the probe against `fake.S3`; they show what the probe records, never what a bucket does.
+
+A report approves only when the probe on both sides was built with `go build` from one clean
+commit. `go run` records no commit, and a checkout with uncommitted changes, an untracked file
+included, records one that is not what ran; either leaves the result without a known origin, so the run is refused as
+`INCONCLUSIVE`, as it is when the two sides are different builds, name different buckets, key
+prefixes or permanent prefixes, or carry one region label. The checks still run and are reported
+in full. No access key id or secret is written: each side replaces every credential it holds
+with `[redacted]` in whatever it prints, answers or writes.
+
+Schema `fsm.storageprobe.report/v1`. Verdicts are the printed strings: `PASS`, `FAIL`,
+`NOT-CONFIGURED`, `INCONCLUSIVE`.
+
+| Field | Meaning |
+|---|---|
+| `schema` | The report's shape. Removing or renaming a field changes it |
+| `result` | `APPROVED` or `NOT APPROVED` |
+| `approved` | Whether there is no refusal |
+| `approves` | `nothing`; `cross-region deployment on today's storage format`; or `storage format 2`. Only the last permits activation, and only a run with `FSM_PROBE_PROTECTIONS=require` and no unproven protection can say it |
+| `refusals` | Every reason the run is not approved, one line each, naming its verdict. Empty when approved |
+| `does_not_establish` | What the report must not be read as showing, by what it approves |
+| `run` | The run: `id`; `label`, the operator's `FSM_PROBE_LABEL`, one line of at most 200 bytes; `started` and `finished`, UTC, from the driver's clock; `mode`; `rounds`; `burst`; `lead_ms`; `abort_ms`; `protections`; `key_prefix`; `permanent_prefixes`; `run_prefix`, where the probe's own objects went |
+| `sides` | The two sides, the driver first, each as it described itself: `region`; `bucket`; `endpoint`; `location_constraint`; `key_prefix`; `permanent_prefixes`; `revision`, `revision_time` and `modified` from the build, with `go` the toolchain; `keys`, the worker and revoked keys by role as `given` or `absent` |
+| `location_type` | The eligibility check, in the shape of a check |
+| `checks` | Every check in the order it ran. `name`; `kind`: `verification`, `protection`, `control` (an unrouted run, which decides nothing) or `eligibility`; `counted`, whether it decides the result; `verdict` and its `meaning`; `detail`; `findings`, each with a `class` of `broken`, `misconfigured` or `unanswered`, what it is `about` and its `text`; `notes`, for a check that does not sort its observations; `controls`; `measures` |
+| `controls` | What a protection check established before trusting a refusal, each with a `name`, whether it `held` and what it `saw`. One that held is recorded too. The revocation check has none |
+| `measures` | The numbers behind a check that injects a failure: for the counter, increments sent and acknowledged per side, the highest acknowledged value, the final counter and the abort in milliseconds; for the ambiguous write, how many were interrupted, landed, were left untouched or finished first |
+| `summary` | `counted` and `uncounted`, the checks by verdict; `unproven`, each protection with no recorded pass from a side, which are also refusals |
 
 ### Benchmark acceptance
 

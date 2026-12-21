@@ -14,6 +14,22 @@
 // Credentials and the endpoint come from the standard AWS environment. The driver exits non-zero
 // if any check fails, and names the first few failures of each.
 //
+// Build it with `go build` from a clean commit and run the binary, on both machines. The report
+// records the commit the probe was built from, which the toolchain stamps into a built binary;
+// `go run` stamps none, so a run started that way performs and reports every check and approves
+// nothing, as does one built from a checkout with uncommitted changes or one whose two sides are
+// different builds. An untracked file counts as a change, so keep the binary and the reports out
+// of the checkout:
+//
+//	go build -o /tmp/storageprobe ./cmd/storageprobe
+//
+// Every run writes a JSON report, approved or not: to FSM_PROBE_REPORT, or with none given to
+// storageprobe-<run id>.approved.json or .not-approved.json in the working directory. A run whose
+// report cannot be written exits non-zero. FSM_PROBE_LABEL is one line of free text recorded in
+// it, such as which negative control the run is. The report approves the bucket the run was
+// pointed at, with those keys and that prefix, and says under "approves" what: only "storage
+// format 2" is an approval to activate it. No access key id or secret is printed or written.
+//
 // A check that does not pass says which of three things went wrong, and none of them approves a
 // bucket: FAIL, the provider does not do it; NOT-CONFIGURED, the provider can and this bucket is
 // not set up so; INCONCLUSIVE, the probe could not tell.
@@ -64,6 +80,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	awsconfig "github.com/aws/aws-sdk-go-v2/config"
@@ -143,7 +160,18 @@ type settings struct {
 
 	// keys is the other credentials this side was given, by the name a request asks for them as.
 	keys map[string]keyPair
+
+	// label is free text the operator gave the run, such as which negative control it is.
+	// reportPath is where the report goes, or empty for a name that carries the result.
+	label      string
+	reportPath string
+
+	// secrets is every credential this side holds, to keep out of what it prints and writes.
+	secrets redactor
 }
+
+// labelLimit bounds FSM_PROBE_LABEL: a label names a run, and is not a place for its output.
+const labelLimit = 200
 
 func settingsFromEnv() settings {
 	return settingsFrom(os.Getenv)
@@ -174,6 +202,8 @@ func (e environ) keyPair(who string) keyPair {
 }
 
 func settingsFrom(e environ) settings {
+	keys := map[string]keyPair{workerKey: e.keyPair(workerKey), revokedKey: e.keyPair(revokedKey)}
+	secrets := secretsFrom(e, keys)
 	return settings{
 		region:     e.or("FSM_PROBE_REGION", "here"),
 		peer:       e("FSM_PROBE_PEER"),
@@ -187,7 +217,11 @@ func settingsFrom(e environ) settings {
 		protections: e.or("FSM_PROBE_PROTECTIONS", protectionsSkipped),
 		keyPrefix:   strings.TrimSuffix(e.or("FSM_PROBE_KEY_PREFIX", "fsm/"), "/") + "/",
 		permanent:   strings.Split(e.or("FSM_PROBE_PERMANENT_PREFIXES", strings.Join(permanentPrefixes(), ",")), ","),
-		keys:        map[string]keyPair{workerKey: e.keyPair(workerKey), revokedKey: e.keyPair(revokedKey)},
+		keys:        keys,
+
+		label:      secrets.clean(e("FSM_PROBE_LABEL")),
+		reportPath: e("FSM_PROBE_REPORT"),
+		secrets:    secrets,
 	}
 }
 
@@ -200,6 +234,12 @@ func (cfg settings) validate() error {
 	}
 	if cfg.region == cfg.peerRegion {
 		return fmt.Errorf("FSM_PROBE_REGION and FSM_PROBE_PEER_REGION are both %q: a check is recorded by the side it ran from, so one side's result would stand for the other's", cfg.region)
+	}
+	if len(cfg.label) > labelLimit {
+		return fmt.Errorf("FSM_PROBE_LABEL is %d bytes, want at most %d: it names the run", len(cfg.label), labelLimit)
+	}
+	if strings.ContainsFunc(cfg.label, unicode.IsControl) {
+		return errors.New("FSM_PROBE_LABEL contains a control character: it is one line of text")
 	}
 	for who, pair := range cfg.keys {
 		if halfSet := !pair.unset() && !pair.complete(); halfSet {
@@ -279,6 +319,9 @@ type answer struct {
 
 	// Rules is the bucket's lifecycle configuration.
 	Rules []lifecycleRule `json:"rules"`
+
+	// Identity is what the answering side is, on the operation that asks where it runs.
+	Identity *identity `json:"identity,omitempty"`
 }
 
 // lifecycleRule is one lifecycle rule, reduced to what decides whether it can delete an object.
@@ -332,6 +375,10 @@ type store struct {
 
 	// keys holds a client for each of the other credentials this side was given.
 	keys map[string]*s3.Client
+
+	// self is what this side reports itself to be, and secrets what it keeps out of every answer.
+	self    identity
+	secrets redactor
 }
 
 // as is the store sending with the named credentials, or false when this side was not given them.
@@ -367,7 +414,15 @@ func newStore(ctx context.Context, bucket string, keys map[string]keyPair) (*sto
 	return s, nil
 }
 
+// do performs one operation. No answer leaves a side carrying one of its credentials: what an
+// error says is the SDK's to choose.
 func (s *store) do(ctx context.Context, r request) answer {
+	a := s.perform(ctx, r)
+	a.Err = s.secrets.clean(a.Err)
+	return a
+}
+
+func (s *store) perform(ctx context.Context, r request) answer {
 	if r.At > 0 {
 		time.Sleep(time.Until(time.UnixMilli(r.At)))
 	}
@@ -572,13 +627,14 @@ func rulePrefix(rule types.LifecycleRule) string {
 func (s *store) where(ctx context.Context) answer {
 	out, err := s.client.GetBucketLocation(ctx, &s3.GetBucketLocationInput{Bucket: &s.bucket})
 	if err != nil {
-		return answer{Err: errText(err), Status: statusOf(err), Now: nowMs()}
+		return answer{Err: errText(err), Status: statusOf(err), Identity: &s.self, Now: nowMs()}
 	}
 	location := string(out.LocationConstraint)
 	return answer{
 		OK:       true,
 		Location: location,
-		Body:     fmt.Sprintf("location=%q endpoint=%s", location, env("AWS_ENDPOINT_URL_S3", "(default)")),
+		Body:     fmt.Sprintf("location=%q endpoint=%s", location, s.self.Endpoint),
+		Identity: &s.self,
 		Now:      nowMs(),
 	}
 }
@@ -712,6 +768,8 @@ func run(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	s.self = identityOf(cfg, s.bucket, cfg.secrets.clean(env("AWS_ENDPOINT_URL_S3", "(default)")), buildInfo())
+	s.secrets = cfg.secrets
 	if cfg.peer == "" {
 		say("serving in %s on %s", cfg.region, cfg.listen)
 		return http.ListenAndServe(cfg.listen, handler(s))

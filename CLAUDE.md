@@ -179,7 +179,17 @@ backend's distributed-execution design is the active work.
   check passed and a rehearsal of that request on the probe's own object was refused on its ETag
   (`unsafeToSend`); otherwise it sends nothing and the check is `INCONCLUSIVE`. Never send a plain
   or multi-object delete at those two keys, so that those forms are refused there is inferred from
-  the policy, not measured. Its own tests run it against `fake.S3` and bend what storage answers;
+  the policy, not measured. **An approval is of the bucket the run was pointed at, with those keys and
+  that key prefix**: it does not carry to another bucket, and a change to the bucket's location
+  type, keys or lifecycle rules voids it. Every run writes a JSON report (`FSM_PROBE_REPORT`, or a
+  file named for its result; report.go), approved or not, and one that cannot be written fails the
+  run; keep the report of the run an activation rests on. **Build the probe with `go build` from a
+  clean commit on both machines**: the report records the commit from the build info, and
+  `go run`, an uncommitted change or two different builds refuse the approval as `INCONCLUSIVE`,
+  as do two sides naming different buckets, key prefixes or permanent prefixes. Only `approves:
+  "storage format 2"` permits activation. A report names keys by role and never carries an id or a
+  secret (`redactor`); a new field goes in the reference's schema table, which a test holds to the
+  struct. Its own tests run it against `fake.S3` and bend what storage answers;
   they prove the harness, never the bucket.
 - **Resource locks are deleted conditionally** (`releaseLock`, `reapTerminalLock`, through
   `deleteUnchanged`), which deviates from the RFC's unconditional DELETE and fixes a race the
