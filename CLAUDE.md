@@ -95,6 +95,9 @@ backend's distributed-execution design is the active work.
   through those, so `Wait` is typed cross-node. An error's message reaches an event or an RPC
   response only through `errorText` (`stamp`, retry's ERROR event, the Wait and ListActive replies
   in admin.go): a string that is not valid UTF-8 does not marshal.
+  A run's response is the last one a transition supplied: the COMPLETE event's `response` carries
+  presence (`optional bytes`), so a response that marshals to no bytes replaces an earlier one and
+  a transition that supplies none leaves it standing. Test a response for nil, never for length.
 - `repeat.go` — `RepeatWhile`: a repeated transition's predicate is a gate inside retry and
   outside the caller's interceptors; the run loop iterates it (`iterate`), each
   iteration's COMPLETE carries `iterations_completed`, a RepeatDone records a COMPLETE with zero

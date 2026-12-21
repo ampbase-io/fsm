@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -221,3 +222,123 @@ func testRetryErrorNotUTF8(t *testing.T, b *backend) {
 		t.Fatalf("the resumed run started from retry %d, want 1: the second ERROR event was not recorded", got)
 	}
 }
+
+// TestResponsePresence verifies the response a run finishes with is the last one a transition
+// supplied, whether or not it is empty: a response that marshals to no bytes replaces an
+// earlier one, and a transition that supplies none leaves the earlier one standing. It holds
+// for a run that finishes where it started and for one resumed straight into its finisher,
+// where the response comes off the run's record.
+func TestResponsePresence(t *testing.T) { runBackends(t, testResponsePresence) }
+
+func testResponsePresence(t *testing.T, b *backend) {
+	// The response type is a protobuf message, whose zero value marshals to no bytes at all.
+	type W = fsmv1.StateEvent
+	full := func() *Response[W] { return NewResponse(&W{State: "first"}) }
+	empty := func() *Response[W] { return NewResponse(&W{}) }
+	none := func() *Response[W] { return nil }
+	fullBytes, err := (&protoBinaryCodec{}).Marshal(&W{State: "first"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		name          string
+		first, second func() *Response[W]
+		want          []byte
+		wantState     string
+	}{
+		{name: "a response then an empty one", first: full, second: empty, want: nil},
+		{name: "a response then none", first: full, second: none, want: fullBytes, wantState: "first"},
+		{name: "an empty response alone", first: none, second: empty, want: nil},
+	} {
+		for _, interrupted := range []bool{false, true} {
+			name := tc.name + ", finished where it started"
+			if interrupted {
+				name = tc.name + ", resumed into the finisher"
+			}
+			t.Run(name, func(t *testing.T) {
+				ctx := context.Background()
+				action := fmt.Sprintf("presence-%d", presenceRuns.Add(1))
+
+				// When interrupted, the first manager's finalizer panics until the manager
+				// shuts down, so the run stops between its last COMPLETE and its FINISH.
+				var (
+					resumed atomic.Bool
+					entered = make(chan struct{}, 1)
+					sawW    = make(chan string, 1)
+				)
+				resumed.Store(!interrupted)
+				register := func(m *Manager) (Start[W, W], Resume, error) {
+					return m.Register[W, W](action).
+						Start("first", func(ctx context.Context, req *Request[W, W]) (*Response[W], error) {
+							return tc.first(), nil
+						}).
+						To("second", func(ctx context.Context, req *Request[W, W]) (*Response[W], error) {
+							return tc.second(), nil
+						}).
+						End("done", WithFinalizers(func(ctx context.Context, req *Request[W, W], _ RunErr) {
+							if resumed.Load() {
+								sawW <- req.W.Msg.GetState()
+								return
+							}
+							select {
+							case entered <- struct{}{}:
+							default:
+							}
+							panic("interrupted before FINISH")
+						})).
+						Build(ctx)
+				}
+
+				// Every subtest shares the backend, and BoltDB admits one manager at a time.
+				m, stop := b.newManager(nil)
+				defer func() { stop() }()
+				start, _, err := register(m)
+				if err != nil {
+					t.Fatalf("failed to build FSM: %v", err)
+				}
+				version, err := start(ctx, "presence-1", NewRequest(&W{}, &W{}))
+				if err != nil {
+					t.Fatalf("failed to start FSM: %v", err)
+				}
+				if interrupted {
+					<-entered
+					stop()
+					resumed.Store(true)
+					var resume Resume
+					m, stop = b.newManager(nil)
+					if _, resume, err = register(m); err != nil {
+						t.Fatalf("failed to rebuild FSM: %v", err)
+					}
+					if err := resume(ctx); err != nil {
+						t.Fatalf("failed to resume: %v", err)
+					}
+				}
+				waitCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+				defer cancel()
+				if err := m.Wait(waitCtx, version); err != nil {
+					t.Fatalf("run completed with error: %v", err)
+				}
+
+				// The response the finalizer is handed is the one the run finishes with.
+				if got := <-sawW; got != tc.wantState {
+					t.Errorf("the finalizer saw the response %q, want %q", got, tc.wantState)
+				}
+				result, err := m.RunResult(ctx, version)
+				if err != nil || !bytes.Equal(result, tc.want) {
+					t.Errorf("RunResult = %q, %v; want %q", result, err, tc.want)
+				}
+				he, err := m.store.History(ctx, version)
+				if err != nil {
+					t.Fatalf("History: %v", err)
+				}
+				if got := he.GetLastEvent().GetResponse(); !bytes.Equal(got, tc.want) {
+					t.Errorf("History's FINISH response = %q, want %q", got, tc.want)
+				}
+			})
+		}
+	}
+}
+
+// presenceRuns numbers testResponsePresence's FSMs, so each subtest registers its own.
+var presenceRuns atomic.Int32
