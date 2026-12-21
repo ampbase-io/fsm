@@ -877,11 +877,14 @@ func run(ctx context.Context, request AnyRequest, m *Manager, r runner, ri *runI
 	logger := m.logger.With(runAttr(run))
 
 	runFn := func() {
-		defer span.End()
 		if !m.beginExecution(run) {
 			logger.WarnContext(ctx, "run lease lost before dispatch")
+			span.End()
 			return
 		}
+		// The slot, and before it the registration, are the last two things this goroutine gives
+		// up: everything else it does on its way out, the span's End included, happens while a
+		// second dispatch of the run is still refused.
 		defer m.endExecution(run)
 
 		// What stops the run and what halts its transitions are different events: runCtx ends on
@@ -890,18 +893,22 @@ func run(ctx context.Context, request AnyRequest, m *Manager, r runner, ri *runI
 		ctx, cancel := context.WithCancelCause(runCtx)
 
 		mb := newMailbox(ri.signals, ri.consumedSignals, logger)
-		defer mb.close()
 		request.withMailbox(mb)
 
+		// The mailbox closes while its handle is still registered. A signal or a sweep that finds
+		// the handle then is a no-op on the closed mailbox, as a cancel is on the stopped context.
+		cleanup := func() {
+			stop(nil)
+			mb.close()
+			span.End()
+		}
 		if !m.register(runVersion, runHandle{token: run.token, cancel: cancel, stop: stop, mailbox: mb}) {
 			m.refuseDispatch(ctx, logger, run)
-			stop(nil)
+			cleanup()
 			return
 		}
-		defer func() {
-			m.deregister(runVersion)
-			stop(nil)
-		}()
+		defer m.deregister(runVersion)
+		defer cleanup()
 
 		m.loadSignals(ctx, runVersion, mb)
 		if err := m.beginRun(ctx, request); err != nil {

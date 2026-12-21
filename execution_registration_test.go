@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -13,6 +15,8 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	smithyhttp "github.com/aws/smithy-go/transport/http"
 	"github.com/oklog/ulid/v2"
+	"go.opentelemetry.io/otel/trace"
+	"go.opentelemetry.io/otel/trace/noop"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -93,6 +97,17 @@ func testResumeDoesNotRedispatchExecutingRun(t *testing.T, b *backend) {
 
 	if err := resume(ctx); err != nil {
 		t.Fatalf("resume: %v", err)
+	}
+	// The duplicate resume read the executing run again; its row still says it is running, so
+	// nothing takes it for a run that never started.
+	if bolt, ok := m.store.(*boltStore); ok {
+		row, err := runRow(bolt.memDB.Txn(false), version)
+		if err != nil {
+			t.Fatalf("row: %v", err)
+		}
+		if row.State != fsmv1.RunState_RUN_STATE_RUNNING {
+			t.Fatalf("expected the executing run's row still RUNNING after a second resume, got %s", row.State)
+		}
 	}
 	// A second dispatch does not block, so it would finish the run under the first.
 	waitCtx, cancel := context.WithTimeout(ctx, 200*time.Millisecond)
@@ -479,4 +494,141 @@ func TestSlotHeldThroughFinish(t *testing.T) {
 	s := m.store.(*objectStore)
 	eventually(t, 5*time.Second, func() bool { return checked.Load() && slotFree(s, version) },
 		"the finished run's slot was never freed")
+}
+
+// parkingTracer hands the first span it starts for one FSM an End that reports on parked and then
+// waits for release; every other span is a no-op.
+type parkingTracer struct {
+	noop.Tracer
+	suffix  string
+	armed   atomic.Bool
+	parked  chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+// newParkingTracer parks the span of the FSM registered under action, and releases it when the
+// test ends if the test has not.
+func newParkingTracer(t *testing.T, action string) *parkingTracer {
+	p := &parkingTracer{suffix: "." + action, parked: make(chan struct{}), release: make(chan struct{})}
+	p.armed.Store(true)
+	t.Cleanup(p.resume)
+	return p
+}
+
+func (p *parkingTracer) resume() { p.once.Do(func() { close(p.release) }) }
+
+func (p *parkingTracer) Start(ctx context.Context, name string, opts ...trace.SpanStartOption) (context.Context, trace.Span) {
+	ctx, span := p.Tracer.Start(ctx, name, opts...)
+	if !strings.HasSuffix(name, p.suffix) || !p.armed.CompareAndSwap(true, false) {
+		return ctx, span
+	}
+	return ctx, parkingSpan{Span: span, tracer: p}
+}
+
+type parkingSpan struct {
+	trace.Span
+	tracer *parkingTracer
+}
+
+func (s parkingSpan) End(...trace.SpanEndOption) {
+	close(s.tracer.parked)
+	<-s.tracer.release
+}
+
+// TestRegisteredThroughSpanEnd verifies the registration is the goroutine's until everything
+// else it does on its way out is done: while a finished run's span is still ending, the run is
+// registered, and it is not once the span has ended.
+func TestRegisteredThroughSpanEnd(t *testing.T) {
+	t.Parallel()
+	runBackends(t, testRegisteredThroughSpanEnd)
+}
+
+func testRegisteredThroughSpanEnd(t *testing.T, b *backend) {
+	t.Parallel()
+	ctx := context.Background()
+	m, _ := b.newManager(nil)
+	tracer := newParkingTracer(t, "ending")
+	m.tracer = tracer
+
+	unblock := make(chan struct{})
+	close(unblock)
+	start, _, _, _ := countingFSM(t, m, "ending", make(chan struct{}, 1), unblock)
+
+	version, err := start(ctx, "ending-1", NewRequest(&orderReq{}, &orderResp{}))
+	if err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	if err := m.Wait(ctx, version); err != nil {
+		t.Fatalf("wait: %v", err)
+	}
+	within(t, tracer.parked, 5*time.Second, "the run's span to end")
+	if _, executing := m.executing(version); !executing {
+		t.Fatal("expected the run registered while its span is ending")
+	}
+
+	tracer.resume()
+	eventually(t, 5*time.Second, func() bool {
+		_, executing := m.executing(version)
+		return !executing
+	}, "the run stayed registered after its goroutine returned")
+}
+
+// TestUnwindingRunIsNotClaimedThroughSpanEnd verifies the slot is the goroutine's until
+// everything else it does on its way out is done: a run this node lost, whose goroutine has left
+// its transitions and is ending its span, is registered and not claimable, and the claim pass
+// writes nothing for it; the pass after the span has ended claims and executes it. Object
+// backend only.
+func TestUnwindingRunIsNotClaimedThroughSpanEnd(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	b := newObjectBackendWith(t, func(cfg *ObjectStorageConfig) {
+		// The test drives the heartbeat and the claim pass itself.
+		cfg.HeartbeatPeriod = time.Hour
+		cfg.ClaimInterval = time.Hour
+	})
+	m, _ := b.newManager(nil)
+	s := m.store.(*objectStore)
+	tracer := newParkingTracer(t, "unwinding")
+	m.tracer = tracer
+
+	entered, unblock := make(chan struct{}, 1), make(chan struct{})
+	start, _, entries, peak := countingFSM(t, m, "unwinding", entered, unblock)
+
+	version, err := start(ctx, "unwinding-1", NewRequest(&orderReq{}, &orderResp{}))
+	if err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	within(t, entered, 5*time.Second, "the run's first execution")
+
+	peerTakesOver(t, s, version)
+	s.extendLeases(ctx)
+	m.cancelUnleased(s)
+	peerHandsBack(t, s, version)
+	released := mustManifest(t, s, version)
+
+	close(unblock)
+	within(t, tracer.parked, 5*time.Second, "the lost run's span to end")
+	if _, executing := m.executing(version); !executing {
+		t.Fatal("expected the run registered while its span is ending")
+	}
+	if slotFree(s, version) {
+		t.Fatal("expected the slot held while the run's span is ending")
+	}
+	m.claimPass(ctx, s)
+	if got := mustManifest(t, s, version); !proto.Equal(got, released) {
+		t.Fatalf("the claim pass wrote the manifest of a run whose goroutine had not returned: owner %q at epoch %d", got.GetOwnerNode(), got.GetLeaseEpoch())
+	}
+
+	tracer.resume()
+	eventually(t, 5*time.Second, func() bool {
+		m.claimPass(ctx, s)
+		return entries.Load() == 2
+	}, "the run was never claimed and executed after its goroutine returned")
+	if err := m.Wait(ctx, version); err != nil {
+		t.Fatalf("wait: %v", err)
+	}
+	if got := peak.Load(); got != 1 {
+		t.Fatalf("expected one execution at a time, saw %d at once", got)
+	}
 }
