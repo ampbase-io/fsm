@@ -16,15 +16,20 @@ import (
 	fsmv1 "github.com/ampbase-io/fsm/gen/fsm/v1"
 )
 
-// refusingAppender answers every ERROR append with err, and counts them.
+// refusingAppender answers every ERROR append with err, and counts them. An operator's cancel
+// lands during the append when cancel is set.
 type refusingAppender struct {
 	err     error
+	cancel  context.CancelCauseFunc
 	appends atomic.Int32
 }
 
 func (a *refusingAppender) Append(_ context.Context, _ Run, event *fsmv1.StateEvent) (ulid.ULID, error) {
 	if event.GetType() == fsmv1.EventType_EVENT_TYPE_ERROR {
 		a.appends.Add(1)
+		if a.cancel != nil {
+			a.cancel(&CancelError{})
+		}
 	}
 	return ulid.ULID{}, a.err
 }
@@ -32,22 +37,31 @@ func (a *refusingAppender) Append(_ context.Context, _ Run, event *fsmv1.StateEv
 // TestRetryStopsWhenErrorAppendIsRefused verifies a failed attempt whose ERROR event the store
 // refuses, because the run was taken over or has finished, ends the retries there: the body
 // does not run again, and the stop does not wait out the backoff. An append that merely failed
-// is not a refusal, and the transition retries as before.
+// is not a refusal, and the transition retries as before. A cancel that lands during the append
+// does not turn a refusal into the run's outcome.
 func TestRetryStopsWhenErrorAppendIsRefused(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
 		appendErr error
+		canceled  bool
 		wantCalls int32
 		wantErr   error
 	}{
 		{name: "the run has finished", appendErr: fmt.Errorf("append: %w", errRunSettled), wantCalls: 1, wantErr: errRunSettled},
 		{name: "the lease is lost", appendErr: fmt.Errorf("append: %w", ErrLeaseLost), wantCalls: 1, wantErr: ErrLeaseLost},
+		{name: "the run has finished as a cancel lands", appendErr: errRunSettled, canceled: true, wantCalls: 1, wantErr: errRunSettled},
+		{name: "the lease is lost as a cancel lands", appendErr: ErrLeaseLost, canceled: true, wantCalls: 1, wantErr: ErrLeaseLost},
 		{name: "storage failed", appendErr: errors.New("storage unavailable"), wantCalls: 2},
 		{name: "storage canceled", appendErr: context.Canceled, wantCalls: 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancelCause(context.Background())
+				defer cancel(nil)
 				store := &refusingAppender{err: tc.appendErr}
+				if tc.canceled {
+					store.cancel = cancel
+				}
 				req := NewRequest(&orderReq{}, &orderResp{})
 				req.withLogger(slog.New(slog.DiscardHandler))
 
@@ -61,12 +75,12 @@ func TestRetryStopsWhenErrorAppendIsRefused(t *testing.T) {
 				tracer := tracenoop.NewTracerProvider().Tracer("fsm")
 
 				began := time.Now()
-				_, err := retry(tracer, testInstruments(t), store)(body)(context.Background(), req)
+				_, err := retry(tracer, testInstruments(t), store)(body)(ctx, req)
 
 				if got := calls.Load(); got != tc.wantCalls {
 					t.Errorf("the body ran %d times, want %d", got, tc.wantCalls)
 				}
-				if !errors.Is(err, tc.wantErr) {
+				if !errors.Is(err, tc.wantErr) || isHalt(err) {
 					t.Errorf("retry returned %v, want %v", err, tc.wantErr)
 				}
 				if got := store.appends.Load(); got != 1 {

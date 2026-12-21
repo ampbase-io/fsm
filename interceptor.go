@@ -293,13 +293,16 @@ func retry(tracer trace.Tracer, instruments *instruments, store appender) Transi
 
 // endedByContext reports whether the transition's context, not an attempt, ended the retries:
 // err is then a bare error no attempt classified — RetryNotify's own ctx.Err() from its sleep,
-// or the last attempt's — rather than a halt an attempt recorded or a lost lease, which passes
-// through unrecorded. Such an end is the transition's outcome when an operator canceled it.
+// or the last attempt's — rather than a halt an attempt recorded. Such an end is the
+// transition's outcome when an operator canceled it. A refused append is an answer whatever the
+// context did meanwhile, and passes through unrecorded: a run whose lease is lost is another
+// node's to cancel, and one that has finished has an outcome no cancel can replace. Taken for a
+// cancel, either would have this node run finalizers for a run that is not its own.
 func endedByContext(ctx context.Context, err error) bool {
 	if err == nil || ctx.Err() == nil {
 		return false
 	}
-	return !isHalt(err) && !errors.Is(err, ErrLeaseLost)
+	return !isHalt(err) && !errors.Is(err, ErrLeaseLost) && !errors.Is(err, errRunSettled)
 }
 
 // haltOnCancel turns err into a halt carrying the operator's reason when ctx was ended by
