@@ -5,6 +5,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/aws/aws-sdk-go-v2/service/s3"
@@ -142,5 +143,47 @@ func TestDeleteFaultsApplyInOrder(t *testing.T) {
 	}
 	if !gone() {
 		t.Fatal("a delete whose answer was lost did not remove the object")
+	}
+}
+
+// Capture the test failure even when a caller ignores the storage error.
+type writeCheck struct {
+	testing.TB
+	reported atomic.Bool
+}
+
+func (c *writeCheck) Errorf(string, ...any) { c.reported.Store(true) }
+
+func TestProtectedWrites(t *testing.T) {
+	for _, key := range []string{"nodes/a", "fsm/nodes-epoch", "custom/prefix/format", "custom/runs/v"} {
+		t.Run(key, func(t *testing.T) {
+			check := &writeCheck{TB: t}
+			f := NewS3(check)
+			bucket := f.Bucket()
+			client := f.Client()
+			create := "*"
+			in := &s3.PutObjectInput{Bucket: &bucket, Key: &key, IfNoneMatch: &create}
+			first, err := client.PutObject(t.Context(), in)
+			if err != nil {
+				t.Fatal(err)
+			}
+			in.IfNoneMatch, in.IfMatch = nil, first.ETag
+			if _, err := client.PutObject(t.Context(), in); err != nil || check.reported.Load() {
+				t.Fatalf("conditional write rejected: %v", err)
+			}
+
+			in.IfMatch = nil
+			if _, err := client.PutObject(t.Context(), in); err == nil || !check.reported.Load() {
+				t.Error("unconditional PUT escaped the guard")
+			}
+			check.reported.Store(false)
+			source := bucket + "/other"
+			_, err = client.CopyObject(t.Context(), &s3.CopyObjectInput{
+				Bucket: &bucket, Key: &key, CopySource: &source, CopySourceIfMatch: first.ETag,
+			})
+			if err == nil || !check.reported.Load() {
+				t.Error("source condition allowed an unguarded destination overwrite")
+			}
+		})
 	}
 }

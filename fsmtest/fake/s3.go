@@ -30,6 +30,7 @@ const bucket = "test-bucket"
 // land a write at an exact point inside a CAS loop, or fail one operation, instead of racing on
 // timing.
 type S3 struct {
+	t       testing.TB
 	mu      sync.Mutex
 	objects map[string][]byte
 	revs    map[string]int
@@ -73,7 +74,7 @@ type S3 struct {
 func NewS3(t testing.TB) *S3 {
 	t.Helper()
 
-	f := &S3{objects: map[string][]byte{}, revs: map[string]int{}}
+	f := &S3{t: t, objects: map[string][]byte{}, revs: map[string]int{}}
 	f.server = httptest.NewServer(f.Handler(bucket))
 	t.Cleanup(f.server.Close)
 	return f
@@ -233,15 +234,36 @@ func (f *S3) Handler(bucket string) http.Handler {
 	})
 }
 
+// The fake serves arbitrary configured prefixes. Match whole key components.
+func protectedKey(key string) bool {
+	for {
+		part, rest, more := strings.Cut(key, "/")
+		if !more {
+			return part == "format" || part == "nodes-epoch"
+		}
+		if part == "nodes" || part == "runs" {
+			return true
+		}
+		key = rest
+	}
+}
+
 // put applies a write under its If-None-Match: * or If-Match condition, then the armed faults:
 // Conflicts refuses before applying, LostPuts and ErroredPuts refuse after. Callers hold f.mu.
 func (f *S3) put(w http.ResponseWriter, r *http.Request, key string) {
+	// Tigris cannot enforce destination preconditions by policy. Fail the test
+	// even if the caller ignores the error. Copy source conditions do not count.
+	ifNoneMatch, ifMatch := r.Header.Get("If-None-Match") == "*", r.Header.Get("If-Match")
+	if protectedKey(key) && !ifNoneMatch && (ifMatch == "" || ifMatch == "*") {
+		f.t.Errorf("missing destination precondition for %q", key)
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
 	f.puts++
 	if f.failPut != "" && key == f.failPut {
 		w.WriteHeader(http.StatusForbidden) // a client error: the SDK's retryer does not stretch the test
 		return
 	}
-	ifNoneMatch, ifMatch := r.Header.Get("If-None-Match") == "*", r.Header.Get("If-Match")
 	conditional := ifNoneMatch || ifMatch != ""
 	if conditional && f.Conflicts > 0 {
 		f.Conflicts--
