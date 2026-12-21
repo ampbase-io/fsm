@@ -145,6 +145,8 @@ type Manager struct {
 
 // runHandle is the two ways an executing run can be ended.
 type runHandle struct {
+	token *acquisition
+
 	// cancel halts the run's transitions on an operator's cancel; its finalizers still run.
 	cancel context.CancelCauseFunc
 
@@ -569,15 +571,6 @@ func (m *Manager) cancelRunning(version ulid.ULID, cause error) bool {
 	}
 	run.cancel(cause)
 	return true
-}
-
-// stopRunning ends the run with the given cause, if this Manager is executing it.
-func (m *Manager) stopRunning(version ulid.ULID, cause error) {
-	run, ok := m.executing(version)
-	if !ok {
-		return
-	}
-	run.stop(cause)
 }
 
 func (m *Manager) executing(version ulid.ULID) (runHandle, bool) {

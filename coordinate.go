@@ -4,10 +4,7 @@ import (
 	"context"
 	"maps"
 	"math/rand/v2"
-	"slices"
 	"time"
-
-	"github.com/oklog/ulid/v2"
 )
 
 // leaseCoordinator is everything one heartbeat-and-claim pass drives. Only the coordinate loop
@@ -36,20 +33,18 @@ type runClaimer interface {
 
 // fencer is a backend that fences runs by lease epoch.
 type fencer interface {
-	// ownedEpoch reports the epoch this node holds the run's lease at, and whether it holds it —
-	// the fencing token surfaced to handlers.
-	ownedEpoch(version ulid.ULID) (int64, bool)
+	holds(token *acquisition) bool
 }
 
 // cancelSweeper is the coordinate loop's cancel-sweep view: find the cancels covering runs this
 // node owns and drive each owned-but-idle run to a terminal canceled state.
 type cancelSweeper interface {
 	// pendingCancellations returns the cancel sentinels covering runs this node owns — keyed by
-	// run version, valued by cause — from one keys-only listing of the cancel prefix
+	// acquisition, valued by cause — from one keys-only listing of the cancel prefix
 	// intersected with the owned set.
-	pendingCancellations(ctx context.Context) (map[ulid.ULID]error, error)
+	pendingCancellations(ctx context.Context) (map[*acquisition]error, error)
 	// cancelOwnedRun drives an owned-but-not-executing run to a terminal canceled state.
-	cancelOwnedRun(ctx context.Context, version ulid.ULID, cause error) error
+	cancelOwnedRun(ctx context.Context, token *acquisition, cause error) error
 }
 
 // claimWakeDelay is the small, jittered pause before an idle worker scans on a pending-event
@@ -192,11 +187,12 @@ func (m *Manager) sweepCancellations(ctx context.Context, sweeper cancelSweeper)
 		m.logger.ErrorContext(ctx, "cancel sweep failed", "error", err)
 		return
 	}
-	for version, cause := range cancels {
+	for token, cause := range cancels {
+		version := token.version
 		if m.cancelRunning(version, cause) {
 			continue
 		}
-		if err := sweeper.cancelOwnedRun(ctx, version, cause); err != nil {
+		if err := sweeper.cancelOwnedRun(ctx, token, cause); err != nil {
 			m.logger.ErrorContext(ctx, "failed to cancel owned run", "error", err, versionAttr(version))
 		}
 	}
@@ -219,19 +215,16 @@ func stoppedTimer() *time.Timer {
 // deregistered) may be swept benignly: its durable writes are done, and Append is
 // cancellation-immune regardless.
 func (m *Manager) cancelUnleased(f fencer) {
-	for _, version := range m.runningVersions() {
-		if _, owned := f.ownedEpoch(version); owned {
+	m.mu.RLock()
+	running := maps.Clone(m.running)
+	m.mu.RUnlock()
+	for version, handle := range running {
+		if f.holds(handle.token) {
 			continue
 		}
 		m.logger.Warn("run lease lost", versionAttr(version))
-		m.stopRunning(version, ErrLeaseLost)
+		handle.stop(ErrLeaseLost)
 	}
-}
-
-func (m *Manager) runningVersions() []ulid.ULID {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	return slices.Collect(maps.Keys(m.running))
 }
 
 // claimPass claims and dispatches eligible runs across every registered FSM.

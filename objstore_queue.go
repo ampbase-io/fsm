@@ -186,15 +186,14 @@ func (s *objectStore) releaseQueued(ctx context.Context, name string, version ul
 // heartbeatQueues refreshes this node's roster entries in every queue it holds admitted runs in,
 // and reclaims stale entries, as one CAS per queue. It upserts — a job for an owned run that is
 // missing is re-added — so a rare roster/lease miscount from a takeover race self-heals: it only
-// asserts jobs for runs whose lease this node still holds. Driven from extendLeases after lost
-// leases are dropped, so it never re-warms a slot this node is losing.
+// asserts jobs whose captured acquisition is still held at the time of the CAS attempt.
 func (s *objectStore) heartbeatQueues(ctx context.Context) {
-	for name, versions := range s.ownedByQueue() {
+	for name, tokens := range s.ownedByQueue() {
 		// A heartbeat always rewrites now into this node's entries, so the CAS always writes; it
 		// reclaims any stale entries it passes over on the way.
 		_, err := s.casQueue(ctx, name, func(q *fsmv1.QueueFile) error {
 			s.reclaimStaleJobs(q)
-			s.refreshOwnedJobs(q, versions)
+			s.refreshOwnedJobs(q, tokens)
 			return nil
 		})
 		switch {
@@ -230,12 +229,16 @@ func (s *objectStore) reclaimStaleJobs(q *fsmv1.QueueFile) bool {
 	return removed
 }
 
-// refreshOwnedJobs upserts this node's roster entries for versions — refreshing a present job's
+// refreshOwnedJobs upserts this node's roster entries for held acquisitions — refreshing a present job's
 // heartbeat, re-adding a missing one, and reclaiming one currently attributed to another node
 // (this node holds the run's lease, so it is the true owner).
-func (s *objectStore) refreshOwnedJobs(q *fsmv1.QueueFile, versions []ulid.ULID) {
+func (s *objectStore) refreshOwnedJobs(q *fsmv1.QueueFile, tokens []*acquisition) {
 	now := time.Now().UnixMilli()
-	for _, version := range versions {
+	for _, token := range tokens {
+		if !s.holds(token) {
+			continue
+		}
+		version := token.version
 		job := findJob(q, version)
 		if job == nil {
 			q.Jobs = append(q.Jobs, &fsmv1.QueueJob{RunVersion: versionBytes(version), OwnerNode: s.node, Heartbeat: now})

@@ -49,13 +49,13 @@ func (s *objectStore) requestCancel(ctx context.Context, version ulid.ULID, caus
 	return nil
 }
 
-// pendingCancellations returns the cancel sentinels covering runs this node owns — keyed by run
-// version, valued by cause — as ONE keys-only listing of the cancel/ prefix intersected with the
+// pendingCancellations returns the cancel sentinels covering runs this node owns — keyed by
+// acquisition, valued by cause — as ONE keys-only listing of the cancel/ prefix intersected with the
 // owned set. The sentinel body (the cause) is fetched only on a match, so the check costs one
 // list plus a GET per owned cancel, never a GET per run. Sentinels for runs another node owns
 // are that node's concern; a sentinel for a terminal run is inert here (its run is unowned) and
 // waits for retention to prune the cancel/ prefix.
-func (s *objectStore) pendingCancellations(ctx context.Context) (map[ulid.ULID]error, error) {
+func (s *objectStore) pendingCancellations(ctx context.Context) (map[*acquisition]error, error) {
 	owned := s.snapshotOwned()
 	if len(owned) == 0 {
 		return nil, nil
@@ -65,14 +65,15 @@ func (s *objectStore) pendingCancellations(ctx context.Context) (map[ulid.ULID]e
 		return nil, err
 	}
 
-	cancels := map[ulid.ULID]error{}
+	cancels := map[*acquisition]error{}
 	for _, key := range keys {
 		version, err := versionFromKey(key)
 		if err != nil {
 			s.logger.WarnContext(ctx, "malformed cancel sentinel key", "error", err, "key", key)
 			continue
 		}
-		if _, ok := owned[version]; !ok {
+		token, ok := owned[version]
+		if !ok {
 			continue
 		}
 		body, _, err := s.getObject(ctx, key)
@@ -80,7 +81,7 @@ func (s *objectStore) pendingCancellations(ctx context.Context) (map[ulid.ULID]e
 			s.logger.ErrorContext(ctx, "failed to read cancel sentinel", "error", err, "key", key)
 			continue
 		}
-		cancels[version] = &CancelError{Reason: string(body)}
+		cancels[token] = &CancelError{Reason: string(body)}
 	}
 	return cancels, nil
 }
@@ -92,10 +93,11 @@ func (s *objectStore) pendingCancellations(ctx context.Context) (map[ulid.ULID]e
 // run and no finalizers fire, because nothing has happened that needs finalizing. A run that has
 // started — a takeover not yet dispatched — or gone terminal, or that this node no longer owns,
 // is left alone.
-func (s *objectStore) cancelOwnedRun(ctx context.Context, version ulid.ULID, cause error) error {
-	if _, ok := s.ownedEpoch(version); !ok {
+func (s *objectStore) cancelOwnedRun(ctx context.Context, token *acquisition, cause error) error {
+	if !s.holds(token) {
 		return nil
 	}
+	version := token.version
 	manifest, _, err := s.getManifest(ctx, version)
 	switch {
 	case errors.Is(err, ErrFsmNotFound):
@@ -110,6 +112,7 @@ func (s *objectStore) cancelOwnedRun(ctx context.Context, version ulid.ULID, cau
 	}
 
 	run := runFromManifest(version, manifest)
+	run.token = token
 	run.fsmErr = RunErr{Err: halt(cause), State: cancelBeforeExecState}
 	run.unstarted = true
 	event := finishEvent(run, cancelBeforeExecState)
@@ -134,7 +137,7 @@ func (s *objectStore) cancelOwnedRun(ctx context.Context, version ulid.ULID, cau
 // belongs to whichever node takes it over, and either way the sentinel reaches it through its
 // context; or it has gone terminal.
 func (s *objectStore) cancelPending(ctx context.Context, version ulid.ULID, cause error) error {
-	manifest, err := s.claimPending(ctx, version)
+	token, err := s.claimPending(ctx, version)
 	switch {
 	case errors.Is(err, errClaimLost), errors.Is(err, ErrFsmNotFound):
 		return nil
@@ -142,10 +145,10 @@ func (s *objectStore) cancelPending(ctx context.Context, version ulid.ULID, caus
 		return err
 	}
 
-	if err := s.cancelOwnedRun(ctx, version, cause); err != nil {
+	if err := s.cancelOwnedRun(ctx, token, cause); err != nil {
 		// The lease was taken to settle the run, not to execute it: held, the heartbeat would
 		// extend it for as long as this node lives and no other node could take the run over.
-		s.releaseLease(ctx, version, manifest.GetLeaseEpoch())
+		s.releaseLease(ctx, token, 0)
 		return err
 	}
 	return nil

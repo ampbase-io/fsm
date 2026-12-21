@@ -42,33 +42,21 @@ func (s *stubCoordinator) claimRuns(context.Context, []fsmKey) ([]claimedRun, er
 	return nil, nil
 }
 
-func (s *stubCoordinator) ownedEpoch(version ulid.ULID) (int64, bool) {
-	if !s.held[version] {
-		return 0, false
-	}
-	return 1, true
-}
+func (s *stubCoordinator) holds(token *acquisition) bool { return s.held[token.version] }
 
 func (s *stubCoordinator) coordinationIntervals() (time.Duration, time.Duration) {
 	return time.Hour, time.Hour
 }
 
-func (s *stubCoordinator) pendingCancellations(context.Context) (map[ulid.ULID]error, error) {
+func (s *stubCoordinator) pendingCancellations(context.Context) (map[*acquisition]error, error) {
 	return nil, nil
 }
 
-func (s *stubCoordinator) cancelOwnedRun(context.Context, ulid.ULID, error) error { return nil }
+func (s *stubCoordinator) cancelOwnedRun(context.Context, *acquisition, error) error { return nil }
 
-// heldLeases is a minimal fencer — the run versions this node is treated as owning — so
-// cancelUnleased can be driven with just the ownership seam it uses, not a whole coordinator.
-type heldLeases map[ulid.ULID]bool
+type leaseCheck func(*acquisition) bool
 
-func (h heldLeases) ownedEpoch(version ulid.ULID) (int64, bool) {
-	if !h[version] {
-		return 0, false
-	}
-	return 1, true
-}
+func (check leaseCheck) holds(token *acquisition) bool { return check(token) }
 
 // wakeCoordinator counts claim passes. It embeds stubCoordinator — whose intervals are an hour,
 // so the periodic scan never fires and only the pending wakeup drives a pass — and inherits any
@@ -171,10 +159,10 @@ func TestCancelUnleased(t *testing.T) {
 	unleasedCtx, unleasedCancel := context.WithCancelCause(context.Background())
 	defer leasedCancel(nil)
 	defer unleasedCancel(nil)
-	m.running[leased] = runHandle{stop: leasedCancel}
-	m.running[unleased] = runHandle{stop: unleasedCancel}
+	m.running[leased] = runHandle{token: &acquisition{version: leased}, stop: leasedCancel}
+	m.running[unleased] = runHandle{token: &acquisition{version: unleased}, stop: unleasedCancel}
 
-	m.cancelUnleased(heldLeases{leased: true})
+	m.cancelUnleased(leaseCheck(func(token *acquisition) bool { return token.version == leased }))
 
 	if err := leasedCtx.Err(); err != nil {
 		t.Fatalf("expected the leased run left running, got %v", err)
@@ -191,16 +179,17 @@ func TestCancelUnleased(t *testing.T) {
 // run driven through cancelOwnedRun, and an optional set whose cancellation fails — enough to
 // assert the sweep's routing and its resilience without an object store.
 type cancelStub struct {
-	pending      map[ulid.ULID]error
+	pending      map[*acquisition]error
 	failOn       map[ulid.ULID]bool
 	ownedCancels []ulid.ULID
 }
 
-func (c *cancelStub) pendingCancellations(context.Context) (map[ulid.ULID]error, error) {
+func (c *cancelStub) pendingCancellations(context.Context) (map[*acquisition]error, error) {
 	return c.pending, nil
 }
 
-func (c *cancelStub) cancelOwnedRun(_ context.Context, version ulid.ULID, _ error) error {
+func (c *cancelStub) cancelOwnedRun(_ context.Context, token *acquisition, _ error) error {
+	version := token.version
 	c.ownedCancels = append(c.ownedCancels, version)
 	if c.failOn[version] {
 		return errors.New("cancel owned run failed")
@@ -221,9 +210,9 @@ func TestSweepCancellationsRoutesByExecution(t *testing.T) {
 		logger:  slog.Default(),
 		running: map[ulid.ULID]runHandle{executing: {cancel: execCancel}},
 	}
-	stub := &cancelStub{pending: map[ulid.ULID]error{
-		executing: errors.New("stop executing"),
-		queued:    errors.New("stop queued"),
+	stub := &cancelStub{pending: map[*acquisition]error{
+		{version: executing}: errors.New("stop executing"),
+		{version: queued}:    errors.New("stop queued"),
 	}}
 
 	m.sweepCancellations(context.Background(), stub)
@@ -249,7 +238,7 @@ func TestSweepCancellationsContinuesPastFailure(t *testing.T) {
 		running: map[ulid.ULID]runHandle{}, // neither is executing → both go through cancelOwnedRun
 	}
 	stub := &cancelStub{
-		pending: map[ulid.ULID]error{first: errors.New("stop first"), second: errors.New("stop second")},
+		pending: map[*acquisition]error{{version: first}: errors.New("stop first"), {version: second}: errors.New("stop second")},
 		failOn:  map[ulid.ULID]bool{first: true, second: true},
 	}
 
@@ -334,5 +323,28 @@ func TestCoordinateStopsPromptly(t *testing.T) {
 	stop()
 	if elapsed := time.Since(begun); elapsed > 2*time.Second {
 		t.Fatalf("shutdown with an active coordinate loop took %s", elapsed)
+	}
+}
+
+func TestLeaseLossStopsCapturedExecution(t *testing.T) {
+	version := ulid.Make()
+	old := &acquisition{version: version, leaseEpoch: 1}
+	next := &acquisition{version: version, leaseEpoch: 2}
+	first, stopFirst := context.WithCancelCause(t.Context())
+	defer stopFirst(nil)
+	second, stopSecond := context.WithCancelCause(t.Context())
+	defer stopSecond(nil)
+	m := &Manager{logger: slog.Default(), running: map[ulid.ULID]runHandle{
+		version: {token: old, stop: stopFirst},
+	}}
+	m.cancelUnleased(leaseCheck(func(token *acquisition) bool {
+		// The old execution exits and a successor registers during the check.
+		m.mu.Lock()
+		m.running[version] = runHandle{token: next, stop: stopSecond}
+		m.mu.Unlock()
+		return token == next
+	}))
+	if !errors.Is(context.Cause(first), ErrLeaseLost) || second.Err() != nil {
+		t.Fatalf("old cause=%v successor cause=%v", context.Cause(first), context.Cause(second))
 	}
 }
