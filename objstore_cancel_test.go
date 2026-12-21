@@ -106,7 +106,7 @@ func TestPendingCancellationsReturnsOnlyOwned(t *testing.T) {
 	if len(cancels) != 1 {
 		t.Fatalf("expected exactly the owned run's cancel, got %d", len(cancels))
 	}
-	if cause, ok := cancels[run.token]; !ok || cause.Error() != "owned-cause" {
+	if cause, ok := cancels[acquisitionFor(run)]; !ok || cause.Error() != "owned-cause" {
 		t.Fatalf("expected the owned run's cause, got %v (present=%v)", cause, ok)
 	}
 }
@@ -142,7 +142,7 @@ func TestPendingCancellationsSkipsMalformedKey(t *testing.T) {
 	if err != nil {
 		t.Fatalf("pendingCancellations failed: %v", err)
 	}
-	if len(cancels) != 1 || cancels[run.token] == nil {
+	if len(cancels) != 1 || cancels[acquisitionFor(run)] == nil {
 		t.Fatalf("expected only the well-formed owned cancel, got %v", cancels)
 	}
 }
@@ -153,7 +153,7 @@ func TestCancelOwnedRunDrivesTerminal(t *testing.T) {
 	ctx := context.Background()
 
 	run := startRun(t, s, "cor-1") // owned, PENDING — never executed a transition
-	if err := s.cancelOwnedRun(ctx, run.token, errors.New("cancel before run")); err != nil {
+	if err := s.cancelOwnedRun(ctx, acquisitionFor(run), errors.New("cancel before run")); err != nil {
 		t.Fatalf("cancelOwnedRun failed: %v", err)
 	}
 
@@ -185,7 +185,7 @@ func TestCancelOwnedRunDeletesSentinel(t *testing.T) {
 
 	run := startRun(t, s, "cor-gc")
 	plantSentinel(t, s, run.StartVersion, "operator stop")
-	if err := s.cancelOwnedRun(ctx, run.token, &CancelError{Reason: "operator stop"}); err != nil {
+	if err := s.cancelOwnedRun(ctx, acquisitionFor(run), &CancelError{Reason: "operator stop"}); err != nil {
 		t.Fatalf("cancelOwnedRun failed: %v", err)
 	}
 	if !objectGone(t, s, s.cancelKey(run.StartVersion)) {
@@ -202,7 +202,7 @@ func TestCancelOwnedRunNotOwnedNoop(t *testing.T) {
 	run := startRun(t, a, "cor-2") // owned by node-a
 
 	// node-b does not hold the lease, so it must not drive a run it does not own.
-	if err := b.cancelOwnedRun(ctx, run.token, errors.New("not yours")); err != nil {
+	if err := b.cancelOwnedRun(ctx, acquisitionFor(run), errors.New("not yours")); err != nil {
 		t.Fatalf("cancelOwnedRun on an unowned run should be a no-op, got %v", err)
 	}
 	m := mustManifest(t, b, run.StartVersion)
@@ -229,7 +229,7 @@ func TestCancelOwnedRunTerminalNoop(t *testing.T) {
 		t.Fatalf("failed to force terminal manifest: %v", err)
 	}
 
-	if err := s.cancelOwnedRun(ctx, run.token, errors.New("already done")); err != nil {
+	if err := s.cancelOwnedRun(ctx, acquisitionFor(run), errors.New("already done")); err != nil {
 		t.Fatalf("cancelOwnedRun on a terminal run should be a no-op, got %v", err)
 	}
 	// The guard returns before the finish path, so the lease is left as-is (not dropped).
@@ -250,7 +250,7 @@ func TestCancelOwnedRunLeavesStartedRun(t *testing.T) {
 	if err := s.SetRunning(ctx, run); err != nil {
 		t.Fatalf("SetRunning: %v", err)
 	}
-	if err := s.cancelOwnedRun(ctx, run.token, &CancelError{Reason: "too late"}); err != nil {
+	if err := s.cancelOwnedRun(ctx, acquisitionFor(run), &CancelError{Reason: "too late"}); err != nil {
 		t.Fatalf("cancelOwnedRun: %v", err)
 	}
 	if manifestTerminal(mustManifest(t, s, run.StartVersion)) {
@@ -313,7 +313,7 @@ func TestCancelOwnedRunRefusedOnceTheRunStarts(t *testing.T) {
 		}
 	})
 
-	if err := s.cancelOwnedRun(ctx, run.token, &CancelError{Reason: "raced"}); err != nil {
+	if err := s.cancelOwnedRun(ctx, acquisitionFor(run), &CancelError{Reason: "raced"}); err != nil {
 		t.Fatalf("cancelOwnedRun: %v", err)
 	}
 	if got := mustManifest(t, s, run.StartVersion).GetStatus(); got != fsmv1.RunState_RUN_STATE_RUNNING {

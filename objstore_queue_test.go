@@ -465,7 +465,7 @@ func TestReleaseLeaseFreesQueueSlot(t *testing.T) {
 			t.Error("claimed before roster release completed")
 		}
 	})
-	a.releaseLease(ctx, claimed.resource.token, 0)
+	a.releaseLease(ctx, acquisitionOf(claimed.resource.token), 0)
 
 	q, _, err := a.getQueue(ctx, "deploys")
 	if err != nil {

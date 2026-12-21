@@ -410,7 +410,7 @@ func (s *boltStore) archive(ctx context.Context) {
 }
 
 type activeResource struct {
-	token   *acquisition
+	token   fenceable
 	version ulid.ULID
 
 	active *fsmv1.ActiveEvent
@@ -824,7 +824,7 @@ func (s *boltStore) ForgetRun(run Run) error {
 // parent are on the Run already, so they are not repeated here.
 type startRecord struct {
 	// The object store returns the installed acquisition for a leased START.
-	token *acquisition
+	token fenceable
 
 	Transitions []string
 

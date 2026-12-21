@@ -145,7 +145,7 @@ type Manager struct {
 
 // runHandle is the two ways an executing run can be ended.
 type runHandle struct {
-	token *acquisition
+	token fenceable
 
 	// cancel halts the run's transitions on an operator's cancel; its finalizers still run.
 	cancel context.CancelCauseFunc

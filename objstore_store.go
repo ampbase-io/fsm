@@ -401,7 +401,9 @@ func (s *objectStore) appendStart(ctx context.Context, run Run, event *fsmv1.Sta
 	if err := s.createRunManifest(ctx, run, lockKey, manifestBytes, r); err != nil {
 		return err
 	}
-	start.token = r
+	if r != nil {
+		start.token = r
+	}
 	return nil
 }
 
@@ -504,7 +506,8 @@ func (s *objectStore) linkParent(ctx context.Context, parent, child ulid.ULID) e
 func (s *objectStore) appendMidRun(ctx context.Context, run Run, event *fsmv1.StateEvent, eventKey string, eventBytes []byte) error {
 	// The local ownership guard keeps a fenced writer from creating orphan event objects in
 	// the common case; the fence check inside the CAS is authoritative for the true race.
-	if !s.holdsRun(run) {
+	token := acquisitionFor(run)
+	if !s.holds(token) {
 		return ErrLeaseLost
 	}
 
@@ -513,13 +516,13 @@ func (s *objectStore) appendMidRun(ctx context.Context, run Run, event *fsmv1.St
 	}
 
 	// A COMPLETE also prunes the consumed IDs whose markers this node has since deleted.
-	pruned := s.deletedSignals(run.token)
+	pruned := s.deletedSignals(token)
 	_, err := s.casManifest(ctx, run.StartVersion, func(m *fsmv1.RunManifest) error {
-		if err := s.checkFence(m, run.token.leaseEpoch); err != nil {
+		if err := s.checkFence(m, token.leaseEpoch); err != nil {
 			return err
 		}
 		switch {
-		case !s.holds(run.token):
+		case !s.holds(token):
 			return ErrLeaseLost
 		case manifestTerminal(m):
 			return errRunSettled
@@ -550,15 +553,15 @@ func (s *objectStore) appendMidRun(ctx context.Context, run Run, event *fsmv1.St
 		return nil
 	})
 	if errors.Is(err, ErrLeaseLost) {
-		s.clearLease(run.token, leaseHeld)
+		s.clearLease(token, leaseHeld)
 	}
 	if err != nil {
 		return err
 	}
 	if event.GetType() == fsmv1.EventType_EVENT_TYPE_COMPLETE {
-		s.forgetDeletedSignals(run.token, pruned)
+		s.forgetDeletedSignals(token, pruned)
 	}
-	s.deleteConsumedSignals(ctx, run.token, event.GetConsumedSignals())
+	s.deleteConsumedSignals(ctx, token, event.GetConsumedSignals())
 	return nil
 }
 
@@ -571,7 +574,8 @@ func (s *objectStore) appendFinish(ctx context.Context, run Run, event *fsmv1.St
 	finish := s.beginFinish(run.StartVersion)
 	defer s.settleFinish(run.StartVersion, finish)
 
-	if !s.holdsRun(run) {
+	token := acquisitionFor(run)
+	if !s.holds(token) {
 		return ErrLeaseLost
 	}
 
@@ -580,7 +584,7 @@ func (s *objectStore) appendFinish(ctx context.Context, run Run, event *fsmv1.St
 	}
 
 	manifest, err := s.casManifest(ctx, run.StartVersion, func(m *fsmv1.RunManifest) error {
-		if err := s.checkFence(m, run.token.leaseEpoch); err != nil {
+		if err := s.checkFence(m, token.leaseEpoch); err != nil {
 			return err
 		}
 		// Only the FINISH that committed this key may continue its cleanup.
@@ -589,7 +593,7 @@ func (s *objectStore) appendFinish(ctx context.Context, run Run, event *fsmv1.St
 			return errManifestNoChange
 		case manifestTerminal(m):
 			return errRunSettled
-		case !s.holds(run.token):
+		case !s.holds(token):
 			return ErrLeaseLost
 		case run.unstarted && m.Status != fsmv1.RunState_RUN_STATE_PENDING:
 			return errRunStarted
@@ -616,7 +620,7 @@ func (s *objectStore) appendFinish(ctx context.Context, run Run, event *fsmv1.St
 		s.logger.WarnContext(ctx, "manifest not found for finish event", versionAttr(run.StartVersion))
 		return nil
 	case errors.Is(err, ErrLeaseLost):
-		s.clearLease(run.token, leaseHeld)
+		s.clearLease(token, leaseHeld)
 		return err
 	case err != nil:
 		// errRunStarted included: the run keeps its lease, and the FINISH object just put is
@@ -624,7 +628,7 @@ func (s *objectStore) appendFinish(ctx context.Context, run Run, event *fsmv1.St
 		return err
 	}
 
-	s.clearLease(run.token, leaseHeld)
+	s.clearLease(token, leaseHeld)
 
 	// The run is finished from the flip: a waiter is released here, here and on any node, not
 	// after the cleanup. The distributed-execution addendum first published done after it; what a
@@ -1048,15 +1052,16 @@ func (s *objectStore) ListActive(ctx context.Context) ([]runSnapshot, error) {
 // A write that fails releases the run and reports ErrLeaseLost, so it is claimed and started again
 // rather than executed unrecorded or stranded under a lease nobody is running.
 func (s *objectStore) SetRunning(ctx context.Context, run Run) error {
-	if !s.holdsRun(run) {
+	token := acquisitionFor(run)
+	if !s.holds(token) {
 		return ErrLeaseLost
 	}
 
 	_, err := s.casManifest(ctx, run.StartVersion, func(m *fsmv1.RunManifest) error {
-		if err := s.checkFence(m, run.token.leaseEpoch); err != nil {
+		if err := s.checkFence(m, token.leaseEpoch); err != nil {
 			return err
 		}
-		if !s.holds(run.token) {
+		if !s.holds(token) {
 			return ErrLeaseLost
 		}
 		switch m.Status {
@@ -1070,11 +1075,11 @@ func (s *objectStore) SetRunning(ctx context.Context, run Run) error {
 		}
 	})
 	switch {
-	case err == nil && !s.holds(run.token):
+	case err == nil && !s.holds(token):
 		// The lease can change while a successful CAS response is in flight.
 		return ErrLeaseLost
 	case errors.Is(err, ErrLeaseLost):
-		s.clearLease(run.token, leaseHeld)
+		s.clearLease(token, leaseHeld)
 		return err
 	case err == nil, errors.Is(err, errRunSettled):
 		return err
@@ -1083,18 +1088,19 @@ func (s *objectStore) SetRunning(ctx context.Context, run Run) error {
 	// leave to settle it without finalizers — so hand it back to be claimed again instead.
 	releaseCtx, cancel := context.WithTimeout(context.Background(), leaseReleaseTimeout)
 	defer cancel()
-	s.releaseLease(releaseCtx, run.token, 0)
+	s.releaseLease(releaseCtx, token, 0)
 	return fmt.Errorf("%w: run start not recorded: %w", ErrLeaseLost, err)
 }
 
 // ForgetRun releases a failed resume to peers and delays local retries.
 func (s *objectStore) ForgetRun(run Run) error {
-	if run.token == nil || run.token.version != run.StartVersion {
+	token := acquisitionFor(run)
+	if token == nil {
 		return nil
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), leaseReleaseTimeout)
 	defer cancel()
-	s.releaseLease(ctx, run.token, withJitter(s.cfg.resumeRetryInterval()))
+	s.releaseLease(ctx, token, withJitter(s.cfg.resumeRetryInterval()))
 	return nil
 }
 

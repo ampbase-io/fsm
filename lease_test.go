@@ -321,15 +321,12 @@ func TestUnownedStartClaimableByPeer(t *testing.T) {
 
 	ingress := h.store("node-ingress", 10*time.Second)
 	run := Run{ID: "unowned-1", StartVersion: ulid.Make(), Action: "deploy", TypeName: "orderReq"}
-	_, err := ingress.Start(ctx, run, &fsmv1.StateEvent{
-		Type:         fsmv1.EventType_EVENT_TYPE_START,
-		Id:           run.ID,
-		ResourceType: run.TypeName,
-		Action:       run.Action,
-		State:        "created",
-	}, &startRecord{Resource: []byte("{}"), Transitions: []string{"created", "done"}, Unowned: true})
-	if err != nil {
+	start := &startRecord{Resource: []byte("{}"), Transitions: []string{"created", "done"}, Unowned: true}
+	if err := appendStartedWith(ingress, &run, start); err != nil {
 		t.Fatalf("failed to append unowned start: %v", err)
+	}
+	if run.token != nil {
+		t.Fatal("an unowned start must have a nil fencing token")
 	}
 
 	if owns(ingress, run.StartVersion) {
@@ -1474,7 +1471,7 @@ func TestDispatchLosesLeaseBeforeResponse(t *testing.T) {
 	var run Run
 	var replaced atomic.Bool
 	replace := func() {
-		s.clearLease(run.token, leaseHeld)
+		s.clearLease(acquisitionFor(run), leaseHeld)
 		if _, err := s.claimManifest(t.Context(), run.StartVersion); err != nil {
 			t.Errorf("reclaim: %v", err)
 		}

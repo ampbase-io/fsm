@@ -42,7 +42,7 @@ func (s *stubCoordinator) claimRuns(context.Context, []fsmKey) ([]claimedRun, er
 	return nil, nil
 }
 
-func (s *stubCoordinator) holds(token *acquisition) bool { return s.held[token.version] }
+func (s *stubCoordinator) holds(token fenceable) bool { return s.held[token.fence().RunVersion] }
 
 func (s *stubCoordinator) coordinationIntervals() (time.Duration, time.Duration) {
 	return time.Hour, time.Hour
@@ -54,9 +54,9 @@ func (s *stubCoordinator) pendingCancellations(context.Context) (map[*acquisitio
 
 func (s *stubCoordinator) cancelOwnedRun(context.Context, *acquisition, error) error { return nil }
 
-type leaseCheck func(*acquisition) bool
+type leaseCheck func(fenceable) bool
 
-func (check leaseCheck) holds(token *acquisition) bool { return check(token) }
+func (check leaseCheck) holds(token fenceable) bool { return check(token) }
 
 // wakeCoordinator counts claim passes. It embeds stubCoordinator — whose intervals are an hour,
 // so the periodic scan never fires and only the pending wakeup drives a pass — and inherits any
@@ -162,7 +162,7 @@ func TestCancelUnleased(t *testing.T) {
 	m.running[leased] = runHandle{token: &acquisition{version: leased}, stop: leasedCancel}
 	m.running[unleased] = runHandle{token: &acquisition{version: unleased}, stop: unleasedCancel}
 
-	m.cancelUnleased(leaseCheck(func(token *acquisition) bool { return token.version == leased }))
+	m.cancelUnleased(leaseCheck(func(token fenceable) bool { return token.fence().RunVersion == leased }))
 
 	if err := leasedCtx.Err(); err != nil {
 		t.Fatalf("expected the leased run left running, got %v", err)
@@ -337,7 +337,7 @@ func TestLeaseLossStopsCapturedExecution(t *testing.T) {
 	m := &Manager{logger: slog.Default(), running: map[ulid.ULID]runHandle{
 		version: {token: old, stop: stopFirst},
 	}}
-	m.cancelUnleased(leaseCheck(func(token *acquisition) bool {
+	m.cancelUnleased(leaseCheck(func(token fenceable) bool {
 		// The old execution exits and a successor registers during the check.
 		m.mu.Lock()
 		m.running[version] = runHandle{token: next, stop: stopSecond}

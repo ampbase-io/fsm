@@ -33,7 +33,7 @@ type runClaimer interface {
 
 // fencer is a backend that fences runs by lease epoch.
 type fencer interface {
-	holds(token *acquisition) bool
+	holds(token fenceable) bool
 }
 
 // cancelSweeper is the coordinate loop's cancel-sweep view: find the cancels covering runs this

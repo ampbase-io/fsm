@@ -36,6 +36,15 @@ type acquisition struct {
 	queue      string
 }
 
+func (a *acquisition) fence() FencingToken {
+	return FencingToken{RunVersion: a.version, LeaseEpoch: a.leaseEpoch}
+}
+
+func acquisitionOf(f fenceable) *acquisition {
+	token, _ := f.(*acquisition)
+	return token
+}
+
 type lease struct {
 	state leaseState
 	token *acquisition
@@ -60,14 +69,19 @@ func (l lease) holds(token *acquisition) bool {
 	return l.state == leaseHeld && l.token == token
 }
 
-func (s *objectStore) holds(token *acquisition) bool {
+func (s *objectStore) holds(f fenceable) bool {
+	token := acquisitionOf(f)
 	s.leaseMu.Lock()
 	defer s.leaseMu.Unlock()
 	return token != nil && s.leases[token.version].holds(token)
 }
 
-func (s *objectStore) holdsRun(run Run) bool {
-	return run.token != nil && run.token.version == run.StartVersion && s.holds(run.token)
+func acquisitionFor(run Run) *acquisition {
+	token := acquisitionOf(run.token)
+	if token == nil || token.version != run.StartVersion {
+		return nil
+	}
+	return token
 }
 
 // ownedByQueue groups the acquisitions this node holds admitted-queue leases on by queue name, for
