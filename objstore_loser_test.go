@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -11,6 +12,7 @@ import (
 	"github.com/ampbase-io/fsm/fsmtest/fake"
 	fsmv1 "github.com/ampbase-io/fsm/gen/fsm/v1"
 	"github.com/oklog/ulid/v2"
+	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 	"google.golang.org/protobuf/proto"
 )
@@ -421,5 +423,96 @@ func TestRefusedErrorAppendStopsRetries(t *testing.T) {
 				t.Errorf("the node observed %d run outcomes, want none", got)
 			}
 		})
+	}
+}
+
+// TestCancelDoesNotOverrideSettledRun verifies a run found finished while recording a failed
+// attempt stops as finished even when an operator's cancel lands during that same append. Taken
+// for the run's outcome, the cancel would have this node record a CANCEL and run the finalizers
+// of a run another writer finished; a storage failure on the CANCEL is what would keep it from
+// finding that out.
+func TestCancelDoesNotOverrideSettledRun(t *testing.T) {
+	ctx := context.Background()
+	s3 := fake.NewS3(t)
+	reader := sdkmetric.NewManualReader()
+	cfg := &ObjectStorageConfig{Bucket: s3.Bucket(), Client: s3.Client()}
+	quietLeases(cfg)
+	m, err := New(Config{
+		ObjectStorage: cfg,
+		NodeID:        "node-1",
+		MeterProvider: sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader)),
+	})
+	if err != nil {
+		t.Fatalf("failed to create the manager: %v", err)
+	}
+	t.Cleanup(func() { m.Shutdown(5 * time.Second) })
+	s := m.store.(*objectStore)
+
+	var (
+		attempts, finalized, later atomic.Int32
+		isEvent                    = func(key string) bool { return strings.Contains(key, "/events/") }
+	)
+	// The next event the run records is its ERROR. While it is on its way in, the cancel reaches
+	// the run's context and then the other writer finishes the run. The first event after that,
+	// were there one, would be the CANCEL, and it fails.
+	interfere := func(version ulid.ULID) {
+		s3.SetPrePut(func(key string) {
+			if !isEvent(key) {
+				return
+			}
+			s3.SetPrePut(nil)
+			if err := m.Cancel(ctx, version, "operator"); err != nil {
+				t.Errorf("Cancel: %v", err)
+			}
+			twin, run := sameNodeStore(t, s, nil, version)
+			if err := finishWith(twin, run, Abort(errors.New("the winner's outcome"))); err != nil {
+				t.Errorf("the other writer's FINISH: %v", err)
+			}
+			s3.SetPrePut(func(key string) {
+				if !isEvent(key) {
+					return
+				}
+				if later.Add(1) == 1 {
+					s3.SetFailPut(key)
+				}
+			})
+		})
+	}
+
+	start, _, err := m.Register[orderReq, orderResp]("override").
+		Start("created", func(ctx context.Context, req *Request[orderReq, orderResp]) (*Response[orderResp], error) {
+			if attempts.Add(1) == 1 {
+				interfere(req.Run().StartVersion)
+			}
+			return nil, errors.New("try again")
+		}).
+		End("done", WithFinalizers(func(ctx context.Context, req *Request[orderReq, orderResp], _ RunErr) {
+			finalized.Add(1)
+		})).
+		Build(ctx)
+	if err != nil {
+		t.Fatalf("failed to build FSM: %v", err)
+	}
+	version, err := start(ctx, "override-1", NewRequest(&orderReq{}, &orderResp{}))
+	if err != nil {
+		t.Fatalf("failed to start FSM: %v", err)
+	}
+
+	eventually(t, 5*time.Second, func() bool { return !executing(m, version) },
+		"the run's goroutine did not stop")
+	if got := attempts.Load(); got != 1 {
+		t.Errorf("the body ran %d times, want 1", got)
+	}
+	if got := finalized.Load(); got != 0 {
+		t.Errorf("finalizers ran %d times on the node that did not finish the run", got)
+	}
+	if got := later.Load(); got != 0 {
+		t.Errorf("the losing execution tried to record %d events after it was refused, want none", got)
+	}
+	if got := runsObserved(t, collect(t, reader)); got != 0 {
+		t.Errorf("the node observed %d run outcomes, want none", got)
+	}
+	if got := recordedRunErr(mustManifest(t, s, version)); got.Err == nil || got.Err.Error() != "the winner's outcome" {
+		t.Errorf("the run's outcome is %v, want the winner's", got.Err)
 	}
 }
