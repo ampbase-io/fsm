@@ -243,18 +243,18 @@ func TestRequireApprovesNothingUnproven(t *testing.T) {
 			run(d, here, there)
 			err := d.summarize()
 			report := d.document()
-			if len(report.Summary.Unproven) > 0 && (report.Approved || report.Approves != approvesNothing) {
-				t.Fatalf("a report with unproven protections %q says approved=%t, approves %q", report.Summary.Unproven, report.Approved, report.Approves)
+			if len(report.Summary.Unproven) > 0 && (report.ApprovesDeployment || report.Approves != approvesNothing) {
+				t.Fatalf("a report with unproven protections %q says approves_deployment=%t, approves %q", report.Summary.Unproven, report.ApprovesDeployment, report.Approves)
 			}
-			if (err == nil) != report.Approved {
-				t.Fatalf("the report says approved=%t and the run's error is %v", report.Approved, err)
+			if (err == nil) != report.ApprovesDeployment {
+				t.Fatalf("the report says approves_deployment=%t and the run's error is %v", report.ApprovesDeployment, err)
 			}
 
 			if tc.check == "" {
 				if err != nil {
 					t.Fatalf("a run with nothing missing was not approved: %v", err)
 				}
-				if report.Approves != approvesFormat2 || report.Result != resultApproved {
+				if report.Approves != approvesFormat2 || !report.ApprovesFormat2 || report.Result != resultFormat2 {
 					t.Fatalf("the report of a full run says %q, approves %q", report.Result, report.Approves)
 				}
 				if got := d.approval(); !strings.Contains(got, format2Words) {
@@ -268,7 +268,7 @@ func TestRequireApprovesNothingUnproven(t *testing.T) {
 			if strings.Contains(err.Error(), format2Words) {
 				t.Fatalf("the refusal reads as an approval: %v", err)
 			}
-			if report.Approves != approvesNothing || report.Result != resultRefused {
+			if report.Approves != approvesNothing || report.ApprovesFormat2 || report.Result != resultRefused {
 				t.Fatalf("the report of a refused run says %q, approves %q", report.Result, report.Approves)
 			}
 

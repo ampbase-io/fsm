@@ -103,12 +103,12 @@ func TestUnidentifiedRunIsNotApproved(t *testing.T) {
 			}
 
 			if tc.want == "" {
-				if err != nil || !report.Approved || report.Approves != approvesDeployment {
+				if err != nil || !report.ApprovesDeployment || report.Approves != approvesDeployment {
 					t.Fatalf("the control was not approved: %v, report %q approves %q", err, report.Result, report.Approves)
 				}
 				return
 			}
-			if err == nil || report.Approved || report.Approves != approvesNothing || report.Result != resultRefused {
+			if err == nil || report.ApprovesDeployment || report.Approves != approvesNothing || report.Result != resultRefused {
 				t.Fatalf("the run was approved: error %v, report %q approves %q", err, report.Result, report.Approves)
 			}
 			if len(report.Refusals) != 1 {
@@ -226,8 +226,8 @@ func TestOnlyARequiredRunApprovesFormatTwo(t *testing.T) {
 		d := approvable(t)
 		d.cfg.protections = protections
 		report := d.document()
-		if !report.Approved || report.Approves != approvesDeployment {
-			t.Fatalf("protections %q: approved=%t approves %q", protections, report.Approved, report.Approves)
+		if !report.ApprovesDeployment || report.Approves != approvesDeployment {
+			t.Fatalf("protections %q: approves_deployment=%t approves %q", protections, report.ApprovesDeployment, report.Approves)
 		}
 		if !strings.Contains(report.DoesNotEstablish[0], "storage format 2 may be activated") {
 			t.Fatalf("protections %q: the report does not open with what it leaves out: %q", protections, report.DoesNotEstablish)
@@ -244,8 +244,8 @@ func TestOnlyARequiredRunApprovesFormatTwo(t *testing.T) {
 	d := approvable(t)
 	d.cfg.protections = protectionsRequired
 	report := d.document()
-	if report.Approved || report.Approves != approvesNothing || len(report.Summary.Unproven) == 0 {
-		t.Fatalf("a required run with no protection checked: approved=%t approves %q unproven %q", report.Approved, report.Approves, report.Summary.Unproven)
+	if report.ApprovesDeployment || report.Approves != approvesNothing || len(report.Summary.Unproven) == 0 {
+		t.Fatalf("a required run with no protection checked: approves_deployment=%t approves %q unproven %q", report.ApprovesDeployment, report.Approves, report.Summary.Unproven)
 	}
 	if !slices.Equal(report.Summary.Unproven, d.unproven()) || !containsAll(report.Refusals, report.Summary.Unproven) {
 		t.Fatalf("the report's unproven %q are not the run's refusals %q", report.Summary.Unproven, report.Refusals)
@@ -286,7 +286,7 @@ func TestReportThatCannotBeWrittenFailsTheRun(t *testing.T) {
 	if err != nil {
 		t.Fatalf("the report was not written: %v", err)
 	}
-	if err := json.Unmarshal(data, &written); err != nil || written.Result != resultApproved || written.Schema != reportSchema {
+	if err := json.Unmarshal(data, &written); err != nil || written.Result != resultDeployment || written.Schema != reportSchema {
 		t.Fatalf("the written report is %q schema %q (%v)", written.Result, written.Schema, err)
 	}
 
@@ -301,17 +301,75 @@ func TestReportThatCannotBeWrittenFailsTheRun(t *testing.T) {
 	}
 }
 
-// TestReportIsNamedForItsResult: with no path given, the file's name says whether it approves.
-func TestReportIsNamedForItsResult(t *testing.T) {
+// TestEveryApprovalNamesItsScope: a deployment approval cannot be taken for the activation of
+// storage format 2 by any of what a reader or a script looks at first: the result, the booleans
+// or the file's name. There is no unscoped "approved" to read.
+func TestEveryApprovalNamesItsScope(t *testing.T) {
 	t.Parallel()
 
-	d := approvable(t)
-	d.cfg.reportPath = ""
-	if got := d.reportPath(true); got != "storageprobe-run.approved.json" {
-		t.Errorf("an approving report is named %s", got)
-	}
-	if got := d.reportPath(false); got != "storageprobe-run.not-approved.json" {
-		t.Errorf("a refusing report is named %s", got)
+	for _, tc := range []struct {
+		name                string
+		run                 func(t *testing.T) *driver
+		format2, deployment bool
+		result, file        string
+	}{
+		{
+			name:       "deployment only",
+			run:        approvable,
+			deployment: true,
+			result:     "APPROVED: cross-region deployment only, not storage format 2",
+			file:       "storageprobe-run.approved-deployment-only.json",
+		},
+		{
+			name: "storage format 2",
+			run: func(t *testing.T) *driver {
+				d := approvable(t)
+				d.cfg.protections = protectionsRequired
+				for _, p := range protections() {
+					for _, region := range []string{"one", "two"} {
+						d.outcomes = append(d.outcomes, outcome{check: p.from(region), routed: true, verdict: passes, protection: true})
+					}
+				}
+				return d
+			},
+			format2:    true,
+			deployment: true,
+			result:     "APPROVED: storage format 2",
+			file:       "storageprobe-run.approved-format-2.json",
+		},
+		{
+			name: "refused",
+			run: func(t *testing.T) *driver {
+				d := approvable(t)
+				d.outcomes = append(d.outcomes, outcome{check: "b", routed: true, verdict: fails})
+				return d
+			},
+			result: "NOT APPROVED",
+			file:   "storageprobe-run.not-approved.json",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			d := tc.run(t)
+			d.cfg.reportPath = ""
+			report := d.document()
+			if got := d.reportPath(report.Approves); got != tc.file {
+				t.Errorf("the report is named %s, want %s", got, tc.file)
+			}
+
+			var said map[string]any
+			if err := json.Unmarshal(marshalled(t, report), &said); err != nil {
+				t.Fatalf("the report does not parse: %v", err)
+			}
+			if said["result"] != tc.result || said["approves_format_2"] != tc.format2 || said["approves_deployment"] != tc.deployment {
+				t.Errorf("result %q, approves_format_2 %v, approves_deployment %v; want %q, %t, %t",
+					said["result"], said["approves_format_2"], said["approves_deployment"], tc.result, tc.format2, tc.deployment)
+			}
+			if unscoped, ok := said["approved"]; ok {
+				t.Errorf("the report carries an approval with no scope: approved=%v", unscoped)
+			}
+		})
 	}
 }
 
@@ -457,8 +515,8 @@ func TestReportOfARunAgainstTheFake(t *testing.T) {
 	if len(report.Sides) != 2 || report.Sides[0].Revision != testRevision {
 		t.Errorf("the sides are %+v", report.Sides)
 	}
-	if !report.Approved || report.Approves != approvesFormat2 || len(report.Refusals) != 0 || len(report.Summary.Unproven) != 0 {
-		t.Fatalf("approved=%t approves %q refusals %q unproven %q", report.Approved, report.Approves, report.Refusals, report.Summary.Unproven)
+	if !report.ApprovesDeployment || report.Approves != approvesFormat2 || len(report.Refusals) != 0 || len(report.Summary.Unproven) != 0 {
+		t.Fatalf("approves_deployment=%t approves %q refusals %q unproven %q", report.ApprovesDeployment, report.Approves, report.Refusals, report.Summary.Unproven)
 	}
 	if report.LocationType.Kind != kindEligibility || report.LocationType.Verdict != passes {
 		t.Errorf("the location type is reported as %+v", report.LocationType)
@@ -575,7 +633,7 @@ func TestEveryReportFieldIsDocumented(t *testing.T) {
 			t.Errorf("the reference does not describe the report field %q", field)
 		}
 	}
-	for _, said := range []string{reportSchema, resultApproved, resultRefused, approvesNothing, approvesDeployment, approvesFormat2} {
+	for _, said := range []string{reportSchema, resultRefused, resultDeployment, resultFormat2, "approved-format-2", "approved-deployment-only", "not-approved", approvesNothing, approvesDeployment, approvesFormat2} {
 		if !strings.Contains(section, said) {
 			t.Errorf("the reference does not give the value %q", said)
 		}
@@ -636,10 +694,10 @@ func TestDriveWritesTheReport(t *testing.T) {
 	if err := json.Unmarshal(data, &report); err != nil {
 		t.Fatalf("the report does not parse: %v", err)
 	}
-	if (err == nil) != report.Approved || (len(report.Refusals) == 0) != report.Approved {
-		t.Fatalf("the run returned %v and its report says approved=%t with refusals %q", err, report.Approved, report.Refusals)
+	if (err == nil) != report.ApprovesDeployment || (len(report.Refusals) == 0) != report.ApprovesDeployment {
+		t.Fatalf("the run returned %v and its report says approves_deployment=%t with refusals %q", err, report.ApprovesDeployment, report.Refusals)
 	}
-	if report.Approved || report.Result != resultRefused || report.Approves != approvesNothing {
+	if report.ApprovesDeployment || report.Result != resultRefused || report.Approves != approvesNothing {
 		t.Fatalf("a run against the fake reports %q, approves %q", report.Result, report.Approves)
 	}
 	if len(report.Sides) != 2 || report.Sides[0].Region != "one" || report.Sides[1].Region != "two" || report.Sides[1].Revision != testRevision {
@@ -655,5 +713,35 @@ func TestDriveWritesTheReport(t *testing.T) {
 	finished, _ := time.Parse(time.RFC3339, report.Run.Finished)
 	if started.IsZero() || finished.Before(started) {
 		t.Errorf("the run is timed %q to %q", report.Run.Started, report.Run.Finished)
+	}
+}
+
+// TestEscapedCredentialIsRedacted: JSON writes some characters of a string as escapes, so a
+// credential holding one is not in the written bytes as it was given. It is replaced all the
+// same, in a field nothing cleaned on the way in, and what is written still parses.
+func TestEscapedCredentialIsRedacted(t *testing.T) {
+	t.Parallel()
+
+	for _, secret := range []string{"tsec_a&b", "tsec_<a>", `tsec_a"b`, `tsec_a\b`, `"tsec_edge\`, "tsec_a\tb", "tsec_é\u2028", "bucket"} {
+		d := approvable(t)
+		d.cfg.secrets = redactor{secret}
+		d.cfg.keyPrefix = "before " + secret + " after"
+		if err := d.conclude(); err != nil {
+			t.Fatalf("secret %q: the run failed: %v", secret, err)
+		}
+		data, err := os.ReadFile(d.cfg.reportPath)
+		if err != nil {
+			t.Fatalf("secret %q: the report was not written: %v", secret, err)
+		}
+		var report runReport
+		if err := json.Unmarshal(data, &report); err != nil {
+			t.Fatalf("secret %q: the report does not parse: %v", secret, err)
+		}
+		if want := "before " + redacted + " after"; report.Run.KeyPrefix != want {
+			t.Errorf("secret %q: the key prefix is written %q, want %q", secret, report.Run.KeyPrefix, want)
+		}
+		if len(report.Sides) != 2 || report.Sides[0].Bucket == "" {
+			t.Errorf("secret %q: redaction reached a field's name: %+v", secret, report.Sides)
+		}
 	}
 }

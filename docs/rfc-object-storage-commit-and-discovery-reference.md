@@ -1278,8 +1278,8 @@ prefixes, list under each of them and read each permanent key before a refused d
 #### The probe report
 
 Every run writes one JSON report, approved or not, to `FSM_PROBE_REPORT` or, with none given, to
-`storageprobe-<run id>.approved.json` or `storageprobe-<run id>.not-approved.json` in the working
-directory. A run whose report cannot be written exits non-zero whatever it found. The report is
+`storageprobe-<run id>.<result>.json` in the working directory, where the result is
+`approved-format-2`, `approved-deployment-only` or `not-approved`. A run whose report cannot be written exits non-zero whatever it found. The report is
 the record an activation keeps: it names the bucket, the keys by role, the prefix and the build,
 so an approval can be matched to the bucket it was given for. It approves that bucket as it was
 during the run, with those keys and that prefix, and nothing else. The tests of the report run
@@ -1299,8 +1299,9 @@ Schema `fsm.storageprobe.report/v1`. Verdicts are the printed strings: `PASS`, `
 | Field | Meaning |
 |---|---|
 | `schema` | The report's shape. Removing or renaming a field changes it |
-| `result` | `APPROVED` or `NOT APPROVED` |
-| `approved` | Whether there is no refusal |
+| `result` | `NOT APPROVED`; `APPROVED: cross-region deployment only, not storage format 2`; or `APPROVED: storage format 2` |
+| `approves_format_2` | **The activation gate.** True only when `approves` is `storage format 2`. A script deciding on activation reads this and nothing else |
+| `approves_deployment` | Whether the bucket may be deployed across regions, on today's format or on format 2: true when there is no refusal. It does not permit activation |
 | `approves` | `nothing`; `cross-region deployment on today's storage format`; or `storage format 2`. Only the last permits activation, and only a run with `FSM_PROBE_PROTECTIONS=require` and no unproven protection can say it |
 | `refusals` | Every reason the run is not approved, one line each, naming its verdict. Empty when approved |
 | `does_not_establish` | What the report must not be read as showing, by what it approves |

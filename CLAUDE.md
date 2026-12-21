@@ -186,11 +186,12 @@ backend's distributed-execution design is the active work.
   run; keep the report of the run an activation rests on. **Build the probe with `go build` from a
   clean commit on both machines**: the report records the commit from the build info, and
   `go run`, an uncommitted change or two different builds refuse the approval as `INCONCLUSIVE`,
-  as do two sides naming different buckets, key prefixes or permanent prefixes. Only `approves:
-  "storage format 2"` permits activation. A report names keys by role and never carries an id or a
-  secret (`redactor`); a new field goes in the reference's schema table, which a test holds to the
-  struct. Its own tests run it against `fake.S3` and bend what storage answers;
-  they prove the harness, never the bucket.
+  as do two sides naming different buckets, key prefixes or permanent prefixes. Only
+  `approves_format_2: true` permits activation; a deployment approval says so in its result, its
+  file name and `approves_deployment`, and there is deliberately no unscoped `approved` field. A
+  report names keys by role and never carries an id or a secret (`redactor`); a new
+  field goes in the reference's schema table, which a test holds to the struct. Its own tests run
+  it against `fake.S3` and bend what storage answers; they prove the harness, never the bucket.
 - **Resource locks are deleted conditionally** (`releaseLock`, `reapTerminalLock`, through
   `deleteUnchanged`), which deviates from the RFC's unconditional DELETE and fixes a race the
   unconditional form loses. It holds only once every worker against the bucket runs a version

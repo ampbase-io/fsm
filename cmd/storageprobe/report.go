@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"runtime/debug"
 	"slices"
 	"strings"
@@ -15,10 +16,13 @@ import (
 const reportSchema = "fsm.storageprobe.report/v1"
 
 // What a report's result may be. A report is written for every run, so the first thing it says
-// is which of these it is.
+// is which of these it is. An approval always names its scope: a bucket approved for deployment
+// is not one approved to activate storage format 2, and no reader should need a second field to
+// see which they hold.
 const (
-	resultApproved = "APPROVED"
-	resultRefused  = "NOT APPROVED"
+	resultRefused    = "NOT APPROVED"
+	resultDeployment = "APPROVED: cross-region deployment only, not storage format 2"
+	resultFormat2    = "APPROVED: storage format 2"
 )
 
 // What a run may approve. Only the last is an approval to activate storage format 2: a run that
@@ -196,6 +200,25 @@ func (r redactor) cleanAll(lines []string) []string {
 	return lines
 }
 
+// cleanJSON cleans every string value of a document encoding/json wrote. JSON escapes some
+// characters, so a credential holding one is not in the bytes as it was given: each value is
+// decoded, cleaned and written again. Names are left alone, so a credential that happens to spell
+// one cannot change the document's shape.
+func (r redactor) cleanJSON(document []byte) []byte {
+	stringOrName := regexp.MustCompile(`"(?:[^"\\]|\\.)*":?`)
+	return stringOrName.ReplaceAllFunc(document, func(token []byte) []byte {
+		var value string
+		if err := json.Unmarshal(token, &value); err != nil {
+			return token // a name: its colon makes it no value
+		}
+		cleaned, err := json.Marshal(r.clean(value))
+		if err != nil {
+			return []byte(`"` + redacted + `"`)
+		}
+		return cleaned
+	})
+}
+
 // control is something a check established before it trusted an answer: that a key works where it
 // should, or that a request is safe to send. One that held is recorded too, because a refusal
 // proves a protection only beside the control that shows the key was otherwise allowed.
@@ -208,17 +231,18 @@ type control struct {
 // runReport is the retained record of one run: what was probed, by what, when, and everything it
 // found. It is written whether or not the run approved, and says which first.
 type runReport struct {
-	Schema           string        `json:"schema"`
-	Result           string        `json:"result"`
-	Approved         bool          `json:"approved"`
-	Approves         string        `json:"approves"`
-	Refusals         []string      `json:"refusals"`
-	DoesNotEstablish []string      `json:"does_not_establish"`
-	Run              reportRun     `json:"run"`
-	Sides            []identity    `json:"sides"`
-	LocationType     reportCheck   `json:"location_type"`
-	Checks           []reportCheck `json:"checks"`
-	Summary          reportSummary `json:"summary"`
+	Schema             string        `json:"schema"`
+	Result             string        `json:"result"`
+	ApprovesFormat2    bool          `json:"approves_format_2"`
+	ApprovesDeployment bool          `json:"approves_deployment"`
+	Approves           string        `json:"approves"`
+	Refusals           []string      `json:"refusals"`
+	DoesNotEstablish   []string      `json:"does_not_establish"`
+	Run                reportRun     `json:"run"`
+	Sides              []identity    `json:"sides"`
+	LocationType       reportCheck   `json:"location_type"`
+	Checks             []reportCheck `json:"checks"`
+	Summary            reportSummary `json:"summary"`
 }
 
 type reportRun struct {
@@ -282,6 +306,18 @@ func (d *driver) approves(refusals []string) string {
 	}
 }
 
+// resultOf is the result a report opens with, and the word its file is named by.
+func resultOf(approves string) (result, suffix string) {
+	switch approves {
+	case approvesFormat2:
+		return resultFormat2, "approved-format-2"
+	case approvesDeployment:
+		return resultDeployment, "approved-deployment-only"
+	default:
+		return resultRefused, "not-approved"
+	}
+}
+
 // doesNotEstablish is what a reader must not take a report for, by what it approved.
 func doesNotEstablish(approved string) []string {
 	always := []string{
@@ -303,16 +339,18 @@ func doesNotEstablish(approved string) []string {
 // same refusals the exit status rests on, so the two cannot disagree.
 func (d *driver) document() runReport {
 	refusals := d.refusals()
-	approved := d.approves(refusals)
+	approves := d.approves(refusals)
+	result, _ := resultOf(approves)
 	routed, plain := d.tallies()
 
 	report := runReport{
-		Schema:           reportSchema,
-		Result:           resultRefused,
-		Approved:         len(refusals) == 0,
-		Approves:         approved,
-		Refusals:         append([]string{}, refusals...),
-		DoesNotEstablish: doesNotEstablish(approved),
+		Schema:             reportSchema,
+		Result:             result,
+		ApprovesFormat2:    approves == approvesFormat2,
+		ApprovesDeployment: approves != approvesNothing,
+		Approves:           approves,
+		Refusals:           append([]string{}, refusals...),
+		DoesNotEstablish:   doesNotEstablish(approves),
 		Run: reportRun{
 			ID:          d.id,
 			Label:       d.cfg.label,
@@ -332,9 +370,6 @@ func (d *driver) document() runReport {
 		LocationType: reported(d.eligibility, kindEligibility),
 		Checks:       []reportCheck{},
 		Summary:      reportSummary{Counted: routed, Uncounted: plain, Unproven: append([]string{}, d.unproven()...)},
-	}
-	if report.Approved {
-		report.Result = resultApproved
 	}
 	for _, o := range d.outcomes {
 		report.Checks = append(report.Checks, reported(o, o.kind()))
@@ -369,14 +404,11 @@ func reported(o outcome, kind string) reportCheck {
 
 // reportPath is where the report goes: where the operator said, or beside the run under a name
 // that carries its result.
-func (d *driver) reportPath(approved bool) string {
+func (d *driver) reportPath(approves string) string {
 	if d.cfg.reportPath != "" {
 		return d.cfg.reportPath
 	}
-	suffix := "not-approved"
-	if approved {
-		suffix = "approved"
-	}
+	_, suffix := resultOf(approves)
 	return fmt.Sprintf("storageprobe-%s.%s.json", d.id, suffix)
 }
 
@@ -386,7 +418,7 @@ func (r runReport) write(path string, secrets redactor) error {
 	if err != nil {
 		return err
 	}
-	data = []byte(secrets.clean(string(data)) + "\n")
+	data = append(secrets.cleanJSON(data), '\n')
 
 	tmp, err := os.CreateTemp(filepath.Dir(path), ".storageprobe-*")
 	if err != nil {
@@ -410,10 +442,10 @@ func (r runReport) write(path string, secrets redactor) error {
 func (d *driver) conclude() error {
 	refused := d.summarize()
 	report := d.document()
-	path := d.reportPath(report.Approved)
+	path := d.reportPath(report.Approves)
 	if err := report.write(path, d.cfg.secrets); err != nil {
 		return fmt.Errorf("the run's result is not recorded, so it approves nothing: writing the report to %s: %w", path, err)
 	}
-	say("report: %s — %s, approves %s", path, report.Result, report.Approves)
+	say("report: %s — %s", path, report.Result)
 	return refused
 }

@@ -24,11 +24,12 @@
 //	go build -o /tmp/storageprobe ./cmd/storageprobe
 //
 // Every run writes a JSON report, approved or not: to FSM_PROBE_REPORT, or with none given to
-// storageprobe-<run id>.approved.json or .not-approved.json in the working directory. A run whose
-// report cannot be written exits non-zero. FSM_PROBE_LABEL is one line of free text recorded in
-// it, such as which negative control the run is. The report approves the bucket the run was
-// pointed at, with those keys and that prefix, and says under "approves" what: only "storage
-// format 2" is an approval to activate it. No access key id or secret is printed or written.
+// storageprobe-<run id>.<result>.json in the working directory, the result being
+// approved-format-2, approved-deployment-only or not-approved. A run whose report cannot be
+// written exits non-zero. FSM_PROBE_LABEL is one line of free text recorded in it, such as which
+// negative control the run is. The report approves the bucket the run was pointed at, with those
+// keys and that prefix. Only "approves_format_2": true is an approval to activate storage
+// format 2. No access key id or secret is printed or written.
 //
 // A check that does not pass says which of three things went wrong, and none of them approves a
 // bucket: FAIL, the provider does not do it; NOT-CONFIGURED, the provider can and this bucket is
