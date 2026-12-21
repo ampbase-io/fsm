@@ -85,6 +85,9 @@ backend's distributed-execution design is the active work.
   resume keeps a `leaseReleasing` slot, which `reserveClaim` refuses until a timer clears it —
   no second map); cancel sentinels, and `cancelPending`, which claims a never-started run's lease
   without queue admission so it can settle it; the S3 client, key helpers, and conditional writes.
+  Once a FINISH commits, nothing after it returns an error to the finisher, whose retry would run
+  the finalizers again: a failed step of `cleanUpFinished` is logged, counted
+  (`fsm.run.cleanup.failures`) and left to what repairs a crash there.
 - `coordinate.go` — the lease-coordinated background loop (`leaseCoordinator`): heartbeat
   (extend leases, sweep for lost leases and cancels), jittered claim pass, event-driven wakeups.
 - `eventbus.go` — `EventPublisher`/`EventSubscriber`/`EventBus`, the protobuf `fsmv1.RunEvent`
