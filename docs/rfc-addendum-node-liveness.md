@@ -67,7 +67,9 @@ Re-measure when the bucket type changes, and record which type was tested and fr
 
 ### Tigris access-key policy and conditional writes
 
-On a Single-region Tigris bucket tested on 2026-12-20, an explicit `Deny` on `s3:DeleteObject` overrode a broad allow. It blocked single, conditional and multi-object deletes, including a missing key. Deletes elsewhere and conditional creates and replacements on the protected keys still worked. Require this denial for `nodes/*` and the exact `nodes-epoch` key under the configured prefix on every worker key.
+**A worker key is Allow-only and holds no bucket role.** On a Single-region Tigris bucket tested by hand on 2026-12-20, an explicit `Deny` on `s3:DeleteObject` overrode a broad allow: it blocked single, conditional and multi-object deletes, including a missing key, while deletes elsewhere and conditional creates and replacements on the protected keys still worked. That result does not generalize. On 2026-12-21 a key that held the bucket's `Editor` role, with a policy denying `s3:DeleteObject` under the permanent prefixes, deleted an object under `runs/`: the provider did not apply AWS's deny-wins precedence against a bucket role. The earlier test did not record how its key held its allow, so do not build on `Deny` at all.
+
+The shape that was measured to hold: no bucket role on the key, and one policy that allows `ListBucket` and `GetObject` on the bucket, `PutObject` bucket-wide, and `DeleteObject` only on the prefixes a worker may empty. A delete of `nodes/*` or of the exact `nodes-epoch` key under the configured prefix is then refused for want of an allow. Require that shape on every worker key, and prove it on the bucket with `cmd/storageprobe` under `FSM_PROBE_PROTECTIONS=require`, which sends the requests and withholds approval on any that is not refused. A policy that reads as correct is not evidence.
 
 **Every writer must enforce destination preconditions in code.** The policy editor rejected a `Null` condition on `s3:if-match` and `s3:if-none-match`. A plain PUT and a destination overwrite by CopyObject both succeeded. Snapshot retention with Object Lock preserved the old version but allowed the overwrite. We do not rely on it.
 
@@ -349,7 +351,7 @@ Queue roster heartbeats remain one CAS per occupied queue per period, separate f
 
 - **Run Leasing (base).** Claiming, heartbeat and lease expiry are replaced as described. Fencing by `lease_epoch`, and every manifest mutation being conditional, are kept.
 - **"A zombie sharing a NodeID is still fenced by the lease epoch" (base).** Kept, and no longer the only protection: a run is now also unclaimable by a process on the strength of its node id alone.
-- **Deployment guardrail (base).** On Tigris, deny deletes by access-key policy. Enforce conditional writes in every writer as described under *Tigris access-key policy and conditional writes*.
+- **Deployment guardrail (base).** On Tigris, give a worker key no allow to delete under the protected keys: an Allow-only policy and no bucket role, since a `Deny` was measured not to override a bucket role. Enforce conditional writes in every writer as described under *Tigris access-key policy and conditional writes*.
 - **Network partition (base failure table).** "Lease CAS fails for the partitioned node" becomes "its renewal is refused"; the outcome is the same.
 - **Delayed start and run-after (base).** Both say the owner keeps heartbeating the lease while it waits. Under epoch-only ownership the node's renewal covers a waiting run, with no write of its own.
 - **Resumability (base).** Resume still reads only the manifest. Liveness is read on the claim path, never on resume or on a transition.

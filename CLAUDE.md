@@ -161,7 +161,10 @@ backend's distributed-execution design is the active work.
   (`FSM_PROBE_WORKER_*`) refused single, conditional and multi-object deletes under each
   permanent prefix and a conditional delete of each permanent key, a revoked key
   (`FSM_PROBE_REVOKED_*`) refused everything, and no expiring lifecycle rule reaching a prefix
-  only the library may delete from. Both machines need the keys. **A protection that was skipped,
+  only the library may delete from. Both machines need the keys. **A worker key is Allow-only and holds no bucket role**: on Tigris
+  a `Deny` was measured not to override a bucket role, so a deny-based policy reads as correct and
+  protects nothing, and only the probe's refusals are evidence. A key change takes about 20
+  seconds to take effect; a run started sooner fails every check. **A protection that was skipped,
   not sent or not answered withholds the format 2 approval** exactly as one that failed does:
   every check in `protections()` (protections.go) must record a pass from both sides (`unproven`),
   so add a new one to that list and nowhere else. What is permanent is fixed in code
