@@ -1,18 +1,25 @@
 package main
 
 import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/aws/aws-sdk-go-v2/credentials"
+	awss3 "github.com/aws/aws-sdk-go-v2/service/s3"
 
 	"github.com/ampbase-io/fsm/fsmtest/fake"
 )
@@ -35,14 +42,20 @@ const testRevision = "0123456789abcdef0123456789abcdef01234567"
 // builtIn is a side that knows what built it and what it was pointed at.
 func builtIn(region string) identity {
 	return identity{
-		Region:    region,
-		Bucket:    "bucket",
-		Endpoint:  "https://storage.example",
-		Location:  "single",
-		KeyPrefix: "fsm/",
-		Permanent: permanentPrefixes(),
-		Revision:  testRevision,
-		Keys:      map[string]string{workerKey: keyGiven, revokedKey: keyGiven},
+		Identified: true,
+		Region:     region,
+		Bucket:     "bucket",
+		Endpoint:   "https://storage.example",
+		Location:   "single",
+		KeyPrefix:  "fsm/",
+		Permanent:  permanentPrefixes(),
+		Revision:   testRevision,
+		Modified:   new(false),
+		Keys: map[string]keyIdentity{
+			probeKey:   identifyKey(ownID),
+			workerKey:  identifyKey(workerID),
+			revokedKey: identifyKey("tid_revokedREVOKEDrevoked"),
+		},
 	}
 }
 
@@ -62,6 +75,7 @@ func approvable(t *testing.T) *driver {
 		sides:       knownSides(),
 		now:         fixedFinish,
 		started:     fixedStart(),
+		out:         io.Discard,
 	}
 }
 
@@ -77,17 +91,23 @@ func TestUnidentifiedRunIsNotApproved(t *testing.T) {
 		want  string
 	}{
 		{name: "both sides known and alike"},
-		{name: "this side built by go run", alter: func(s *[2]identity) { s[0].Revision = unknownRevision }, want: "the probe on one does not know the commit"},
-		{name: "the far side built by go run", alter: func(s *[2]identity) { s[1].Revision = unknownRevision }, want: "the probe on two does not know the commit"},
+		{name: "this side built by go run", alter: func(s *[2]identity) { s[0].Revision = unknown }, want: "the probe on one does not know the commit"},
+		{name: "the far side built by go run", alter: func(s *[2]identity) { s[1].Revision = unknown }, want: "the probe on two does not know the commit"},
 		{name: "a side with no revision at all", alter: func(s *[2]identity) { s[1].Revision = "" }, want: "the probe on two does not know the commit"},
-		{name: "this side built from a modified checkout", alter: func(s *[2]identity) { s[0].Modified = true }, want: "the probe on one was built from a checkout with uncommitted changes"},
-		{name: "the far side built from a modified checkout", alter: func(s *[2]identity) { s[1].Modified = true }, want: "the probe on two was built from a checkout with uncommitted changes"},
+		{name: "this side built from a modified checkout", alter: func(s *[2]identity) { s[0].Modified = new(true) }, want: "the probe on one was built from a checkout with uncommitted changes"},
+		{name: "the far side built from a modified checkout", alter: func(s *[2]identity) { s[1].Modified = new(true) }, want: "the probe on two was built from a checkout with uncommitted changes"},
 		{name: "two builds", alter: func(s *[2]identity) { s[1].Revision = strings.Repeat("f", 40) }, want: "the two sides are different builds"},
 		{name: "two buckets", alter: func(s *[2]identity) { s[1].Bucket = "another" }, want: "the two sides are not pointed at one bucket"},
 		{name: "no bucket named", alter: func(s *[2]identity) { s[0].Bucket, s[1].Bucket = "", "" }, want: "the two sides are not pointed at one bucket"},
 		{name: "two key prefixes", alter: func(s *[2]identity) { s[1].KeyPrefix = "other/" }, want: "the two sides were given different key prefixes"},
 		{name: "two permanent sets", alter: func(s *[2]identity) { s[1].Permanent = append(permanentPrefixes(), "extra/") }, want: "the two sides were given different permanent prefixes"},
 		{name: "one region label", alter: func(s *[2]identity) { s[1].Region = "one" }, want: "both sides call themselves"},
+		{name: "a side that never identified itself", alter: func(s *[2]identity) { s[1] = unidentifiedSide("two") }, want: "the probe on two never said what it is"},
+		{name: "two probe keys", alter: func(s *[2]identity) { s[1].Keys[probeKey] = identifyKey("another") }, want: "the two sides did not use the same probe key"},
+		{name: "two worker keys", alter: func(s *[2]identity) { s[1].Keys[workerKey] = identifyKey("another") }, want: "the two sides did not use the same worker key"},
+		{name: "two revoked keys", alter: func(s *[2]identity) { s[1].Keys[revokedKey] = identifyKey("another") }, want: "the two sides did not use the same revoked key"},
+		{name: "a worker key on one side only", alter: func(s *[2]identity) { s[1].Keys[workerKey] = keyIdentity{} }, want: "the two sides did not use the same worker key"},
+		{name: "no probe key known", alter: func(s *[2]identity) { s[0].Keys[probeKey], s[1].Keys[probeKey] = keyIdentity{}, keyIdentity{} }, want: "neither side could say which access key"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -141,7 +161,7 @@ func TestEachSideIdentifiesItself(t *testing.T) {
 		want string
 	}{
 		{name: "both say"},
-		{name: "the far side is a build that does not say", far: func(s *store) { s.self = identity{} }, want: "does not know the commit"},
+		{name: "the far side is a build that does not say", far: func(s *store) { s.self = identity{} }, want: "the probe on two never said what it is"},
 		{name: "the far side calls itself something else", far: func(s *store) { s.self.Region = "three" }, want: "the probe on three (expected two) does not know the commit"},
 		{name: "the far side has another bucket", far: func(s *store) { s.self.Bucket = "another" }, want: "not pointed at one bucket"},
 	} {
@@ -207,11 +227,11 @@ func TestSilentSideIsUnknown(t *testing.T) {
 	t.Parallel()
 
 	got := identified(side{name: "two"}, answer{OK: true, Location: "single"})
-	if got.Region != "two" || got.built() || got.Bucket != "" || got.Location != "single" {
+	if got.Region != "two" || got.Identified || got.built() || got.Bucket != unknown || got.Location != "single" {
 		t.Fatalf("a side that did not identify itself is taken for %+v", got)
 	}
 	why := strings.Join(unidentified([2]identity{builtIn("one"), got}), "\n")
-	if !strings.Contains(why, "the probe on two does not know the commit") || !strings.Contains(why, "not pointed at one bucket") {
+	if !strings.Contains(why, "the probe on two never said what it is") {
 		t.Fatalf("refusals %q", why)
 	}
 }
@@ -684,7 +704,9 @@ func TestDriveWritesTheReport(t *testing.T) {
 	if err := cfg.validate(); err != nil {
 		t.Fatalf("the settings are refused: %v", err)
 	}
-	err := drive(t.Context(), near, cfg)
+	d := newDriver(t.Context(), near, cfg)
+	d.out = io.Discard
+	err := d.drive()
 
 	data, readErr := os.ReadFile(cfg.reportPath)
 	if readErr != nil {
@@ -744,4 +766,262 @@ func TestEscapedCredentialIsRedacted(t *testing.T) {
 			t.Errorf("secret %q: redaction reached a field's name: %+v", secret, report.Sides)
 		}
 	}
+}
+
+// TestReportFingerprintsEachKey: a report says which access key each side used in each role, as
+// the start of its id's SHA-256, taken from the credentials the clients sign with. The id is
+// nowhere in it, nor is anything derived from a secret.
+func TestReportFingerprintsEachKey(t *testing.T) {
+	t.Parallel()
+
+	as := func(id, secret string) *awss3.Client {
+		return awss3.New(awss3.Options{Region: "auto", Credentials: credentials.NewStaticCredentialsProvider(id, secret, "")})
+	}
+	s := &store{client: as(ownID, ownSecret), keys: map[string]*awss3.Client{workerKey: as(workerID, workerSecret)}}
+	ids := accessKeyIDs(s.credentials(t.Context()))
+
+	cfg := settingsFrom(credentialed)
+	d := approvable(t)
+	d.cfg.secrets = cfg.secrets
+	for i, region := range []string{"one", "two"} {
+		cfg.region = region
+		d.sides[i] = identityOf(cfg, "bucket", "endpoint", build{revision: testRevision}, ids)
+	}
+	if err := d.conclude(); err != nil {
+		t.Fatalf("two sides with the same keys were refused: %v", err)
+	}
+	data, err := os.ReadFile(d.cfg.reportPath)
+	if err != nil {
+		t.Fatalf("the report was not written: %v", err)
+	}
+	var report runReport
+	if err := json.Unmarshal(data, &report); err != nil {
+		t.Fatalf("the report does not parse: %v", err)
+	}
+
+	hash := func(s string) string {
+		sum := sha256.Sum256([]byte(s))
+		return hex.EncodeToString(sum[:])
+	}
+	for _, side := range report.Sides {
+		for role, id := range map[string]string{probeKey: ownID, workerKey: workerID} {
+			if got := side.Keys[role]; !got.Given || got.Fingerprint != hash(id)[:16] {
+				t.Errorf("%s: the %s key is reported as %+v, want the first 16 of %s", side.Region, role, got, hash(id))
+			}
+		}
+		if got, ok := side.Keys[revokedKey]; !ok || got.Given || got.Fingerprint != "" {
+			t.Errorf("%s: a revoked key nobody gave is reported as %+v", side.Region, got)
+		}
+	}
+	for _, raw := range []string{ownID, workerID, ownSecret, workerSecret, hash(ownSecret)[:16], hash(workerSecret)[:16]} {
+		if strings.Contains(string(data), raw) {
+			t.Errorf("the report carries an id, a secret or a hash of one, at %q", around(string(data), raw))
+		}
+	}
+}
+
+// TestFingerprintMatchesTheDocumentedCommand runs the command the reference gives an operator.
+func TestFingerprintMatchesTheDocumentedCommand(t *testing.T) {
+	t.Parallel()
+
+	doc, err := os.ReadFile(filepath.Join("..", "..", "docs", "rfc-object-storage-commit-and-discovery-reference.md"))
+	if err != nil {
+		t.Fatalf("failed to read the reference: %v", err)
+	}
+	if !strings.Contains(string(doc), fingerprintCommand) {
+		t.Fatalf("the reference does not give the command %s", fingerprintCommand)
+	}
+	// A fixed answer, so the fingerprint cannot drift along with the code that computes it.
+	if got := identifyKey("abc").Fingerprint; got != "ba7816bf8f01cfea" {
+		t.Fatalf("the fingerprint of abc is %s, want the start of its SHA-256", got)
+	}
+	if _, err := exec.LookPath("sha256sum"); err != nil {
+		t.Skip("sha256sum is not installed here")
+	}
+	command := exec.Command("sh", "-c", fingerprintCommand)
+	command.Env = append(os.Environ(), "ACCESS_KEY_ID="+workerID)
+	out, err := command.Output()
+	if err != nil {
+		t.Fatalf("the documented command failed: %v", err)
+	}
+	if got, want := strings.TrimSpace(string(out)), identifyKey(workerID).Fingerprint; got != want {
+		t.Fatalf("the documented command prints %s, and the report says %s", got, want)
+	}
+}
+
+// TestRunThatStopsLeavesAReport: a run that has a driver leaves a report however it ends. One
+// whose peer never answers, answers something else, or goes away part-way is refused as
+// inconclusive, with this side as it is and nothing made up about the other.
+func TestRunThatStopsLeavesAReport(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name string
+		peer http.HandlerFunc // nil for one that is not there
+
+		refusal string
+		stopped bool
+	}{
+		{name: "nothing listens", refusal: "the run stopped before its checks: the peer in two at ", stopped: true},
+		{
+			name: "it cannot read the bucket",
+			peer: func(w http.ResponseWriter, _ *http.Request) {
+				_ = json.NewEncoder(w).Encode(answer{Status: http.StatusForbidden})
+			},
+			refusal: "status 403",
+			stopped: true,
+		},
+		{
+			name: "it goes away once ready",
+			peer: func() http.HandlerFunc {
+				asked := make(chan struct{}, 1)
+				return func(w http.ResponseWriter, _ *http.Request) {
+					select {
+					case asked <- struct{}{}:
+						_ = json.NewEncoder(w).Encode(answer{Status: http.StatusNotFound})
+					default:
+						panic(http.ErrAbortHandler)
+					}
+				}
+			}(),
+			refusal: "the bucket's location type is INCONCLUSIVE",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			server := httptest.NewServer(tc.peer)
+			t.Cleanup(server.Close)
+			if tc.peer == nil {
+				server.Close()
+			}
+
+			near := storeOn(fake.NewS3(t), http.DefaultTransport)
+			near.self = builtIn("one")
+			d := newDriver(t.Context(), near, settings{
+				region: "one", peerRegion: "two", peer: strings.TrimPrefix(server.URL, "http://"),
+				// No rounds: each would wait out the cap on a write appearing at a peer that is gone.
+				mode: "verify", rounds: 0, burst: 1, lead: time.Millisecond, protections: protectionsRequired,
+				keyPrefix: "fsm/", permanent: permanentPrefixes(),
+				reportPath: filepath.Join(t.TempDir(), "report.json"),
+			})
+			var out bytes.Buffer
+			d.out, d.patience = &out, 10*time.Millisecond
+
+			if err := d.drive(); err == nil || !strings.Contains(err.Error(), tc.refusal) {
+				t.Fatalf("the run returned %v, want a refusal saying %q", err, tc.refusal)
+			}
+			data, err := os.ReadFile(d.cfg.reportPath)
+			if err != nil {
+				t.Fatalf("the run left no report: %v", err)
+			}
+			var report runReport
+			if err := json.Unmarshal(data, &report); err != nil {
+				t.Fatalf("the report does not parse: %v", err)
+			}
+			if report.Result != resultRefused || report.ApprovesDeployment || report.ApprovesFormat2 {
+				t.Errorf("the report says %q", report.Result)
+			}
+			if !slices.ContainsFunc(report.Refusals, func(why string) bool {
+				return strings.Contains(why, tc.refusal) && strings.Contains(why, string(unclear)+", "+unclear.meaning())
+			}) {
+				t.Errorf("no inconclusive refusal says %q: %q", tc.refusal, report.Refusals)
+			}
+			if report.LocationType.Verdict != unclear {
+				t.Errorf("the location type is %+v", report.LocationType)
+			}
+			if (len(report.Checks) == 0) != tc.stopped {
+				t.Errorf("the report holds %d checks", len(report.Checks))
+			}
+			if here := report.Sides[0]; !here.Identified || here.Revision != testRevision || here.Bucket != "bucket" {
+				t.Errorf("this side is reported as %+v", here)
+			}
+			want := unidentifiedSide("two")
+			if !reflect.DeepEqual(report.Sides[1], want) || want.Bucket != "unknown" || want.Revision != "unknown" {
+				t.Errorf("the far side is reported as %+v, want %+v", report.Sides[1], want)
+			}
+			if !bytes.Contains(data, []byte(`"modified": null`)) {
+				t.Error("the far side's checkout is reported as clean or modified, and nobody knows which")
+			}
+			if strings.Contains(strings.ToLower(out.String()), "approved") && !strings.Contains(out.String(), resultRefused) {
+				t.Errorf("the run printed an approval:\n%s", out.String())
+			}
+		})
+	}
+}
+
+// watching is an output that notes whether the report existed when a line was printed.
+type watching struct {
+	bytes.Buffer
+	report string
+	early  []string
+}
+
+func (w *watching) Write(line []byte) (int, error) {
+	if _, err := os.Stat(w.report); err != nil {
+		w.early = append(w.early, string(line))
+	}
+	return w.Buffer.Write(line)
+}
+
+// TestNothingReadsAsApprovalBeforeTheReportIsStored: whatever is printed of a result that would
+// approve comes after its report is on disk, and is never printed when it could not be stored.
+func TestNothingReadsAsApprovalBeforeTheReportIsStored(t *testing.T) {
+	t.Parallel()
+
+	for _, protections := range []string{protectionsSkipped, protectionsRequired} {
+		ready := func(path string) (*driver, *watching) {
+			out := &watching{report: path}
+			d := approvable(t)
+			d.cfg.protections, d.cfg.reportPath, d.out = protections, path, out
+			d.outcomes = nil
+			d.record(outcome{check: "a", routed: true, verdict: passes, detail: "1/1"})
+			for _, p := range protectionsFor(protections) {
+				d.record(outcome{check: p.from("one"), routed: true, verdict: passes})
+				d.record(outcome{check: p.from("two"), routed: true, verdict: passes})
+			}
+			return d, out
+		}
+
+		d, out := ready(filepath.Join(t.TempDir(), "report.json"))
+		if err := d.conclude(); err != nil {
+			t.Fatalf("%s: the control was refused: %v", protections, err)
+		}
+		if !readsAsApproval(out.String()) {
+			t.Fatalf("%s: an approved run printed no approval:\n%s", protections, out.String())
+		}
+		if early := strings.Join(out.early, ""); early == "" || readsAsApproval(early) {
+			t.Errorf("%s: before the report was stored the run printed:\n%s", protections, early)
+		}
+
+		d, out = ready(filepath.Join(t.TempDir(), "missing", "report.json"))
+		if err := d.conclude(); err == nil {
+			t.Fatalf("%s: a run whose report could not be written succeeded", protections)
+		}
+		if readsAsApproval(out.String()) {
+			t.Errorf("%s: a run whose report could not be written printed:\n%s", protections, out.String())
+		}
+	}
+
+	// A refused run whose report also fails gives both reasons.
+	d := approvable(t)
+	d.outcomes = []outcome{{check: "a", routed: true, verdict: fails}}
+	d.cfg.reportPath = filepath.Join(t.TempDir(), "missing", "report.json")
+	if err := d.conclude(); err == nil || !strings.Contains(err.Error(), "not recorded") || !strings.Contains(err.Error(), fails.meaning()) {
+		t.Errorf("the run returned %v, want the write's failure and the refusal", err)
+	}
+}
+
+func protectionsFor(setting string) []protection {
+	if setting != protectionsRequired {
+		return nil
+	}
+	return protections()
+}
+
+// readsAsApproval reports whether output says anything of the run as a whole that a reader could
+// act on. A single check's PASS is not that.
+func readsAsApproval(out string) bool {
+	out = strings.ToLower(out)
+	return strings.Contains(out, "approv") || strings.Contains(out, "checks passed") || strings.Contains(out, "report:")
 }

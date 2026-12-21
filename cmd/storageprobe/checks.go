@@ -3,7 +3,9 @@ package main
 import (
 	"context"
 	"fmt"
+	"io"
 	"net/http"
+	"os"
 	"slices"
 	"strconv"
 	"strings"
@@ -188,37 +190,55 @@ type driver struct {
 	now     func() time.Time
 	started time.Time
 
+	// out is where the run says what it finds.
+	out io.Writer
+
+	// patience is how long the far side is given to answer, and stopped is why the run ended
+	// before its checks, or empty for one that ran them.
+	patience time.Duration
+	stopped  string
+
 	// eligibility is the bucket's location type judged on its own. A deployment needs both this
 	// and the verification below: measurements say what this bucket did under this load, and the
 	// location type says what it is promised to do under any.
 	eligibility outcome
 }
 
-func drive(ctx context.Context, s *store, cfg settings) error {
+func newDriver(ctx context.Context, s *store, cfg settings) *driver {
 	id := ulid.Make().String()
 	d := &driver{
-		ctx:    ctx,
-		store:  s,
-		peer:   &peer{addr: cfg.peer, client: &http.Client{Timeout: 90 * time.Second}},
-		cfg:    cfg,
-		id:     id,
-		prefix: "fsm-probe/" + id + "/",
-		abort:  abortFloor,
-		now:    time.Now,
+		ctx:      ctx,
+		store:    s,
+		peer:     &peer{addr: cfg.peer, client: &http.Client{Timeout: 90 * time.Second}},
+		cfg:      cfg,
+		id:       id,
+		prefix:   "fsm-probe/" + id + "/",
+		abort:    abortFloor,
+		patience: 2 * time.Minute,
+		now:      time.Now,
+		out:      os.Stdout,
 	}
 	d.started = d.now()
+	d.eligibility = locationType(unclear, "the run stopped before it was read")
+	return d
+}
 
-	here := side{name: cfg.region, do: func(r request) answer { return d.store.do(ctx, r) }}
-	there := side{name: cfg.peerRegion, do: func(r request) answer { return d.peer.do(ctx, r) }}
+// drive runs every check and concludes. Every way out of it is through conclude, so a run that
+// had a driver leaves a report, including one that could not begin.
+func (d *driver) drive() error {
+	here := side{name: d.cfg.region, do: func(r request) answer { return d.store.do(d.ctx, r) }}
+	there := side{name: d.cfg.peerRegion, do: func(r request) answer { return d.peer.do(d.ctx, r) }}
 
+	d.say("bucket=%s mode=%s rounds=%d burst=%d prefix=%s", d.store.bucket, d.cfg.mode, d.cfg.rounds, d.cfg.burst, d.prefix)
 	if err := d.await(there); err != nil {
-		return err
+		d.stopped = d.cfg.secrets.clean(err.Error())
+		d.sides = [2]identity{identified(here, here.do(request{Op: "where"})), unidentifiedSide(there.name)}
+		return d.conclude()
 	}
-	say("bucket=%s mode=%s rounds=%d burst=%d prefix=%s", s.bucket, cfg.mode, cfg.rounds, cfg.burst, d.prefix)
 	d.checkLocation(here, there)
 	d.measureSkew(there)
 
-	switch cfg.mode {
+	switch d.cfg.mode {
 	case "compare", "control":
 		d.allChecks(here, there, true)
 		d.allChecks(here, there, false)
@@ -257,31 +277,41 @@ func locationVerdict(here, there string) (verdict, string) {
 // nobody promises will pass the next one.
 func (d *driver) checkLocation(here, there side) {
 	hereIs, thereIs := here.do(request{Op: "where"}), there.do(request{Op: "where"})
-	say("%s: %s", here.name, hereIs.Body)
-	say("%s: %s", there.name, thereIs.Body)
+	d.say("%s: %s", here.name, hereIs.Body)
+	d.say("%s: %s", there.name, thereIs.Body)
 
 	v, detail := locationVerdict(hereIs.Location, thereIs.Location)
 	if !hereIs.OK || !thereIs.OK {
 		v, detail = unclear, fmt.Sprintf("the location could not be read: %s, %s", describe(hereIs), describe(thereIs))
 	}
 	d.sides = [2]identity{identified(here, hereIs), identified(there, thereIs)}
-	d.eligibility = outcome{check: "bucket location type", routed: true, verdict: v, detail: d.cfg.secrets.clean(detail)}
-	say("%-14s %-34s %-16s %s", v, d.eligibility.check, "eligibility", detail)
+	d.eligibility = locationType(v, d.cfg.secrets.clean(detail))
+	d.say("%-14s %-34s %-16s %s", v, d.eligibility.check, "eligibility", d.eligibility.detail)
+}
+
+func locationType(v verdict, detail string) outcome {
+	return outcome{check: "bucket location type", routed: true, verdict: v, detail: detail}
 }
 
 // identified is what a side said it is. A side that did not say is known by its name alone, which
 // leaves its build and its bucket unknown and so withholds approval.
 func identified(s side, where answer) identity {
-	if where.Identity == nil {
-		return identity{Region: s.name, Revision: unknownRevision, Location: where.Location}
+	said := unidentifiedSide(s.name)
+	if where.Identity != nil && where.Identity.Identified {
+		said = *where.Identity
 	}
-	said := *where.Identity
-	said.Location = where.Location
+	said.Location = unknown
+	if where.OK {
+		said.Location = where.Location
+	}
+	if !said.Identified {
+		return said
+	}
 	if said.Region != s.name {
 		// The driver names its checks by the region it was told the peer is in. A peer that calls
 		// itself something else is not the side those names describe.
 		said.Region = fmt.Sprintf("%s (expected %s)", said.Region, s.name)
-		said.Revision = unknownRevision
+		said.Revision = unknown
 	}
 	return said
 }
@@ -342,13 +372,13 @@ func (d *driver) record(o outcome) {
 			routing = "plain (control)"
 		}
 	}
-	say("%-14s %-34s %-16s %s", o.verdict, o.check, routing, o.detail)
+	d.say("%-14s %-34s %-16s %s", o.verdict, o.check, routing, o.detail)
 	for i, note := range o.notes {
 		if i == 5 {
-			say("               ... and %d more", len(o.notes)-5)
+			d.say("               ... and %d more", len(o.notes)-5)
 			return
 		}
-		say("               %s", note)
+		d.say("               %s", note)
 	}
 }
 
@@ -407,19 +437,27 @@ func (s scope) key(format string, args ...any) string {
 func (d *driver) summarize() error {
 	routed, plain := d.tallies()
 	if n := checks(plain); n > 0 {
-		say("plain writes: %d of %d checks did not pass", n-plain[passes], n)
+		d.say("plain writes: %d of %d checks did not pass", n-plain[passes], n)
 	}
-	say("bucket location type: %s — %s", d.eligibility.verdict, d.eligibility.detail)
-	say("leader-routed verification: %d of %d checks passed", routed[passes], checks(routed))
+	d.say("bucket location type: %s — %s", d.eligibility.verdict, d.eligibility.detail)
+	d.say("leader-routed verification: %d of %d checks passed", routed[passes], checks(routed))
 	for _, v := range failing() {
-		say("  %-14s %d — %s", v, routed[v], v.meaning())
+		d.say("  %-14s %d — %s", v, routed[v], v.meaning())
 	}
 
-	if why := d.refusals(); len(why) > 0 {
-		return fmt.Errorf("not approved: %s", strings.Join(why, "; "))
+	if err := refusal(d.refusals()); err != nil {
+		return err
 	}
-	say("%s", d.approval())
+	d.say("%s", d.approval())
 	return nil
+}
+
+// refusal is the error a run ends with for these reasons, or nil for none.
+func refusal(why []string) error {
+	if len(why) == 0 {
+		return nil
+	}
+	return fmt.Errorf("not approved: %s", strings.Join(why, "; "))
 }
 
 // tallies counts the outcomes by verdict: those that decide the result, and those that do not.
@@ -456,6 +494,9 @@ func checks(tally map[verdict]int) int {
 func (d *driver) refusals() []string {
 	routed, _ := d.tallies()
 	var why []string
+	if d.stopped != "" {
+		why = append(why, fmt.Sprintf("%s, %s — the run stopped before its checks: %s", unclear, unclear.meaning(), d.stopped))
+	}
 	if v := d.eligibility.verdict; v != passes {
 		why = append(why, fmt.Sprintf("the bucket's location type is %s, %s — %s", v, v.meaning(), d.eligibility.detail))
 	}
@@ -476,16 +517,22 @@ func (d *driver) approval() string {
 	return "approved for deployment across regions on today's storage format; the bucket's keys and lifecycle rules were not checked (FSM_PROBE_PROTECTIONS=require), so this does not approve activating format 2"
 }
 
-// await waits for the far side, so a machine still booting does not fail the run.
+// await waits for the far side, so a machine still booting does not fail the run. The far side is
+// ready once it reads a key nobody wrote and finds nothing there.
 func (d *driver) await(there side) error {
-	deadline := time.Now().Add(2 * time.Minute)
-	for time.Now().Before(deadline) {
-		if a := there.do(request{Op: "get", Key: d.prefix + "ping"}); a.Status == http.StatusNotFound {
+	const between = 2 * time.Second
+	deadline := time.Now().Add(d.patience)
+	for {
+		a := there.do(request{Op: "get", Key: d.prefix + "ping"})
+		if a.Status == http.StatusNotFound {
 			return nil
 		}
-		time.Sleep(2 * time.Second)
+		left := time.Until(deadline)
+		if left <= 0 {
+			return fmt.Errorf("the peer in %s at %s was not ready within %s, %s", there.name, d.peer.addr, d.patience, describe(a))
+		}
+		time.Sleep(min(between, left))
 	}
-	return fmt.Errorf("peer %s never answered", d.peer.addr)
 }
 
 // measureSkew estimates the far side's clock offset from round trips, so the simultaneity the
@@ -502,7 +549,7 @@ func (d *driver) measureSkew(there side) {
 	}
 	d.skew = offset
 	d.abort = max(abortFloor, counterAbort*best)
-	say("clock skew %s, best round trip %s, firing lead %s, counter abort %s",
+	d.say("clock skew %s, best round trip %s, firing lead %s, counter abort %s",
 		offset.Round(time.Millisecond), best.Round(time.Millisecond), d.cfg.lead, d.abort.Round(time.Millisecond))
 }
 
@@ -1191,5 +1238,5 @@ func (d *driver) cleanUp(here side) {
 		}
 		left++
 	}
-	say("cleanup: %d objects deleted, %d refused", gone, left)
+	d.say("cleanup: %d objects deleted, %d refused", gone, left)
 }

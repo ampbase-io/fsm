@@ -1279,19 +1279,33 @@ prefixes, list under each of them and read each permanent key before a refused d
 
 Every run writes one JSON report, approved or not, to `FSM_PROBE_REPORT` or, with none given, to
 `storageprobe-<run id>.<result>.json` in the working directory, where the result is
-`approved-format-2`, `approved-deployment-only` or `not-approved`. A run whose report cannot be written exits non-zero whatever it found. The report is
-the record an activation keeps: it names the bucket, the keys by role, the prefix and the build,
-so an approval can be matched to the bucket it was given for. It approves that bucket as it was
-during the run, with those keys and that prefix, and nothing else. The tests of the report run
-the probe against `fake.S3`; they show what the probe records, never what a bucket does.
+`approved-format-2`, `approved-deployment-only` or `not-approved`. Every run that begins leaves
+one: a run whose peer was never ready stops there, and its report is `NOT APPROVED`, refused as
+`INCONCLUSIVE`, with the peer's side unidentified. Settings the probe refuses, no bucket name, or
+an AWS configuration that cannot be loaded end it before there is a run to describe, with no
+report; so does killing the process. A run whose report cannot be written exits non-zero whatever
+it found, and nothing that reads as an approval is printed until the report is stored. The report is the record an activation keeps: it names the bucket, the
+keys by role and fingerprint, the prefix and the build, so an approval can be matched to the
+bucket and the worker key it was given for. It approves that bucket as it was during the run, with
+those keys and that prefix, and nothing else. The tests of the report run the probe against
+`fake.S3`; they show what the probe records, never what a bucket does.
 
 A report approves only when the probe on both sides was built with `go build` from one clean
 commit. `go run` records no commit, and a checkout with uncommitted changes, an untracked file
-included, records one that is not what ran; either leaves the result without a known origin, so the run is refused as
-`INCONCLUSIVE`, as it is when the two sides are different builds, name different buckets, key
-prefixes or permanent prefixes, or carry one region label. The checks still run and are reported
-in full. No access key id or secret is written: each side replaces every credential it holds
+included, records one that is not what ran; either leaves the result without a known origin, so
+the run is refused as `INCONCLUSIVE`, as it is when the two sides are different builds, name
+different buckets, key prefixes or permanent prefixes, sign with different keys in the same role,
+or carry one region label. The checks still run and are reported in full. No access key id or secret is written: each side replaces every credential it holds
 with `[redacted]` in whatever it prints, answers or writes.
+
+A key is identified by a fingerprint: the first 16 hex digits of the SHA-256 of its access key id,
+taken from the credential the probe signs with. 64 bits is far more than it takes to tell apart
+every key that will ever be issued, and short enough to compare by eye. Nothing is derived from a
+secret. To check which worker key a report is about, recompute it from the id:
+
+```sh
+printf %s "$ACCESS_KEY_ID" | sha256sum | cut -c1-16
+```
 
 Schema `fsm.storageprobe.report/v1`. Verdicts are the printed strings: `PASS`, `FAIL`,
 `NOT-CONFIGURED`, `INCONCLUSIVE`.
@@ -1306,7 +1320,7 @@ Schema `fsm.storageprobe.report/v1`. Verdicts are the printed strings: `PASS`, `
 | `refusals` | Every reason the run is not approved, one line each, naming its verdict. Empty when approved |
 | `does_not_establish` | What the report must not be read as showing, by what it approves |
 | `run` | The run: `id`; `label`, the operator's `FSM_PROBE_LABEL`, one line of at most 200 bytes; `started` and `finished`, UTC, from the driver's clock; `mode`; `rounds`; `burst`; `lead_ms`; `abort_ms`; `protections`; `key_prefix`; `permanent_prefixes`; `run_prefix`, where the probe's own objects went |
-| `sides` | The two sides, the driver first, each as it described itself: `region`; `bucket`; `endpoint`; `location_constraint`; `key_prefix`; `permanent_prefixes`; `revision`, `revision_time` and `modified` from the build, with `go` the toolchain; `keys`, the worker and revoked keys by role as `given` or `absent` |
+| `sides` | The two sides, the driver first, each as it described itself: `identified`, false for a side that never did, whose region is then all that is known: its other text fields read `unknown`, and `modified`, `permanent_prefixes` and `keys` are null; `region`; `bucket`; `endpoint`; `location_constraint`; `key_prefix`; `permanent_prefixes`; `revision`, `revision_time` and `modified` from the build, with `go` the toolchain; `keys`, by role (`probe`, `worker`, `revoked`), each with whether it was `given` and its fingerprint, `access_key_id_sha256_prefix` |
 | `location_type` | The eligibility check, in the shape of a check |
 | `checks` | Every check in the order it ran. `name`; `kind`: `verification`, `protection`, `control` (an unrouted run, which decides nothing) or `eligibility`; `counted`, whether it decides the result; `verdict` and its `meaning`; `detail`; `findings`, each with a `class` of `broken`, `misconfigured` or `unanswered`, what it is `about` and its `text`; `notes`, for a check that does not sort its observations; `controls`; `measures` |
 | `controls` | What a protection check established before trusting a refusal, each with a `name`, whether it `held` and what it `saw`. One that held is recorded too. The revocation check has none |

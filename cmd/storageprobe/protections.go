@@ -62,7 +62,7 @@ func protections() []protection {
 // after the storage checks: what is sent at a permanent key depends on one of them having passed.
 func (d *driver) checkProtections(here, there side) {
 	if d.cfg.protections != protectionsRequired {
-		say("bucket protections: not checked — set FSM_PROBE_PROTECTIONS=%s before activating storage format 2", protectionsRequired)
+		d.say("bucket protections: not checked — set FSM_PROBE_PROTECTIONS=%s before activating storage format 2", protectionsRequired)
 		return
 	}
 	for _, s := range []side{here, there} {

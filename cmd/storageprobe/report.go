@@ -1,7 +1,10 @@
 package main
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -41,8 +44,9 @@ const (
 	kindProtection   = "protection"
 )
 
-// unknownRevision is what a build with no recorded commit reports.
-const unknownRevision = "unknown"
+// unknown is what is reported for anything that could not be learned: a build with no recorded
+// commit, or whatever a side that never identified itself would have said.
+const unknown = "unknown"
 
 // build is what the toolchain recorded about the binary.
 type build struct {
@@ -55,7 +59,7 @@ type build struct {
 // buildInfo reads the commit the binary was built from. `go build` in a checkout records it;
 // `go run` and a build with -buildvcs=false record none, and it comes back unknown.
 func buildInfo() build {
-	b := build{revision: unknownRevision}
+	b := build{revision: unknown}
 	info, ok := debug.ReadBuildInfo()
 	if !ok {
 		return b
@@ -76,41 +80,85 @@ func buildInfo() build {
 
 // identity is what one side of a run is: where it runs, what it was pointed at and what built it.
 // The driver asks the far side for its own, so a report never states for one side what only the
-// other knows. Keys are named by role and by whether they were given, never by their id.
+// other knows. Identified is false for a side that never said, and then only its region, which
+// the driver was told, is a value.
 type identity struct {
-	Region       string            `json:"region"`
-	Bucket       string            `json:"bucket"`
-	Endpoint     string            `json:"endpoint"`
-	Location     string            `json:"location_constraint"`
-	KeyPrefix    string            `json:"key_prefix"`
-	Permanent    []string          `json:"permanent_prefixes"`
-	Revision     string            `json:"revision"`
-	RevisionTime string            `json:"revision_time,omitempty"`
-	Modified     bool              `json:"modified"`
-	Go           string            `json:"go,omitempty"`
-	Keys         map[string]string `json:"keys"`
+	Identified   bool                   `json:"identified"`
+	Region       string                 `json:"region"`
+	Bucket       string                 `json:"bucket"`
+	Endpoint     string                 `json:"endpoint"`
+	Location     string                 `json:"location_constraint"`
+	KeyPrefix    string                 `json:"key_prefix"`
+	Permanent    []string               `json:"permanent_prefixes"`
+	Revision     string                 `json:"revision"`
+	RevisionTime string                 `json:"revision_time,omitempty"`
+	Modified     *bool                  `json:"modified"`
+	Go           string                 `json:"go,omitempty"`
+	Keys         map[string]keyIdentity `json:"keys"`
+}
+
+// unidentifiedSide is a side known only by the region the driver was told it is in.
+func unidentifiedSide(region string) identity {
+	return identity{
+		Region:    region,
+		Bucket:    unknown,
+		Endpoint:  unknown,
+		Location:  unknown,
+		KeyPrefix: unknown,
+		Revision:  unknown,
+	}
 }
 
 // built reports whether the side knows the commit it was built from.
 func (i identity) built() bool {
-	return i.Revision != "" && i.Revision != unknownRevision
+	return i.Revision != "" && i.Revision != unknown
 }
 
-// How a key a side may be asked to act as is reported.
-const (
-	keyGiven  = "given"
-	keyAbsent = "absent"
-)
+// keyIdentity says which access key a side signs with in one role, without giving its id.
+type keyIdentity struct {
+	Given       bool   `json:"given"`
+	Fingerprint string `json:"access_key_id_sha256_prefix,omitempty"`
+}
 
-func identityOf(cfg settings, bucket, endpoint string, b build) identity {
-	keys := map[string]string{}
-	for who, pair := range cfg.keys {
-		keys[who] = keyAbsent
-		if pair.complete() {
-			keys[who] = keyGiven
-		}
+// fingerprintLength is how much of the hash is kept, in hex digits. 64 bits is far more than it
+// takes to tell apart every key an operator will ever issue, and short enough to compare by eye.
+const fingerprintLength = 16
+
+// fingerprintCommand is how an operator recomputes a fingerprint from an id they hold. The
+// reference documents it, and a test runs it.
+const fingerprintCommand = `printf %s "$ACCESS_KEY_ID" | sha256sum | cut -c1-16`
+
+// identifyKey fingerprints an access key id, so that a report can be matched to the key a store
+// is later given. An id is an identifier and not a secret; nothing is ever derived from a secret.
+func identifyKey(id string) keyIdentity {
+	if id == "" {
+		return keyIdentity{}
+	}
+	sum := sha256.Sum256([]byte(id))
+	return keyIdentity{Given: true, Fingerprint: hex.EncodeToString(sum[:])[:fingerprintLength]}
+}
+
+func (k keyIdentity) String() string {
+	if !k.Given {
+		return "none"
+	}
+	return k.Fingerprint
+}
+
+// keyRoles is every credential a side may hold: the probe's own, and those a request may ask it
+// to act as.
+func keyRoles() []string {
+	return []string{probeKey, workerKey, revokedKey}
+}
+
+// identityOf describes this side. ids is the access key id it signs with in each role.
+func identityOf(cfg settings, bucket, endpoint string, b build, ids map[string]string) identity {
+	keys := map[string]keyIdentity{}
+	for _, role := range keyRoles() {
+		keys[role] = identifyKey(ids[role])
 	}
 	return identity{
+		Identified:   true,
 		Region:       cfg.region,
 		Bucket:       bucket,
 		Endpoint:     endpoint,
@@ -118,7 +166,7 @@ func identityOf(cfg settings, bucket, endpoint string, b build) identity {
 		Permanent:    cfg.permanent,
 		Revision:     b.revision,
 		RevisionTime: b.at,
-		Modified:     b.modified,
+		Modified:     &b.modified,
 		Go:           b.goes,
 		Keys:         keys,
 	}
@@ -136,13 +184,18 @@ func unidentified(sides [2]identity) []string {
 	}
 	for _, side := range sides {
 		switch {
+		case !side.Identified:
+			refuse("the probe on %s never said what it is, so its build, bucket and keys are unknown", side.Region)
 		case !side.built():
 			refuse("the probe on %s does not know the commit it was built from: build it with `go build` in a checkout, since `go run` records none", side.Region)
-		case side.Modified:
+		case side.Modified == nil || *side.Modified:
 			refuse("the probe on %s was built from a checkout with uncommitted changes, so its commit %s does not say what ran", side.Region, side.Revision)
 		}
 	}
 	here, there := sides[0], sides[1]
+	if !here.Identified || !there.Identified {
+		return why // there is nothing to compare
+	}
 	if here.Region == there.Region {
 		refuse("both sides call themselves %q, so the report cannot say which region answered what", here.Region)
 	}
@@ -157,6 +210,14 @@ func unidentified(sides [2]identity) []string {
 	}
 	if !sameSet(here.Permanent, there.Permanent) {
 		refuse("the two sides were given different permanent prefixes, %q on %s and %q on %s", here.Permanent, here.Region, there.Permanent, there.Region)
+	}
+	for _, role := range keyRoles() {
+		if a, b := here.Keys[role], there.Keys[role]; a != b {
+			refuse("the two sides did not use the same %s key, %s on %s and %s on %s by fingerprint, so what one was allowed says nothing of the other's", role, a, here.Region, b, there.Region)
+		}
+	}
+	if here.Keys[probeKey] == there.Keys[probeKey] && !here.Keys[probeKey].Given {
+		refuse("neither side could say which access key the probe itself signs with")
 	}
 	return why
 }
@@ -174,13 +235,19 @@ const redacted = "[redacted]"
 type redactor []string
 
 // secretsFrom gathers every access key id and secret the environment gives: the probe's own, and
-// the worker's and the revoked key's. Longest first, so a secret that contains another is
-// replaced whole.
+// the worker's and the revoked key's.
 func secretsFrom(e environ, keys map[string]keyPair) redactor {
 	held := []string{e("AWS_ACCESS_KEY_ID"), e("AWS_SECRET_ACCESS_KEY"), e("AWS_SESSION_TOKEN")}
 	for _, pair := range keys {
 		held = append(held, pair.id, pair.secret)
 	}
+	return redactor(nil).with(held...)
+}
+
+// with is the redactor holding these credentials too, longest first, so that one containing
+// another is replaced whole.
+func (r redactor) with(more ...string) redactor {
+	held := slices.Concat(r, more)
 	held = slices.DeleteFunc(held, func(secret string) bool { return secret == "" })
 	slices.SortFunc(held, func(a, b string) int { return len(b) - len(a) })
 	return held
@@ -436,16 +503,18 @@ func (r runReport) write(path string, secrets redactor) error {
 	return os.Rename(tmp.Name(), path)
 }
 
-// conclude summarizes the run, writes its report and decides the exit status. A report that
-// could not be written fails the run whatever it found: an approval nobody can produce later is
-// not one to act on.
+// conclude writes the run's report, then says what it found and decides the exit status. In that
+// order: an approval nobody can produce later is not one to act on, so nothing that reads as one
+// is printed until the report is stored, and a report that could not be stored fails the run
+// whatever it found.
 func (d *driver) conclude() error {
-	refused := d.summarize()
 	report := d.document()
 	path := d.reportPath(report.Approves)
 	if err := report.write(path, d.cfg.secrets); err != nil {
-		return fmt.Errorf("the run's result is not recorded, so it approves nothing: writing the report to %s: %w", path, err)
+		unrecorded := fmt.Errorf("the run's result is not recorded, so it approves nothing: writing the report to %s: %w", path, err)
+		return errors.Join(unrecorded, refusal(report.Refusals))
 	}
-	say("report: %s — %s", path, report.Result)
+	refused := d.summarize()
+	d.say("report: %s — %s", path, report.Result)
 	return refused
 }

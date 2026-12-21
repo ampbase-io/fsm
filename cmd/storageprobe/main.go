@@ -25,11 +25,13 @@
 //
 // Every run writes a JSON report, approved or not: to FSM_PROBE_REPORT, or with none given to
 // storageprobe-<run id>.<result>.json in the working directory, the result being
-// approved-format-2, approved-deployment-only or not-approved. A run whose report cannot be
-// written exits non-zero. FSM_PROBE_LABEL is one line of free text recorded in it, such as which
+// approved-format-2, approved-deployment-only or not-approved. A run whose peer is never
+// ready leaves one too, refused. A run whose report cannot be written exits non-zero, having
+// printed no approval. FSM_PROBE_LABEL is one line of free text recorded in it, such as which
 // negative control the run is. The report approves the bucket the run was pointed at, with those
 // keys and that prefix. Only "approves_format_2": true is an approval to activate storage
-// format 2. No access key id or secret is printed or written.
+// format 2. No access key id or secret is printed or written; the report identifies each key by the
+// start of its id's SHA-256, and both sides must sign with the same keys.
 //
 // A check that does not pass says which of three things went wrong, and none of them approves a
 // bucket: FAIL, the provider does not do it; NOT-CONFIGURED, the provider can and this bucket is
@@ -74,6 +76,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"maps"
 	"net/http"
 	"os"
 	"slices"
@@ -96,8 +99,9 @@ import (
 // conditional writes are bounded.
 const casAttempts = 60
 
-// The credentials a request can be sent as, besides the probe's own.
+// The credentials a side holds: the probe's own, and those a request can ask to be sent as.
 const (
+	probeKey   = "probe"
 	workerKey  = "worker"
 	revokedKey = "revoked"
 )
@@ -413,6 +417,30 @@ func newStore(ctx context.Context, bucket string, keys map[string]keyPair) (*sto
 		})
 	}
 	return s, nil
+}
+
+// credentials is what each of this side's clients signs with, by role. It asks the clients and not
+// the environment, because the probe's own may come from a profile or a machine's role. One that
+// cannot be had is left out, and that side then cannot say which key it used.
+func (s *store) credentials(ctx context.Context) map[string]aws.Credentials {
+	clients := map[string]*s3.Client{probeKey: s.client}
+	maps.Copy(clients, s.keys)
+
+	signing := map[string]aws.Credentials{}
+	for role, client := range clients {
+		if held, err := client.Options().Credentials.Retrieve(ctx); err == nil {
+			signing[role] = held
+		}
+	}
+	return signing
+}
+
+func accessKeyIDs(signing map[string]aws.Credentials) map[string]string {
+	ids := map[string]string{}
+	for role, held := range signing {
+		ids[role] = held.AccessKeyID
+	}
+	return ids
 }
 
 // do performs one operation. No answer leaves a side carrying one of its credentials: what an
@@ -750,8 +778,12 @@ func (p *peer) do(ctx context.Context, r request) answer {
 	return a
 }
 
-func say(format string, args ...any) {
-	fmt.Printf("probe: "+format+"\n", args...)
+func say(out io.Writer, format string, args ...any) {
+	fmt.Fprintf(out, "probe: "+format+"\n", args...)
+}
+
+func (d *driver) say(format string, args ...any) {
+	say(d.out, format, args...)
 }
 
 func main() {
@@ -769,11 +801,15 @@ func run(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	s.self = identityOf(cfg, s.bucket, cfg.secrets.clean(env("AWS_ENDPOINT_URL_S3", "(default)")), buildInfo())
+	signing := s.credentials(ctx)
+	for _, c := range signing {
+		cfg.secrets = cfg.secrets.with(c.AccessKeyID, c.SecretAccessKey, c.SessionToken)
+	}
 	s.secrets = cfg.secrets
+	s.self = identityOf(cfg, s.bucket, cfg.secrets.clean(env("AWS_ENDPOINT_URL_S3", "(default)")), buildInfo(), accessKeyIDs(signing))
 	if cfg.peer == "" {
-		say("serving in %s on %s", cfg.region, cfg.listen)
+		say(os.Stdout, "serving in %s on %s", cfg.region, cfg.listen)
 		return http.ListenAndServe(cfg.listen, handler(s))
 	}
-	return drive(ctx, s, cfg)
+	return newDriver(ctx, s, cfg).drive()
 }
