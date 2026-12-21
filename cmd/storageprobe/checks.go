@@ -891,6 +891,9 @@ func counterVerdict(ra, rb answer, burst int, aborted bool, final string) (verdi
 	}
 
 	detail := fmt.Sprintf("%d increments from each side, %d acknowledged (%d and %d), counter %q", burst, len(claimed), len(ra.Values), len(rb.Values), strings.TrimSpace(final))
+	if aborted && err == nil {
+		detail += "; " + surplus(last, len(claimed))
+	}
 	if !aborted {
 		if len(claimed) != 2*burst {
 			notes = append(notes, fmt.Sprintf("%d of %d increments completed with no aborts injected: %s %s", len(claimed), 2*burst, ra.Err, rb.Err))
@@ -907,6 +910,22 @@ func counterVerdict(ra, rb answer, burst int, aborted bool, final string) (verdi
 		return unclear, notes, detail
 	}
 	return verdictOf(notes, fails), notes, detail
+}
+
+// surplus says how a counter under aborts compares with what was acknowledged. An increment cut
+// off in flight may have been applied without its side learning so, which leaves the counter above
+// the acknowledged count: that is the ambiguity the check injects, not a discrepancy. What must
+// hold is that the counter is never below it.
+func surplus(counter int64, acknowledged int) string {
+	beyond := counter - int64(acknowledged)
+	switch {
+	case beyond < 0:
+		return fmt.Sprintf("the counter must never be below the acknowledged count, and is %d below it", -beyond)
+	case beyond == 0:
+		return "the counter must never be below the acknowledged count, and equals it: no aborted increment was applied"
+	default:
+		return fmt.Sprintf("the counter must never be below the acknowledged count, and is %d above it: that many aborted increments were applied without being acknowledged, which is the ambiguity this check injects", beyond)
+	}
 }
 
 func (d *driver) counter(a, b side, routed, aborted bool) {

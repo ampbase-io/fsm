@@ -511,6 +511,80 @@ func TestCounterVerdict(t *testing.T) {
 	}
 }
 
+// TestCounterDetailNamesTheSurplus pins how a counter under aborts is described. The run that
+// prompted it acknowledged 13 increments and read 14, which is one aborted increment applied
+// without its side learning so; the detail must say that and not leave two numbers that differ.
+func TestCounterDetailNamesTheSurplus(t *testing.T) {
+	values := func(v ...int64) answer { return answer{OK: true, Values: v} }
+	const invariant = "must never be below the acknowledged count"
+
+	for _, tc := range []struct {
+		name    string
+		a, b    answer
+		aborted bool
+		final   string
+		want    verdict
+		says    []string
+		omits   []string
+	}{
+		{
+			name: "thirteen acknowledged and a counter of fourteen",
+			a:    values(1, 2, 4, 5, 7, 8, 10), b: values(3, 6, 9, 11, 13, 14), aborted: true, final: "14",
+			want: passes,
+			says: []string{"13 acknowledged (7 and 6)", `counter "14"`, invariant, "is 1 above it", "applied without being acknowledged"},
+		},
+		{
+			name: "several aborted increments were applied",
+			a:    values(1, 2), b: values(5, 6), aborted: true, final: "7",
+			want: passes,
+			says: []string{invariant, "is 3 above it"},
+		},
+		{
+			name: "no aborted increment was applied",
+			a:    values(1, 3), b: values(2, 4), aborted: true, final: "4",
+			want:  passes,
+			says:  []string{invariant, "equals it"},
+			omits: []string{"above it"},
+		},
+		{
+			name: "a counter below what was acknowledged still fails",
+			a:    values(1, 2, 3), b: values(4, 5, 6), aborted: true, final: "4",
+			want:  fails,
+			says:  []string{invariant, "is 2 below it"},
+			omits: []string{"above it", "equals it"},
+		},
+		{
+			name: "with no aborts injected there is no surplus to explain",
+			a:    values(1, 3, 5), b: values(2, 4, 6), final: "6",
+			want:  passes,
+			omits: []string{invariant},
+		},
+		{
+			name: "a counter that is not a number",
+			a:    values(1, 2), b: values(3, 4), aborted: true, final: "four",
+			want:  fails,
+			omits: []string{invariant},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, notes, detail := counterVerdict(tc.a, tc.b, 3, tc.aborted, tc.final)
+			if got != tc.want {
+				t.Fatalf("verdict %s, want %s (%s; %v)", got, tc.want, detail, notes)
+			}
+			for _, phrase := range tc.says {
+				if !strings.Contains(detail, phrase) {
+					t.Errorf("the detail does not say %q: %s", phrase, detail)
+				}
+			}
+			for _, phrase := range tc.omits {
+				if strings.Contains(detail, phrase) {
+					t.Errorf("the detail says %q: %s", phrase, detail)
+				}
+			}
+		})
+	}
+}
+
 func TestSettingsFallBackToDefaults(t *testing.T) {
 	t.Setenv("FSM_PROBE_ROUNDS", "not-a-number")
 	t.Setenv("FSM_PROBE_BURST", "0")

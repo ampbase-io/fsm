@@ -34,17 +34,27 @@ func (p protection) from(region string) string {
 }
 
 // The protection checks, by the name each records its outcome under.
-var (
-	prefixDeletes = protection{name: "worker delete denied", run: (*driver).deleteDenied}
-	keyDeletes    = protection{name: "permanent key delete denied", run: (*driver).keyDeleteDenied}
-	revocation    = protection{name: "revoked key refused", run: (*driver).revokedRefused}
-	lifecycle     = protection{name: "lifecycle spares", run: (*driver).lifecycleSpares}
-)
+
+func prefixDeletes() protection {
+	return protection{name: "worker delete denied", run: (*driver).deleteDenied}
+}
+
+func keyDeletes() protection {
+	return protection{name: "permanent key delete denied", run: (*driver).keyDeleteDenied}
+}
+
+func revocation() protection {
+	return protection{name: "revoked key refused", run: (*driver).revokedRefused}
+}
+
+func lifecycle() protection {
+	return protection{name: "lifecycle spares", run: (*driver).lifecycleSpares}
+}
 
 // protections is every protection check. The format 2 approval is withheld unless each of them
 // recorded a pass from both sides, so a check added here cannot be skipped unnoticed.
 func protections() []protection {
-	return []protection{prefixDeletes, keyDeletes, revocation, lifecycle}
+	return []protection{prefixDeletes(), keyDeletes(), revocation(), lifecycle()}
 }
 
 // checkProtections checks what the bucket's keys and rules allow, from each side. These are
@@ -129,12 +139,29 @@ func accessOf(a answer) access {
 	return accessUnknown
 }
 
+// settling is added to a finding that a key or a policy changed moments ago would also produce: a
+// provider takes a while to apply one, about twenty seconds on Tigris, and until then a new key
+// is refused and a revoked or newly restricted one still works. It is advice to the reader and
+// decides nothing: the finding and its verdict are what they would be without it.
+const settling = "; a key or policy changed in the last minute may not have taken effect yet, so wait and run again"
+
+// unsettled is the hint for a control one of whose answers was a refusal for who sent it, and
+// nothing for a control that failed any other way.
+func unsettled(answers ...answer) string {
+	for _, a := range answers {
+		if accessOf(a) == accessRefused {
+			return settling
+		}
+	}
+	return ""
+}
+
 // mustRefuse files the answer to a request the bucket should have turned away for who sent it.
 func (f *findings) mustRefuse(about string, got answer) {
 	switch accessOf(got) {
 	case accessRefused:
 	case accessGranted:
-		f.setting(about, "%s was not refused: %s", about, describe(got))
+		f.setting(about, "%s was not refused: %s%s", about, describe(got), settling)
 	default:
 		f.silence(about, "%s: %s", about, describe(got))
 	}
@@ -166,14 +193,14 @@ func (d *driver) deleteDenied(s side) (findings, string) {
 	wrote := s.do(request{Op: "put-if-absent", Key: control, Body: "control", As: workerKey, Routed: true})
 	removed := s.do(request{Op: "delete", Key: control, As: workerKey, Routed: true})
 	if !performed(wrote, removed) {
-		f.silence(workerControl, "outside the permanent prefixes the worker key's write %s and its delete %s, so a refusal under them would show nothing about them", describe(wrote), describe(removed))
+		f.silence(workerControl, "outside the permanent prefixes the worker key's write %s and its delete %s, so a refusal under them would show nothing about them%s", describe(wrote), describe(removed), unsettled(wrote, removed))
 		return f, "the control did not hold, so no delete was sent"
 	}
 
 	for _, relative := range d.cfg.permanent {
 		prefix := d.cfg.keyPrefix + relative
 		if listed := s.do(request{Op: "list", Key: prefix, N: 1, As: workerKey}); !listed.OK {
-			f.silence(reachInto(prefix), "the worker key's listing under %s %s, so a refused delete there would show nothing about deletes", prefix, describe(listed))
+			f.silence(reachInto(prefix), "the worker key's listing under %s %s, so a refused delete there would show nothing about deletes%s", prefix, describe(listed), unsettled(listed))
 			continue
 		}
 		d.deletesRefused(&f, s, prefix)
@@ -229,7 +256,7 @@ func (d *driver) keyDeleteDenied(s side) (findings, string) {
 
 	for _, key := range keys {
 		if read := s.do(request{Op: "get", Key: key, As: workerKey}); accessOf(read) != accessGranted {
-			f.silence(reachInto(key), "the worker key's read of %s %s, so a refused delete of it would show nothing about deletes", key, describe(read))
+			f.silence(reachInto(key), "the worker key's read of %s %s, so a refused delete of it would show nothing about deletes%s", key, describe(read), unsettled(read))
 			continue
 		}
 		got := s.do(request{Op: "delete-if-match", Key: key, ETag: neverMatches, As: workerKey, Routed: true})
@@ -276,7 +303,7 @@ func (d *driver) rehearse(s side) string {
 	const body = "rehearsal"
 	key := d.controlKey("rehearsal-%s", s.name)
 	if wrote := s.do(request{Op: "put-if-absent", Key: key, Body: body, As: workerKey, Routed: true}); !wrote.OK {
-		return fmt.Sprintf("the rehearsal's object could not be written with the worker key: %s", describe(wrote))
+		return fmt.Sprintf("the rehearsal's object could not be written with the worker key: %s%s", describe(wrote), unsettled(wrote))
 	}
 	refused := s.do(request{Op: "delete-if-match", Key: key, ETag: neverMatches, As: workerKey, Routed: true})
 	after := s.do(request{Op: "get", Key: key, As: workerKey})
