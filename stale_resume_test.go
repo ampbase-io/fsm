@@ -1,6 +1,7 @@
 package fsm
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"testing"
@@ -9,6 +10,7 @@ import (
 	fsmv1 "github.com/ampbase-io/fsm/gen/fsm/v1"
 
 	"github.com/oklog/ulid/v2"
+	"go.etcd.io/bbolt"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -378,4 +380,68 @@ func testDuplicateFinishKeepsRecordedOutcome(t *testing.T, b *backend) {
 		t.Errorf("errors.Is(wait, the run's error) was %t before the duplicate FINISH and %t after", was, is)
 	}
 	t.Logf("%s wait matches the run's error: %t", b.name, errors.Is(after, errStaleFinishOutcome))
+}
+
+// TestUnreadableActiveEntryRefusesDispatch verifies a dispatch is refused, not run, when the
+// entry that would say whether its run is still the active one cannot be read: a finished run
+// whose successor's entry is unreadable must not execute again on the strength of that.
+func TestUnreadableActiveEntryRefusesDispatch(t *testing.T) {
+	unreadable := map[string]func(t *testing.T, entry []byte) []byte{
+		"entry": func(*testing.T, []byte) []byte { return []byte{0xff} },
+		"start version": func(t *testing.T, entry []byte) []byte {
+			var ae fsmv1.ActiveEvent
+			if err := proto.Unmarshal(entry, &ae); err != nil {
+				t.Fatalf("unmarshal entry: %v", err)
+			}
+			ae.StartVersion = []byte("not a version")
+			b, err := proto.Marshal(&ae)
+			if err != nil {
+				t.Fatalf("marshal entry: %v", err)
+			}
+			return b
+		},
+	}
+	for name, corrupt := range unreadable {
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			m, _ := newBoltBackend(t).newManager(nil)
+			s, ok := m.store.(*boltStore)
+			if !ok {
+				t.Fatalf("expected boltStore, got %T", m.store)
+			}
+			start, _, entered := heldFSM(t, m, "unreadable")
+			first := hold(t, start, entered, "unreadable-1")
+			second, _ := finishedAndSucceeded(t, m, start, entered, first)
+
+			// The two runs share the id's ACTIVE key, which now holds the second's entry.
+			key, err := activeKey(second.run)
+			if err != nil {
+				t.Fatalf("active key: %v", err)
+			}
+			var entry []byte
+			rewrite := func(to func([]byte) []byte) {
+				t.Helper()
+				if err := s.db.Update(func(tx *bbolt.Tx) error {
+					b := tx.Bucket(activeBucket)
+					entry = bytes.Clone(b.Get(key))
+					return b.Put(key, to(entry))
+				}); err != nil {
+					t.Fatalf("rewrite entry: %v", err)
+				}
+			}
+			rewrite(func(entry []byte) []byte { return corrupt(t, entry) })
+			readable := entry
+			// Put back, so the second run can finish at shutdown.
+			defer rewrite(func([]byte) []byte { return readable })
+
+			err = s.SetRunning(ctx, first.run)
+			if !errors.Is(err, errRunUnverified) {
+				t.Errorf("SetRunning with an unreadable entry: got %v, want errRunUnverified", err)
+			}
+			if errors.Is(err, errRunSettled) {
+				t.Errorf("an unreadable entry was reported as a settled run: %v", err)
+			}
+			checkRefusedDispatch(t, s, first.run)
+		})
+	}
 }

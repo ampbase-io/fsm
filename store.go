@@ -738,6 +738,12 @@ func (s *boltStore) ListActive(ctx context.Context) ([]runSnapshot, error) {
 // under an earlier dispatch.
 var errRunSettled = errors.New("run settled before it started")
 
+// errRunUnverified reports that the backend could not establish whether the run is one this node
+// may begin executing: the record that would say so could not be read. It is a refusal, like
+// errRunSettled, because executing a run on the strength of an unreadable record could repeat a
+// finished one; it is a different one because the run has not been found settled.
+var errRunUnverified = errors.New("run not verified as active")
+
 // SetRunning claims the run for execution, refusing one already settled. It and takePending are
 // the two sides of the arbiter for a cancel racing a dispatch: memdb serializes writers, so the
 // check and the write cannot straddle the settle, and exactly one of them finds the run still to
@@ -747,7 +753,9 @@ var errRunSettled = errors.New("run settled before it started")
 // its id then evicts. So the run must still be the one its ACTIVE entry names, or executing it
 // would repeat a finished run's side effects. The row cannot say so — a missing one is also what
 // a failed resume leaves (ForgetRun) of a run whose own start is still to dispatch it — and the
-// entry is read under the index writer, as record writes it, so no FINISH lands in between.
+// entry is read under the index writer, as record writes it, so no FINISH lands in between. An
+// entry that cannot be read refuses the run too (errRunUnverified); a failure after that, to
+// record a start the entry allowed, is an ordinary error the run loop carries on past.
 func (s *boltStore) SetRunning(ctx context.Context, run Run) error {
 	txn := s.memDB.Txn(true)
 	defer txn.Abort()
@@ -761,7 +769,7 @@ func (s *boltStore) SetRunning(ctx context.Context, run Run) error {
 	}
 	switch active, err := s.active(run); {
 	case err != nil:
-		return err
+		return fmt.Errorf("%w: %w", errRunUnverified, err)
 	case !active:
 		return errRunSettled
 	}

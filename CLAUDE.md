@@ -62,7 +62,8 @@ backend's distributed-execution design is the active work.
   A slot's whole state is one `leaseState` — the unheld ones are `leaseUnwinding` (the goroutine
   has yet to return), `leaseReleasing` (a release in flight or its retry timer) and both — and
   every change to it is an event through `leaseState.on` (`advance`, objstore_lease.go): never
-  assign a state or add a flag beside it. It stops the run only on a refusal (`ErrLeaseLost`, `errRunSettled`): a stopped run records nothing, so
+  assign a state or add a flag beside it. It stops the run only on a refusal (`ErrLeaseLost`, `errRunSettled`, and `errRunUnverified`
+  when BoltDB cannot read the ACTIVE entry that would say whose the run is): a stopped run records nothing, so
   the object `SetRunning` hands back a run whose start it failed to write instead of leaving it to
   a lease nobody runs. **A settle takes only a run that never started** — manifest status PENDING
   (which only ever moves forward), or on BoltDB a row `Active` seeded from a record with no
