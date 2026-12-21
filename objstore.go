@@ -168,11 +168,11 @@ type objectStore struct {
 
 	// finishes records this process's knowledge of run finishes, preserving typed run errors
 	// for same-process waiters. An entry is created when appendFinish begins, overwritten with
-	// the outcome once the manifest is terminal, and removed if the finish fails before that;
+	// the outcome once the manifest is terminal, and removed if all attempts fail before that;
 	// absence means the manifest is all there is. It is a bounded convenience, not state:
 	// evicted waiters fall back to the manifest's recorded error.
 	finishMu sync.Mutex
-	finishes map[ulid.ULID]runFinish
+	finishes map[ulid.ULID]*runFinish
 
 	// The archive loop's lifecycle. archiveCancel stops it (from Close); archiveDone closes when
 	// it has exited, so Close blocks until the in-flight pass returns; archiveCh is a test-only
@@ -206,7 +206,7 @@ func newObjectStore(ctx context.Context, logger *slog.Logger, instruments *instr
 		bus:         busOrNoop(bus),
 		queues:      queues,
 		leases:      map[ulid.ULID]lease{},
-		finishes:    map[ulid.ULID]runFinish{},
+		finishes:    map[ulid.ULID]*runFinish{},
 	}
 
 	// The archive loop reclaims completed runs past retention. It is store-scoped (it only

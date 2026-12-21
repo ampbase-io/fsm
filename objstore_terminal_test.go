@@ -49,9 +49,10 @@ func TestTerminalDispatch(t *testing.T) {
 	})
 	s := h.storeWith("worker", time.Minute, client)
 	r := startRun(t, s, "terminal")
+	cause := &CancelError{Reason: "before dispatch"}
 	settled := make(chan error, 1)
 	go func() {
-		settled <- s.cancelOwnedRun(t.Context(), r.StartVersion, &CancelError{Reason: "before dispatch"})
+		settled <- s.cancelOwnedRun(t.Context(), r.StartVersion, cause)
 	}()
 	within(t, committed, 5*time.Second, "committed cancellation")
 	before := mustManifest(t, s, r.StartVersion)
@@ -65,12 +66,25 @@ func TestTerminalDispatch(t *testing.T) {
 	if err := appendFinished(s, r); !errors.Is(err, errRunSettled) {
 		t.Errorf("competing FINISH returned %v", err)
 	}
+	if _, state := s.localFinish(r.StartVersion); state != finishInFlight {
+		t.Error("losing FINISH removed the winner's in-flight registration")
+	}
 	if !proto.Equal(before, mustManifest(t, s, r.StartVersion)) {
 		t.Error("terminal manifest changed")
 	}
 	release()
 	if err := <-settled; err != nil {
 		t.Fatal(err)
+	}
+
+	// A late attempt has lost the lease and must leave the exact local cause intact.
+	if err := appendFinished(s, r); !errors.Is(err, ErrLeaseLost) {
+		t.Errorf("late FINISH returned %v", err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	if err := s.WaitRun(ctx, r.StartVersion); !errors.Is(err, cause) {
+		t.Errorf("WaitRun lost the winner's original cancellation: %v", err)
 	}
 }
 

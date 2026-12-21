@@ -555,8 +555,8 @@ func withoutIDs(ids, drop []string) []string {
 }
 
 func (s *objectStore) appendFinish(ctx context.Context, run Run, event *fsmv1.StateEvent, eventKey string, eventBytes []byte) error {
-	s.beginFinish(run.StartVersion)
-	defer s.settleFinish(run.StartVersion)
+	finish := s.beginFinish(run.StartVersion)
+	defer s.settleFinish(run.StartVersion, finish)
 
 	epoch, ok := s.ownedEpoch(run.StartVersion)
 	if !ok {
@@ -616,7 +616,7 @@ func (s *objectStore) appendFinish(ctx context.Context, run Run, event *fsmv1.St
 	// after the cleanup. The distributed-execution addendum first published done after it; what a
 	// released waiter can meet instead is repaired where it is met — a start reaps a terminal
 	// run's lock (acquireRunLock), and History answers from the terminal manifest.
-	s.completeFinish(run.StartVersion, run.fsmErr)
+	s.completeFinish(finish, run.fsmErr)
 	if busIsLive(s.bus) {
 		s.publishControl(doneSubject(run.StartVersion), fsmv1.RunEventKind_RUN_EVENT_KIND_DONE, run.StartVersion, "")
 	}
@@ -1089,9 +1089,8 @@ const (
 )
 
 type runFinish struct {
-	state finishState
-
-	err RunErr
+	pending int // zero once the typed outcome is available
+	err     RunErr
 }
 
 // maxFinishes bounds the finishes map; see evictSettledFinish for the eviction policy.
@@ -1099,21 +1098,33 @@ const maxFinishes = 4096
 
 // beginFinish marks the run's finish as in flight before the manifest turns terminal, so a
 // waiter that observes the flip holds for the typed outcome instead of the manifest's copy.
-func (s *objectStore) beginFinish(version ulid.ULID) {
+func (s *objectStore) beginFinish(version ulid.ULID) *runFinish {
 	s.finishMu.Lock()
 	defer s.finishMu.Unlock()
-	s.finishes[version] = runFinish{state: finishInFlight}
+	finish := s.finishes[version]
+	switch {
+	case finish == nil:
+		finish = &runFinish{pending: 1}
+		s.finishes[version] = finish
+	case finish.pending > 0:
+		finish.pending++
+	}
+	return finish
 }
 
 // completeFinish records the run's typed outcome once the manifest is terminal.
-func (s *objectStore) completeFinish(version ulid.ULID, runErr RunErr) {
+func (s *objectStore) completeFinish(finish *runFinish, runErr RunErr) {
 	s.finishMu.Lock()
 	defer s.finishMu.Unlock()
 
+	if finish.pending == 0 {
+		return
+	}
 	if len(s.finishes) >= maxFinishes {
 		s.evictSettledFinish()
 	}
-	s.finishes[version] = runFinish{state: finishDone, err: runErr}
+	finish.err = runErr
+	finish.pending = 0
 }
 
 // evictSettledFinish drops one arbitrary settled finish to bound the map; its waiters fall
@@ -1121,7 +1132,7 @@ func (s *objectStore) completeFinish(version ulid.ULID, runErr RunErr) {
 // waiter release — and are bounded by concurrent finishes. Callers hold finishMu.
 func (s *objectStore) evictSettledFinish() {
 	for version, finish := range s.finishes {
-		if finish.state != finishDone {
+		if finish.pending > 0 {
 			continue
 		}
 		delete(s.finishes, version)
@@ -1129,13 +1140,16 @@ func (s *objectStore) evictSettledFinish() {
 	}
 }
 
-// settleFinish clears a finish that failed before the flip. A completed finish was already
-// overwritten to done, which this leaves in place — the deferred call cannot clobber a
-// recorded outcome.
-func (s *objectStore) settleFinish(version ulid.ULID) {
+// Only the last failed attempt may remove the entry. A completed entry may
+// already have been evicted and replaced before this defer runs.
+func (s *objectStore) settleFinish(version ulid.ULID, finish *runFinish) {
 	s.finishMu.Lock()
 	defer s.finishMu.Unlock()
-	if finish, ok := s.finishes[version]; ok && finish.state == finishInFlight {
+	if finish.pending == 0 {
+		return
+	}
+	finish.pending--
+	if finish.pending == 0 {
 		delete(s.finishes, version)
 	}
 }
@@ -1151,7 +1165,10 @@ func (s *objectStore) localFinish(version ulid.ULID) (RunErr, finishState) {
 	if !ok {
 		return RunErr{}, finishUnknown
 	}
-	return finish.err, finish.state
+	if finish.pending > 0 {
+		return RunErr{}, finishInFlight
+	}
+	return finish.err, finishDone
 }
 
 // History returns the terminal record for a completed run, on any node, from the moment the run
