@@ -166,7 +166,9 @@ func TestHeartbeatQueuesReAddsMissing(t *testing.T) {
 	ctx := context.Background()
 
 	v := ulid.Make()
-	s.trackLease(v, 1, "q") // holds the lease under queue q, but the roster has no slot yet
+	if !s.installLease(s.reserveClaim(v), 1, "q") {
+		t.Fatal("failed to install queued lease")
+	}
 	s.heartbeatQueues(ctx)
 
 	q, _, err := s.getQueue(ctx, "q")
@@ -408,6 +410,19 @@ func TestClaimQueuedReleasesSlotOnLostRace(t *testing.T) {
 		t.Fatalf("node-b claim: %v", err)
 	}
 
+	// Once b releases, a fresh local claim could use the old admission just
+	// before the losing claim removes it. Keep it out until the release lands.
+	var writes atomic.Int32
+	h.s3.SetPrePut(func(key string) {
+		if key != a.queueKey("deploys") || writes.Add(1) != 2 {
+			return
+		}
+		h.s3.SetPrePut(nil)
+		b.releaseLeases(ctx)
+		if _, won := a.claimEntry(ctx, deployKey, e); won {
+			t.Error("successor claimed during roster release")
+		}
+	})
 	if _, won := a.claimEntry(ctx, deployKey, e); won {
 		t.Fatal("expected node-a to lose the queued claim after b took the manifest")
 	}
@@ -418,6 +433,9 @@ func TestClaimQueuedReleasesSlotOnLostRace(t *testing.T) {
 	}
 	if findJob(q, run.StartVersion) != nil {
 		t.Fatalf("expected node-a's admitted slot released after losing the claim, got %+v", q.GetJobs())
+	}
+	if _, won := a.claimEntry(ctx, deployKey, e); !won {
+		t.Fatal("successor could not claim after roster release")
 	}
 }
 

@@ -613,7 +613,7 @@ func TestForgetRunDefersReclaim(t *testing.T) {
 	}
 }
 
-// TestAdoptRunManifest exercises the crash-retry adoption seam directly: a START whose
+// TestAdoptRunManifest exercises crash-retry adoption through START: a START whose
 // earlier attempt already created the manifest adopts the lease at the manifest's recorded
 // epoch when this node owns it, and is fenced when another node does.
 func TestAdoptRunManifest(t *testing.T) {
@@ -633,7 +633,7 @@ func TestAdoptRunManifest(t *testing.T) {
 
 	// A restarted incarnation of the owning node adopts the existing lease.
 	a2 := h.store("node-a", 10*time.Second)
-	if err := a2.adoptRunManifest(ctx, run, runLockKey(a2, run), false); err != nil {
+	if err := appendStarted(a2, run); err != nil {
 		t.Fatalf("expected the owning node to adopt its manifest, got %v", err)
 	}
 	if epoch, ok := a2.ownedEpoch(run.StartVersion); !ok || epoch != 7 {
@@ -642,7 +642,7 @@ func TestAdoptRunManifest(t *testing.T) {
 
 	// A foreign node is fenced.
 	b := h.store("node-b", 10*time.Second)
-	if err := b.adoptRunManifest(ctx, run, runLockKey(b, run), false); !errors.Is(err, ErrLeaseLost) {
+	if err := appendStarted(b, run); !errors.Is(err, ErrLeaseLost) {
 		t.Fatalf("expected a foreign adopter fenced with ErrLeaseLost, got %v", err)
 	}
 	if owns(b, run.StartVersion) {
@@ -694,6 +694,11 @@ func TestStartLinksParentBeforeManifest(t *testing.T) {
 		t.Fatal("expected the link written before the manifest")
 	}
 	noActiveChildren("for a link without a manifest")
+
+	h.s3.SetFailPut("")
+	if err := appendStarted(s, linked); err != nil {
+		t.Fatalf("failed START blocked its retry: %v", err)
+	}
 }
 
 // TestStartRetryAfterFinishRejected covers the manifest-adopt path: a crash-retry of a START
@@ -1370,5 +1375,83 @@ func TestRunFinishesAfterFailedStartRecord(t *testing.T) {
 	within(t, entered, 10*time.Second, "the run's one execution")
 	if !noSignal(entered) {
 		t.Fatal("the run executed more than once")
+	}
+}
+
+func TestStartReservesBeforeManifest(t *testing.T) {
+	h := newLeaseHarness(t)
+	var s *objectStore
+	scanned := false
+	client := s3.New(h.s3.Client().Options(), func(o *s3.Options) {
+		o.HTTPClient = smithyhttp.ClientDoFunc(func(req *http.Request) (*http.Response, error) {
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil || req.Method != http.MethodPut || req.Header.Get("If-None-Match") == "" || path.Base(path.Dir(req.URL.Path)) != "runs" {
+				return resp, err
+			}
+			// The manifest is visible, but START has not received its response.
+			scanned = true
+			claims, err := s.claimRuns(t.Context(), []fsmKey{deployKey})
+			if err != nil || len(claims) != 0 {
+				t.Errorf("claim pass during START returned %d claims, err=%v", len(claims), err)
+			}
+			return resp, nil
+		})
+	})
+	s = h.storeWith("worker", time.Minute, client)
+	run := startRun(t, s, "starting")
+	if !scanned {
+		t.Fatal("missed manifest create")
+	}
+	manifest := mustManifest(t, s, run.StartVersion)
+	if epoch, ok := s.ownedEpoch(run.StartVersion); !ok || epoch != 1 || manifest.LeaseEpoch != epoch {
+		t.Fatalf("local epoch=%d held=%t, durable epoch=%d", epoch, ok, manifest.LeaseEpoch)
+	}
+}
+
+func TestClaimReservationReplaced(t *testing.T) {
+	h := newLeaseHarness(t)
+	s := h.store("worker", time.Minute)
+	run := startRun(t, s, "replacement")
+	version := run.StartVersion
+	s.releaseLeases(t.Context())
+
+	// Replace the reservation while the old CAS is in flight. The write can
+	// still commit, but the old caller must receive nothing to dispatch.
+	old := s.reserveClaim(version)
+	next := make(chan *reservation, 1)
+	h.s3.SetPrePut(func(key string) {
+		if key != s.manifestKey(version) {
+			return
+		}
+		h.s3.SetPrePut(nil)
+		s.abandonClaim(old)
+		next <- s.reserveClaim(version)
+	})
+	m, err := s.claimReserved(t.Context(), old, "", s.claimable)
+	s.abandonClaim(old)
+	if m != nil || !errors.Is(err, errClaimLost) {
+		t.Fatalf("stale claim returned manifest=%v err=%v", m, err)
+	}
+	current := within(t, next, time.Second, "replacement reservation")
+	if current == nil || !s.reserved(current) || owns(s, version) {
+		t.Fatal("stale completion disturbed the replacement reservation")
+	}
+	if got := mustManifest(t, s, version).LeaseEpoch; got != 2 {
+		t.Fatalf("in-flight claim did not commit at epoch 2, got %d", got)
+	}
+	// A late lease loss must not remove the new reservation either.
+	s.dropLease(version)
+	if _, err := s.claimReserved(t.Context(), current, "", s.claimable); err != nil {
+		t.Fatal(err)
+	}
+	if epoch, ok := s.ownedEpoch(version); !ok || epoch != 3 {
+		t.Fatalf("replacement lease epoch=%d held=%t", epoch, ok)
+	}
+	// A retry seeing the same node as owner must not bump the successor's epoch.
+	if _, err := s.claimReserved(t.Context(), old, "", s.claimable); !errors.Is(err, errClaimLost) {
+		t.Fatalf("stale retry returned %v", err)
+	}
+	if got := mustManifest(t, s, version).LeaseEpoch; got != 3 {
+		t.Fatalf("stale retry changed the durable epoch to %d", got)
 	}
 }

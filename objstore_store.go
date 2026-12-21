@@ -357,6 +357,16 @@ func (s *objectStore) appendStart(ctx context.Context, run Run, event *fsmv1.Sta
 		return err
 	}
 
+	// A local claim pass can see the manifest before its PUT returns.
+	var r *reservation
+	if !start.Unowned {
+		r = s.reserveClaim(run.StartVersion)
+		if r == nil {
+			return &AlreadyRunningError{Version: run.StartVersion}
+		}
+		defer s.abandonClaim(r)
+	}
+
 	// 1. Acquire the resource lock. A 412 means another run holds it.
 	lockKey := s.lockKey(run)
 	if err := s.acquireRunLock(ctx, lockKey, run.StartVersion, runVersionBytes); err != nil {
@@ -388,7 +398,7 @@ func (s *objectStore) appendStart(ctx context.Context, run Run, event *fsmv1.Sta
 	if err != nil {
 		return err
 	}
-	return s.createRunManifest(ctx, run, lockKey, manifestBytes, start.Unowned)
+	return s.createRunManifest(ctx, run, lockKey, manifestBytes, r)
 }
 
 // startManifest materializes a new run's initial manifest. By default it is leased to this node
@@ -437,17 +447,15 @@ func (s *objectStore) startManifest(ctx context.Context, run Run, event *fsmv1.S
 // createRunManifest writes the run's initial manifest and tracks its lease. An unowned START
 // carries no lease, so nothing is tracked — the claim loop leases it on pickup. A manifest that
 // already exists belongs to a crashed earlier attempt of this same run and is adopted instead.
-func (s *objectStore) createRunManifest(ctx context.Context, run Run, lockKey string, manifestBytes []byte, unowned bool) error {
+func (s *objectStore) createRunManifest(ctx context.Context, run Run, lockKey string, manifestBytes []byte, r *reservation) error {
 	switch err := s.putIfAbsent(ctx, s.manifestKey(run.StartVersion), manifestBytes); {
 	case err == nil:
-		if !unowned {
-			// A leased START is never admission-controlled — queued runs are persisted unowned so
-			// the claim loop admits them (see Manager.start) — so it holds no queue-roster slot.
-			s.trackLease(run.StartVersion, 1, "")
+		if r != nil && !s.installLease(r, 1, "") {
+			return ErrLeaseLost
 		}
 		return nil
 	case errors.Is(err, errPreconditionFailed):
-		return s.adoptRunManifest(ctx, run, lockKey, unowned)
+		return s.adoptRunManifest(ctx, run, lockKey, r)
 	default:
 		return err
 	}
@@ -458,7 +466,7 @@ func (s *objectStore) createRunManifest(ctx context.Context, run Run, lockKey st
 // never from a terminal manifest: a START retry arriving after the run finished must not
 // re-execute it, and the lock the retry re-acquired is undone so the duplicate leaves no
 // trace. An unowned START has no lease to adopt: the run is persisted, whoever has claimed it.
-func (s *objectStore) adoptRunManifest(ctx context.Context, run Run, lockKey string, unowned bool) error {
+func (s *objectStore) adoptRunManifest(ctx context.Context, run Run, lockKey string, r *reservation) error {
 	existing, _, err := s.getManifest(ctx, run.StartVersion)
 	if err != nil {
 		return err
@@ -471,13 +479,13 @@ func (s *objectStore) adoptRunManifest(ctx context.Context, run Run, lockKey str
 		return &AlreadyRunningError{Version: run.StartVersion}
 	}
 	switch {
-	case unowned:
+	case r == nil:
 		return nil
 	case existing.GetOwnerNode() != s.node:
 		return ErrLeaseLost
+	case !s.installLease(r, existing.GetLeaseEpoch(), admissionQueue(existing)):
+		return ErrLeaseLost
 	}
-
-	s.trackLease(run.StartVersion, existing.GetLeaseEpoch(), admissionQueue(existing))
 	return nil
 }
 
