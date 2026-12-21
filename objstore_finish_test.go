@@ -253,3 +253,18 @@ func TestStartRetriesLockFreedUnderIt(t *testing.T) {
 		t.Fatalf("expected the lock held by the new run, got owner %s, err %v", owner, err)
 	}
 }
+
+func TestFailedFinishAttempts(t *testing.T) {
+	s := newLeaseHarness(t).store("worker", time.Minute)
+	version := ulid.Make()
+	first := s.beginFinish(version)
+	second := s.beginFinish(version)
+	s.settleFinish(version, first)
+	if _, state := s.localFinish(version); state != finishInFlight {
+		t.Fatal("first failure removed the second attempt")
+	}
+	s.settleFinish(version, second)
+	if _, state := s.localFinish(version); state != finishUnknown {
+		t.Fatal("last failure left waiters expecting a local outcome")
+	}
+}
