@@ -3,7 +3,7 @@
 |              |                                                                                  |
 |--------------|----------------------------------------------------------------------------------|
 | **For**      | Row 3 of the [commit and discovery RFC](../rfc-object-storage-commit-and-discovery.md)'s implementation plan; reference section *FINISH outcome and recovery* |
-| **Status**   | Design only. Revised 2026-12-21 against `main` at `5fad496`, where row 2 is merged (#71, #75) with RFC revision 7 (#76). Row 3's code waits for the owner's approval of this note |
+| **Status**   | Design accepted by the owner on 2026-12-21; the code stage follows in its own pull requests. Written against `main` at `5fad496`, where row 2 is merged (#71, #75) with RFC revision 7 (#76) |
 | **Read at**  | `main` at `5fad496` (#66 to #68, #71, #73, #75 to #77 merged). PR 64 at `a6a4cb5`, read-only |
 | **Consumer** | `ampbase-io/ampbase` at `72266b2`, read-only                                     |
 
@@ -28,7 +28,8 @@ row 3 builds from it.
 | Second review, P1: a resume into the finisher loses the response in History | **Reproduced on `main`. Answered in §3**; part of row 3. Tests 5 and 21 |
 | Second review, P2: a FINISH that cannot be serialized bypasses recovery | **Reproduced on both backends. Answered in §1**, tests 22 and 23 |
 | A correction of my own: the finisher is retried in place on `main` | **§1, Unconfirmed row.** Found while reproducing; an earlier revision said the opposite |
-| How long the relinquishing node waits before it retries a FINISH | **Decided by the owner: shorter than five minutes, and jittered.** Proposal in §3: one heartbeat period ±50%, 5 to 15 s at the defaults |
+| How long the relinquishing node waits before it retries a FINISH | **Decided by the owner, 2026-12-21:** `finishRetryInterval`, one heartbeat period randomized ±50% (5 to 15 s at the defaults), not growing (§3) |
+| A FINISH that still cannot be marshalled after the sanitizing writer | **Decided by the owner, 2026-12-21:** the finisher relinquishes on `resumeRetryInterval` and returns `ErrLeaseLost` (§1) |
 | The unrecorded-halt and compensation hazard (§7, last row) | **Decided by the owner: tracked as its own plan item, not part of row 3, and a blocker for production rollout** |
 
 ## 1. The finisher table against `main`
