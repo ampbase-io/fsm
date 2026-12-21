@@ -193,13 +193,19 @@ func TestLosingFinishEndsLease(t *testing.T) {
 }
 
 // TestFinishWithoutManifestEndsLease verifies a FINISH that finds no manifest gives up its lease
-// at once instead of leaving it for the next heartbeat to find.
+// and its queue admission at once, instead of leaving the lease for the next heartbeat to find
+// and the roster entry to go stale.
 func TestFinishWithoutManifestEndsLease(t *testing.T) {
 	h := newLeaseHarness(t)
 	ctx := context.Background()
-	s := h.store("worker", 10*time.Second)
+	s := h.queueStore("worker", 10*time.Second, map[string]int{"deploys": 1})
 
-	run := startRun(t, s, "gone-1")
+	run := startQueuedRun(t, s, "gone-1", "deploys")
+	claimed, won := s.claimEntry(ctx, deployKey, scanOne(t, s))
+	if !won {
+		t.Fatal("expected the queued run claimed")
+	}
+	run.token = claimed.resource.token
 	if err := s.deleteObject(ctx, s.manifestKey(run.StartVersion)); err != nil {
 		t.Fatalf("failed to delete the manifest: %v", err)
 	}
@@ -208,6 +214,13 @@ func TestFinishWithoutManifestEndsLease(t *testing.T) {
 	}
 	if owns(s, run.StartVersion) {
 		t.Error("the lease of a run with no manifest is still held")
+	}
+	q, _, err := s.getQueue(ctx, "deploys")
+	if err != nil {
+		t.Fatalf("getQueue: %v", err)
+	}
+	if findJob(q, run.StartVersion) != nil {
+		t.Errorf("the run with no manifest kept its roster entry: %+v", q.GetJobs())
 	}
 }
 

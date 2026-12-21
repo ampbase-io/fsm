@@ -640,10 +640,11 @@ func (s *objectStore) finishRetryInterval() time.Duration {
 	return spread(period, period/2)
 }
 
-// endSettled ends the lease on a run that another FINISH settled, and frees the queue admission
-// that went with it. There is nothing to release on the manifest and no retry to pace: a
-// finished run is claimable by nobody. The winner frees the same roster entry at its own
-// cleanup, so only the caller that ended the lease pays for the request.
+// endSettled ends the lease on a run this node has no more to do for, one that another FINISH
+// settled or whose manifest is gone, and frees the queue admission that went with it. There is
+// nothing to release on the manifest and no retry to pace: such a run is claimable by nobody.
+// A winner frees the same roster entry at its own cleanup, so only the caller that ended the
+// lease pays for the request.
 func (s *objectStore) endSettled(ctx context.Context, token *acquisition) {
 	if !s.advance(token, leaseLost) || token.queue == "" {
 		return
