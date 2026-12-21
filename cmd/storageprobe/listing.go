@@ -186,12 +186,17 @@ func (d *driver) listOrder(writer, reader side, routed bool) {
 	var (
 		f    findings
 		want []string
+
+		// unsure are the keys whose create did not succeed. One that nobody answered may have
+		// landed all the same, so a listing is right with it or without it.
+		unsure []string
 	)
 	at := d.scope("order-%s-%t", writer.name, routed)
 	for _, name := range orderNames() {
 		key := at.key("%s", name)
 		if created := writer.do(request{Op: "put-if-absent", Key: key, Body: "created", Routed: routed}); !created.OK {
 			f.silence(key, "create of %q %s", name, describe(created))
+			unsure = append(unsure, key)
 			continue
 		}
 		want = append(want, key)
@@ -199,6 +204,7 @@ func (d *driver) listOrder(writer, reader side, routed bool) {
 	slices.Sort(want)
 
 	eachListing(&f, []side{reader}, at.prefix(), func(_ side, whole []string) {
+		whole = without(whole, unsure)
 		if !slices.Equal(whole, want) {
 			f.fault(wholeOrder, "the listing is not the keys in byte order: got %q, want %q", whole, want)
 		}
@@ -210,7 +216,7 @@ func (d *driver) listOrder(writer, reader side, routed bool) {
 			f.fault(singleSize, "page %d at max-keys=1 holds %d keys", i, len(page))
 		}
 	}
-	if walked := slices.Concat(single...); ok && !slices.Equal(walked, want) {
+	if walked := without(slices.Concat(single...), unsure); ok && !slices.Equal(walked, want) {
 		f.fault(singleOrder, "the walk at max-keys=1 is not the keys in byte order: got %q, want %q", walked, want)
 	}
 

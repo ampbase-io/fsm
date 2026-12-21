@@ -250,7 +250,7 @@ func TestApprovalNeedsBothRequirements(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			d := &driver{cfg: settings{mode: "compare"}, outcomes: tc.outcomes, eligibility: tc.eligibility}
+			d := &driver{peer: &peer{}, cfg: settings{mode: "compare"}, outcomes: tc.outcomes, eligibility: tc.eligibility}
 			switch err := d.summarize(); {
 			case err == nil && tc.wantErr:
 				t.Fatal("the deployment was approved")
@@ -503,7 +503,8 @@ func TestCounterVerdict(t *testing.T) {
 		{name: "nobody got anywhere", a: answer{Err: "reset"}, b: answer{Err: "reset"}, aborted: true, final: "0", want: unclear},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			got, notes, detail := counterVerdict(tc.a, tc.b, 3, tc.aborted, tc.final)
+			f, detail := judgeCounter(tc.a, tc.b, 3, tc.aborted, answer{OK: true, Body: tc.final})
+			got, notes := f.verdict(), f.notes()
 			if got != tc.want {
 				t.Fatalf("verdict %s, want %s (%s; %v)", got, tc.want, detail, notes)
 			}
@@ -595,7 +596,8 @@ func TestCounterDetailNamesTheSurplus(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			got, notes, detail := counterVerdict(tc.a, tc.b, 3, tc.aborted, tc.final)
+			f, detail := judgeCounter(tc.a, tc.b, 3, tc.aborted, answer{OK: true, Body: tc.final})
+			got, notes := f.verdict(), f.notes()
 			if got != tc.want {
 				t.Fatalf("verdict %s, want %s (%s; %v)", got, tc.want, detail, notes)
 			}

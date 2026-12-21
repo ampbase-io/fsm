@@ -168,7 +168,9 @@ backend's distributed-execution design is the active work.
   pass reports one of **three failing verdicts, none of which approves a bucket** — `FAIL` (the
   provider does not do it), `NOT-CONFIGURED` (it can, and this bucket is not set up so),
   `INCONCLUSIVE` (the probe could not tell); keep them apart wherever a result surfaces (`findings`
-  and `verdict.meaning`, checks.go). Every run checks LIST from both regions: list-after-create and
+  and `verdict.meaning`, checks.go). A request nobody answered (`answer.unanswered`) is silence,
+  never a fault, and what a check does after a write whose answer was lost must allow for its having
+  landed; a peer that stops answering ends the run in an `INCONCLUSIVE` refusal (`peer.reach`). Every run checks LIST from both regions: list-after-create and
   -delete, byte order and `max-keys=1`, and pagination under concurrent creates and deletes.
   `FSM_PROBE_PROTECTIONS=require` adds what storage format 2 needs of the bucket's settings, and
   is off by default because today's format deletes under `runs/`: a worker key

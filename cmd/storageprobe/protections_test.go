@@ -558,6 +558,7 @@ func TestSummaryKeepsTheThreeFailingVerdictsApart(t *testing.T) {
 			t.Parallel()
 
 			d := &driver{
+				peer:        &peer{},
 				cfg:         settings{mode: "verify"},
 				eligibility: outcome{verdict: passes},
 				outcomes:    []outcome{{check: "a", routed: true, verdict: passes}, {check: "b", routed: true, verdict: v}},
@@ -577,6 +578,7 @@ func TestSummaryKeepsTheThreeFailingVerdictsApart(t *testing.T) {
 			t.Parallel()
 
 			d := &driver{
+				peer:        &peer{},
 				cfg:         settings{mode: "verify"},
 				eligibility: outcome{verdict: v, detail: "bent"},
 				outcomes:    []outcome{{check: "a", routed: true, verdict: passes}},

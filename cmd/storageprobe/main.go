@@ -279,6 +279,31 @@ type answer struct {
 
 	// Rules is the bucket's lifecycle configuration.
 	Rules []lifecycleRule `json:"rules"`
+
+	// Silent counts the requests inside a burst that were not answered.
+	Silent int `json:"silent"`
+}
+
+// unanswered reports a request nobody said the outcome of: it never got an answer, or got one
+// that only says the server could not deal with it now. It may have been applied or not, so it is
+// evidence of nothing. Any other refusal, a 501 included, is an answer.
+func (a answer) unanswered() bool {
+	if a.OK {
+		return false
+	}
+	switch a.Status {
+	case 0, http.StatusRequestTimeout, http.StatusTooManyRequests:
+		return true
+	case http.StatusNotImplemented:
+		return false
+	default:
+		return a.Status >= http.StatusInternalServerError
+	}
+}
+
+// wentSilent reports a burst that was not answered, or that had a request inside it that was not.
+func (a answer) wentSilent() bool {
+	return a.unanswered() || a.Silent > 0
 }
 
 // lifecycleRule is one lifecycle rule, reduced to what decides whether it can delete an object.
@@ -587,28 +612,32 @@ func (s *store) where(ctx context.Context) answer {
 // the shape a cluster-wide epoch counter is read and written in.
 func (s *store) burst(ctx context.Context, r request) answer {
 	var (
-		mu     sync.Mutex
-		values []int64
-		errs   []string
-		wg     sync.WaitGroup
+		mu sync.Mutex
+		wg sync.WaitGroup
+
+		// The status says the burst itself was run, whatever became of its increments.
+		got  = answer{Status: http.StatusOK}
+		errs []string
 	)
 	for i := range r.N {
 		wg.Go(func() {
 			runCtx, stop := s.deadline(ctx, r, i)
 			defer stop()
 
-			value, err := s.increment(runCtx, r.Key, r.Routed)
+			value, silent, err := s.increment(runCtx, r.Key, r.Routed)
 			mu.Lock()
 			defer mu.Unlock()
+			got.Silent += silent
 			if err != nil {
 				errs = append(errs, err.Error())
 				return
 			}
-			values = append(values, value)
+			got.Values = append(got.Values, value)
 		})
 	}
 	wg.Wait()
-	return answer{OK: len(errs) == 0, Values: values, Err: strings.Join(errs, "; "), Now: nowMs()}
+	got.OK, got.Err, got.Now = len(errs) == 0, strings.Join(errs, "; "), nowMs()
+	return got
 }
 
 func (s *store) deadline(ctx context.Context, r request, i int) (context.Context, context.CancelFunc) {
@@ -618,34 +647,41 @@ func (s *store) deadline(ctx context.Context, r request, i int) (context.Context
 	return context.WithTimeout(ctx, time.Duration(r.Abort)*time.Millisecond)
 }
 
-// increment claims the next counter value, creating the object when absent.
-func (s *store) increment(ctx context.Context, key string, routed bool) (int64, error) {
+// increment claims the next counter value, creating the object when absent. It also counts the
+// requests of its own that were not answered: a write among them may have consumed a value no
+// increment will report.
+func (s *store) increment(ctx context.Context, key string, routed bool) (value int64, silent int, err error) {
 	for attempt := range casAttempts {
 		if attempt > 0 {
 			time.Sleep(time.Duration(10+attempt*5) * time.Millisecond)
 		}
 
 		read := s.get(ctx, key)
-		switch {
-		case read.Status == http.StatusNotFound:
-			if created := s.do(ctx, request{Op: "put-if-absent", Key: key, Body: "1", Routed: routed}); created.OK {
-				return 1, nil
+		if !read.OK && read.Status != http.StatusNotFound {
+			if read.unanswered() {
+				silent++
 			}
-			continue
-		case !read.OK:
-			return 0, fmt.Errorf("read counter: %s", read.Err)
+			return 0, silent, fmt.Errorf("read counter: %s", read.Err)
 		}
 
-		last, err := strconv.ParseInt(strings.TrimSpace(read.Body), 10, 64)
-		if err != nil {
-			return 0, fmt.Errorf("counter body %q: %w", read.Body, err)
+		claim, next := request{Op: "put-if-absent", Key: key, Body: "1", Routed: routed}, int64(1)
+		if read.OK {
+			last, err := strconv.ParseInt(strings.TrimSpace(read.Body), 10, 64)
+			if err != nil {
+				return 0, silent, fmt.Errorf("counter body %q: %w", read.Body, err)
+			}
+			next = last + 1
+			claim = request{Op: "put-if-match", Key: key, ETag: read.ETag, Body: strconv.FormatInt(next, 10), Routed: routed}
 		}
-		next := strconv.FormatInt(last+1, 10)
-		if written := s.do(ctx, request{Op: "put-if-match", Key: key, ETag: read.ETag, Body: next, Routed: routed}); written.OK {
-			return last + 1, nil
+		written := s.do(ctx, claim)
+		if written.OK {
+			return next, silent, nil
+		}
+		if written.unanswered() {
+			silent++
 		}
 	}
-	return 0, fmt.Errorf("counter %s: %d attempts exhausted", key, casAttempts)
+	return 0, silent, fmt.Errorf("counter %s: %d attempts exhausted", key, casAttempts)
 }
 
 // handler answers one operation at a time on behalf of the driver.
@@ -668,20 +704,111 @@ func handler(s *store) http.Handler {
 type peer struct {
 	addr   string
 	client *http.Client
+
+	// expected is set once the far side has been seen ready. Until then it may still be booting,
+	// and await is what gives up on it.
+	expected bool
+
+	// patience is how long a request may be out before the far side is asked whether it is still
+	// there, and how long it is given to say so. A burst may rightly take longer than this; a
+	// machine that has gone never answers either.
+	patience time.Duration
+
+	// mu guards lost, which is why the far side was given up on, or empty while it has not been.
+	mu   sync.Mutex
+	lost string
+}
+
+const (
+	peerPatience = 3 * time.Second
+
+	// peerProbes is how many times a far side is asked before it is given up on. One dropped
+	// connection is not a dead peer.
+	peerProbes = 3
+)
+
+// gone is why the far side was given up on, or empty.
+func (p *peer) gone() string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.lost
+}
+
+// watch gives a request up once the far side is gone, so that one sent to a machine that vanished
+// costs seconds and not the client's whole timeout.
+func (p *peer) watch(ctx context.Context, giveUp context.CancelFunc) {
+	ticker := time.NewTicker(p.patience)
+	defer ticker.Stop()
+	for p.gone() == "" {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			p.reach(ctx, fmt.Errorf("a request went unanswered for %s", p.patience))
+		}
+	}
+	giveUp()
+}
+
+// reach asks whether the far side is still there, and gives it up if nothing there answers at all.
+// Any HTTP response shows it is alive: what became of the request that raised the doubt is then
+// that request's own silence.
+func (p *peer) reach(ctx context.Context, doubt error) {
+	for i := range peerProbes {
+		if i > 0 {
+			time.Sleep(200 * time.Millisecond)
+		}
+		if p.gone() != "" || p.alive(ctx) {
+			return
+		}
+	}
+	// A probe cut short by its caller says nothing about the far side.
+	if ctx.Err() != nil {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.lost = fmt.Sprintf("the peer at %s stopped answering: %v", p.addr, doubt)
+}
+
+func (p *peer) alive(ctx context.Context) bool {
+	ctx, stop := context.WithTimeout(ctx, p.patience)
+	defer stop()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+p.addr+"/", nil)
+	if err != nil {
+		return false
+	}
+	resp, err := p.client.Do(req)
+	if err != nil {
+		return false
+	}
+	resp.Body.Close()
+	return true
 }
 
 func (p *peer) do(ctx context.Context, r request) answer {
+	if lost := p.gone(); lost != "" {
+		return answer{Err: lost}
+	}
 	body, err := json.Marshal(r)
 	if err != nil {
 		return answer{Err: err.Error()}
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://"+p.addr+"/op", bytes.NewReader(body))
+	sending, stop := context.WithCancel(ctx)
+	defer stop()
+	if p.expected {
+		go p.watch(sending, stop)
+	}
+	req, err := http.NewRequestWithContext(sending, http.MethodPost, "http://"+p.addr+"/op", bytes.NewReader(body))
 	if err != nil {
 		return answer{Err: err.Error()}
 	}
 
 	resp, err := p.client.Do(req)
 	if err != nil {
+		if p.expected {
+			p.reach(ctx, err)
+		}
 		return answer{Err: err.Error()}
 	}
 	defer resp.Body.Close()
