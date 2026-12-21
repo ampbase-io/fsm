@@ -3,21 +3,24 @@
 |              |                                                                                  |
 |--------------|----------------------------------------------------------------------------------|
 | **For**      | Row 3 of the [commit and discovery RFC](../rfc-object-storage-commit-and-discovery.md)'s implementation plan; reference section *FINISH outcome and recovery* |
-| **Status**   | Design only. Accepted in substance by the lead on 2026-12-21, with two decisions open for the owner (below). No production code until row 2 has merged |
-| **Read at**  | `main` at `442b76a` (#66, #67, #68 merged). PR 64 at `a6a4cb5`, read-only        |
+| **Status**   | Design only. The owner requested changes on 2026-12-21 (P1, P2 below); this revision answers them. Order of work: PR 71 merges, PR 74 is narrowed onto it, this note is finalized, then code |
+| **Read at**  | `main` at `442b76a` (#66, #67, #68 merged). PR 71 at `93cb0cd`, PR 74 at `4a51593`, PR 64 at `a6a4cb5`, all read-only |
 | **Consumer** | `ampbase-io/ampbase` at `72266b2`, read-only                                     |
 
 **Summary.** #66 and #67 already deliver three of the four finisher rows and most of local
 precedence. What is missing is the fourth row: a FINISH that cannot be confirmed leaves its run
-under a lease that this node heartbeats and nothing executes (defect 7). Closing it needs three
-small pieces of row 2 that are not on `main`. Row 2 is now being built on `main` by its own
-session; §4 lists exactly what row 3 needs from it.
+under a lease that this node heartbeats and nothing executes (defect 7). Row 2 is PR 71 (the
+acquisition model, merging first) and a narrowed PR 74 (execution registration) on top of it;
+§4 says what each provides and what is left for row 3.
 
 | Decision | State |
 |---|---|
-| Does row 3 carry a slice of row 2? | **Ruled: no.** Row 3 builds on row 2's pull request once merged and carries none of it |
+| Does row 3 carry a slice of row 2? | **Ruled: no.** Row 3 builds on row 2's pull requests (71, then 74) once merged and carries none of them |
 | BoltDB waiters after a failed FINISH (§5) | **Ruled: no change in row 3.** ampbase does not use BoltDB |
 | A later waiter gets the reconstructed outcome when the attempt could read nothing (§2) | **Accepted**, on the ground that no ampbase caller depends on a typed `Wait` error (§7). Test 16 pins it |
+| Two holds on a deferred slot (§3) | **Accepted by the owner** |
+| P1: the winner after the heartbeat has cleared its slot | **Answered in §1**, tests 17 and 18 |
+| P2: the roster ETag does not refuse a late release | **Claim withdrawn, §3**, test 19 |
 | How long the relinquishing node waits before it retries a FINISH (§8, item 2) | **Open, the owner's.** Until answered the note keeps the RFC's interval, `resumeRetryInterval` |
 | A new plan row for the unrecorded-halt hazard (§7, last row) | **Open, the owner's.** Until answered it is out of row 3's scope |
 
@@ -28,10 +31,10 @@ All four observations are made in one place, `objstore_store.go:appendFinish`: t
 
 | Row | Observed at | `main` does | Row 3 changes |
 |---|---|---|---|
-| **Superseded** | `ownedEpoch` misses, or `objstore_lease.go:checkFence` fails inside the CAS. The fence already precedes the terminal check | `dropLease(version)`; returns `ErrLeaseLost`; `fsm.go:execute` stops the run with no outcome | Drop the slot **only if it is this execution's own** (`dropLease(r)`, §4). No behaviour change otherwise. Adds the missing test for the order |
-| **Winner** | The CAS succeeds, or the mutation finds `manifestTerminal(m)` with `EndEventKey` equal to its own key (`errManifestNoChange`, #66) | `dropLease`, `completeFinish` (typed outcome), publish done, `cleanUpFinished` with its own event | Unchanged, plus one new way in: an unconfirmed attempt that re-enters the table (below) |
+| **Superseded** | `ownedEpoch` misses, or `objstore_lease.go:checkFence` fails inside the CAS. The fence already precedes the terminal check | `dropLease(version)`; returns `ErrLeaseLost`; `fsm.go:execute` stops the run with no outcome | PR 71 drops the slot only if it is this execution's own (`clearLease(token, leaseHeld)`). Row 3 adds the missing test for the order |
+| **Winner** | The CAS succeeds, or the mutation finds `manifestTerminal(m)` with `EndEventKey` equal to its own key (`errManifestNoChange`, #66) | `dropLease`, `completeFinish` (typed outcome), publish done, `cleanUpFinished` with its own event | Unchanged, plus one new way in: an unconfirmed attempt that re-enters the table. **The winner is known by its event key and never needs the slot** (below) |
 | **Loser** | The mutation finds a terminal manifest naming another key: `errRunSettled` | Returns before `completeFinish`, the publish and `cleanUpFinished`, so nothing is published and no history is written. **The lease slot stays held.** `fsm.go:execute` then records `errRunSettled` as the run's outcome and `fsm.go:run` observes a run metric for it | Drop its own slot and, if it took the slot out, its roster entry. `execute` treats `errRunSettled` as a stop, like `ErrLeaseLost`: no outcome, no metric. `interceptor.go:canceller` stops on it too, where today it logs and runs the next transition |
-| **Unconfirmed** | Any other error from the event PUT or the CAS: a failed GET, a failed PUT whose re-read fails, exhausted CAS retries | Returns the error **holding the lease**. The finisher is not retried, the goroutine exits, `extendLeases` renews the lease for the life of the process, and `fsm.go:run` records the storage error as the outcome metric. Local waiters poll a manifest that never turns terminal | **Relinquish** (§3), then return `ErrLeaseLost` wrapping the cause, as `SetRunning` already does for a start it could not record. The release CAS that meets a terminal manifest **re-enters this table**: its own key makes it the winner, another key the loser |
+| **Unconfirmed** | Any other error from the event PUT or the CAS: a failed GET, a failed PUT whose re-read fails, exhausted CAS retries | Returns the error **holding the lease**. The finisher is not retried, the goroutine exits, `extendLeases` renews the lease for the life of the process, and `fsm.go:run` records the storage error as the outcome metric. Local waiters poll a manifest that never turns terminal | **Reconcile, then relinquish** (steps below), then return `ErrLeaseLost` wrapping the cause, as `SetRunning` already does for a start it could not record. A reconciling read that meets a terminal manifest **re-enters this table**: its own key makes it the winner, another key the loser |
 
 Three details the table relies on:
 
@@ -40,9 +43,36 @@ Three details the table relies on:
 - `ErrFsmNotFound` at FINISH keeps returning nil but drops the slot at once. Today the slot waits
   for the next `extendLeases`.
 - Two paths on `main` still write to a terminal manifest when the fence passes:
-  `objstore_lease.go:extendLeases` (moves `lease_expiry`) and `releaseLease` (clears the owner).
-  Both get the terminal check after the fence. `extendLeases` then drops the slot, which is the
-  backstop for invariant F; `releaseLease` reports the manifest so its caller can re-enter.
+  `objstore_lease.go:extendLeases` and `releaseLease`. **PR 71 closes both**, checked against its
+  code and `TestTerminalLeaseMetadata`: the heartbeat returns `errRunSettled` and clears the slot,
+  the release returns `errManifestNoChange`. `releaseLease` returns nothing, so its caller cannot
+  tell that it met a finished run; row 3 needs that (§4, R4).
+
+**The winner does not hold the slot (P1).** PR 71's heartbeat clears the slot of any run whose
+manifest is terminal, so it can land between a committed FINISH and its confirmation. PR 71's
+body says "a retry observing its own committed FINISH can still complete cleanup". That holds for
+a retry inside `casManifest` (the SDK resends the PUT, gets 412, the manifest is re-read): the
+mutation tests the key before `holds(token)`, and nothing after the CAS consults the slot. It does
+not hold when that re-read fails: `casManifest` returns the GET error as permanent and
+`appendFinish` returns it. That is the unconfirmed row. An earlier revision of this note made its
+re-entry depend on taking the slot out first, which the heartbeat defeats. Corrected:
+
+| | |
+|---|---|
+| What identifies the winner | Only the manifest: `manifestTerminal(m)` and `m.EndEventKey` equal to this attempt's event key (one FINISH event version per attempt). Never the slot, `holds(token)` or the node name |
+| Where it is observed | Inside the FINISH CAS (`errManifestNoChange`), or in the unconfirmed row's reconciling read, which runs **whether or not the slot is still this attempt's** |
+| What the winner may do with no slot | `completeFinish` on the `*runFinish` that `beginFinish` gave it (the attempt holds it, not the lease table); publish done; `cleanUpFinished` with its own event: lock by `deleteUnchanged`, cancel sentinel, history, roster entry by version and node name |
+| What it may not do | Write the manifest; clear, defer or free a slot that is not its token's (`clearLease(token, state)` is a no-op then); arm a retry |
+| Why the roster release is safe then | A terminal run is not claimable, so no successor admission exists. A claim pass's transient admission of it is compensated by that pass |
+
+The unconfirmed row, as steps: (1) `beginRelease(token)`, remembering whether it took the slot
+out; (2) one manifest read, as the release CAS when it did and a plain GET when it did not; (3)
+terminal with its own key: winner. Terminal with another key: loser. Not terminal and the slot
+was taken out: fenced release, roster release, retry-after hold. Not terminal and the slot was
+already gone: superseded, nothing more. The read fails: give up (test 16), with the roster release
+and the hold still done when the slot was taken out. A give-up whose FINISH had in fact committed
+leaves cleanup to the existing repairs: `acquireRunLock` reaps a terminal run's lock, History
+answers from the terminal manifest, the roster entry lapses, waiters poll for want of a done.
 
 Defect 8 (a loser writing history from its own event) is not reproducible on `main` by reading:
 the loser returns before `cleanUpFinished`, and `objstore_archive.go:ensureHistory` reads the event
@@ -69,7 +99,7 @@ Row 3 keeps this state as #67 left it and changes two things around it:
 
 1. The unconfirmed attempt's re-entry runs **inside** `appendFinish`, before the deferred
    `settleFinish`. An attempt whose CAS landed and whose confirmation failed still ends as
-   `finishDone` with its typed outcome when the release CAS can read the manifest.
+   `finishDone` with its typed outcome when the reconciling read succeeds, slot or no slot (§1).
 2. If nothing can be read, the attempt gives up and the entry is removed. A later waiter then gets
    the reconstructed outcome even though this process wrote the winning event. I read "no local
    operation holds the winning event key" as allowing that: the operation has ended. Keeping the
@@ -84,20 +114,34 @@ manifest. That is today's contract and stays.
 ## 3. Relinquishing
 
 "The existing failed-resume path" is `objstore_store.go:ForgetRun`: `releaseLease`, then
-`deferClaim`. On `main` it does not meet the reference's table. It becomes one helper,
-`relinquish(ctx, r)`, that both `ForgetRun` and the unconfirmed FINISH call, where `r` is the
-slot's `*reservation`. Row 2 builds the helper (§4, its planned names); the last column is what
-row 3 relies on.
+`deferClaim`. On `main` it does not meet the reference's table. PR 71 rebuilds it as
+`releaseLease(ctx, token, retryAfter)`, which `ForgetRun` calls and the unconfirmed FINISH will.
 
-| Operation | `main` | Gap | Needed |
+| Operation | `main` | PR 71 | Left |
 |---|---|---|---|
-| Lease slot: owned → deferred | `releaseLease` calls `dropLease` (slot empty), runs the CAS and the roster release, and only then `deferClaim` fills an empty slot | Two steps. A claim pass can reserve the run between them, win its own manifest back and dispatch while the first goroutine is still returning | `deferLease(r)`, one critical section of `leaseMu`: a slot held by `r` becomes `leaseDeferred` and keeps `r`. The slot is cleared with `clearDeferral(r)`, so an older deferral cannot clear a newer one (`clearDeferral` clears by version today). When it is cleared is the paragraph below |
-| Manifest release | `releaseLease`: `checkFence`, clear `owner_node` and `lease_expiry`. Errors are logged | None for a live run. Clears the owner of a terminal manifest | Add the terminal check after the fence and return the manifest. A failed release leaves the manifest naming this node; `claimable` already takes a run whose `owner_node` is this node once the local slot is free, and peers take it at `lease_expiry`, which the deferred slot no longer extends |
-| Queue entry | `objstore_queue.go:releaseQueued` → `removeOwnedJob(version, node)` | Identity is the node name. A release still retrying its roster CAS removes this node's own later admission of the same run (defect 9) | Released only by the operation that took the slot out, and the slot stays occupied until that release returns, so this process cannot re-admit the run under it. A request that lands late is refused by the roster's ETag. A failed release lapses by `reclaimStaleJobs`: `heartbeatQueues` refreshes only held slots. **The roster entry's shape is not changed**; that is the liveness workstream's |
-| Redispatch here | `fsm.go:run` overwrites `m.running[version]`; its deferred delete removes whatever handle is there | A second dispatch replaces the first's handle, and the first's exit then removes the second's: an execution no cancel or lease sweep can reach | `Manager.register` refuses a version already registered and removal takes out only its own handle. On the object backend the lead has ruled that such a run is refused **at claim time** too, so a refused dispatch is the rare case (BoltDB's resume walk, a race); it gives its claim back through `claimReleaser.releaseClaim` and does nothing on BoltDB |
+| Lease slot: owned → deferred | `dropLease` empties the slot, the CAS and the roster release run, and only then `deferClaim` fills an empty slot. A claim pass can take the run between them | `beginRelease(token)`: held → deferred in one critical section, before any release I/O. `clearLease(token, leaseDeferred)` matches token and phase, so an older timer cannot clear a newer deferral (`TestStaleLeaseCleanup`) | The second hold (below): PR 74 |
+| Manifest release | `checkFence`, clear `owner_node` and `lease_expiry`. Clears the owner of a terminal manifest | Terminal: no write. Otherwise fence, then clear. A failed release leaves the manifest naming this node; `claimable` takes it back once the local slot is free, and peers take it at `lease_expiry` | Hand the terminal manifest back to the caller: row 3 |
+| Queue entry | `releaseQueued` → `removeOwnedJob(version, node)` | The same call, by version and node name. The slot stays deferred until it returns, and `refreshOwnedJobs` rechecks `holds(token)` so a heartbeat does not put a released entry back | Durable identity: format 2, not row 3 (below) |
+| Redispatch here | `fsm.go:run` overwrites `m.running[version]`; its deferred delete removes whatever handle is there | Not addressed (its follow-up A4). The handle carries the token and `cancelUnleased` stops the handle it captured | Register-if-absent, own-handle removal, refusal at claim time: PR 74 |
 
-**When a deferred slot comes free.** Row 2's ruling is that a slot stays deferred while its
-run's goroutine is registered, most likely cleared by the goroutine's exit and not by a timer.
+**What protects a successor's admission (P2).** An earlier revision said a release that lands
+late is refused by the roster's ETag. That was wrong and is withdrawn. `admitQueued` treats a job
+this node already owns as admitted and returns `errQueueNoChange`: the re-admission writes
+nothing, the ETag does not move, and a release PUT still in flight after its caller's deadline
+lands against it and removes the entry the new acquisition relies on. `removeOwnedJob` matches
+version and node name, which both acquisitions share.
+
+- **Protected, process-locally only:** the slot is deferred from before the release I/O until
+  `releaseQueued` returns, and `reserveClaim` refuses a deferred slot. This process cannot admit
+  the run again while its own release call is still running.
+- **Not protected on today's format:** a release request that outlives its call, and a second
+  process under the same node name. The new acquisition then holds the lease with no roster
+  entry until its next `heartbeatQueues`, where `refreshOwnedJobs` re-adds a missing job; until
+  then the queue can admit one run over capacity. Closing it needs a durable admission identity
+  on the roster entry, which PR 71 names as format 2 work. Row 3 does not attempt it.
+
+**When a deferred slot comes free.** PR 71 frees it on `retryAfter`'s timer alone. PR 74 adds
+that a slot stays deferred while its run's goroutine is registered, cleared by the goroutine's exit.
 That is the right hold for "this process is still executing the run", and it gives the ordering
 of test 9 for free: the unconfirmed FINISH relinquishes from inside the run goroutine, so the
 goroutine cannot exit before both releases have returned. It is not a retry interval. The
@@ -116,59 +160,37 @@ runs again only when its halt was never recorded (§8, item 5).
 
 ## 4. What row 3 needs from row 2
 
-| | Need | `main` | PR 64 |
-|---|---|---|---|
-| N1 | An execution's authority is the identity it captured, not a lookup by version at append time | **Absent.** `appendMidRun`, `appendFinish` and `SetRunning` call `ownedEpoch(version)` per call. `fsm.go:beginRun` captures the epoch, but only for `FencingToken` | Present: `Run.token acquisition`, `owns`, `checkAuthority` |
-| N2 | Reservations have identity | **Partly** (#68): `reservation` for a claim or START in flight. A deferred slot has none | Present: `lease.op`; the deferral timer calls `abandon(v, op)` |
-| N3 | Owned → deferred in one step | **Absent** (§3, row 1) | Present: `retire(v, a, deferRetry)` |
-| N4 | Running registration until return; remove only one's own; refuse a second | **Absent** (§3, row 4) | Present: `Manager.dispatch` and `endExecution`, and in the store `leaseExecuting` / `leaseUnwinding`, which pin the slot so the run is not even claimed |
-| N5 | Queue release by identity | **Absent** on the roster. #68 keeps the reservation through a claim's compensation, the same technique §3 uses | Present: an `admission` receipt (the acknowledged heartbeat stamp and the registration epoch) |
-| N6 | A START reserves its slot before it writes the manifest | Present (#68) | Present |
-| N7 | Fence before terminal; a terminal manifest refuses events; the winner is the event key | Present (#66) | **Older.** Its `appendFinish` returns `errRunSettled` for every terminal manifest, so a lost FINISH response is not reconciled |
-| N8 | Re-claim of this node's own manifest after a failed release | Present, by node name (`claimable`) | Replaced by the epoch rule |
+Row 2 is now two pull requests. **PR 71** (`fix/acquisition-identity`, the owner's) carries the
+identity model and merges first. **PR 74** is to be rebuilt on it as the execution-registration
+work; its column is what I expect from it, named as at `4a51593`, and I will re-read it once
+narrowed. PR 64 is superseded by PR 71 and cannot be a base (it predates #65 to #68).
 
-PR 64 is based on `4ab2d3f`, before #65 to #68, and implements the mixed-format rollout the RFC
-removes. It cannot be a base.
+| | Row 3 needs | PR 71 | Narrowed PR 74 (expected) | Row 3 adds |
+|---|---|---|---|---|
+| R1 | The execution's identity on the run; authority by it at each append | `Run.token *acquisition`, `runHandle.token`; `holds(token)`, `holdsRun(run)` before and inside each CAS; the epoch is `token.leaseEpoch` | | |
+| R2 | Drop only one's own slot | `clearLease(token, leaseHeld)` | Leaves it deferred while the goroutine executes | |
+| R3 | Held → deferred in one step, reporting whether this caller did it, and the queue | `beginRelease(token) bool`; `token.queue` | | Keys the loser's roster release on the `bool` |
+| R4 | The relinquish step, writing nothing to a terminal manifest, with a retry-after hold armed after both releases | `releaseLease(ctx, token, retryAfter)` | | **The terminal manifest handed back.** `releaseLease` returns nothing; row 3 changes that, and adds the read for a caller with no slot (§1) |
+| R5 | Queue release tied to the acquisition | Process-local only: the slot is kept through the release (§3) | At `4a51593`, `releaseQueued` was gated on the slot; that gate must not apply to a winner with no slot | Nothing. Durable identity is format 2 |
+| R6 | One execution per run per process, at dispatch and at claim | No (follow-up A4) | `Manager.register` / `deregister` / `endRun`; `beginExecution` / `endExecution`; `claimReleaser` | |
+| R7 | Two holds on a deferred slot | One deferred state and a timer | `executing` and `retrying`, free when both are gone | Sets the retry hold after an unconfirmed FINISH |
+| R8 | Heartbeat and release never write a terminal manifest | Yes | | A slot assertion in test 14 |
+| R9 | The loser's slot and roster entry; the unconfirmed row and its reconciliation; the slot when the manifest is missing at FINISH; the stop on `errRunSettled` in `execute` and `canceller` | No. "General FINISH repair" is out of its scope; all three paths return holding the slot | No | All of it |
 
-**Row 2's surface.** Row 2 is PR 74 (`claude/local-execution-identity`, read at `4a51593`),
-accepted in design and not yet merged; row 3's stage 2 starts after it merges. The names below
-are from its diff of `objstore_lease.go` and `objstore_store.go`. Its identity is the slot's
-`*reservation`, kept through held and deferred and carried on the run. Every request this note
-made of row 2 is in it. Source: **74** in PR 74, **R3** row 3 adds it.
-
-| | Row 3 needs | In PR 74 | Source |
-|---|---|---|---|
-| R1 | The execution's own identity on the run; authority checked by it at each append | `Run.reservation`, `runHandle.reservation`; `held(r)` under `leaseMu`, `ownedEpoch(r)`; `heldReservation(version)` for the sweeps | 74 |
-| R2 | Drop only one's own slot | `dropLease(r)`. It leaves the slot deferred while the goroutine executes | 74 |
-| R3 | Held → deferred in one step, reporting whether this caller did it and which queue the slot was in | `deferLease(r) (lease, bool)`; the returned lease carries `queue`. `clearDeferral(r)` | 74 |
-| R4 | The relinquish step: one-step deferral, fenced manifest release, nothing written to a terminal manifest, and a retry-after hold | `relinquish(ctx, r) (terminal *fsmv1.RunManifest, relinquished bool)`; `retryLater(r)`, called after it returns; `releaseLease(ctx, r)` = relinquish, then clear | 74 |
-| R5 | Queue release tied to the slot | `releaseQueued(ctx, name, r)`, only while `reserved(r)` | 74 |
-| R6 | One execution per run per process, at dispatch and at claim | `Manager.register` / `deregister` / `endRun`; `beginExecution(r)` in `SetRunning`, `endExecution(r)`; `claimReleaser{releaseClaim, endRun}` | 74 |
-| R7 | Two holds on a deferred slot, free when both are gone (§3) | `lease.executing` and `lease.retrying`; `deferSlot` | 74 |
-| R8 | Winner: held until the CAS verdict, then deferred through cleanup | `appendFinish`: `deferLease(r)`, and a deferred `clearDeferral(r)` when it returned true | 74 |
-| R9 | Loser, unconfirmed, `ErrFsmNotFound` at FINISH, the re-entry, the terminal check in `extendLeases`, the stop on `errRunSettled` | As on `main`: all three FINISH paths return with the slot held | **R3** |
-
-**Row 2 has FINISH keep its slot, deferred, through cleanup and clear it after. Is that what the
-finisher table needs?** Yes for the winner, with three conditions. PR 74 implements the winner
-row as written here; the other three rows are row 3's.
+The slot in each finisher row, in PR 71's names:
 
 | Row | Slot | Why |
 |---|---|---|
-| Superseded | `dropLease(r)`, no deferral | Another node owns the run. Nothing here needs the slot |
-| Winner | **Held until the verdict**, then `deferLease(r)`, cleanup, and the clear: `clearDeferral(r)` on a settle, which has no goroutine, or the goroutine's exit otherwise. The clear happens when cleanup fails too | Held, because an unconfirmed attempt must still be able to relinquish. Deferred, so `extendLeases` stops renewing a terminal manifest and `releaseQueued` still finds the slot `r`'s. No retry-after hold: a terminal run is never claimed |
-| Loser | `deferLease(r)`. **Only if it returns true**: `releaseQueued`, then `clearDeferral(r)`. If false, nothing | A loser that passes the fence shares `r` with the winner (a settle and the run it raced, as in `TestTerminalDispatch`). Whichever of the two takes the slot out owns the roster release; the other must not clear a slot the first still needs |
-| Unconfirmed | `relinquish(ctx, r)`, then `retryLater(r)`. If it returns a terminal manifest instead: re-enter as winner or loser with the slot already deferred, `clearDeferral(r)` after, no retry | §3 |
+| Superseded | `clearLease(token, leaseHeld)` | PR 71. Another node owns the run |
+| Winner | Cleared at the flip, before cleanup, as PR 71 has it | The winner needs no slot (§1). An earlier revision kept it deferred through cleanup only so that a slot-gated roster release could find it; that is dropped. Under PR 74 the slot stays deferred until the goroutine returns regardless |
+| Loser | `beginRelease(token)`. **Only if true**: roster release for `token.queue`, then `clearLease(token, leaseDeferred)`. If false, nothing | A loser that passes the fence shares its token with the winner (a settle and the run it raced, as in `TestTerminalDispatch`). Whichever takes the slot out owns the roster release |
+| Unconfirmed | The steps in §1 | |
 
-The three conditions: the deferral follows the CAS verdict and never precedes it; the winner's
-cleanup tolerates `deferLease` returning false, because a loser got there first, and then leaves
-the roster release and the clear to that loser; and `cleanUpFinished` releases the roster entry
-through `releaseQueued(ctx, name, r)`, not by node name.
-
-Row 3 then owns: the four rows in `appendFinish`, the re-entry, the terminal check in
-`extendLeases`, the stop on `errRunSettled` in `execute` and `canceller`, and tests 1 to 6 and 12
-to 16. Tests 7 to 11 pin row 2's behaviour and PR 74 carries them, except two parts that fall
-to row 3: test 8's "claims it again at the next epoch and finishes it", and test 9's "lapses at
-the roster timeout", which PR 74 asserts only as "the heartbeat does not refresh it".
+Row 3 owns R9, the additions in the last column, and tests 1 to 6, 12, 13 and 15 to 19. Of the
+rest: PR 71 carries 7, 11 and 14 and the local half of 9 (`TestStaleAcquisition`,
+`TestStaleLeaseCleanup`, `TestTerminalLeaseMetadata`); PR 74 carries 10. Row 3 adds what they
+leave: test 8's "claims it again and finishes it", test 9's "lapses at the roster timeout", and
+the slot assertion in 14.
 
 ## 5. BoltDB and the object backend
 
@@ -200,7 +222,7 @@ control is the named rule reverted in the editor, the test seen failing, the rul
 | 6 | **Unconfirmed, committed: re-entry.** The CAS lands, its response is lost and the confirming read fails. The release meets the terminal manifest: done is published, history is written from this event, `Wait` returns the original error by identity, and the manifest is byte-equal after the release | Clear the owner without the terminal check |
 | 7 | **Owned → deferred in one step.** From inside the release CAS (`SetPrePut`), `reserveClaim` for the same version is refused | `dropLease`, then `deferClaim` |
 | 8 | **Failed manifest release.** The manifest still names this node. No claim here while either hold stands (the goroutine registered, the retry-after time not reached); after both, this node claims it again at the next epoch and finishes it. An older deferral's clear does not clear a later one | Clear the deferral by version; clear it on goroutine exit alone |
-| 9 | **Queue entry.** A relinquish removes the entry. With the roster release held, a local claim pass does not re-admit the run, and the roster never shows the run admitted by a pass the release then removes. A failed release lapses at the roster timeout | Free the slot before the roster release returns; let the heartbeat refresh a deferred slot |
+| 9 | **Queue entry.** A relinquish removes the entry. With the roster release held, a local claim pass does not re-admit the run. A failed release lapses at the roster timeout | Free the slot before the roster release returns; let the heartbeat refresh a deferred slot |
 | 10 | **Redispatch refused** (both backends). A transition blocks; a second dispatch of the version runs no body; `Cancel` still reaches the first; the registry is empty after the first returns. On the object backend, with the manifest made claimable under the running goroutine, a claim pass makes no PUT for the run until the goroutine returns, and claims it on the pass after | Register unconditionally; claim without regard to the registration |
 | 11 | **Captured authority.** This node releases a run and claims it again while the first execution is still returning. The first execution's append returns `ErrLeaseLost` and writes no event object | Look the epoch up by version at append time |
 | 12 | **Typed outcome before and after the local winner** (both backends for the first clause). `Wait` returns the original error by identity while the winner's cleanup is held and after it returns. With only a loser in flight, and with no local attempt, it returns the reconstructed outcome of the same kind, never the loser's | Call `completeFinish` on the loser path; skip the in-flight wait |
@@ -208,11 +230,15 @@ control is the named rule reverted in the editor, the test seen failing, the rul
 | 14 | **Heartbeat on a terminal manifest** drops the slot and writes nothing | Remove the terminal check from `extendLeases` |
 | 15 | **A mid-run append that meets a terminal manifest** stops the run before the next transition | Log and continue in `canceller` |
 | 16 | **Give-up, then a late waiter.** As test 6, but the release cannot read the manifest either. The attempt returns `ErrLeaseLost` and its `finishes` entry is gone. The run is terminal by this node's event. A waiter that arrives afterwards gets `recordedRunErr(manifest)`: the same halt kind and message, **not** the original error by identity | Leave the entry pending, so the waiter polls for a verdict that never comes |
+| 17 | **Heartbeat between the committed FINISH and its confirmation (P1), CAS retried.** The FINISH PUT commits and its response is lost. Before the re-read, the transport runs `extendLeases`, which meets the terminal manifest and clears the slot. The re-read succeeds. `Wait` returns the original error by identity, done is published once, history is written from this event, the lock and the roster entry are gone, the manifest is byte-equal | Test `holds(token)` before the event key in the FINISH mutation |
+| 18 | **The same, confirmation failed (P1).** As 17, but the re-read fails, so the CAS returns an error with the slot already gone. The reconciling read succeeds. The same assertions, and the slot is empty with no retry pending | Reconcile only when `beginRelease` returned true |
+| 19 | **The roster limit (P2).** While a release call is running, a claim pass does not admit the run. Then the documented gap: a roster PUT held past its caller's deadline lands after this node has claimed the run again, whose admission wrote nothing; the entry is gone, the lease is still held, and the next `heartbeatQueues` restores the entry | Free the slot before `releaseQueued` returns (first half). The second half pins a limit, not a rule |
 
-Tests 6 and 9 need a request held or failed at an exact point. `SetPrePut`, `SetFailGet`,
+Tests 6, 9 and 16 to 19 need a request held or failed at an exact point. `SetPrePut`, `SetFailGet`,
 `SetFailPut` and `LostPuts` cover them, with a wrapped HTTP transport where a GET has to fail
-once, as `objstore_terminal_test.go` already does. **No new `fsmtest/fake` hook is expected.** If
-that turns out wrong I will name the hook to the lead before adding it.
+once, as `objstore_terminal_test.go` already does. **No new `fsmtest/fake` hook is expected**, with one doubt: test 19 needs a PUT applied after its
+client has given up. If `SetPrePut` cannot hold one that long I will name the hook to the lead
+before adding it.
 
 Nothing here changes the request pattern of a successful FINISH. The failure paths add one CAS.
 No bucket measurement is owed for the note; stage 2 will state the request counts from the fake.
@@ -258,24 +284,26 @@ returns only for a terminal run, which row 3 keeps.
 
 | # | The text | My reading |
 |---|---|---|
-| 1 | "Relinquishing uses the existing failed-resume path" | The path exists; its guarantees do not (§3). Row 2 rebuilds it once and `ForgetRun` uses the result. A failed resume gains the same one-step deferral |
+| 1 | "Relinquishing uses the existing failed-resume path" | The path exists; its guarantees do not (§3). PR 71 rebuilds it once and `ForgetRun` uses the result. A failed resume gains the same one-step deferral |
 | 2 | (silent) how long the relinquishing node waits | The failed-resume interval, `resumeRetryInterval`: ten lease timeouts, five minutes by default. It was sized for a run that cannot be decoded. Peers are not held back. A one-worker deployment waits five minutes to retry a FINISH that failed on a blip. The note keeps this interval; whether this case gets a shorter one is **open, the owner's decision**. Whatever its length, it has to be a hold of its own beside the registration (§3) |
-| 3 | A loser "releases only its own lease slot and queue entry" | With the fence passing, a loser and the winner hold the same `*reservation` unless two processes share a node id. "Its own" is the slot held at its captured epoch. The roster cannot carry an identity without defining the admission shape, so identity here is process-local (§3, row 3) |
+| 3 | A loser "releases only its own lease slot and queue entry" | With the fence passing, a loser and the winner hold the same `*acquisition` unless two processes share a node id. "Its own" is the slot held at its captured epoch. The roster cannot carry an identity without defining the admission shape, so identity here is process-local, with the gap §3 states |
 | 4 | "cannot read → unconfirmed" | Every FINISH failure that is not one of the other three rows, including a failed event PUT. Not `errRunStarted` |
 | 5 | "Finalizers may run again … as may the transition that halted the run on an error" | The halting transition repeats only when its halt was not recorded: the CANCEL append failed (`canceller` logs and continues), or the error was not a halt (a response that fails to marshal). A halt whose CANCEL committed is in `completed_states` and is skipped |
 | 6 | Defect 8 | Closed by #66 as far as reading shows (§1). Test 3 pins it |
-| 7 | Baseline `4a0a445`; "none is started" | Not so for rows 2 and 3: three merged pull requests carry part of them. Table below |
-| 8 | Invariant A: "every mutation refuses a terminal manifest (#66)" | `extendLeases` and `releaseLease` do not (§1). Row 3 closes both |
+| 7 | Baseline `4a0a445`; "none is started" | Not so for rows 2 and 3: three merged pull requests carry part of them and two open ones most of row 2. Table below |
+| 8 | Invariant A: "every mutation refuses a terminal manifest (#66)" | `extendLeases` and `releaseLease` do not on `main`. PR 71 closes both (§1) |
 | 9 | (silent) the run metric | "Observed once, by the node that finishes it" (`fsm.go:run`) is false today for a loser and for an unconfirmed finisher. Row 3 makes it true |
 | 10 | (silent) a start that cannot be recorded | Known gap, left alone by rows 2 and 3: when `SetRunning`'s write fails it releases the run with no retry-after hold, so once the goroutine returns this node may claim it again on its next pass with no back-off. `main` behaves the same |
 
-What `main` already has of the reference's rows 2 and 3 (item 7):
+What is on `main` or in flight of the reference's rows 2 and 3 (item 7):
 
-| PR | Reference row | On `main` | Still to build |
+| PR | Reference row | Carries | Still to build |
 |---|---|---|---|
-| #66 | 3 | Fence before terminal in `appendFinish`; a terminal manifest refuses events; the winner is the event key in `EndEventKey`, so a lost FINISH response is reconciled; a loser publishes nothing and writes no history | The loser's slot and roster entry; the unconfirmed row; `extendLeases` and `releaseLease` on a terminal manifest; the stop on `errRunSettled` |
+| #66 | 3 | Fence before terminal in `appendFinish`; a terminal manifest refuses events; the winner is the event key in `EndEventKey`, so a lost FINISH response is reconciled; a loser publishes nothing and writes no history | The loser's slot and roster entry; the unconfirmed row; the stop on `errRunSettled`. All row 3's |
 | #67 | 3 | Local outcome precedence: `finishes`, the typed outcome by identity, the wait for an attempt in flight | The re-entry before `settleFinish`; the give-up (test 16) |
-| #68 | 2 | `reservation` identity for a claim or a START in flight; a START reserves its slot before it writes the manifest; a claim's compensation keeps its reservation | Identity through held and deferred and on the run; the one-step deferral; the registration; the queue release by identity. All row 2's |
+| #68 | 2 | `reservation` identity for a claim or a START in flight; a START reserves its slot before it writes the manifest; a claim's compensation keeps its reservation | PRs 71 and 74 |
+| #71, open | 2, and row 3's invariant A | The acquisition on the run from reservation through release; authority by it at dispatch, append, heartbeat and release; the one-step deferral; clears that match token and phase; no write to a terminal manifest from heartbeat or release | Registration (its follow-up A4): PR 74. Durable admission identity: format 2 |
+| #74, open, to be narrowed onto #71 | 2 | At `4a51593`: register-if-absent, refusal at claim time, the two holds | Its rebase onto PR 71's names |
 
 Style: I found no conflict between fsm's `CLAUDE.md` and ampbase's `STYLE.md` that affects this
 design. Stage 2 will report any it meets.
