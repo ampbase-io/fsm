@@ -149,7 +149,7 @@ func accessOf(a answer) access {
 // until then a new key is refused and a revoked or newly restricted one still works. It is advice
 // to the reader and decides nothing: the findings and the verdict are what they would be without
 // it.
-const settling = "; a key or policy changed in the last minute may not have taken effect yet, so wait and run again"
+const settling = "; if a key or policy was changed in the last minute it may not have taken effect yet, so wait and run again"
 
 // refusedControl notes a control one of whose answers was a refusal for who sent it, which a key
 // not yet in effect gets. A control that failed any other way is not something waiting mends.

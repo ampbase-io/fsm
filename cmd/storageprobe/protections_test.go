@@ -1107,7 +1107,7 @@ func wholeBucket(t *testing.T, s3 *fake.S3) map[string]string {
 func TestSettlingHintIsAdviceOnly(t *testing.T) {
 	t.Parallel()
 
-	const hint = "changed in the last minute may not have taken effect yet"
+	const hint = "if a key or policy was changed in the last minute it may not have taken effect yet"
 	forbid := func(match func(*http.Request) bool) func(*http.Request, *http.Response) *http.Response {
 		return func(req *http.Request, resp *http.Response) *http.Response {
 			if match(req) {
