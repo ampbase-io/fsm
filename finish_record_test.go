@@ -223,33 +223,74 @@ func testRetryErrorNotUTF8(t *testing.T, b *backend) {
 	}
 }
 
+// bareResp is a response that is its own Codec, and one whose empty value encodes to no bytes the
+// way a codec may: as a nil slice.
+type bareResp struct{ State string }
+
+func (*bareResp) Marshal(message any) ([]byte, error) {
+	resp := message.(*bareResp)
+	if resp == nil || resp.State == "" {
+		return nil, nil
+	}
+	return []byte(resp.State), nil
+}
+
+func (*bareResp) Unmarshal(data []byte, message any) error {
+	message.(*bareResp).State = string(data)
+	return nil
+}
+
 // TestResponsePresence verifies the response a run finishes with is the last one a transition
 // supplied, whether or not it is empty: a response that marshals to no bytes replaces an
-// earlier one, and a transition that supplies none leaves the earlier one standing. It holds
-// for a run that finishes where it started and for one resumed straight into its finisher,
-// where the response comes off the run's record.
+// earlier one, and a transition that supplies none leaves the earlier one standing. Read back
+// from storage, an empty response is non-nil and no response is nil. It holds for a run that
+// finishes where it started and for one resumed straight into its finisher, where the response
+// comes off the run's record.
 func TestResponsePresence(t *testing.T) { runBackends(t, testResponsePresence) }
 
 func testResponsePresence(t *testing.T, b *backend) {
-	// The response type is a protobuf message, whose zero value marshals to no bytes at all.
-	type W = fsmv1.StateEvent
-	full := func() *Response[W] { return NewResponse(&W{State: "first"}) }
-	empty := func() *Response[W] { return NewResponse(&W{}) }
-	none := func() *Response[W] { return nil }
-	fullBytes, err := (&protoBinaryCodec{}).Marshal(&W{State: "first"})
-	if err != nil {
-		t.Fatal(err)
-	}
+	t.Run("protobuf", func(t *testing.T) {
+		full := &fsmv1.StateEvent{State: "first"}
+		encoded, err := (&protoBinaryCodec{}).Marshal(full)
+		if err != nil {
+			t.Fatal(err)
+		}
+		testResponsePresenceOf(t, b, "protobuf", full, encoded, (*fsmv1.StateEvent).GetState)
+	})
+	t.Run("codec encoding empty as nil", func(t *testing.T) {
+		testResponsePresenceOf(t, b, "codec", &bareResp{State: "first"}, []byte("first"), func(r *bareResp) string {
+			if r == nil {
+				return ""
+			}
+			return r.State
+		})
+	})
+}
 
-	for _, tc := range []struct {
+// sameResponse reports whether got is want, telling an empty response from none, which
+// bytes.Equal does not.
+func sameResponse(got, want []byte) bool {
+	return (got == nil) == (want == nil) && bytes.Equal(got, want)
+}
+
+func testResponsePresenceOf[W any](t *testing.T, b *backend, prefix string, first *W, encoded []byte, state func(*W) string) {
+	full := func() *Response[W] { return NewResponse(first) }
+	empty := func() *Response[W] { return NewResponse(new(W)) }
+	noMessage := func() *Response[W] { return NewResponse[W](nil) }
+	none := func() *Response[W] { return nil }
+
+	for i, tc := range []struct {
 		name          string
 		first, second func() *Response[W]
 		want          []byte
 		wantState     string
 	}{
-		{name: "a response then an empty one", first: full, second: empty, want: nil},
-		{name: "a response then none", first: full, second: none, want: fullBytes, wantState: "first"},
-		{name: "an empty response alone", first: none, second: empty, want: nil},
+		{name: "a response then an empty one", first: full, second: empty, want: []byte{}},
+		{name: "a response then one with no message", first: full, second: noMessage, want: []byte{}},
+		{name: "a response then none", first: full, second: none, want: encoded, wantState: "first"},
+		{name: "an empty response alone", first: none, second: empty, want: []byte{}},
+		{name: "an empty response then none", first: empty, second: none, want: []byte{}},
+		{name: "no response", first: none, second: none, want: nil},
 	} {
 		for _, interrupted := range []bool{false, true} {
 			name := tc.name + ", finished where it started"
@@ -258,7 +299,7 @@ func testResponsePresence(t *testing.T, b *backend) {
 			}
 			t.Run(name, func(t *testing.T) {
 				ctx := context.Background()
-				action := fmt.Sprintf("presence-%d", presenceRuns.Add(1))
+				action := fmt.Sprintf("presence-%s-%d-%t", prefix, i, interrupted)
 
 				// When interrupted, the first manager's finalizer panics until the manager
 				// shuts down, so the run stops between its last COMPLETE and its FINISH.
@@ -268,17 +309,17 @@ func testResponsePresence(t *testing.T, b *backend) {
 					sawW    = make(chan string, 1)
 				)
 				resumed.Store(!interrupted)
-				register := func(m *Manager) (Start[W, W], Resume, error) {
-					return m.Register[W, W](action).
-						Start("first", func(ctx context.Context, req *Request[W, W]) (*Response[W], error) {
+				register := func(m *Manager) (Start[orderReq, W], Resume, error) {
+					return m.Register[orderReq, W](action).
+						Start("first", func(ctx context.Context, req *Request[orderReq, W]) (*Response[W], error) {
 							return tc.first(), nil
 						}).
-						To("second", func(ctx context.Context, req *Request[W, W]) (*Response[W], error) {
+						To("second", func(ctx context.Context, req *Request[orderReq, W]) (*Response[W], error) {
 							return tc.second(), nil
 						}).
-						End("done", WithFinalizers(func(ctx context.Context, req *Request[W, W], _ RunErr) {
+						End("done", WithFinalizers(func(ctx context.Context, req *Request[orderReq, W], _ RunErr) {
 							if resumed.Load() {
-								sawW <- req.W.Msg.GetState()
+								sawW <- state(req.W.Msg)
 								return
 							}
 							select {
@@ -297,7 +338,7 @@ func testResponsePresence(t *testing.T, b *backend) {
 				if err != nil {
 					t.Fatalf("failed to build FSM: %v", err)
 				}
-				version, err := start(ctx, "presence-1", NewRequest(&W{}, &W{}))
+				version, err := start(ctx, "presence-1", NewRequest(&orderReq{}, new(W)))
 				if err != nil {
 					t.Fatalf("failed to start FSM: %v", err)
 				}
@@ -319,26 +360,33 @@ func testResponsePresence(t *testing.T, b *backend) {
 				if err := m.Wait(waitCtx, version); err != nil {
 					t.Fatalf("run completed with error: %v", err)
 				}
-
 				// The response the finalizer is handed is the one the run finishes with.
 				if got := <-sawW; got != tc.wantState {
 					t.Errorf("the finalizer saw the response %q, want %q", got, tc.wantState)
 				}
+
+				// A manager that never ran it reads the run from storage alone.
+				stop()
+				m, stop = b.newManager(nil)
 				result, err := m.RunResult(ctx, version)
-				if err != nil || !bytes.Equal(result, tc.want) {
-					t.Errorf("RunResult = %q, %v; want %q", result, err, tc.want)
+				if err != nil || !sameResponse(result, tc.want) {
+					t.Errorf("RunResult = %#v, %v; want %#v", result, err, tc.want)
 				}
 				he, err := m.store.History(ctx, version)
 				if err != nil {
 					t.Fatalf("History: %v", err)
 				}
-				if got := he.GetLastEvent().GetResponse(); !bytes.Equal(got, tc.want) {
-					t.Errorf("History's FINISH response = %q, want %q", got, tc.want)
+				if got := he.GetLastEvent().GetResponse(); !sameResponse(got, tc.want) {
+					t.Errorf("History's FINISH response = %#v, want %#v", got, tc.want)
+				}
+				s, ok := m.store.(*objectStore)
+				if !ok {
+					return
+				}
+				if got := mustManifest(t, s, version).GetLatestResponse(); !sameResponse(got, tc.want) {
+					t.Errorf("the manifest's response = %#v, want %#v", got, tc.want)
 				}
 			})
 		}
 	}
 }
-
-// presenceRuns numbers testResponsePresence's FSMs, so each subtest registers its own.
-var presenceRuns atomic.Int32

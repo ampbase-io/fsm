@@ -96,8 +96,11 @@ backend's distributed-execution design is the active work.
   response only through `errorText` (`stamp`, retry's ERROR event, the Wait and ListActive replies
   in admin.go): a string that is not valid UTF-8 does not marshal.
   A run's response is the last one a transition supplied: the COMPLETE event's `response` carries
-  presence (`optional bytes`), so a response that marshals to no bytes replaces an earlier one and
-  a transition that supplies none leaves it standing. Test a response for nil, never for length.
+  presence (`optional bytes`), as does the manifest's `latest_response`, so a response that
+  marshals to no bytes replaces an earlier one and a transition that supplies none leaves it
+  standing. Nil means none supplied: `marshalResponse` is the one place a response is encoded and
+  never returns nil. Test a response for nil, never for length, and in a test never with
+  `bytes.Equal` alone (`sameResponse`).
 - `repeat.go` — `RepeatWhile`: a repeated transition's predicate is a gate inside retry and
   outside the caller's interceptors; the run loop iterates it (`iterate`), each
   iteration's COMPLETE carries `iterations_completed`, a RepeatDone records a COMPLETE with zero
