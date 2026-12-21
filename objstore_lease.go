@@ -362,10 +362,13 @@ func (s *objectStore) claimable(m *fsmv1.RunManifest, now time.Time) bool {
 func (s *objectStore) reserveClaim(version ulid.ULID) *acquisition {
 	s.leaseMu.Lock()
 	defer s.leaseMu.Unlock()
-	r := &acquisition{version: version}
-	if !s.advanceLocked(r, slotReserved) {
+	// Asked of the table before the token is allocated: a pass refuses every run this node
+	// already has a slot for.
+	if _, free := s.leases[version].state.on(slotReserved); !free {
 		return nil
 	}
+	r := &acquisition{version: version}
+	s.advanceLocked(r, slotReserved)
 	return r
 }
 

@@ -668,3 +668,21 @@ func TestLeaseStateTransitions(t *testing.T) {
 		}
 	}
 }
+
+// TestRefusedReservationAllocatesNothing verifies refusing a run whose slot is taken costs no
+// allocation: a claim pass asks it of every run this node already owns. Not parallel, as
+// AllocsPerRun requires.
+func TestRefusedReservationAllocatesNothing(t *testing.T) {
+	h := newLeaseHarness(t)
+	s := h.store("node-a", 10*time.Second)
+	run := startRun(t, s, "refused-1")
+
+	allocs := testing.AllocsPerRun(1000, func() {
+		if s.reserveClaim(run.StartVersion) != nil {
+			t.Fatal("expected the owned run's reservation refused")
+		}
+	})
+	if allocs != 0 {
+		t.Fatalf("expected a refused reservation to allocate nothing, got %v allocations", allocs)
+	}
+}
