@@ -3,12 +3,17 @@ package main
 import (
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 )
 
 // neverMatches is an ETag no object carries, so a conditional delete sent with it removes nothing
 // even where it is allowed.
 const neverMatches = `"fsm-probe-never-matches"`
+
+// workerControl is what a finding about the worker key's reach outside the permanent prefixes
+// concerns.
+const workerControl = "control"
 
 // lifecycleSpared is what no lifecycle rule may expire besides the permanent prefixes, relative to
 // the store's key prefix: the event log and the archive's due markers, which only the archive
@@ -20,8 +25,8 @@ func lifecycleSpared() []string {
 // checkProtections checks what the bucket's keys and rules allow, from each side. These are
 // settings rather than behaviour under load, so they run once and always leader-routed.
 func (d *driver) checkProtections(here, there side) {
-	if d.cfg.protections != "require" {
-		say("bucket protections: not checked — set FSM_PROBE_PROTECTIONS=require before activating storage format 2")
+	if d.cfg.protections != protectionsRequired {
+		say("bucket protections: not checked — set FSM_PROBE_PROTECTIONS=%s before activating storage format 2", protectionsRequired)
 		return
 	}
 	for _, s := range []side{here, there} {
@@ -31,57 +36,92 @@ func (d *driver) checkProtections(here, there side) {
 	}
 }
 
-// refusedAccess reports a request turned away for who sent it.
-func refusedAccess(a answer) bool {
-	return a.Status == http.StatusForbidden || a.Status == http.StatusUnauthorized
+// access is how a bucket treated a request, as far as who sent it goes.
+type access int
+
+const (
+	// accessUnknown is an answer that says nothing about authorization: an error of the bucket's
+	// own, or none at all.
+	accessUnknown access = iota
+
+	// accessRefused is a request turned away for who sent it.
+	accessRefused
+
+	// accessGranted is a request that got past authorization: it was performed, or it was refused
+	// on the state of the object, which only an authorized request is told about.
+	accessGranted
+)
+
+func accessOf(a answer) access {
+	switch a.Status {
+	case http.StatusForbidden, http.StatusUnauthorized:
+		return accessRefused
+	case http.StatusNotFound, http.StatusConflict, http.StatusPreconditionFailed:
+		return accessGranted
+	}
+	if a.OK {
+		return accessGranted
+	}
+	return accessUnknown
 }
 
-// authorized reports a request that got past authorization: it was performed, or it was refused on
-// the state of the object, which only an authorized request is told about.
-func authorized(a answer) bool {
-	switch a.Status {
-	case http.StatusNotFound, http.StatusConflict, http.StatusPreconditionFailed:
-		return true
+// mustRefuse files the answer to a request the bucket should have turned away for who sent it.
+func (f *findings) mustRefuse(about string, got answer) {
+	switch accessOf(got) {
+	case accessRefused:
+	case accessGranted:
+		f.setting(about, "%s was not refused: %s", about, describe(got))
 	default:
-		return a.OK
+		f.silence(about, "%s: %s", about, describe(got))
 	}
+}
+
+// performed reports that every request was carried out.
+func performed(answers ...answer) bool {
+	for _, a := range answers {
+		if !a.OK {
+			return false
+		}
+	}
+	return true
 }
 
 // deleteDenied: the worker key is refused every kind of delete under each permanent prefix.
 // Format 2 decides a run once at runs/<version> and never empties the key; a worker that can
 // delete there can reopen it to a late START.
 //
-// Every delete names a key that does not exist, so a bucket that allows one loses nothing — the
-// provider was measured to refuse those like any other. The control comes first because a key
-// that is refused everywhere proves nothing about a prefix; it is written inside the store's key
-// prefix, under a name no store reads, because a worker key may be allowed nowhere else.
+// Every delete names a key that does not exist, so a bucket that allows one loses nothing: a
+// policy is decided on the key's name before the object is looked for. The control comes first
+// because a key that is refused everywhere proves nothing about a prefix; it is written inside
+// the store's key prefix, under a name no store reads, because a worker key may be allowed
+// nowhere else.
 func (d *driver) deleteDenied(s side) {
 	var f findings
 	control := fmt.Sprintf("%sfsm-probe/%s/worker-control-%s", d.cfg.keyPrefix, d.id, s.name)
 	d.written = append(d.written, control)
 	wrote := s.do(request{Op: "put-if-absent", Key: control, Body: "control", As: workerKey, Routed: true})
 	removed := s.do(request{Op: "delete", Key: control, As: workerKey, Routed: true})
-	if !wrote.OK || !removed.OK {
-		detail := fmt.Sprintf("outside the permanent prefixes the worker key's write %s and its delete %s, so a refusal under them would show nothing about them", describe(wrote), describe(removed))
-		d.record("worker delete denied "+s.name, true, unclear, detail, nil)
+	if !performed(wrote, removed) {
+		f.silence(workerControl, "outside the permanent prefixes the worker key's write %s and its delete %s, so a refusal under them would show nothing about them", describe(wrote), describe(removed))
+		d.report("worker delete denied "+s.name, true, f, "the control did not hold, so no delete was sent")
 		return
 	}
 
 	for _, prefix := range d.cfg.permanent {
-		target := d.cfg.keyPrefix + prefix + "fsm-probe-" + d.id + "-absent"
-		for _, op := range []string{"delete", "delete-if-match", "delete-batch"} {
-			got := s.do(request{Op: op, Key: target, ETag: neverMatches, As: workerKey, Routed: true})
-			switch {
-			case refusedAccess(got):
-			case authorized(got):
-				f.misconfigured = append(f.misconfigured, fmt.Sprintf("%s under %s%s was not refused: %s", op, d.cfg.keyPrefix, prefix, describe(got)))
-			default:
-				f.unanswered = append(f.unanswered, fmt.Sprintf("%s under %s%s: %s", op, d.cfg.keyPrefix, prefix, describe(got)))
-			}
-		}
+		d.deletesRefused(&f, s, d.cfg.keyPrefix+prefix)
 	}
 	detail := fmt.Sprintf("single, conditional and multi-object deletes under %s%s", d.cfg.keyPrefix, strings.Join(d.cfg.permanent, ", "+d.cfg.keyPrefix))
-	d.record("worker delete denied "+s.name, true, f.verdict(), detail, f.notes())
+	d.report("worker delete denied "+s.name, true, f, detail)
+}
+
+// deletesRefused sends each kind of delete, as the worker key, of a key under prefix that does not
+// exist.
+func (d *driver) deletesRefused(f *findings, s side, prefix string) {
+	target := prefix + "fsm-probe-" + d.id + "-absent"
+	for _, op := range []string{"delete", "delete-if-match", "delete-batch"} {
+		got := s.do(request{Op: op, Key: target, ETag: neverMatches, As: workerKey, Routed: true})
+		f.mustRefuse(op+" under "+prefix, got)
+	}
 }
 
 // revokedRefused: a revoked key authorizes nothing. The migration's cutover rests on revoking the
@@ -99,21 +139,19 @@ func (d *driver) revokedRefused(s side) {
 		{Op: "put-if-absent", Key: key, Body: "written with a revoked key"},
 		{Op: "delete", Key: key},
 	}
-	for round := range d.cfg.rounds {
+	for range d.cfg.rounds {
 		for _, r := range requests {
 			r.As, r.Routed = revokedKey, true
-			switch got := s.do(r); {
-			case refusedAccess(got):
-			case authorized(got):
-				f.misconfigured = append(f.misconfigured, fmt.Sprintf("round %d: %s was authorized: %s", round, r.Op, describe(got)))
-			default:
-				f.unanswered = append(f.unanswered, fmt.Sprintf("round %d: %s: %s", round, r.Op, describe(got)))
-			}
+			f.mustRefuse(r.Op, s.do(r))
 		}
 	}
 	detail := fmt.Sprintf("%d requests: read, list, write and delete, %s", d.cfg.rounds*len(requests), d.rounds())
-	d.record("revoked key refused "+s.name, true, f.verdict(), detail, f.notes())
+	d.report("revoked key refused "+s.name, true, f, detail)
 }
+
+// lifecycleRead is what a finding about reading the lifecycle configuration concerns; a finding
+// about a rule is about what the rule reaches.
+const lifecycleRead = "read"
 
 // lifecycleSpares: no lifecycle rule expires objects under a prefix only the library may delete
 // from. A rule there deletes a permanent record, or the FINISH event a lost history record is
@@ -123,33 +161,33 @@ func (d *driver) lifecycleSpares(s side) {
 	guarded := d.guarded()
 	switch got := s.do(request{Op: "lifecycle"}); {
 	case !got.OK:
-		f.unanswered = append(f.unanswered, "the lifecycle configuration could not be read: "+describe(got))
+		f.silence(lifecycleRead, "the lifecycle configuration could not be read: %s", describe(got))
 	default:
 		f.misconfigured = expiring(got.Rules, guarded)
 	}
 	detail := fmt.Sprintf("no rule may expire %s", strings.Join(guarded, ", "))
-	d.record("lifecycle spares "+s.name, true, f.verdict(), detail, f.notes())
+	d.report("lifecycle spares "+s.name, true, f, detail)
 }
 
 // guarded is every prefix and key a lifecycle rule must leave alone.
 func (d *driver) guarded() []string {
 	var guarded []string
-	for _, relative := range append(append([]string(nil), d.cfg.permanent...), lifecycleSpared()...) {
+	for _, relative := range slices.Concat(d.cfg.permanent, lifecycleSpared()) {
 		guarded = append(guarded, d.cfg.keyPrefix+relative)
 	}
 	return guarded
 }
 
-// expiring names each enabled, expiring rule that reaches a guarded prefix or key.
-func expiring(rules []lifecycleRule, guarded []string) []string {
-	var reaching []string
+// expiring is one finding for each guarded prefix or key an enabled, expiring rule reaches.
+func expiring(rules []lifecycleRule, guarded []string) []finding {
+	var reaching []finding
 	for _, rule := range rules {
-		if !rule.Enabled || !rule.Expires {
+		if !rule.deletes() {
 			continue
 		}
 		for _, guard := range guarded {
 			if reaches(rule.Prefix, guard) {
-				reaching = append(reaching, fmt.Sprintf("rule %q expires objects under %q, which reaches %s", rule.ID, rule.Prefix, guard))
+				reaching = append(reaching, finding{about: guard, text: fmt.Sprintf("rule %q expires objects under %q, which reaches %s", rule.ID, rule.Prefix, guard)})
 			}
 		}
 	}

@@ -5,6 +5,10 @@ import (
 	"net/http"
 )
 
+// abortUploadsAfter is the age, in days, a rule that expires nothing aborts incomplete multipart
+// uploads at. Any age would do: the rule exists to have an action that deletes no object.
+const abortUploadsAfter = 7
+
 // LifecycleRule is one rule of the bucket's lifecycle configuration, reduced to what decides
 // whether it can delete an object: where it applies, whether it is on, and whether it expires.
 type LifecycleRule struct {
@@ -65,7 +69,7 @@ func (f *S3) readLifecycle(w http.ResponseWriter) {
 		}
 		switch configured.ExpireDays {
 		case 0:
-			r.Abort = &days{DaysAfterInitiation: 7}
+			r.Abort = &days{DaysAfterInitiation: abortUploadsAfter}
 		default:
 			r.Expiration = &days{Days: configured.ExpireDays}
 		}

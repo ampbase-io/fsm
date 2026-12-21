@@ -10,8 +10,14 @@ import (
 	"strings"
 )
 
-// maxPage is S3's own cap on one listing page, and its default when max-keys is absent.
-const maxPage = 1000
+const (
+	// maxPage is S3's own cap on one listing page, and its default when max-keys is absent.
+	maxPage = 1000
+
+	// tokenMark opens every continuation token the fake issues, so one from anywhere else is
+	// refused instead of being read as a key.
+	tokenMark = "fake-"
+)
 
 // list answers one page of ListObjectsV2: the keys under the prefix in byte order, after the
 // continuation token or start-after, up to the page limit. A continuation resumes strictly after
@@ -46,10 +52,15 @@ func (f *S3) list(w http.ResponseWriter, bucket string, query url.Values) {
 		Contents              []contents `xml:"Contents"`
 	}{Name: bucket}
 
-	if limit := f.pageLimit(query.Get("max-keys")); len(keys) > limit {
+	// A page that may hold nothing has no last key to continue from, so it is empty and final.
+	limit := f.pageLimit(query.Get("max-keys"))
+	switch {
+	case limit == 0:
+		keys = nil
+	case len(keys) > limit:
 		keys = keys[:limit]
 		result.IsTruncated = true
-		result.NextContinuationToken = base64.URLEncoding.EncodeToString([]byte(keys[limit-1]))
+		result.NextContinuationToken = tokenMark + base64.URLEncoding.EncodeToString([]byte(keys[limit-1]))
 	}
 	result.KeyCount = len(keys)
 	for _, k := range keys {
@@ -66,7 +77,11 @@ func resumeAfter(query url.Values) (string, bool) {
 	if token == "" {
 		return query.Get("start-after"), true
 	}
-	last, err := base64.URLEncoding.DecodeString(token)
+	encoded, issued := strings.CutPrefix(token, tokenMark)
+	if !issued {
+		return "", false
+	}
+	last, err := base64.URLEncoding.DecodeString(encoded)
 	if err != nil {
 		return "", false
 	}

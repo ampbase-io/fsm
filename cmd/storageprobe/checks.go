@@ -56,13 +56,36 @@ func (v verdict) meaning() string {
 	}
 }
 
+// finding is one thing a check saw that keeps it from passing.
+type finding struct {
+	// about is what it concerns — a key, an operation under a prefix, a rule — apart from the
+	// sentence, so the subject of a finding can be compared and not only read.
+	about string
+	text  string
+}
+
 // findings sorts what a check saw by the failing verdict each observation supports, so a check
 // that met both a wrong answer and a missing one reports the wrong answer, and one that met only
 // missing answers does not report a property as absent.
 type findings struct {
-	broken        []string
-	misconfigured []string
-	unanswered    []string
+	broken        []finding
+	misconfigured []finding
+	unanswered    []finding
+}
+
+// fault records storage answering wrongly.
+func (f *findings) fault(about, format string, args ...any) {
+	f.broken = append(f.broken, finding{about: about, text: fmt.Sprintf(format, args...)})
+}
+
+// setting records the bucket allowing what its configuration should not.
+func (f *findings) setting(about, format string, args ...any) {
+	f.misconfigured = append(f.misconfigured, finding{about: about, text: fmt.Sprintf(format, args...)})
+}
+
+// silence records a request that was not answered, or not in a way that says anything.
+func (f *findings) silence(about, format string, args ...any) {
+	f.unanswered = append(f.unanswered, finding{about: about, text: fmt.Sprintf(format, args...)})
 }
 
 func (f findings) verdict() verdict {
@@ -79,7 +102,11 @@ func (f findings) verdict() verdict {
 }
 
 func (f findings) notes() []string {
-	return slices.Concat(f.broken, f.misconfigured, f.unanswered)
+	var notes []string
+	for _, found := range slices.Concat(f.broken, f.misconfigured, f.unanswered) {
+		notes = append(notes, found.text)
+	}
+	return notes
 }
 
 // outcome is one check's result. Only routed outcomes decide the exit status; an unrouted one is
@@ -90,6 +117,9 @@ type outcome struct {
 	verdict verdict
 	detail  string
 	notes   []string
+
+	// found is what the notes were written from, for a check that sorts its observations.
+	found findings
 }
 
 // side is one end of the pair, reached the same way whichever end it is.
@@ -277,6 +307,30 @@ func (d *driver) check(name string, writer, reader side, routed bool, v verdict,
 	d.record(name+" "+writer.name+"->"+reader.name, routed, v, detail, notes)
 }
 
+// report records a check by what it found.
+func (d *driver) report(check string, routed bool, f findings, detail string) {
+	d.record(check, routed, f.verdict(), detail, f.notes())
+	d.outcomes[len(d.outcomes)-1].found = f
+}
+
+// scope is one check's own corner of the run's prefix: where it lists, and where its keys go.
+type scope struct {
+	d    *driver
+	name string
+}
+
+func (d *driver) scope(format string, args ...any) scope {
+	return scope{d: d, name: fmt.Sprintf(format, args...)}
+}
+
+func (s scope) prefix() string {
+	return s.d.prefix + s.name + "/"
+}
+
+func (s scope) key(format string, args ...any) string {
+	return s.d.key("%s/%s", s.name, fmt.Sprintf(format, args...))
+}
+
 // summarize reports the run and decides its exit status. Only leader-routed checks count: a
 // deliberately unrouted check failing is the expected finding on a bucket that needs routing, and
 // must not make a successful verification look like a failure.
@@ -339,7 +393,7 @@ func (d *driver) refusals(routed map[verdict]int) []string {
 // approval says what a passing run approved. Without the protection checks that is today's format
 // only: nothing was learned about what a worker key may delete.
 func (d *driver) approval() string {
-	if d.cfg.protections == "require" {
+	if d.cfg.protections == protectionsRequired {
 		return "approved for deployment across regions, and its keys and lifecycle rules for storage format 2"
 	}
 	return "approved for deployment across regions on today's storage format; the bucket's keys and lifecycle rules were not checked (FSM_PROBE_PROTECTIONS=require), so this does not approve activating format 2"

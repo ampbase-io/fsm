@@ -3,12 +3,14 @@ package fake
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
@@ -232,6 +234,8 @@ func keysOf(out *s3.ListObjectsV2Output) []string {
 // page, and a resume strictly after the last key returned against the keys as they are then — so
 // a key that survives the walk is returned once whatever is created or deleted around the cursor.
 func TestListPaginates(t *testing.T) {
+	t.Parallel()
+
 	f := NewS3(t)
 	for _, key := range []string{"p/b", "p/B", "p/a", "p/d", "p/c", "q/other"} {
 		put(t, f, key)
@@ -263,6 +267,8 @@ func TestListPaginates(t *testing.T) {
 }
 
 func TestListPageSizeCapsWhatMaxKeysAsks(t *testing.T) {
+	t.Parallel()
+
 	f := NewS3(t)
 	f.PageSize = 2
 	for _, key := range []string{"a", "b", "c", "d", "e"} {
@@ -289,6 +295,8 @@ func TestListPageSizeCapsWhatMaxKeysAsks(t *testing.T) {
 // TestDenyDeletesIsScopedToAKeyAndAPrefix pins the denial to the policy it stands for: every kind
 // of delete under the prefix is refused that key, existing object or not, and nothing else is.
 func TestDenyDeletesIsScopedToAKeyAndAPrefix(t *testing.T) {
+	t.Parallel()
+
 	f := NewS3(t)
 	f.DenyDeletes("worker", "runs/")
 	ctx := context.Background()
@@ -333,6 +341,8 @@ func TestDenyDeletesIsScopedToAKeyAndAPrefix(t *testing.T) {
 // TestRevokeRefusesNewRequestsAndLetsAnAcceptedOneComplete pins the two halves of revocation as a
 // bucket gives it: no new request is authorized, and one already accepted is not recalled.
 func TestRevokeRefusesNewRequestsAndLetsAnAcceptedOneComplete(t *testing.T) {
+	t.Parallel()
+
 	f := NewS3(t)
 	ctx := context.Background()
 	bucket, key := f.Bucket(), "late"
@@ -341,14 +351,13 @@ func TestRevokeRefusesNewRequestsAndLetsAnAcceptedOneComplete(t *testing.T) {
 	held := f.Hold(func(r *http.Request) bool {
 		return r.Method == http.MethodPut && strings.HasSuffix(r.URL.Path, "/"+key)
 	})
-	defer held.Release()
 
 	landed := make(chan error, 1)
 	go func() {
 		_, err := old.PutObject(ctx, &s3.PutObjectInput{Bucket: &bucket, Key: &key, Body: strings.NewReader("accepted")})
 		landed <- err
 	}()
-	<-held.Arrived()
+	awaitArrival(t, held)
 
 	f.Revoke("old-fleet")
 	if _, err := old.GetObject(ctx, &s3.GetObjectInput{Bucket: &bucket, Key: &key}); status(err) != http.StatusForbidden {
@@ -365,6 +374,8 @@ func TestRevokeRefusesNewRequestsAndLetsAnAcceptedOneComplete(t *testing.T) {
 }
 
 func TestLifecycleReadsBackWhatWasSet(t *testing.T) {
+	t.Parallel()
+
 	f := NewS3(t)
 	ctx := context.Background()
 	bucket := f.Bucket()
@@ -407,4 +418,172 @@ func status(err error) int {
 		return 0
 	}
 	return httpErr.HTTPStatusCode()
+}
+
+// TestListAnswersAnEmptyPageForMaxKeysZero: zero is a real request, and its answer is an empty
+// page that is not truncated — there is no last key to continue from.
+func TestListAnswersAnEmptyPageForMaxKeysZero(t *testing.T) {
+	t.Parallel()
+
+	f := NewS3(t)
+	put(t, f, "only")
+
+	out := page(t, f, "", 0, nil)
+	if len(out.Contents) != 0 || *out.IsTruncated || out.NextContinuationToken != nil {
+		t.Fatalf("max-keys=0 answered %d keys, truncated=%t, token=%v; want an empty, final page", len(out.Contents), *out.IsTruncated, out.NextContinuationToken)
+	}
+}
+
+func TestListStartsAfterAKeyAndCapsAPageAtAThousand(t *testing.T) {
+	t.Parallel()
+
+	f := NewS3(t)
+	f.mu.Lock()
+	for i := range maxPage + 5 {
+		f.objects[fmt.Sprintf("k/%04d", i)] = nil
+	}
+	f.mu.Unlock()
+
+	bucket, prefix, after := f.Bucket(), "k/", "k/0002"
+	out, err := f.Client().ListObjectsV2(context.Background(), &s3.ListObjectsV2Input{Bucket: &bucket, Prefix: &prefix, StartAfter: &after})
+	if err != nil {
+		t.Fatalf("listing: %v", err)
+	}
+	keys := keysOf(out)
+	if len(keys) != maxPage || keys[0] != "k/0003" || !*out.IsTruncated {
+		t.Fatalf("%d keys from %s, truncated=%t; want %d from the key after start-after, truncated", len(keys), keys[0], *out.IsTruncated, maxPage)
+	}
+
+	rest := page(t, f, prefix, 2000, out.NextContinuationToken)
+	if got := keysOf(rest); !slices.Equal(got, []string{"k/1003", "k/1004"}) {
+		t.Fatalf("the page after the cap holds %q, want the two keys left", got)
+	}
+}
+
+func TestListRefusesATokenItDidNotIssue(t *testing.T) {
+	t.Parallel()
+
+	f := NewS3(t)
+	put(t, f, "only")
+
+	bucket := f.Bucket()
+	for _, token := range []string{"b25seQ==", "fake-not base64"} {
+		_, err := f.Client().ListObjectsV2(context.Background(), &s3.ListObjectsV2Input{Bucket: &bucket, ContinuationToken: &token})
+		if status(err) != http.StatusBadRequest {
+			t.Errorf("continuing from %q: %v, want a 400", token, err)
+		}
+	}
+}
+
+// TestDeleteObjectsAnswersEachEntry covers the three things an entry can be besides deleted:
+// refused through SetFailDelete, refused on a stale ETag, and — under Quiet — deleted unreported.
+func TestDeleteObjectsAnswersEachEntry(t *testing.T) {
+	t.Parallel()
+
+	f := NewS3(t)
+	ctx := context.Background()
+	bucket := f.Bucket()
+	for _, key := range []string{"failing", "stale", "matched", "plain"} {
+		put(t, f, key)
+	}
+	f.SetFailDelete("failing")
+
+	matched := "matched"
+	head, err := f.Client().GetObject(ctx, &s3.GetObjectInput{Bucket: &bucket, Key: &matched})
+	if err != nil {
+		t.Fatalf("reading %s: %v", matched, err)
+	}
+	head.Body.Close()
+
+	failing, stale, plain, old := "failing", "stale", "plain", `"stale#0"`
+	entries := []types.ObjectIdentifier{{Key: &failing}, {Key: &stale, ETag: &old}, {Key: &matched, ETag: head.ETag}, {Key: &plain}}
+	out, err := f.Client().DeleteObjects(ctx, &s3.DeleteObjectsInput{Bucket: &bucket, Delete: &types.Delete{Objects: entries}})
+	if err != nil {
+		t.Fatalf("the multi-object delete: %v", err)
+	}
+
+	refused := map[string]string{}
+	for _, e := range out.Errors {
+		refused[*e.Key] = *e.Code
+	}
+	if len(refused) != 2 || refused[failing] != "AccessDenied" || refused[stale] != "PreconditionFailed" {
+		t.Fatalf("refused entries %v, want %s AccessDenied and %s PreconditionFailed", refused, failing, stale)
+	}
+	if len(out.Deleted) != 2 {
+		t.Fatalf("%d entries reported deleted, want the matched and the plain one", len(out.Deleted))
+	}
+	if got := keysOf(page(t, f, "", 10, nil)); !slices.Equal(got, []string{failing, stale}) {
+		t.Fatalf("the bucket holds %q, want the two refused keys", got)
+	}
+
+	quiet := true
+	out, err = f.Client().DeleteObjects(ctx, &s3.DeleteObjectsInput{
+		Bucket: &bucket,
+		Delete: &types.Delete{Objects: []types.ObjectIdentifier{{Key: &stale}}, Quiet: &quiet},
+	})
+	if err != nil || len(out.Deleted) != 0 || len(out.Errors) != 0 {
+		t.Fatalf("a quiet delete answered %+v, %v; want nothing reported", out, err)
+	}
+	if got := keysOf(page(t, f, "", 10, nil)); !slices.Equal(got, []string{failing}) {
+		t.Fatalf("the bucket holds %q after the quiet delete, want it applied", got)
+	}
+}
+
+// TestAHeldDeleteObjectsIsAuthorizedAsItArrived: a denial that lands while the request is parked
+// does not reach back to it, as with every other request.
+func TestAHeldDeleteObjectsIsAuthorizedAsItArrived(t *testing.T) {
+	t.Parallel()
+
+	f := NewS3(t)
+	ctx := context.Background()
+	bucket, key := f.Bucket(), "runs/accepted"
+	put(t, f, key)
+
+	held := f.Hold(func(r *http.Request) bool { return r.Method == http.MethodPost })
+	landed := make(chan *s3.DeleteObjectsOutput, 1)
+	go func() {
+		out, err := f.ClientAs("worker").DeleteObjects(ctx, &s3.DeleteObjectsInput{
+			Bucket: &bucket,
+			Delete: &types.Delete{Objects: []types.ObjectIdentifier{{Key: &key}}},
+		})
+		if err != nil {
+			t.Errorf("the held multi-object delete: %v", err)
+		}
+		landed <- out
+	}()
+	awaitArrival(t, held)
+
+	f.DenyDeletes("worker", "runs/")
+	held.Release()
+	if out := <-landed; out == nil || len(out.Errors) != 0 || len(out.Deleted) != 1 {
+		t.Fatalf("the delete accepted before the denial answered %+v, want it deleted", out)
+	}
+}
+
+func awaitArrival(t *testing.T, held *Held) {
+	t.Helper()
+
+	select {
+	case <-held.Arrived():
+	case <-time.After(10 * time.Second):
+		t.Fatal("no request parked")
+	}
+}
+
+// TestHoldIsReleasedAtCleanup: a test that fails before its Release must not leave the server's
+// Close waiting on a parked request.
+func TestHoldIsReleasedAtCleanup(t *testing.T) {
+	t.Parallel()
+
+	var held *Held
+	t.Run("a test that never releases", func(t *testing.T) {
+		f := NewS3(t)
+		held = f.Hold(func(*http.Request) bool { return true })
+	})
+
+	select {
+	case <-held.gate:
+	default:
+		t.Fatal("the hold outlived the test that made it")
+	}
 }

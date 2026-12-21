@@ -31,6 +31,9 @@
 //	FSM_PROBE_PERMANENT_PREFIXES
 //	    the prefixes under it that nothing may delete from, comma-separated.
 //
+// The serving side performs whatever its port is asked, as the probe's own key and as the worker
+// key, so that port must be reachable only over the private network between the two machines.
+//
 // The probe never writes under a permanent prefix, and the deletes it sends there name a key that
 // does not exist, so a bucket that fails to refuse one loses nothing. For the same reason it
 // cannot test a rule on a single key such as the format record: the only request that would is a
@@ -71,6 +74,26 @@ const (
 	revokedKey = "revoked"
 )
 
+// What FSM_PROBE_PROTECTIONS may be.
+const (
+	protectionsRequired = "require"
+	protectionsSkipped  = "skip"
+)
+
+// keyPair is one of the other credentials, as the environment gave it.
+type keyPair struct {
+	id     string
+	secret string
+}
+
+func (k keyPair) unset() bool {
+	return k.id == "" && k.secret == ""
+}
+
+func (k keyPair) complete() bool {
+	return k.id != "" && k.secret != ""
+}
+
 // defaultPermanent is format 2's prefixes that are never deleted from, relative to the store's
 // key prefix. The two permanent single keys, format and nodes-epoch, are absent on purpose: see
 // the package comment.
@@ -99,31 +122,68 @@ type settings struct {
 	// it a worker key must not be able to delete from.
 	keyPrefix string
 	permanent []string
+
+	// keys is the other credentials this side was given, by the name a request asks for them as.
+	keys map[string]keyPair
 }
 
 func settingsFromEnv() settings {
+	return settingsFrom(os.Getenv)
+}
+
+// environ looks a variable up, so settings can be read from something other than the process.
+type environ func(name string) string
+
+func (e environ) or(name, def string) string {
+	if v := e(name); v != "" {
+		return v
+	}
+	return def
+}
+
+func (e environ) positive(name string, def int) int {
+	switch v, err := strconv.Atoi(e(name)); {
+	case err == nil && v > 0:
+		return v
+	default:
+		return def
+	}
+}
+
+func (e environ) keyPair(who string) keyPair {
+	name := "FSM_PROBE_" + strings.ToUpper(who)
+	return keyPair{id: e(name + "_ACCESS_KEY_ID"), secret: e(name + "_SECRET_ACCESS_KEY")}
+}
+
+func settingsFrom(e environ) settings {
 	return settings{
-		region:     env("FSM_PROBE_REGION", "here"),
-		peer:       os.Getenv("FSM_PROBE_PEER"),
-		peerRegion: env("FSM_PROBE_PEER_REGION", "there"),
-		listen:     env("FSM_PROBE_LISTEN", ":8080"),
-		mode:       env("FSM_PROBE_MODE", "verify"),
-		rounds:     envInt("FSM_PROBE_ROUNDS", 10),
-		burst:      envInt("FSM_PROBE_BURST", 12),
+		region:     e.or("FSM_PROBE_REGION", "here"),
+		peer:       e("FSM_PROBE_PEER"),
+		peerRegion: e.or("FSM_PROBE_PEER_REGION", "there"),
+		listen:     e.or("FSM_PROBE_LISTEN", ":8080"),
+		mode:       e.or("FSM_PROBE_MODE", "verify"),
+		rounds:     e.positive("FSM_PROBE_ROUNDS", 10),
+		burst:      e.positive("FSM_PROBE_BURST", 12),
 		lead:       1200 * time.Millisecond,
 
-		protections: env("FSM_PROBE_PROTECTIONS", "skip"),
-		keyPrefix:   strings.TrimSuffix(env("FSM_PROBE_KEY_PREFIX", "fsm/"), "/") + "/",
-		permanent:   strings.Split(env("FSM_PROBE_PERMANENT_PREFIXES", defaultPermanent), ","),
+		protections: e.or("FSM_PROBE_PROTECTIONS", protectionsSkipped),
+		keyPrefix:   strings.TrimSuffix(e.or("FSM_PROBE_KEY_PREFIX", "fsm/"), "/") + "/",
+		permanent:   strings.Split(e.or("FSM_PROBE_PERMANENT_PREFIXES", defaultPermanent), ","),
+		keys:        map[string]keyPair{workerKey: e.keyPair(workerKey), revokedKey: e.keyPair(revokedKey)},
 	}
 }
 
 // validate refuses settings that would quietly check less than was asked for.
 func (cfg settings) validate() error {
 	switch cfg.protections {
-	case "skip", "require":
+	case protectionsSkipped, protectionsRequired:
 	default:
 		return fmt.Errorf("FSM_PROBE_PROTECTIONS is %q, want skip or require", cfg.protections)
+	}
+	for who, pair := range cfg.keys {
+		if halfSet := !pair.unset() && !pair.complete(); halfSet {
+			return fmt.Errorf("the %s key is half set: FSM_PROBE_%s_ACCESS_KEY_ID and FSM_PROBE_%s_SECRET_ACCESS_KEY go together", who, strings.ToUpper(who), strings.ToUpper(who))
+		}
 	}
 	for _, prefix := range cfg.permanent {
 		if strings.ContainsAny(prefix, " \t") {
@@ -137,19 +197,7 @@ func (cfg settings) validate() error {
 }
 
 func env(name, def string) string {
-	if v := os.Getenv(name); v != "" {
-		return v
-	}
-	return def
-}
-
-func envInt(name string, def int) int {
-	switch v, err := strconv.Atoi(os.Getenv(name)); {
-	case err == nil && v > 0:
-		return v
-	default:
-		return def
-	}
+	return environ(os.Getenv).or(name, def)
 }
 
 // request is one operation, performed locally or asked of the far side.
@@ -215,6 +263,11 @@ type lifecycleRule struct {
 	Expires bool   `json:"expires"`
 }
 
+// deletes reports a rule that is on and removes objects.
+func (r lifecycleRule) deletes() bool {
+	return r.Enabled && r.Expires
+}
+
 // leaderRouted routes a request to the leader on Tigris. Other S3 implementations ignore it.
 func leaderRouted(o *s3.Options) {
 	o.APIOptions = append(o.APIOptions, smithyhttp.SetHeaderValue("X-Tigris-Consistent", "true"))
@@ -267,7 +320,7 @@ func (s *store) as(who string) (*store, bool) {
 	return &store{client: client, bucket: s.bucket}, true
 }
 
-func newStore(ctx context.Context, bucket string) (*store, error) {
+func newStore(ctx context.Context, bucket string, keys map[string]keyPair) (*store, error) {
 	if bucket == "" {
 		return nil, errors.New("FSM_PROBE_BUCKET is not set")
 	}
@@ -277,14 +330,12 @@ func newStore(ctx context.Context, bucket string) (*store, error) {
 	}
 	pathStyle := func(o *s3.Options) { o.UsePathStyle = true }
 	s := &store{client: s3.NewFromConfig(cfg, pathStyle), bucket: bucket, keys: map[string]*s3.Client{}}
-	for _, who := range []string{workerKey, revokedKey} {
-		name := "FSM_PROBE_" + strings.ToUpper(who)
-		id, secret := os.Getenv(name+"_ACCESS_KEY_ID"), os.Getenv(name+"_SECRET_ACCESS_KEY")
-		if id == "" || secret == "" {
+	for who, pair := range keys {
+		if pair.unset() {
 			continue
 		}
 		s.keys[who] = s3.NewFromConfig(cfg, pathStyle, func(o *s3.Options) {
-			o.Credentials = credentials.NewStaticCredentialsProvider(id, secret, "")
+			o.Credentials = credentials.NewStaticCredentialsProvider(pair.id, pair.secret, "")
 		})
 	}
 	return s, nil
@@ -309,33 +360,33 @@ func cutOff(ctx context.Context, a answer) answer {
 }
 
 func (s *store) run(ctx context.Context, r request) answer {
-	s, ok := s.as(r.As)
+	acting, ok := s.as(r.As)
 	if !ok {
 		return answer{Err: fmt.Sprintf("no %s key is set on this side", r.As), Now: nowMs()}
 	}
 	switch r.Op {
 	case "get":
-		return s.get(ctx, r.Key)
+		return acting.get(ctx, r.Key)
 	case "put":
-		return s.put(ctx, r, func(*s3.PutObjectInput) {})
+		return acting.put(ctx, r, func(*s3.PutObjectInput) {})
 	case "put-if-match":
-		return s.put(ctx, r, func(in *s3.PutObjectInput) { in.IfMatch = aws.String(r.ETag) })
+		return acting.put(ctx, r, func(in *s3.PutObjectInput) { in.IfMatch = aws.String(r.ETag) })
 	case "put-if-absent":
-		return s.put(ctx, r, func(in *s3.PutObjectInput) { in.IfNoneMatch = aws.String("*") })
+		return acting.put(ctx, r, func(in *s3.PutObjectInput) { in.IfNoneMatch = aws.String("*") })
 	case "delete":
-		return s.remove(ctx, r)
+		return acting.remove(ctx, r)
 	case "delete-if-match":
-		return s.removeUnchanged(ctx, r)
+		return acting.removeUnchanged(ctx, r)
 	case "delete-batch":
-		return s.removeBatch(ctx, r.Key)
+		return acting.removeBatch(ctx, r.Key)
 	case "list":
-		return s.list(ctx, r)
+		return acting.list(ctx, r)
 	case "lifecycle":
-		return s.lifecycle(ctx)
+		return acting.lifecycle(ctx)
 	case "burst":
-		return s.burst(ctx, r)
+		return acting.burst(ctx, r)
 	case "where":
-		return s.where(ctx)
+		return acting.where(ctx)
 	default:
 		return answer{Err: "unknown op " + r.Op, Now: nowMs()}
 	}
@@ -446,24 +497,34 @@ func (s *store) list(ctx context.Context, r request) answer {
 // which is an answer; any other 404 is a bucket or an API that is not there, and is not.
 func (s *store) lifecycle(ctx context.Context) answer {
 	in := &s3.GetBucketLifecycleConfigurationInput{Bucket: &s.bucket}
-	out, err := s.client.GetBucketLifecycleConfiguration(ctx, in, leaderRouted)
-	if apiErr, ok := errors.AsType[smithy.APIError](err); ok && apiErr.ErrorCode() == "NoSuchLifecycleConfiguration" {
+	switch out, err := s.client.GetBucketLifecycleConfiguration(ctx, in, leaderRouted); {
+	case noLifecycle(err):
 		return answer{OK: true, Now: nowMs()}
-	}
-	if err != nil {
+	case err != nil:
 		return answer{Status: statusOf(err), Err: errText(err), Now: nowMs()}
+	default:
+		rules := make([]lifecycleRule, 0, len(out.Rules))
+		for _, rule := range out.Rules {
+			rules = append(rules, reduce(rule))
+		}
+		return answer{OK: true, Rules: rules, Now: nowMs()}
 	}
+}
 
-	rules := make([]lifecycleRule, 0, len(out.Rules))
-	for _, rule := range out.Rules {
-		rules = append(rules, lifecycleRule{
-			ID:      aws.ToString(rule.ID),
-			Prefix:  rulePrefix(rule),
-			Enabled: rule.Status == types.ExpirationStatusEnabled,
-			Expires: rule.Expiration != nil || rule.NoncurrentVersionExpiration != nil,
-		})
+func noLifecycle(err error) bool {
+	apiErr, ok := errors.AsType[smithy.APIError](err)
+	return ok && apiErr.ErrorCode() == "NoSuchLifecycleConfiguration"
+}
+
+// reduce keeps what decides whether a rule can delete an object. Expiring old versions counts: on
+// a versioned bucket that is how a record that was overwritten stops being recoverable.
+func reduce(rule types.LifecycleRule) lifecycleRule {
+	return lifecycleRule{
+		ID:      aws.ToString(rule.ID),
+		Prefix:  rulePrefix(rule),
+		Enabled: rule.Status == types.ExpirationStatusEnabled,
+		Expires: rule.Expiration != nil || rule.NoncurrentVersionExpiration != nil,
 	}
-	return answer{OK: true, Rules: rules, Now: nowMs()}
 }
 
 // rulePrefix is where a rule applies, wherever its shape put the prefix. A rule that also filters
@@ -621,7 +682,7 @@ func run(ctx context.Context) error {
 	if err := cfg.validate(); err != nil {
 		return err
 	}
-	s, err := newStore(ctx, os.Getenv("FSM_PROBE_BUCKET"))
+	s, err := newStore(ctx, os.Getenv("FSM_PROBE_BUCKET"), cfg.keys)
 	if err != nil {
 		return err
 	}

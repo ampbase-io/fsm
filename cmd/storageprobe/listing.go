@@ -34,17 +34,17 @@ func walk(f *findings, lister side, prefix string, size int, churn func(page int
 		got := listDuring(lister, request{Op: "list", Key: prefix, N: size, Token: token}, churn, page)
 		switch {
 		case !got.OK:
-			f.unanswered = append(f.unanswered, fmt.Sprintf("%s's listing, page %d: %s", lister.name, page, describe(got)))
+			f.silence(lister.name, "%s's listing, page %d: %s", lister.name, page, describe(got))
 			return pages, false
 		case !got.Truncated:
 			return append(pages, got.Keys), true
 		case got.Next == "":
-			f.broken = append(f.broken, fmt.Sprintf("%s's listing, page %d: truncated, with no token to continue from", lister.name, page))
+			f.fault("continuation", "%s's listing, page %d: truncated, with no token to continue from", lister.name, page)
 			return pages, false
 		}
 		pages, token = append(pages, got.Keys), got.Next
 	}
-	f.broken = append(f.broken, fmt.Sprintf("%s's listing did not end within %d pages", lister.name, walkCap))
+	f.fault("endless", "%s's listing did not end within %d pages", lister.name, walkCap)
 	return pages, false
 }
 
@@ -60,11 +60,16 @@ func listDuring(lister side, r request, churn func(page int) func(), page int) a
 	return got
 }
 
-// listed is every key under prefix as lister sees it now, in one walk at the provider's own page
-// size.
-func listed(f *findings, lister side, prefix string) ([]string, bool) {
-	pages, ok := walk(f, lister, prefix, 0, nil)
-	return slices.Concat(pages...), ok
+// eachListing hands judge what each side lists under prefix now, in one walk at the provider's own
+// page size. A side whose listing was not answered is noted and skipped.
+func eachListing(f *findings, listers []side, prefix string, judge func(lister side, keys []string)) {
+	for _, lister := range listers {
+		pages, ok := walk(f, lister, prefix, 0, nil)
+		if !ok {
+			continue
+		}
+		judge(lister, slices.Concat(pages...))
+	}
 }
 
 // listAfterCreate: a create acknowledged on one side is in the next listing on both. Run in both
@@ -75,27 +80,23 @@ func (d *driver) listAfterCreate(writer, reader side, routed bool) {
 		f    findings
 		made []string
 	)
-	prefix := fmt.Sprintf("%slac-%s-%t/", d.prefix, writer.name, routed)
+	at := d.scope("lac-%s-%t", writer.name, routed)
 	for round := range d.cfg.rounds {
-		key := d.key("lac-%s-%t/%03d", writer.name, routed, round)
+		key := at.key("%03d", round)
 		if created := writer.do(request{Op: "put-if-absent", Key: key, Body: "created", Routed: routed}); !created.OK {
-			f.unanswered = append(f.unanswered, fmt.Sprintf("round %d: create %s", round, describe(created)))
+			f.silence(key, "round %d: create %s", round, describe(created))
 			continue
 		}
 		made = append(made, key)
 
-		for _, lister := range []side{reader, writer} {
-			keys, ok := listed(&f, lister, prefix)
-			if !ok {
-				continue
-			}
+		eachListing(&f, []side{reader, writer}, at.prefix(), func(lister side, keys []string) {
 			for _, missing := range without(made, keys) {
-				f.broken = append(f.broken, fmt.Sprintf("round %d: %s's listing after the create does not hold %s", round, lister.name, missing))
+				f.fault(missing, "round %d: %s's listing after the create does not hold %s", round, lister.name, missing)
 			}
-		}
+		})
 	}
 	detail := fmt.Sprintf("%s, %d creates each listed from both sides", d.rounds(), len(made))
-	d.check("list-after-create", writer, reader, routed, f.verdict(), detail, f.notes())
+	d.report(pairName("list-after-create", writer, reader), routed, f, detail)
 }
 
 // listAfterDelete: a delete acknowledged on one side is out of the next listing on both, and takes
@@ -107,11 +108,11 @@ func (d *driver) listAfterDelete(writer, reader side, routed bool) {
 		kept []string
 		gone []string
 	)
-	prefix := fmt.Sprintf("%slad-%s-%t/", d.prefix, writer.name, routed)
+	at := d.scope("lad-%s-%t", writer.name, routed)
 	for round := range d.cfg.rounds {
-		key := d.key("lad-%s-%t/%03d", writer.name, routed, round)
+		key := at.key("%03d", round)
 		if created := writer.do(request{Op: "put-if-absent", Key: key, Body: "created", Routed: routed}); !created.OK {
-			f.unanswered = append(f.unanswered, fmt.Sprintf("round %d: create %s", round, describe(created)))
+			f.silence(key, "round %d: create %s", round, describe(created))
 			continue
 		}
 		kept = append(kept, key)
@@ -120,26 +121,26 @@ func (d *driver) listAfterDelete(writer, reader side, routed bool) {
 	for len(kept) > 0 {
 		key := kept[0]
 		if deleted := writer.do(request{Op: "delete", Key: key, Routed: routed}); !deleted.OK {
-			f.unanswered = append(f.unanswered, fmt.Sprintf("delete of %s %s", key, describe(deleted)))
+			f.silence(key, "delete of %s %s", key, describe(deleted))
 			break
 		}
 		kept, gone = kept[1:], append(gone, key)
 
-		for _, lister := range []side{reader, writer} {
-			keys, ok := listed(&f, lister, prefix)
-			if !ok {
-				continue
-			}
+		eachListing(&f, []side{reader, writer}, at.prefix(), func(lister side, keys []string) {
 			for _, lingering := range among(gone, keys) {
-				f.broken = append(f.broken, fmt.Sprintf("%s's listing after the delete still holds %s", lister.name, lingering))
+				f.fault(lingering, "%s's listing after the delete still holds %s", lister.name, lingering)
 			}
-			for _, missing := range without(kept, keys) {
-				f.broken = append(f.broken, fmt.Sprintf("%s's listing after the delete of %s lost %s, which was not deleted", lister.name, key, missing))
+			for _, lost := range without(kept, keys) {
+				f.fault(lost, "%s's listing after the delete of %s lost %s, which was not deleted", lister.name, key, lost)
 			}
-		}
+		})
 	}
 	detail := fmt.Sprintf("%s, %d deletes each listed from both sides", d.rounds(), len(gone))
-	d.check("list-after-delete", writer, reader, routed, f.verdict(), detail, f.notes())
+	d.report(pairName("list-after-delete", writer, reader), routed, f, detail)
+}
+
+func pairName(check string, writer, reader side) string {
+	return check + " " + writer.name + "->" + reader.name
 }
 
 // among is the keys of want that are in have.
@@ -171,6 +172,13 @@ func orderNames() []string {
 	return []string{"a", "B", "b", "A", "a0", "a-b", "a.b", "a/b", "aa", "_", "0", "Z", "~", "é"}
 }
 
+// What a finding of the order check is about.
+const (
+	wholeOrder  = "whole listing"
+	singleOrder = "max-keys=1 walk"
+	singleSize  = "max-keys=1 page"
+)
+
 // listOrder: a listing is in byte order, and a walk at max-keys=1 returns exactly one key a page
 // and the same keys in the same order. Format 2's newest-first index is nothing but key order, and
 // "the newest run of this id" is a listing with max-keys=1.
@@ -179,35 +187,44 @@ func (d *driver) listOrder(writer, reader side, routed bool) {
 		f    findings
 		want []string
 	)
-	prefix := fmt.Sprintf("%sorder-%s-%t/", d.prefix, writer.name, routed)
+	at := d.scope("order-%s-%t", writer.name, routed)
 	for _, name := range orderNames() {
-		key := d.key("order-%s-%t/%s", writer.name, routed, name)
+		key := at.key("%s", name)
 		if created := writer.do(request{Op: "put-if-absent", Key: key, Body: "created", Routed: routed}); !created.OK {
-			f.unanswered = append(f.unanswered, fmt.Sprintf("create of %q %s", name, describe(created)))
+			f.silence(key, "create of %q %s", name, describe(created))
 			continue
 		}
 		want = append(want, key)
 	}
 	slices.Sort(want)
 
-	if whole, ok := listed(&f, reader, prefix); ok && !slices.Equal(whole, want) {
-		f.broken = append(f.broken, fmt.Sprintf("the listing is not the keys in byte order: got %q, want %q", whole, want))
-	}
+	eachListing(&f, []side{reader}, at.prefix(), func(_ side, whole []string) {
+		if !slices.Equal(whole, want) {
+			f.fault(wholeOrder, "the listing is not the keys in byte order: got %q, want %q", whole, want)
+		}
+	})
 
-	single, ok := walk(&f, reader, prefix, 1, nil)
+	single, ok := walk(&f, reader, at.prefix(), 1, nil)
 	for i, page := range single {
-		// A last page may be empty: the bucket is allowed to learn it has run out only then.
-		last := i == len(single)-1
-		if len(page) > 1 || (len(page) == 0 && !last) {
-			f.broken = append(f.broken, fmt.Sprintf("page %d at max-keys=1 holds %d keys", i, len(page)))
+		if !oneKeyPage(page, i == len(single)-1) {
+			f.fault(singleSize, "page %d at max-keys=1 holds %d keys", i, len(page))
 		}
 	}
 	if walked := slices.Concat(single...); ok && !slices.Equal(walked, want) {
-		f.broken = append(f.broken, fmt.Sprintf("the walk at max-keys=1 is not the keys in byte order: got %q, want %q", walked, want))
+		f.fault(singleOrder, "the walk at max-keys=1 is not the keys in byte order: got %q, want %q", walked, want)
 	}
 
 	detail := fmt.Sprintf("%d keys, listed whole and one a page", len(want))
-	d.check("list order, max-keys=1", writer, reader, routed, f.verdict(), detail, f.notes())
+	d.report(pairName("list order, max-keys=1", writer, reader), routed, f, detail)
+}
+
+// oneKeyPage reports a page that honours max-keys=1. Only the last may be empty: a bucket is
+// allowed to learn it has run out only when asked for more.
+func oneKeyPage(page []string, last bool) bool {
+	if len(page) == 0 {
+		return last
+	}
+	return len(page) == 1
 }
 
 // listPagination: a walk in pages returns every key that was there throughout exactly once, in
@@ -223,11 +240,11 @@ func (d *driver) listPagination(writer, reader side, routed bool) {
 		f      findings
 		steady []string
 	)
-	prefix := fmt.Sprintf("%spage-%s-%t/", d.prefix, writer.name, routed)
+	at := d.scope("page-%s-%t", writer.name, routed)
 	for i := range steadyKeys {
-		key := d.key("page-%s-%t/%03d", writer.name, routed, i)
+		key := at.key("%03d", i)
 		if created := writer.do(request{Op: "put-if-absent", Key: key, Body: "steady", Routed: routed}); !created.OK {
-			f.unanswered = append(f.unanswered, fmt.Sprintf("create of steady key %d %s", i, describe(created)))
+			f.silence(key, "create of steady key %d %s", i, describe(created))
 			continue
 		}
 		steady = append(steady, key)
@@ -235,49 +252,52 @@ func (d *driver) listPagination(writer, reader side, routed bool) {
 
 	walked := 0
 	for trial := range d.cfg.rounds {
-		c := &churner{d: d, f: &f, writer: writer, routed: routed, trial: trial}
-		pages, ok := walk(&f, reader, prefix, listPage, c.during)
+		c := &churner{f: &f, at: at, writer: writer, routed: routed, trial: trial}
+		pages, ok := walk(&f, reader, at.prefix(), listPage, c.during)
 		c.settle()
 		if !ok {
 			continue
 		}
 		walked++
-		if len(pages) < 2 {
-			f.unanswered = append(f.unanswered, fmt.Sprintf("trial %d: the listing came back in one page, so no continuation was followed", trial))
+		for _, fault := range pagingFaults(pages, steady) {
+			f.fault(fault.about, "trial %d: %s", trial, fault.text)
 		}
-		f.broken = append(f.broken, pagingFaults(trial, pages, steady)...)
 	}
 
 	detail := fmt.Sprintf("%d of %d walks completed, pages of %d over %d steady keys under concurrent creates and deletes", walked, d.cfg.rounds, listPage, len(steady))
-	d.check("list pagination under churn", writer, reader, routed, f.verdict(), detail, f.notes())
+	d.report(pairName("list pagination under churn", writer, reader), routed, f, detail)
 }
+
+// oversizePage is what a finding about a page over its size concerns; every other paging fault is
+// about the key it happened to.
+const oversizePage = "page size"
 
 // pagingFaults is everything wrong with one walk: a page over its size, keys out of order or
 // repeated, and a steady key the walk did not return.
-func pagingFaults(trial int, pages [][]string, steady []string) []string {
-	var faults []string
+func pagingFaults(pages [][]string, steady []string) []finding {
+	var faults []finding
 	for i, page := range pages {
 		if len(page) > listPage {
-			faults = append(faults, fmt.Sprintf("trial %d: page %d holds %d keys, over max-keys=%d", trial, i, len(page), listPage))
+			faults = append(faults, finding{about: oversizePage, text: fmt.Sprintf("page %d holds %d keys, over max-keys=%d", i, len(page), listPage)})
 		}
 	}
 
 	walked := slices.Concat(pages...)
 	for i := 1; i < len(walked); i++ {
 		if walked[i] <= walked[i-1] {
-			faults = append(faults, fmt.Sprintf("trial %d: %s was returned after %s, so the walk repeats or reorders keys", trial, walked[i], walked[i-1]))
+			faults = append(faults, finding{about: walked[i], text: fmt.Sprintf("%s was returned after %s, so the walk repeats or reorders keys", walked[i], walked[i-1])})
 		}
 	}
 	for _, skipped := range without(steady, walked) {
-		faults = append(faults, fmt.Sprintf("trial %d: the walk skipped %s, which was there throughout", trial, skipped))
+		faults = append(faults, finding{about: skipped, text: fmt.Sprintf("the walk skipped %s, which was there throughout", skipped)})
 	}
 	return faults
 }
 
 // churner creates and deletes keys around one walk's cursor.
 type churner struct {
-	d      *driver
 	f      *findings
+	at     scope
 	writer side
 	routed bool
 	trial  int
@@ -296,8 +316,8 @@ func (c *churner) during(page int) func() {
 	behind := max(0, page*listPage-1)
 	ahead := min(steadyKeys-1, (page+1)*listPage)
 	created := []string{
-		c.d.key("page-%s-%t/%03d~%d-%d-behind", c.writer.name, c.routed, behind, c.trial, page),
-		c.d.key("page-%s-%t/%03d~%d-%d-ahead", c.writer.name, c.routed, ahead, c.trial, page),
+		c.at.key("%03d~%d-%d-behind", behind, c.trial, page),
+		c.at.key("%03d~%d-%d-ahead", ahead, c.trial, page),
 	}
 	deleted := c.live
 	c.live = created
@@ -305,7 +325,7 @@ func (c *churner) during(page int) func() {
 	return func() {
 		for _, key := range created {
 			if got := c.writer.do(request{Op: "put-if-absent", Key: key, Body: "churn", Routed: c.routed}); !got.OK {
-				c.f.unanswered = append(c.f.unanswered, fmt.Sprintf("trial %d, page %d: churn create %s", c.trial, page, describe(got)))
+				c.f.silence(key, "trial %d, page %d: churn create %s", c.trial, page, describe(got))
 			}
 		}
 		c.delete(deleted)
@@ -321,7 +341,7 @@ func (c *churner) settle() {
 func (c *churner) delete(keys []string) {
 	for _, key := range keys {
 		if got := c.writer.do(request{Op: "delete", Key: key, Routed: c.routed}); !got.OK {
-			c.f.unanswered = append(c.f.unanswered, fmt.Sprintf("trial %d: churn delete of %s %s", c.trial, key, describe(got)))
+			c.f.silence(key, "trial %d: churn delete of %s %s", c.trial, key, describe(got))
 		}
 	}
 }

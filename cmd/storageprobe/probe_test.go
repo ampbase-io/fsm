@@ -108,8 +108,15 @@ func protect(s3 *fake.S3) {
 // region, so nothing here says anything about a bucket; these tests are about the harness.
 func probeOver(t *testing.T, s *store) (*driver, side, side) {
 	t.Helper()
+	return probeBetween(t, s, s)
+}
 
-	server := httptest.NewServer(handler(s))
+// probeBetween is probeOver with each side reaching storage its own way, so a test can bend what
+// one side is answered and leave the other alone — the nearest the fake comes to two regions.
+func probeBetween(t *testing.T, s, far *store) (*driver, side, side) {
+	t.Helper()
+
+	server := httptest.NewServer(handler(far))
 	t.Cleanup(server.Close)
 
 	id := ulid.Make().String()

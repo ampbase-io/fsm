@@ -81,7 +81,13 @@ type S3 struct {
 func NewS3(t testing.TB) *S3 {
 	t.Helper()
 
-	f := &S3{t: t, objects: map[string][]byte{}, revs: map[string]int{}}
+	f := &S3{
+		t:       t,
+		objects: map[string][]byte{},
+		revs:    map[string]int{},
+		denied:  map[string][]string{},
+		revoked: map[string]bool{},
+	}
 	f.server = httptest.NewServer(f.Handler(bucket))
 	t.Cleanup(f.server.Close)
 	return f
@@ -220,6 +226,7 @@ func (f *S3) Handler(bucket string) http.Handler {
 			accessDenied(w)
 			return
 		}
+		accepted := f.acceptBatch(r)
 		f.park(r)
 
 		switch r.Method {
@@ -240,7 +247,7 @@ func (f *S3) Handler(bucket string) http.Handler {
 		case http.MethodGet:
 			f.get(w, r, bucket, key)
 		case http.MethodPost:
-			f.post(w, r)
+			f.deleteMany(w, accepted)
 		default:
 			w.WriteHeader(http.StatusNotImplemented)
 		}
@@ -371,25 +378,56 @@ func (f *S3) get(w http.ResponseWriter, r *http.Request, bucket, key string) {
 	w.Write(body)
 }
 
-// post answers DeleteObjects, the one POST the fake serves. Callers hold f.mu.
-func (f *S3) post(w http.ResponseWriter, r *http.Request) {
-	if !r.URL.Query().Has("delete") {
-		w.WriteHeader(http.StatusNotImplemented)
-		return
+// batchEntry is one key of a DeleteObjects, with the decision made on it as the request arrived.
+type batchEntry struct {
+	Key  string `xml:"Key"`
+	ETag string `xml:"ETag"`
+
+	denied bool
+}
+
+// batch is a DeleteObjects as it arrived.
+type batch struct {
+	Quiet   bool         `xml:"Quiet"`
+	Entries []batchEntry `xml:"Object"`
+
+	malformed bool
+}
+
+func isBatchDelete(r *http.Request) bool {
+	return r.Method == http.MethodPost && r.URL.Query().Has("delete")
+}
+
+// acceptBatch reads a DeleteObjects and decides, entry by entry, what its key may delete — as the
+// request arrives, like every other authorization, so a hold does not move the decision.
+func (f *S3) acceptBatch(r *http.Request) *batch {
+	if !isBatchDelete(r) {
+		return nil
 	}
-	f.deleteMany(w, r)
+	var b batch
+	if err := xml.NewDecoder(r.Body).Decode(&b); err != nil {
+		return &batch{malformed: true}
+	}
+
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	who := signer(r)
+	for i := range b.Entries {
+		b.Entries[i].denied = f.deniesDelete(who, b.Entries[i].Key)
+	}
+	return &b
 }
 
 // deleteMany removes each named key and answers per key, as DeleteObjects does: a key the caller
-// may not delete is an AccessDenied entry in a 200, not a refused request. The pre-delete hook and
-// the conditional-delete faults belong to single deletes and do not fire here. Callers hold f.mu.
-func (f *S3) deleteMany(w http.ResponseWriter, r *http.Request) {
-	var asked struct {
-		Objects []struct {
-			Key string `xml:"Key"`
-		} `xml:"Object"`
+// may not delete, or whose ETag no longer matches, is an entry in a 200 and not a refused request.
+// The pre-delete hook and the conditional-delete faults belong to single deletes and do not fire
+// here. Callers hold f.mu.
+func (f *S3) deleteMany(w http.ResponseWriter, b *batch) {
+	if b == nil {
+		w.WriteHeader(http.StatusNotImplemented)
+		return
 	}
-	if err := xml.NewDecoder(r.Body).Decode(&asked); err != nil {
+	if b.malformed {
 		w.WriteHeader(http.StatusBadRequest)
 		return
 	}
@@ -407,18 +445,35 @@ func (f *S3) deleteMany(w http.ResponseWriter, r *http.Request) {
 		Deleted []deleted `xml:"Deleted"`
 		Errors  []failed  `xml:"Error"`
 	}{}
-	who := accessKey(r)
-	for _, object := range asked.Objects {
+	for _, entry := range b.Entries {
 		f.deletes++
-		if (f.failDelete != "" && object.Key == f.failDelete) || f.deniesDelete(who, object.Key) {
-			result.Errors = append(result.Errors, failed{Key: object.Key, Code: "AccessDenied", Message: "Access Denied"})
+		if code := f.entryRefusal(entry); code != "" {
+			result.Errors = append(result.Errors, failed{Key: entry.Key, Code: code, Message: code})
 			continue
 		}
-		delete(f.objects, object.Key)
-		result.Deleted = append(result.Deleted, deleted{Key: object.Key})
+		delete(f.objects, entry.Key)
+		if !b.Quiet {
+			result.Deleted = append(result.Deleted, deleted{Key: entry.Key})
+		}
 	}
 	w.Header().Set("Content-Type", "application/xml")
 	xml.NewEncoder(w).Encode(result)
+}
+
+// entryRefusal is the error code one entry of a DeleteObjects is answered with, or empty when it
+// is deleted. Callers hold f.mu.
+func (f *S3) entryRefusal(entry batchEntry) string {
+	_, exists := f.objects[entry.Key]
+	switch {
+	case entry.denied:
+		return "AccessDenied"
+	case f.failDelete != "" && entry.Key == f.failDelete:
+		return "AccessDenied"
+	case entry.ETag != "" && (!exists || entry.ETag != f.etag(entry.Key)):
+		return "PreconditionFailed"
+	default:
+		return ""
+	}
 }
 
 // countRead tallies a read by whether it asked for the leader-routed consistent read. Callers

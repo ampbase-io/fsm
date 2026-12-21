@@ -15,39 +15,37 @@ import (
 // it.
 const ownerKey = "test"
 
-// ClientAs returns a client signing with accessKey, for a test of what one key may do that another
+// ClientAs returns a client signing with keyID, for a test of what one key may do that another
 // may not. The fake identifies a caller by the key ID alone and never verifies a signature.
-func (f *S3) ClientAs(accessKey string) *s3.Client {
+func (f *S3) ClientAs(keyID string) *s3.Client {
 	return s3.New(s3.Options{
 		Region:       "auto",
 		BaseEndpoint: aws.String(f.server.URL),
 		UsePathStyle: true,
-		Credentials:  credentials.NewStaticCredentialsProvider(accessKey, "test", ""),
+		Credentials:  credentials.NewStaticCredentialsProvider(keyID, "test", ""),
 	})
 }
 
-// DenyDeletes refuses accessKey every delete — single, conditional or as an entry of a
+// DenyDeletes refuses keyID every delete — single, conditional or as an entry of a
 // DeleteObjects — of a key under any of prefixes, whether or not the key exists, as an explicit
 // deny of DeleteObject over a broad allow does. Its other requests are untouched.
-func (f *S3) DenyDeletes(accessKey string, prefixes ...string) {
+func (f *S3) DenyDeletes(keyID string, prefixes ...string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if f.denied == nil {
-		f.denied = map[string][]string{}
-	}
-	f.denied[accessKey] = append(f.denied[accessKey], prefixes...)
+	f.denied[keyID] = append(f.denied[keyID], prefixes...)
 }
 
-// Revoke refuses every request accessKey signs from now on. A request already parked by Hold was
+// Revoke refuses every request keyID signs from now on. A request already parked by Hold was
 // authorized when it arrived, and completes.
-func (f *S3) Revoke(accessKey string) {
+func (f *S3) Revoke(keyID string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if f.revoked == nil {
-		f.revoked = map[string]bool{}
-	}
-	f.revoked[accessKey] = true
+	f.revoked[keyID] = true
 }
+
+// arrivals is how many parked requests Arrived remembers before a test receives them: more than any
+// one test parks at once.
+const arrivals = 64
 
 // Held is a set of requests parked by Hold.
 type Held struct {
@@ -62,17 +60,15 @@ type Held struct {
 // a delete, or an accepted write across the revocation of its key.
 //
 // A parked request holds one of the server's request goroutines, and the server's Close waits for
-// it. Release on every test exit — a deferred call, not a line after the assertions — or a failed
-// assertion hangs the package to its timeout instead of failing.
+// it, so the hold is released at the test's cleanup if the test has not released it by then.
 func (f *S3) Hold(match func(*http.Request) bool) *Held {
 	h := &Held{
-		match: match,
-		// Buffered so a request parks without waiting for the test to be watching; 64 is more
-		// requests than any one test parks, and a signal past it is dropped rather than blocking.
-		arrived: make(chan struct{}, 64),
+		match:   match,
+		arrived: make(chan struct{}, arrivals),
 		gate:    make(chan struct{}),
 	}
 	h.release = sync.OnceFunc(func() { close(h.gate) })
+	f.t.Cleanup(h.release)
 
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -80,7 +76,8 @@ func (f *S3) Hold(match func(*http.Request) bool) *Held {
 	return h
 }
 
-// Arrived receives once for each request that parks.
+// Arrived receives once for each request that parks, for the first 64 a test has not yet received:
+// a request parks whether or not anything is watching, so a signal with nowhere to go is dropped.
 func (h *Held) Arrived() <-chan struct{} {
 	return h.arrived
 }
@@ -114,8 +111,8 @@ func (f *S3) park(r *http.Request) {
 	}
 }
 
-// accessKey is the key ID a request was signed with, or empty for an unsigned one.
-func accessKey(r *http.Request) string {
+// signer is the key ID a request was signed with, or empty for an unsigned one.
+func signer(r *http.Request) string {
 	_, credential, signed := strings.Cut(r.Header.Get("Authorization"), "Credential=")
 	if !signed {
 		return ""
@@ -125,12 +122,12 @@ func accessKey(r *http.Request) string {
 }
 
 // refuses reports a request the bucket turns away whole: any from a revoked key, and a single
-// delete its key is denied. A DeleteObjects is refused per entry instead, in deleteMany.
+// delete its key is denied. A DeleteObjects is refused per entry instead, in acceptBatch.
 func (f *S3) refuses(r *http.Request, key string) bool {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
-	who := accessKey(r)
+	who := signer(r)
 	if f.revoked[who] {
 		return true
 	}
