@@ -267,6 +267,7 @@ returns only for a terminal run, which row 3 keeps.
 | 7 | Baseline `4a0a445`; "none is started" | Not so for rows 2 and 3: three merged pull requests carry part of them. Table below |
 | 8 | Invariant A: "every mutation refuses a terminal manifest (#66)" | `extendLeases` and `releaseLease` do not (§1). Row 3 closes both |
 | 9 | (silent) the run metric | "Observed once, by the node that finishes it" (`fsm.go:run`) is false today for a loser and for an unconfirmed finisher. Row 3 makes it true |
+| 10 | (silent) a start that cannot be recorded | Known gap, left alone by rows 2 and 3: when `SetRunning`'s write fails it releases the run with no retry-after hold, so once the goroutine returns this node may claim it again on its next pass with no back-off. `main` behaves the same |
 
 What `main` already has of the reference's rows 2 and 3 (item 7):
 
