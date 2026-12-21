@@ -3,7 +3,7 @@
 |           |                                              |
 |-----------|----------------------------------------------|
 |**Created**|2026-12-17                                    |
-|**Status** |Approved                                      |
+|**Status** |Approved liveness architecture. Shared format changes below are proposed for revision 5.|
 |**Parent** |[Object Storage Backend](rfc-object-storage-backend.md), [Distributed Execution](rfc-object-storage-addendum-distributed-execution.md)|
 |**Target** |ampbase-io/fsm v2                             |
 
@@ -17,13 +17,13 @@ What the heartbeats establish is a single fact — *this node is alive* — rest
 - A transition's manifest CAS no longer races a heartbeat. While a run is owned, only its owner writes its manifest.
 - Fencing is unchanged in kind: every manifest mutation is a conditional write whose mutation checks the fence. The fence gains the node epoch.
 
-This revises the base RFC's **Run Leasing** section (claiming, heartbeat, lease expiry). Fencing, the no-grace-period trade-off, and the deployment guardrail stand as written.
+This revises the base RFC's run leasing and deployment guardrails. The per-run fence and takeover without a grace period remain.
 
 Five things hold throughout and are what the rest is built on:
 
 - **The manifest CAS is the only authority over a run.** Nothing below lets a node act on a run without winning that CAS under the fence.
 - **Fence first.** A node is declared dead on its liveness object before any run is taken from it.
-- **The per-run fencing token is monotonic.** `lease_epoch` increments on every claim, by any node of any release.
+- **The per-run fencing token is monotonic.** Every claim increments the stored `lease_epoch`. Migration and release never reset it.
 - **One execution per run per process**, enforced atomically with the claim.
 - **Every operation is scoped to the registration epoch it began under.** A start, a claim or a cancellation claim that completes after its node has detected its own fencing installs nothing and dispatches nothing. The manifest CAS orders nodes against each other; it cannot order a node against its own past.
 
@@ -59,11 +59,21 @@ The leader-routed column was measured first, so neither verdict is an artefact o
 
 Two things follow.
 
-**Every conditional write in the backend has to be leader-routed, not only the ones this addendum adds.** The header is set today on `GetObject` and on the list paginator (`consistentRead`, objstore.go) and on nothing else, so in a deployment spanning regions a manifest CAS, a lock create and a roster CAS are each evaluated against a regional view. Two nodes in two regions can both win one manifest CAS. That is a property the base RFC already assumed and does not have; it is not specific to node liveness, and it is not a tuning problem — no retry, backoff or re-read recovers from two winners. A deployment confined to the bucket's own region is unaffected, which is why it has not been seen.
+**Route every storage request to the leader.** The backend already uses `leaderRouted` for reads, lists, writes and deletes. Registration, renewal, fencing and migration must use the same helpers. Cross-region conditional writes without this header allowed two winners in the measurements above.
 
 **The epoch counter's intermittent result is the more dangerous shape.** A registration's CAS loop is several sequential round trips, so two registrations rarely overlap in the window that matters; two of three runs allocated 24 distinct epochs with no gaps, and one allocated duplicates. An invariant that usually holds is not one to build fencing on.
 
 Re-measure when the bucket type changes, and record which type was tested and from where. A bucket whose conditional writes are not exclusive across regions, with the header, does not qualify for a cluster spanning regions at all.
+
+### Tigris access-key policy and conditional writes
+
+On a Single-region Tigris bucket tested on 2026-12-20, an explicit `Deny` on `s3:DeleteObject` overrode a broad allow. It blocked single, conditional and multi-object deletes, including a missing key. Deletes elsewhere and conditional creates and replacements on the protected keys still worked. Require this denial for `nodes/*` and the exact `nodes-epoch` key under the configured prefix on every worker key.
+
+**Every writer must enforce destination preconditions in code.** The policy editor rejected a `Null` condition on `s3:if-match` and `s3:if-none-match`. A plain PUT and a destination overwrite by CopyObject both succeeded. Snapshot retention with Object Lock preserved the old version but allowed the overwrite. We do not rely on it.
+
+Create with `If-None-Match: *` and replace with `If-Match` on the ETag read from the destination. A copy-source condition cannot protect the destination. The shared fake fails the calling test for an unguarded write even when the caller ignores the storage error. This checks exercised code paths. A valid worker credential still permits a stray writer to corrupt the counter or a node record. Report inconsistent state and fail closed. A plausible overwrite may evade detection.
+
+Revoke obsolete credentials before conversion and verify that they no longer work. The measured revocation took seconds. Use a denied request as evidence rather than relying on a fixed delay. Drain outstanding operations separately.
 
 ## Objects
 
@@ -107,7 +117,7 @@ and CAS-writes it back to the counter before writing the liveness object. Two du
 - The **liveness object** carries the node id's own history. It is never deleted (see *No garbage collection*), so a returning node id always finds its last epoch.
 - The **counter** bounds it across the bucket, so the property survives the loss of one liveness object, and a later garbage-collection protocol has something to build on.
 
-Losing either one alone cannot cause reuse. If the counter is deleted or reset, registration reads a `last` below the node's own recorded epoch, takes the greater, and its CAS moves the counter forward again. If a liveness object is deleted, the counter still exceeds every epoch that id held. Only losing both for one node id can repeat an epoch, and both are covered by the bucket-policy guardrail below. A registration that would write an epoch not greater than the one it read on the liveness object refuses to start.
+The surviving record provides an independent lower bound if the other is lost. Never issue an epoch at or below the node's previous epoch. Report unexpected deletion or regression. If both histories may have been overwritten or restored from an old snapshot, block registration until the high-water marks are independently established. Delete denial cannot prevent an overwrite.
 
 The counter is contended only when nodes start, under the bounded CAS retry every other conditional write uses. A node that dies between the counter write and its liveness write wastes an epoch, which is harmless.
 
@@ -115,7 +125,7 @@ Random incarnation ids were considered. They need no shared object but carry no 
 
 ## Registration and renewal
 
-**Registration.** Before a node accepts a start or claims a run it reads its liveness object and the counter, takes its epoch, advances the counter, and writes the liveness object at that epoch, unfenced, `expiry = now + LeaseTimeout`: created with `If-None-Match` if absent, replaced under `If-Match` on the ETag it read otherwise. Replacing a previous incarnation's object — fenced or not, expired or not — is the ordinary restart of a fixed node id and happens at once.
+**Registration.** Before a node accepts a start or claims a run it reads its liveness object and the counter, takes its epoch, advances the counter, and writes the liveness object at that epoch, unfenced, `expiry = now + LeaseTimeout`: created with `If-None-Match` if absent, replaced under `If-Match` on the ETag it read otherwise. Replacing a previous incarnation's object — fenced or not, expired or not — is the ordinary restart of a fixed node id and happens at once. Each registration attempt needs a unique identity preserved by renewal and fencing. After an ambiguous write, reconcile both the candidate epoch and that identity. Abandon ambiguous counter allocations. Recovery registration may replace only the fenced incarnation it observed.
 
 If the liveness write is refused, the object changed: the node re-reads and starts over with a fresh epoch, a bounded number of times. Two processes registering one node id concurrently therefore end with distinct epochs written in some order, and the one holding the lower is superseded at its first renewal (see *One process per node id*). A node that cannot register does not start. No manifest ever names an epoch whose liveness object was not written first.
 
@@ -123,14 +133,14 @@ If the liveness write is refused, the object changed: the node re-reads and star
 
 | The object now is | Meaning | The node |
 |---|---|---|
-| its own epoch, unfenced | a write of its own whose answer it did not see | renews against the new ETag |
+| its own epoch, unfenced | the ETag changed | confirm an actual expiry extension within the bounded attempt, retrying with the fresh ETag if necessary |
 | its own epoch, fenced | declared dead by a claimant | is dead at this epoch (see *Lost detection*) and registers again |
 | a higher epoch | another process registered under this node id | is superseded: stops for good, and does not register again |
 | missing, or a lower epoch | deleted or rewritten outside the protocol | treats itself as dead at this epoch, reports the violation, and registers again |
 
 A node never renews once it knows it is fenced or superseded, and nothing ever clears `fenced` within an epoch.
 
-**Expiry** is compared against the reader's clock, as `lease_expiry` is today. It is a reason to *attempt* a fence, never a verdict by itself.
+**Expiry** is compared against the reader’s clock. It authorizes a fence attempt. Only confirmed fencing or a greater epoch establishes death.
 
 ### Renewal against fencing
 
@@ -141,37 +151,20 @@ A renewal and a fence of the same object are both conditional writes on the same
 
 A fence write changes `fenced` and nothing else. It never moves the epoch and never writes over an epoch other than the one it read.
 
-## Which rule governs a run
+## Ownership and takeover
 
-Previous releases lease runs by `lease_expiry`, write no liveness object, and neither read nor clear `owner_epoch` — but they preserve it, as an unknown field, when they rewrite a manifest. A manifest can therefore carry a non-zero `owner_epoch` left by an earlier owner while being held by a node that knows nothing of epochs. `owner_epoch` alone does not say which rule a run is under. The pair does:
+The following rules apply only in the new format. Validate the owner pair on every manifest CAS attempt, including retries after a changed owner.
 
-- A run is **held under an epoch** when it has an owner, `owner_epoch` is non-zero, **and** `lease_expiry` is the reserved value `leaseUnderEpoch` (the maximum `int64`). Only a node writing epoch-only ownership writes that value, and every claim and heartbeat in the legacy format overwrites it with a real time.
-- Any other owned run is **legacy-held** and is governed by the base RFC unchanged: claimable when `lease_expiry` has passed, and not before. This includes every run with `owner_epoch == 0`.
+| `owner_node` | `owner_epoch` | Meaning |
+|---|---|---|
+| Empty | Zero | Unowned |
+| Set | Positive | Owned by this incarnation |
+| Empty | Nonzero | Protocol violation |
+| Set | Zero | Protocol violation |
 
-**Node liveness is never consulted for a legacy-held run** — not at the scan, not in a CAS retry, not when the run names the claimant's own node id. Its owner may have no liveness object at all, so an absent or expired one says nothing about it.
+Reject negative epochs as invalid. Report a violation and leave the run untouched. Release clears both owner fields together. The old `lease_expiry` field has no role in this protocol. Reserve its protobuf number and name when retired.
 
-Three rules keep the two from bleeding into each other:
-
-1. **Releasing a run clears all three fields**: `owner_node` empty, `owner_epoch` zero, `lease_expiry` zero.
-2. **The rule is chosen from the manifest each CAS attempt reads**, never carried over from the scan or an earlier attempt. If the manifest a retry reads is held differently than the one the claimant judged — another owner, another epoch, or the other rule — the attempt gives up as a lost claim and the next pass judges afresh. A liveness verdict about `(node, epoch)` authorizes a claim only on a manifest that still names exactly that pair, held under an epoch.
-3. **A manifest write is in exactly one format.** A run held under an epoch is never heartbeated, and a legacy-held run never carries `leaseUnderEpoch`.
-
-## Claiming and takeover
-
-A non-terminal run is **claimable** when one of these holds for the manifest as read in the CAS attempt:
-
-1. it is unowned;
-2. it is legacy-held and its `lease_expiry` has passed;
-3. it is held under an epoch and that `(owner_node, owner_epoch)` is **dead**;
-4. it is held under an epoch, `owner_node` is the claimant, and `owner_epoch` is **the claimant's own current epoch** — a run it released or dropped without the manifest write landing.
-
-Every one of these is subject to the local guard (*One execution per run per process*): the claimant holds no lease slot for the run and has no goroutine still executing it.
-
-Rule 4 is deliberately narrow. An epoch belongs to one process, so a manifest naming the claimant's current epoch can be held by nobody else. Nothing else about sharing a node id confers a claim:
-
-- A run under a **lower** epoch of the claimant's node id is a previous incarnation's. It qualifies through rule 3, like any dead owner's: the liveness object stands at a greater epoch.
-- A run under a **higher** epoch of the claimant's node id belongs to a newer process that has superseded the claimant, which has not noticed yet. It is never claimable by the claimant on that ground; rule 3 judges it, and finds the newer process alive.
-- A **legacy-held** run naming the claimant's node id is claimable under rule 2 only, when its lease has expired.
+A non-terminal run is claimable only when it is unowned, its recorded incarnation is confirmed dead, or it names the claimant's exact current incarnation. In all cases the local execution guard must permit the claim. A matching node name alone grants no authority. A previous incarnation qualifies through the greater-epoch rule. A process that discovers its own supersession stops permanently.
 
 ### Death
 
@@ -184,12 +177,12 @@ One state is not a verdict but a reason to try a conditional write, and only tha
 
 - **Unfenced at `e` and expired.** The claimant fences it: `If-Match` on the ETag just read, setting `fenced`. If the write is refused the object changed, and the claimant re-reads and judges again.
 
-Two states authorize nothing, and are reported as violations:
+Missing or inconsistent liveness state grants no authority. Report the violation and fail closed, including in these cases.
 
 - **Missing.** Liveness objects are never deleted, so under consistent reads this means the object was removed outside the protocol. The run stays where it is. (An earlier draft let a claimant write a fenced tombstone here; with the object's epoch history gone, a tombstone at the manifest's epoch can sit *below* epochs the node id later held and make those incarnations' runs unrecoverable.)
 - **An epoch below `e`.** A manifest never names an epoch before its liveness object is written, and a node id's epoch only grows, so this cannot be the current object.
 
-Taking a run is then the manifest CAS it is today: `owner_node` and `owner_epoch` become the claimant's, `lease_epoch` increments, and `lease_expiry` is written in the claimant's format (see *Rollout*).
+The successful manifest CAS installs the claimant's captured node id and registration epoch and increments the stored `lease_epoch`. Refuse overflow. The registration epoch identifies a process incarnation. The per-run epoch fences handler operations within a run version.
 
 Fencing the node before taking any of its runs is what makes a takeover visible to a node that is in fact alive. It is not what protects run state — the manifest CAS does that — and a fenced owner that has not yet noticed can still land a transition on a run nobody has taken, which is correct: the claimant's CAS then reads that newer manifest.
 
@@ -220,7 +213,7 @@ Under per-run leases a node learned it had lost a run when that run's heartbeat 
 
 | How the run was lost | Detected by | Reaction |
 |---|---|---|
-| The node was fenced or superseded | its next renewal is refused, within one heartbeat period | every lease is dropped, and the sweep that cancels executing runs without a lease (`cancelUnleased`) stops them all with `ErrLeaseLost`. A fenced node registers again under a new epoch; a superseded one does not |
+| The node was fenced or superseded | conditional renewal and reconciliation | invalidate local authority and cancel affected executions promptly, even during a blocked claim pass |
 | The node released the run itself | it is the one doing it | the lease is dropped at the release, as today |
 | The fence tripped inside an append | that append | the lease is dropped and the append returns `ErrLeaseLost`, as today |
 
@@ -246,7 +239,7 @@ The protocol:
 - **Reservations have identity.** A reservation records which operation made it, at which registration epoch — not merely that the version is spoken for. A completion replaces only its own; one that finds the slot empty, deferred, held, or reserved by a successor leaves it untouched and reports a lost claim. Invalidation clears reservations along with leases, so a stale completion always finds its own gone.
 - **Dispatch re-checks.** Winning a claim and dispatching the run are separate steps — a pass claims a batch and then resumes each run — so dispatch verifies the lease is still held at the captured epoch, atomically with registering the run as running. A run whose lease went away in between is not started. It is claimable by any node, this one included on a later pass.
 
-A stale completion therefore writes a manifest naming a dead `(node, epoch)` and does nothing else: no lease, no dispatch, no reservation left behind. That manifest is claimable by rule 3 from the moment the fence landed, by any node, and this node reaches it like any other — through registration, death detection and a fresh claim. A manifest naming a dead epoch with no local state anywhere backing it is the expected outcome of a crossed fence, not an anomaly.
+A stale completion therefore writes a manifest naming a dead `(node, epoch)` and does nothing else: no lease, no dispatch, no reservation left behind. That manifest is claimable by the confirmed-death rule from the moment the fence landed, by any node, and this node reaches it like any other — through registration, death detection and a fresh claim. A manifest naming a dead epoch with no local state anywhere backing it is the expected outcome of a crossed fence, not an anomaly.
 
 A cancellation claim completes on the same path and obeys the same rule. Its settle is additionally guarded — `cancelPending` admits only a `PENDING` manifest, and the FINISH append refuses once the run has started — but neither guard protects a successor's reservation, which is what the rule above is for.
 
@@ -261,7 +254,7 @@ Required:
 - A run's local registration as running lasts **until its execution goroutine has fully returned** — after its transitions, its cancellation cleanup and finalizers, and its last append — and removing it is the last thing the goroutine does.
 - Removal takes out only the goroutine's own registration, never a successor's.
 - A run is claimable by this process only when it has **neither** a lease slot **nor** a running registration, decided atomically with reserving the claim.
-- **A start reserves its lease slot before it writes the manifest**, not after the write returns. Otherwise a claim pass running between the two sees a manifest under the node's own current epoch with no local slot, and rule 4 takes it a second time.
+- **A start reserves its lease slot before it writes the manifest**, not after the write returns. Otherwise a claim pass running between the two sees a manifest under the node's own current epoch with no local slot, and self-claim takes it a second time.
 
 Other nodes are not held back by any of this; they may claim the run at once, and the manifest fence handles the unwinding goroutine as it handles any stale owner.
 
@@ -271,7 +264,7 @@ The base RFC asks that a node id be unique per process and notes that a zombie s
 
 Two processes under one node id always hold different epochs. The one holding the lower finds a higher one at its next renewal and is **superseded**: it drops every lease, stops its runs, stops claiming, and reports an error. It does not register again — that is the difference from being fenced, and it is why epochs need an order. A restart under a fixed node id is the ordinary case: the old process, if any of it is still running, stands down.
 
-Until that renewal, a superseded process is a stale owner like any other. Its runs are dead by rule 3 from the moment the newer registration lands, its appends are refused by the manifest fence once they are taken, and it cannot take a run from the newer process: rule 4 requires its own epoch, and rule 3 finds the newer one alive. What it can still do, for at most one heartbeat period, is execute transitions whose side effects overlap with the node that took the run over (see *Assumptions*).
+Until it detects supersession, an old process can still execute transitions. The newer registration establishes death for takeover. Once the manifest changes hands, its fence rejects stale appends. External effects can overlap during this interval.
 
 ## Graceful shutdown
 
@@ -279,7 +272,7 @@ Shutdown fences the node's own liveness object: one write, where today it releas
 
 1. The node stops accepting starts and stops its claim loop, and waits for any start or claim in flight to return.
 2. Its runs are stopped and given the shutdown timeout to return, as today.
-3. It drops every lease, so any append still in flight refuses locally.
+3. It invalidates local authority and drains outstanding storage operations. If it cannot establish quiescence within the shutdown bound, it skips self-fencing and takeover publication.
 4. It **stops renewing, and waits for any renewal in flight to return**, whatever its outcome.
 5. It writes `fenced` under `If-Match` on the ETag it holds.
 6. If that write is refused, it re-reads and decides from the object:
@@ -298,47 +291,13 @@ A cancel for a run whose owner is dead waits, as today, for the takeover: the se
 
 The signal sweep rides the same tick and is likewise unchanged.
 
-## Rollout
+## Shared offline transition (revision 5 proposal)
 
-There are deployments running the previous release, and they must be able to roll back. The change therefore ships as an expand-and-contract migration over two releases. If no deployment needed compatibility, release N would be skipped.
+The commit and discovery RFC owns the single resumable in-place migration and format commitment. Stop ingress, workers and background activity, revoke old access and establish storage quiescence. No incompatible workers may share the prefix. Ordinary startup requires a verified, committed format.
 
-| | Reads | Writes |
-|---|---|---|
-| **N−1** (today) | legacy only | legacy: real `lease_expiry`, per-run heartbeat |
-| **N** (expand) | both formats, by the rules above | legacy: real `lease_expiry`, per-run heartbeat. Registers and renews its liveness object and records its `owner_epoch`, but ownership of what it holds is still decided by `lease_expiry` |
-| **N+1** (contract) | both formats | epoch-only: `leaseUnderEpoch`, no per-run heartbeat |
+Preserve run versions, meaningful keys, progress, delays, dependencies, cancellations and signal state. Convert recoverable work to unowned runs without resetting `lease_epoch`. Keep terminal work ineligible. Reconcile obsolete admissions and verify the ownership pairs, token floors and discovery reachability before committing. Account for any experimental registration records and the global counter. The proposed lock body carries both version and parent.
 
-Release N+1 is deployed only once every worker runs N. Nothing detects this at run time; it is an ordering the operator keeps.
-
-What each boundary relies on:
-
-- **N−1 beside N.** Every run is legacy-held and both judge it by `lease_expiry`. Behaviour is today's, plus one liveness write per N node per period that nothing yet depends on. Rolling N back to N−1 is safe at any time.
-- **N beside N+1.** An N+1 node's runs are held under an epoch; an N node leaves them alone unless their owner is dead, and then recovers them fence-first and holds them in the legacy format, heartbeating. An N node's runs are legacy-held; an N+1 node judges them by `lease_expiry`, which the N node keeps fresh, and takes one only as today — on expiry, with the N node finding out at its next heartbeat CAS.
-- **Rolling N+1 back to N** is safe at any time: N reads both formats. Each N+1 node fences itself on shutdown and N nodes take its runs.
-- **Rolling N+1 back to N after N+1 has run** is the ordinary case above and needs nothing.
-- **Rolling N back to N−1 after N+1 has run** needs a **preflight**, because N−1 will never judge `leaseUnderEpoch` expired and so can never recover a run held under an epoch:
-  1. Quiesce every N+1 writer: stop them, and confirm each has shut down (its liveness object fenced, or expired and fenced by a peer).
-  2. Let the N nodes' claim passes take those runs over. Every FSM holding such a run must be registered on some N node, or its runs are never scanned.
-  3. Confirm **zero non-terminal manifests held under an epoch** — scan `locks/`, read each manifest, and count those whose `lease_expiry` is `leaseUnderEpoch`. The count must be zero, and must stay zero across two consecutive scans with no N+1 writer running.
-  4. Only then roll N back.
-
-  Nothing enforces this at run time. A rollback that skips it strands those runs until an N or N+1 node runs again.
-
-### Deployment ordering is the operator's, and is not enforced
-
-**Release N+1 must not be deployed until every worker against the bucket runs N.** Nothing in the library detects the version of another node: there is no inventory of nodes, and a previous-release node is recognisable only by the format it writes, after it has written it. The ordering, the rollback preflight above, and the unsupported combinations below are operational preconditions.
-
-### Unsupported combinations
-
-- **N−1 and N+1 against one bucket.** An N−1 node cannot recover an N+1 node's runs at all. Worse, the earlier claim that "neither takes a live run from the other" does not hold in general, and the legacy claim predicate is where it fails: it admits **any** non-terminal manifest whose `owner_node` equals the asking node's own id, without consulting `lease_expiry` — the base RFC's "a zombie sharing a NodeID is still fenced by the lease epoch". So where an N−1 process and an N+1 process share a fixed node id, the N−1 process claims the N+1 process's **live** epoch-held runs on sight; `leaseUnderEpoch` does not protect them, because that arm never looks at the expiry. The run itself is not corrupted — the claim increments `lease_epoch`, so the N+1 node's next append is refused and its run stops with `ErrLeaseLost` — but a live run is taken over and re-executed from its last recorded transition, which is a steal, not a recovery. With distinct node ids the claim does hold: an N−1 node reaches only the expiry arm, and never judges `leaseUnderEpoch` expired.
-- **Two processes sharing a node id across releases**, for the same reason, in either direction.
-- **N−1 beside N** does *not* have this problem in a new form: every run is legacy-held, both releases heartbeat, and a shared node id behaves exactly as it does today, including today's steal-then-fence. It is the existing supported case.
-
-Release N itself does not carry the broad exception: its claim rules are the ones in this addendum, whose rule 4 admits a self-owned run only under the claimant's own current epoch. That narrowing is what trade-off 5 costs.
-
-The benefit this addendum is for arrives with N+1. Release N carries today's write volume plus the liveness renewals.
-
-The legacy rule, and with it the ability of an N-era node to read the legacy format, is deleted only when no node below N+1 can still run against the bucket.
+After commitment, register upgraded workers before admitting STARTs or claims. The first claim of migrated work advances the preserved token. There is no runtime conversion, mixed fleet or automatic downgrade.
 
 ## No garbage collection
 
@@ -348,9 +307,9 @@ Collection is deferred to its own proposal. It has to preserve what deletion des
 
 ### If a liveness object is deleted anyway
 
-Deletion is denied by bucket policy (see the cross-check below), and both paths that can meet a missing object — a node's own renewal, and a claimant judging a foreign owner — report it as a protocol violation rather than inferring anything from it. **Alert on that report**; it is the only signal, and in the dead-owner case the runs wait until someone acts.
+The worker access-key policy denies deletion. If renewal or a claimant finds a missing record, report the violation and alert. Absence never establishes death.
 
-A live node needs nothing: its next renewal finds the object gone, it reports, and it registers again above the counter.
+A live node that detects the loss must invalidate its old authority. Recovery requires a trustworthy counter and a new conditional registration above the prior epoch. An unknown counter history requires operator repair.
 
 For a node id that is genuinely dead, an operator restores recoverability by **registering a gravestone on its behalf** — the only safe repair, because it moves the id's epoch forward rather than back:
 
@@ -362,14 +321,14 @@ Every manifest naming any earlier epoch of that id is then dead by the greater-e
 
 ## Queue rosters
 
-A queue's roster entry carries its own heartbeat today, refreshed with one CAS per queue per tick. Reclaiming a slot by its owner's node liveness instead would remove that write too. It is a **separate phase with its own design and correctness review**, not part of this addendum: until then roster heartbeats continue unchanged in every release, and a node's idle write volume is one liveness object plus one roster per queue it holds slots in.
+Queue roster heartbeats remain one CAS per occupied queue per period, separate from the node heartbeat. Revision 5 proposes matching a job by its durable admission reservation identity for renewal, release and compensation. A node name cannot distinguish successive admissions. The local claim reservation pointer is process-local and cannot identify a durable admission. The shared RFC owns that representation.
 
 ## Failure modes
 
 | Failure | Detection | Recovery |
 |---|---|---|
 | Node dies | its liveness object expires | the first claimant fences it; every run under that epoch is claimable |
-| Node restarts under the same id | registration replaces the object with a higher epoch | its previous runs are claimable by rule 3; a surviving process of the old incarnation is superseded |
+| Node restarts under the same id | registration replaces the object with a higher epoch | its previous runs are claimable by the confirmed-death rule; a surviving process of the old incarnation is superseded |
 | Node partitioned from storage, then returns | its renewal is refused | it drops every lease, cancels its runs, registers again |
 | Claimant dies between fencing a node and claiming its runs | none needed | the fence is durable; any other claimant takes the runs |
 | Two claimants fence the same node | one CAS fails | the loser re-reads, sees `fenced`, proceeds to claim; the manifest CAS decides each run |
@@ -384,14 +343,13 @@ A queue's roster entry carries its own heartbeat today, refreshed with one CAS p
 | Start, claim or cancellation claim completes after its node detected fencing | the captured epoch is no longer current, checked while installing the lease | no lease installed, nothing dispatched, no reservation disturbed; the manifest names a dead epoch and any node takes the run |
 | The same, before the node has noticed | — | it commits as a healthy node would; the manifest CAS orders it against the takeover either way |
 | A stale completion races a successor's reservation for the same run | the reservation's identity | the completion leaves it alone and reports a lost claim |
-| N−1 process shares a fixed node id with an N+1 process | — | unsupported: the legacy self-claim arm takes the live run; `lease_epoch` keeps the state sound, but the run is re-executed |
-| Upgraded node meets a run held in the legacy format | `lease_expiry` is not `leaseUnderEpoch` | legacy rule; liveness is not consulted |
+| Invalid owner pair | manifest validation | report and refuse the claim |
 
 ## Cross-check against the parent RFCs
 
 - **Run Leasing (base).** Claiming, heartbeat and lease expiry are replaced as described. Fencing by `lease_epoch`, and every manifest mutation being conditional, are kept.
 - **"A zombie sharing a NodeID is still fenced by the lease epoch" (base).** Kept, and no longer the only protection: a run is now also unclaimable by a process on the strength of its node id alone.
-- **Deployment guardrail (base).** The bucket policy that denies unconditional `PutObject` on `runs/` is extended: deny unconditional `PutObject` on `nodes/` and `nodes-epoch`, and deny `DeleteObject` on both. The first protects fence-first; the second protects epoch order.
+- **Deployment guardrail (base).** On Tigris, deny deletes by access-key policy. Enforce conditional writes in every writer as described under *Tigris access-key policy and conditional writes*.
 - **Network partition (base failure table).** "Lease CAS fails for the partitioned node" becomes "its renewal is refused"; the outcome is the same.
 - **Delayed start and run-after (base).** Both say the owner keeps heartbeating the lease while it waits. Under epoch-only ownership the node's renewal covers a waiting run, with no write of its own.
 - **Resumability (base).** Resume still reads only the manifest. Liveness is read on the claim path, never on resume or on a transition.
@@ -403,42 +361,35 @@ A queue's roster entry carries its own heartbeat today, refreshed with one CAS p
 
 ## Cross-check against the implementation
 
-The invariants above land on these call sites. Nothing here is a change yet; it is the list the implementation is measured against.
+The current backend still uses per-run leases. These changes belong to the shared format work unless already present.
 
-**Lease installation.** `claimIf` (`objstore_lease.go`) calls `trackLease` unconditionally once its CAS returns, and `createRunManifest` and `adoptRunManifest` (`objstore_store.go`) do the same after the manifest PUT. All three are completions in the sense of *Operations are scoped to an epoch* and all three need the captured-epoch check and the own-reservation check, in one critical section with the installation.
+**Lease installation.** `reserveClaim` already gives each leased START or claim attempt local identity. `installLease` checks that identity under `leaseMu`. The new protocol must also verify the captured registration epoch there.
 
-**Reservations.** `reserveClaim` keys the lease table by run version alone and records only `leaseClaiming`, so a reservation carries no identity: nothing distinguishes this operation's reservation from a successor's, which is what lets a stale `trackLease` overwrite one. It needs the operation's identity and its captured registration epoch.
+**Concurrent epoch invalidation.** Use the existing lease mutex for both registration invalidation and checked installation. No storage call runs under that lock.
 
-**Concurrent epoch invalidation.** `leaseMu` guards `leases` today. The node's current registration epoch has to come under the same mutex, so that "invalidate and drop every lease" and "install if the captured epoch is current" cannot interleave. `ownedEpoch`, `trackLease`, `dropLease` and `snapshotOwned` are already its only readers and writers.
-
-**Adoption.** `adoptRunManifest` admits a manifest on `existing.GetOwnerNode() != s.node` alone. Under epoch-only ownership that test must also require the manifest's `owner_epoch` to equal the node's current registration epoch, or a restart under a fixed node id adopts a previous incarnation's lease — rule 4's narrowing, in the start path.
+**Adoption.** In the new format, reconcile a START against the specific creation attempt and its captured incarnation. The current owner-name check alone would allow a restarted node to adopt an earlier incarnation’s lease.
 
 **Dispatch.** `claimPass` (`coordinate.go`) claims a batch and then calls `f.resumeOne` per run, and the run's registration in `m.running` happens inside `runFn` (`fsm.go`). The dispatch-time re-check belongs between them, atomic with that registration, which is also where the local guard of *One execution per run per process* is decided.
 
-**Cancellation.** `cancelPending` → `claimPending` → `claimIf` (`objstore_cancel.go`, `objstore_lease.go`) is the same completion path and inherits the same requirement. `cancelOwnedRun`'s `PENDING` check and `appendFinish`'s `errRunStarted` refusal stay as they are.
+**Cancellation.** `cancelPending` → `claimPending` → `claimReserved` (`objstore_cancel.go`, `objstore_lease.go`) is the same completion path and inherits the same requirement. `cancelOwnedRun`'s `PENDING` check and `appendFinish`'s `errRunStarted` refusal stay as they are.
 
-**The legacy claim predicate.** `claimable` (`objstore_lease.go`) is the rule the rollout's compatibility argument rests on. Its `m.GetOwnerNode() == s.node` arm returns true without consulting `lease_expiry`; that arm is what rule 4 narrows, and what makes a shared node id across N−1 and N+1 unsupported.
+**Claim eligibility.** Replace the current same-node shortcut with exact incarnation matching and validate both owner fields on every retry.
 
-**Lost detection.** `cancelUnleased` (`coordinate.go`) already stops a locally running run whose lease is gone, which is the reaction to invalidation; it needs no new rule, only for invalidation to drop the leases it reads.
-
-**Leader-routed writes.** `consistentRead` (`objstore.go`) is applied to `GetObject` and to the list paginator. Every conditional write has to carry it too — `putConditional`, and so `putIfAbsent` and `putIfMatch` — or the exclusivity the whole design rests on does not hold across regions. That is a change to the existing backend, ahead of and independent of this addendum.
+**Lost detection.** Registration loss must invalidate captured acquisitions and stop their executions without waiting for the next ordinary coordination sweep.
 
 ## Assumptions and trade-offs that remain
 
-1. **The storage prerequisite holds only with the header on conditional writes**, as measured above, and is to be re-measured per bucket type. Until the backend sets it, a deployment spanning regions does not have the property, whatever this addendum does.
+1. **Leader routing is required.** Revalidate cross-region conditional writes when changing bucket type.
 2. **A node is declared dead on another node's clock, and it dies whole.** A claimant with a fast clock fences a live node, which loses every run it owns at once and re-registers. Each run is re-executed by its new owner from its last recorded transition; run state is not corrupted. Clock skew is accepted, not mitigated. Lease-timeout tuning is out of scope.
 3. **External side effects can overlap during a takeover**, as in the base RFC. A fenced or superseded node keeps executing transitions until its next renewal is refused — up to one heartbeat period, and for as long as it cannot reach storage at all. The fence protects fsm state only; systems that need protection use the sequencer.
 4. **No self-fencing by clock.** A node that cannot reach storage does not stop its runs when its own clock says its liveness has expired. Deferred.
-5. **A restart under a fixed node id waits for its own legacy leases.** Today a restarting node re-claims runs naming its id at once; now a legacy-held run is claimable only on expiry, whoever asks. Throughout release N every run is legacy-held, so a fixed-id restart recovers its previous runs up to `LeaseTimeout` later than today. Under N+1 they are recovered at once through rule 3.
-6. **Out-of-protocol deletion of a dead node's liveness object strands its runs**, accepted: nothing recovers them automatically, by design, since the alternative was shown to break epoch order. The controls are bucket policy denying the delete, an alert on the reported violation, and the gravestone procedure above.
-7. **Liveness objects accumulate**, one per node id ever registered.
-8. **The benefit is deferred one release**, and queue-roster heartbeats remain until their own phase.
-9. **Version ordering and the rollback preflight are operator-enforced**, with no run-time detection. Accepted for the initial rollout.
-10. **Duplicate execution across nodes remains at-least-once**, as in the base RFC. What *Operations are scoped to an epoch* rules out is duplicate execution of one run inside one process, where no fence can tell the two apart.
+5. **Out-of-protocol deletion of a dead node's liveness object strands its runs**, accepted: nothing recovers them automatically, by design, since the alternative was shown to break epoch order. The controls are access-key policy denying the delete, an alert on the reported violation, and the gravestone procedure above.
+6. **Liveness objects accumulate**, one per node id ever registered.
+7. **Duplicate execution across nodes remains at-least-once**, as in the base RFC. What *Operations are scoped to an epoch* rules out is duplicate execution of one run inside one process, where no fence can tell the two apart.
 
 ## Regression tests
 
-Each scenario is a test with a negative control: the rule it pins is reverted, the test is shown to fail, and the rule is restored.
+The following scenarios specify regression coverage for the proposed protocol. For each, remove the protection, demonstrate failure and restore it.
 
 **Epoch order and missing liveness**
 
@@ -451,7 +402,6 @@ Each scenario is a test with a negative control: the rule it pins is reverted, t
 **Self-claim**
 
 - Two processes share a node id; the newer holds a run. The older runs a claim pass before its next renewal and does not claim it. *Control: claim any run naming the claimant's node id.*
-- A legacy-held run naming the claimant's node id, with an unexpired lease, is not claimed; with the lease expired, it is. *Control: as above.*
 - A run under the claimant's own current epoch with no local slot and no registration is claimed; with a registration still standing, it is not.
 - After a restart under a fixed id, the previous incarnation's runs are claimed through the greater-epoch rule, by the restarted node or by a peer.
 - A start's manifest is written while a claim pass runs: the run is dispatched once. *Control: reserve the slot after the manifest write.*
@@ -474,17 +424,12 @@ Each scenario is a test with a negative control: the rule it pins is reverted, t
 - Invalidation and installation are serialized: with the two driven concurrently under the race detector, the lease table never ends with an entry at an invalidated epoch, in either order.
 - A restart under a fixed node id does not adopt a previous incarnation's lease through the start path. *Control: `adoptRunManifest` admits on `owner_node` alone.*
 
-**Mixed versions**
+**Ownership and write protection**
 
-- A legacy-held run with an unexpired lease, whose owner has no liveness object, is left alone. *Control: consult liveness regardless of rule.*
-- A manifest with a non-zero `owner_epoch` and a real `lease_expiry` is judged legacy. *Control: decide by `owner_epoch` alone.*
-- A run judged dead-under-epoch at the scan is taken in the legacy format before the claimant's CAS lands; the retry gives up. And the mirror. *Control: carry the scan's verdict into the retry.*
-- An N node recovers a dead N+1 node's run fence-first and then holds it in the legacy format, heartbeating; an N+1 node leaves it alone while that heartbeat is fresh.
-- An N−1 claim rule, run against a manifest held under an epoch by a dead node, never claims it.
-- A released run has no owner, no epoch and no lease expiry.
-- **The legacy self-claim arm, exactly as it behaves:** a run held under an epoch by a live N+1 node, with an N−1 claim predicate asked about it under *the same* node id, is claimed — `leaseUnderEpoch` notwithstanding — and under a *different* node id is not. The test asserts both halves and stands as the executable record of the unsupported combination. *Control: none; it pins current behaviour, and the assertion that the sentinel alone protects a live run is what it refutes.*
-- Following that claim, the N+1 node's next append is refused and its run stops with `ErrLeaseLost`, so the steal costs an execution and not the run's state.
-- Rollback preflight: with N+1 nodes quiesced, N nodes take over every run held under an epoch and the count of non-terminal manifests at `leaseUnderEpoch` reaches zero; with one FSM unregistered on every N node, its run is still counted. *Control: report the count without requiring the quiesce.*
+- Exercise all four owner pairs. Reject and report mismatches on the initial read and after a CAS conflict. A retry must evaluate the new owner.
+- Preserve the per-run fencing token through offline conversion and verify the first new claim increments it.
+- The suite-wide fake rejects unconditional PUT and COPY to `nodes/`, `nodes-epoch`, `format` and `runs/` under configured prefixes. Include every additional permanent run prefix when the shared format defines it. Verify that conditional creation and replacement work and that a copy-source precondition alone fails.
+- Exercise counter allocation, registration, renewal and fencing with that guard enabled. Remove the destination precondition from each helper as a negative control.
 
 **Read consistency**
 
@@ -520,14 +465,6 @@ Each scenario is a test with a negative control: the rule it pins is reverted, t
 
 ## Implementation plan
 
-The storage prerequisite is measured, and the gap it exposed — conditional writes that are not
-leader-routed, so two regions each decide one compare-and-swap against their own view — is fixed
-in its own change. **That change is a hard dependency of everything below**: every claim, fence,
-registration and renewal here is a conditional write, and until it lands none of them is exclusive
-across regions, however correct the protocol is.
+Keep local execution correctness work independently reviewable against the current format. The shared storage format requires approval before implementation.
 
-1. **Release N.** The epoch counter, `NodeLiveness`, registration and renewal; the registration epoch under `leaseMu` with the lease table, epoch capture at every start, claim and cancellation claim, identified reservations, the checked installation and the dispatch-time re-check; `owner_epoch` recorded; both formats read, with the claim rules, fence-first takeover and the running-registration guard; legacy format written, per-run heartbeats kept; shutdown quiesces and fences, and still releases leases as today.
-2. **Release N+1.** Epoch-only ownership written; per-run heartbeats removed. Deployed only once every worker runs N.
-3. **Later, each with its own review:** queue rosters by node liveness; liveness garbage collection; removal of the legacy rule.
-
-The epoch-scoping work in step 1 stands on its own: the counterexample it closes — two goroutines of one process executing one run after a fence — needs only a node identity that is reused, and the identified reservation plus the dispatch-time re-check are worth having whether or not the rest lands.
+Develop registration and the global counter, renewal and fencing, epoch ownership and takeover, and removal of individual run heartbeats in separate reviews using isolated fresh prefixes. Verify migration with the discovery workstream. Activate only after the execution, discovery, migration and storage prerequisites pass together. Liveness garbage collection remains deferred.

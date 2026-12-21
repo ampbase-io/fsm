@@ -246,10 +246,48 @@ func TestStartRetriesLockFreedUnderIt(t *testing.T) {
 	})
 	starter := h.storeWith("node-b", 10*time.Second, client)
 
-	if err := appendStarted(starter, run); err != nil {
+	if err := appendStarted(starter, &run); err != nil {
 		t.Fatalf("expected the start to take the freed lock, got %v", err)
 	}
 	if owner, _, err := starter.lockOwner(ctx, lockKey); err != nil || owner != run.StartVersion {
 		t.Fatalf("expected the lock held by the new run, got owner %s, err %v", owner, err)
+	}
+}
+
+func TestFailedFinishAttempts(t *testing.T) {
+	s := newLeaseHarness(t).store("worker", time.Minute)
+	version := ulid.Make()
+	first := s.beginFinish(version)
+	second := s.beginFinish(version)
+	s.settleFinish(version, first)
+	if _, state := s.localFinish(version); state != finishInFlight {
+		t.Fatal("first failure removed the second attempt")
+	}
+	s.settleFinish(version, second)
+	if _, state := s.localFinish(version); state != finishUnknown {
+		t.Fatal("last failure left waiters expecting a local outcome")
+	}
+}
+
+func TestFinishCleanupAfterEviction(t *testing.T) {
+	s := newLeaseHarness(t).store("worker", time.Minute)
+	version := ulid.Make()
+	winner := s.beginFinish(version)
+	loser := s.beginFinish(version)
+	s.completeFinish(winner, RunErr{})
+	s.settleFinish(version, winner)
+
+	// Evict the only settled entry before the losing attempt's defer runs.
+	s.finishMu.Lock()
+	s.evictSettledFinish()
+	s.finishMu.Unlock()
+	replacement := s.beginFinish(version)
+	s.settleFinish(version, loser)
+	if _, state := s.localFinish(version); state != finishInFlight {
+		t.Fatal("delayed cleanup removed the replacement finish")
+	}
+	s.settleFinish(version, replacement)
+	if _, state := s.localFinish(version); state != finishUnknown {
+		t.Fatal("replacement cleanup left a finish registered")
 	}
 }

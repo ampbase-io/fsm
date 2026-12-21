@@ -175,13 +175,13 @@ func reportLatency(b *testing.B, name string, took []time.Duration) {
 type phase struct {
 	name string
 
-	op func(Run) error
+	op func(*Run) error
 
 	took []time.Duration
 	sent requests
 }
 
-func (p *phase) measure(counter *requestCounter, run Run) error {
+func (p *phase) measure(counter *requestCounter, run *Run) error {
 	before, begin := counter.total(), time.Now()
 	err := p.op(run)
 	p.took = append(p.took, time.Since(begin))
@@ -204,17 +204,17 @@ func BenchmarkObjectStoreRun(b *testing.B) {
 	ctx := context.Background()
 
 	phases := []*phase{
-		{name: "start", op: func(run Run) error { return appendStarted(store, run) }},
-		{name: "set-running", op: func(run Run) error { return store.SetRunning(ctx, run) }},
-		{name: "transition", op: func(run Run) error { return appendComplete(store, run) }},
-		{name: "finish", op: func(run Run) error { return appendFinished(store, run) }},
+		{name: "start", op: func(run *Run) error { return appendStarted(store, run) }},
+		{name: "set-running", op: func(run *Run) error { return store.SetRunning(ctx, *run) }},
+		{name: "transition", op: func(run *Run) error { return appendComplete(store, *run) }},
+		{name: "finish", op: func(run *Run) error { return appendFinished(store, *run) }},
 	}
 
 	b.ResetTimer()
 	for range b.N {
 		run := benchRun()
 		for _, p := range phases {
-			if err := p.measure(counter, run); err != nil {
+			if err := p.measure(counter, &run); err != nil {
 				b.Fatalf("%s: %v", p.name, err)
 			}
 		}
@@ -235,7 +235,7 @@ func BenchmarkObjectStoreFinishVisible(b *testing.B) {
 	b.ResetTimer()
 	for range b.N {
 		run := benchRun()
-		if err := appendStarted(store, run); err != nil {
+		if err := appendStarted(store, &run); err != nil {
 			b.Fatalf("start: %v", err)
 		}
 		waited := make(chan error, 1)
