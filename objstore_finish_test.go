@@ -268,3 +268,26 @@ func TestFailedFinishAttempts(t *testing.T) {
 		t.Fatal("last failure left waiters expecting a local outcome")
 	}
 }
+
+func TestFinishCleanupAfterEviction(t *testing.T) {
+	s := newLeaseHarness(t).store("worker", time.Minute)
+	version := ulid.Make()
+	winner := s.beginFinish(version)
+	loser := s.beginFinish(version)
+	s.completeFinish(winner, RunErr{})
+	s.settleFinish(version, winner)
+
+	// Evict the only settled entry before the losing attempt's defer runs.
+	s.finishMu.Lock()
+	s.evictSettledFinish()
+	s.finishMu.Unlock()
+	replacement := s.beginFinish(version)
+	s.settleFinish(version, loser)
+	if _, state := s.localFinish(version); state != finishInFlight {
+		t.Fatal("delayed cleanup removed the replacement finish")
+	}
+	s.settleFinish(version, replacement)
+	if _, state := s.localFinish(version); state != finishUnknown {
+		t.Fatal("replacement cleanup left a finish registered")
+	}
+}
