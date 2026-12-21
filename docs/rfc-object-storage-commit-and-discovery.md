@@ -126,7 +126,8 @@ The procedure:
    value would still be collected.)
 2. Run `inspect` against the live bucket. It reports size, an estimated window, and conflicts.
 3. Stop everything. Revoke the old credentials. Take a backup and check it. Record an inventory
-   of every run's fencing token with the backup.
+   of every run's fencing token with the backup. If a conflict is then resolved by changing
+   anything, take both again.
 4. Run `apply`: it validates, converts every record, and stops on anything it cannot resolve.
 5. Set the new worker credentials and bucket protections.
 6. Run `verify`: a separate, read-only check of every record in both directions, and of every

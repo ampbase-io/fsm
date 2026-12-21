@@ -39,7 +39,10 @@ The owner's review of this revision asked for four corrections, all made here: c
 built from history are exempt from the token comparison, since they have no token; verification
 also runs from the inventory to the destination, so a source run that is missing blocks
 activation; a heartbeat never creates an admission for a run another admission already holds; and
-invariant E no longer bounds how long two processes can overlap. Administrative `release` no
+invariant E no longer bounds how long two processes can overlap. A second round added two more:
+the recovery point and inventory are retaken after any change to the source, with a source check
+before the first write; and re-admission requires a non-terminal manifest and a still-current
+local acquisition. Administrative `release` no
 longer increments `lease_epoch`, which the acquisition-only rule contradicted. The seven
 proposals this revision made are accepted (see *Decisions, Decided on 2026-12-21*).
 ## Overview
@@ -553,10 +556,10 @@ the format, counts, an estimate of the window, and any conflict visible. `apply`
 | 1 | `inspect` | Resolve conflicts while the fleet can still do so (see *Ownership conflicts*) |
 | 2 | Stop ingress, then every worker and background process | A clean shutdown releases its leases |
 | 3 | Revoke every credential the fleet used. Issue the migration credential. Wait the settle interval | *Quiescence* |
-| 4 | Establish a recovery point and verify it is readable. Choose the migration identifier; `verify` records the **source inventory** under it and stores it with the recovery point | The only way back, and the only independent evidence of the source's fencing tokens and node epochs (see *Verification*) |
+| 4 | Establish a recovery point and verify it is readable. Choose the migration identifier; `verify` records the **source inventory** under it and stores it with the recovery point | The only way back, and the only independent evidence of the source's fencing tokens and node epochs (see *Verification*). Both describe the source as it stood when they were taken, so both are taken again after any change to it (step 6) |
 | 5 | `apply` validates the source, read-only | Stops on any fatal finding. Nothing has been written |
-| 6 | Resolve what step 5 reported; repeat it until clean | |
-| 7 | `apply` creates `2 / MIGRATING` with the migration identifier chosen at step 4 | Conditional create. **The point of no return for format 1** |
+| 6 | Resolve what step 5 reported; repeat step 5 until clean. **If anything in the source was changed** to resolve it, an administrative `settle` above all, repeat step 4 as well: a fresh recovery point and a fresh inventory, under the same identifier, replacing the earlier ones | A `settle` turns a non-terminal run terminal and adds its FINISH event. An inventory from before it would have verification reject a correct conversion, after the point of no return; a recovery point from before it would restore the conflict |
+| 7 | `verify` confirms the source still matches the inventory, record for record. Then `apply` creates `2 / MIGRATING` with the migration identifier chosen at step 4 | The source check is read-only and is the last thing before the first write; a difference sends the operator back to step 4. Conditional create. **The point of no return for format 1** |
 | 8 | `apply` converts | *Conversion* |
 | 9 | Issue format 2 worker credentials; set bucket protections and lifecycle exclusions; `storageprobe` confirms | Before verification, so verification covers the bucket workers will meet |
 | 10 | `verify` | Read-only, independent of the conversion |
@@ -729,6 +732,7 @@ unchanged.
 | a stale release, compensation or heartbeat meeting a successor's admission of the same run | Refused: each matches the admission's identity, on every CAS attempt. Version and node name are not an identity: a successor under the same node name shares both |
 | a heartbeat that committed and whose response was lost | The next renewal succeeds: it matches the identity, not the timestamp it last wrote |
 | a live owner whose admission was reclaimed while it was paused | It keeps the run, which its manifest ownership decides. It does not put its entry back over `capacity`, and it is counted as executing unadmitted (below) |
+| a heartbeat that finds its entry gone while the run's FINISH is committing | Creates nothing that outlives the FINISH (re-admission rule 1, below) |
 | a stale holder's heartbeat arriving after a successor admitted the same run | Creates nothing. The successor's entry is untouched; the stale holder revalidates the run and finds it is superseded |
 
 **Admission identity.** Format 1's roster entry holds a run version and a node name, and the
@@ -749,8 +753,15 @@ heartbeat renews an entry carrying its own identity and does nothing else to the
 that identity is gone, **the heartbeat creates nothing**; the holder goes back through the
 ordinary admission path, under three rules:
 
-1. **It first revalidates the run.** It reads the manifest and continues only if the owner tuple
-   and `lease_epoch` are the ones it captured. A holder that has been superseded stops there.
+1. **It first revalidates the run, and all three conditions must hold.** Its local acquisition
+   is still current: the slot is held by the acquisition the heartbeat started from, not
+   released, deferred or replaced. The manifest is **not terminal**. And the manifest's owner
+   tuple and `lease_epoch` are the ones it captured. A holder that has been superseded, or whose
+   run has finished, stops there. The local condition is checked again inside the roster CAS, on
+   every attempt, and the new identity is recorded on the acquisition before the CAS is sent.
+   FINISH gives up the local acquisition at the flip, before its cleanup releases the roster
+   entry, so a re-admission racing a FINISH either is refused inside its CAS or lands first and
+   is removed by that release. It cannot recreate a finished run's admission.
 2. **It never adds, replaces or re-attributes an entry for a run that already has one.** An entry
    for that run version under any other identity belongs to a successor's admission, and a stale
    holder must not turn its lost heartbeat into a fresh admission beside or over it. Format 1's
@@ -795,6 +806,16 @@ manifest its version alone, since an archived run has no token left to record; a
 counter and each node's epoch where they exist. It
 carries the migration identifier, which is therefore chosen at step 4 and recorded by step 7,
 and it is stored with the recovery point, outside the machine that runs `apply`.
+
+**The inventory must describe the source that is converted.** Between step 4 and step 7 the
+operator may still change the source: step 6 resolves conflicts, and an administrative `settle`
+changes a run's class from non-terminal to terminal. An inventory taken before that would call a
+correct conversion wrong, and the error would surface at step 10, when format 1 can no longer be
+restarted. So any change to the source after step 4 voids the recovery point and the inventory
+together, and both are taken again. This is enforced and not left to the runbook: immediately
+before step 7, `verify` compares the stopped source with the inventory, every manifest's version,
+class and token, every history-only version, the counter and each node's epoch, and `apply` does
+not create `MIGRATING` unless that comparison is clean.
 
 `verify` requires an inventory whose identifier matches the `MIGRATING` record. On a resume from
 another machine it reads the retained inventory, or rebuilds one from the verified recovery
@@ -843,7 +864,7 @@ cannot be undone by deleting anything: cleared ownership, emptied admissions, de
 locks, rewritten manifests. There is no abandon, downgrade or reverse migration.
 
 **Abort criteria**, all before step 7: a fatal finding that cannot be resolved; the recovery
-point not verified; an unexpired lease found; step 0 not in effect for the planned period, or a retained manifest
+point not verified; the source differing from the inventory; an unexpired lease found; step 0 not in effect for the planned period, or a retained manifest
 still eligible for archive under the configured retention.
 
 **A format 1 binary started after activation.** With its credentials revoked it cannot
@@ -948,6 +969,8 @@ that plan on paper and touches neither the addendum nor the pull request.
 | A fencing token through repeated migration attempts | Never changed by conversion, so a retry cannot advance it; every acquisition increments it; verification compares it with the source inventory |
 | A run finished by the real format 1 path, then converted | Its manifest still names its last owner and a `lease_expiry`. Conversion clears both; verification would refuse it otherwise |
 | Verification resumed on another machine, the local report gone | The retained inventory, or one rebuilt from the recovery point. Neither: fatal |
+| A conflict settled at step 6, after the first inventory | The recovery point and inventory are taken again; the source check before step 7 refuses a stale one. Verification then expects the settled run terminal |
+| A heartbeat that finds its roster entry gone while the run's FINISH is committing | No admission is created for a finished run: the manifest is terminal, or the local acquisition is gone by the time the roster CAS runs |
 | A source run missing from the destination, every surviving record valid | Fatal: verification walks the inventory as well as the destination |
 | An archived run with only a history record | A compact record with no token; nothing to compare, and its inventory entry requires only that the record exists |
 | A format 1 lock create landing after activation | A legacy lock: recognized narrowly, the version aborted, the lock deleted under its observed ETag. Malformed bodies fail closed |
@@ -1170,6 +1193,7 @@ The control is the rule reverted in the editor, the test shown failing, and the 
 | Verification | Each fatal and each repairable finding blocks activation, from a destination built by hand and not by the conversion | — |
 | | Each check fails in its reverse direction: an entry with no record, a marker with no manifest, a link to a finished child | Check forward only |
 | | A destination with one source manifest removed, and one with a history-only run's compact record removed, every other record valid: activation refused. A compact record built from history passes with no token in the inventory | Verify from the destination only; require a token for every inventory entry |
+| | A run settled between the inventory and `apply`: `apply` refuses to create `MIGRATING` until the recovery point and inventory are retaken, and the conversion then verifies | Skip the source check before step 7; reuse the first inventory |
 | | Conversion interrupted and resumed on another machine, with a `generation` 2 manifest whose token regressed injected: activation is refused with no local report; and refused when no inventory can be established | Accept `generation` as evidence of the token |
 | Ownership | Each row of the validity table; a violation is never claimed and does not stop the pass; `release` leaves the token alone, a mutation by the released holder is refused, and the next claim increments | Read owner with zero epoch as unowned; check `lease_epoch` alone in a mutation |
 | | The liveness addendum's tests, minus its mixed-version group | As there |
@@ -1178,6 +1202,7 @@ The control is the rule reverted in the editor, the test shown failing, and the 
 | Queues | Each row of the queue table | As in the liveness workstream |
 | | Release, admission compensation and heartbeat each delayed across a replacement of the admission, separately: the successor stays admitted and renewable. A heartbeat commits and its response is dropped: the next renewal succeeds | Match on version and node name; match the last written timestamp |
 | | A paused owner whose entry was reclaimed in a full queue does not put it back; the run keeps executing, and the unadmitted gauge and both counters move | Re-add a missing job without reading `capacity` |
+| | A heartbeat finds its entry gone and is held before its roster CAS while FINISH flips the manifest and releases the roster: the finished run has no entry afterwards. The same with the re-admission landing first: FINISH's release removes it | Revalidate the owner tuple only; check the local acquisition once, outside the CAS |
 | | A stale holder's heartbeat after a successor admitted the same run: the roster is unchanged, the successor renews, the stale holder stops at revalidation | Let the heartbeat upsert; re-attribute the entry to the caller |
 | START | Each outcome; Not started keeps its lock when a delete fails; Unknown keeps its lock | Release the lock regardless |
 | Abort | An aborter stopped after the record: the next reader writes the marker, then deletes the lock | Delete the lock on sight |
