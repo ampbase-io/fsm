@@ -358,13 +358,13 @@ func (s *objectStore) appendStart(ctx context.Context, run Run, event *fsmv1.Sta
 	}
 
 	// A local claim pass can see the manifest before its PUT returns.
-	var r *reservation
+	var r *acquisition
 	if !start.Unowned {
 		r = s.reserveClaim(run.StartVersion)
 		if r == nil {
 			return &AlreadyRunningError{Version: run.StartVersion}
 		}
-		defer s.abandonClaim(r)
+		defer s.clearLease(r, leaseClaiming)
 	}
 
 	// 1. Acquire the resource lock. A 412 means another run holds it.
@@ -398,7 +398,13 @@ func (s *objectStore) appendStart(ctx context.Context, run Run, event *fsmv1.Sta
 	if err != nil {
 		return err
 	}
-	return s.createRunManifest(ctx, run, lockKey, manifestBytes, r)
+	if err := s.createRunManifest(ctx, run, lockKey, manifestBytes, r); err != nil {
+		return err
+	}
+	if r != nil {
+		start.token = r
+	}
+	return nil
 }
 
 // startManifest materializes a new run's initial manifest. By default it is leased to this node
@@ -447,7 +453,7 @@ func (s *objectStore) startManifest(ctx context.Context, run Run, event *fsmv1.S
 // createRunManifest writes the run's initial manifest and tracks its lease. An unowned START
 // carries no lease, so nothing is tracked — the claim loop leases it on pickup. A manifest that
 // already exists belongs to a crashed earlier attempt of this same run and is adopted instead.
-func (s *objectStore) createRunManifest(ctx context.Context, run Run, lockKey string, manifestBytes []byte, r *reservation) error {
+func (s *objectStore) createRunManifest(ctx context.Context, run Run, lockKey string, manifestBytes []byte, r *acquisition) error {
 	switch err := s.putIfAbsent(ctx, s.manifestKey(run.StartVersion), manifestBytes); {
 	case err == nil:
 		if r != nil && !s.installLease(r, 1, "") {
@@ -466,7 +472,7 @@ func (s *objectStore) createRunManifest(ctx context.Context, run Run, lockKey st
 // never from a terminal manifest: a START retry arriving after the run finished must not
 // re-execute it, and the lock the retry re-acquired is undone so the duplicate leaves no
 // trace. An unowned START has no lease to adopt: the run is persisted, whoever has claimed it.
-func (s *objectStore) adoptRunManifest(ctx context.Context, run Run, lockKey string, r *reservation) error {
+func (s *objectStore) adoptRunManifest(ctx context.Context, run Run, lockKey string, r *acquisition) error {
 	existing, _, err := s.getManifest(ctx, run.StartVersion)
 	if err != nil {
 		return err
@@ -500,8 +506,8 @@ func (s *objectStore) linkParent(ctx context.Context, parent, child ulid.ULID) e
 func (s *objectStore) appendMidRun(ctx context.Context, run Run, event *fsmv1.StateEvent, eventKey string, eventBytes []byte) error {
 	// The local ownership guard keeps a fenced writer from creating orphan event objects in
 	// the common case; the fence check inside the CAS is authoritative for the true race.
-	epoch, ok := s.ownedEpoch(run.StartVersion)
-	if !ok {
+	token := acquisitionFor(run)
+	if !s.holds(token) {
 		return ErrLeaseLost
 	}
 
@@ -510,12 +516,14 @@ func (s *objectStore) appendMidRun(ctx context.Context, run Run, event *fsmv1.St
 	}
 
 	// A COMPLETE also prunes the consumed IDs whose markers this node has since deleted.
-	pruned := s.deletedSignals(run.StartVersion)
+	pruned := s.deletedSignals(token)
 	_, err := s.casManifest(ctx, run.StartVersion, func(m *fsmv1.RunManifest) error {
-		if err := s.checkFence(m, epoch); err != nil {
+		if err := s.checkFence(m, token.leaseEpoch); err != nil {
 			return err
 		}
 		switch {
+		case !s.holds(token):
+			return ErrLeaseLost
 		case manifestTerminal(m):
 			return errRunSettled
 		case string(m.LatestEventKey) == eventKey:
@@ -545,15 +553,15 @@ func (s *objectStore) appendMidRun(ctx context.Context, run Run, event *fsmv1.St
 		return nil
 	})
 	if errors.Is(err, ErrLeaseLost) {
-		s.dropLease(run.StartVersion)
+		s.clearLease(token, leaseHeld)
 	}
 	if err != nil {
 		return err
 	}
 	if event.GetType() == fsmv1.EventType_EVENT_TYPE_COMPLETE {
-		s.forgetDeletedSignals(run.StartVersion, pruned)
+		s.forgetDeletedSignals(token, pruned)
 	}
-	s.deleteConsumedSignals(ctx, run.StartVersion, event.GetConsumedSignals())
+	s.deleteConsumedSignals(ctx, token, event.GetConsumedSignals())
 	return nil
 }
 
@@ -566,8 +574,8 @@ func (s *objectStore) appendFinish(ctx context.Context, run Run, event *fsmv1.St
 	finish := s.beginFinish(run.StartVersion)
 	defer s.settleFinish(run.StartVersion, finish)
 
-	epoch, ok := s.ownedEpoch(run.StartVersion)
-	if !ok {
+	token := acquisitionFor(run)
+	if !s.holds(token) {
 		return ErrLeaseLost
 	}
 
@@ -576,7 +584,7 @@ func (s *objectStore) appendFinish(ctx context.Context, run Run, event *fsmv1.St
 	}
 
 	manifest, err := s.casManifest(ctx, run.StartVersion, func(m *fsmv1.RunManifest) error {
-		if err := s.checkFence(m, epoch); err != nil {
+		if err := s.checkFence(m, token.leaseEpoch); err != nil {
 			return err
 		}
 		// Only the FINISH that committed this key may continue its cleanup.
@@ -585,6 +593,8 @@ func (s *objectStore) appendFinish(ctx context.Context, run Run, event *fsmv1.St
 			return errManifestNoChange
 		case manifestTerminal(m):
 			return errRunSettled
+		case !s.holds(token):
+			return ErrLeaseLost
 		case run.unstarted && m.Status != fsmv1.RunState_RUN_STATE_PENDING:
 			return errRunStarted
 		}
@@ -610,7 +620,7 @@ func (s *objectStore) appendFinish(ctx context.Context, run Run, event *fsmv1.St
 		s.logger.WarnContext(ctx, "manifest not found for finish event", versionAttr(run.StartVersion))
 		return nil
 	case errors.Is(err, ErrLeaseLost):
-		s.dropLease(run.StartVersion)
+		s.clearLease(token, leaseHeld)
 		return err
 	case err != nil:
 		// errRunStarted included: the run keeps its lease, and the FINISH object just put is
@@ -618,7 +628,7 @@ func (s *objectStore) appendFinish(ctx context.Context, run Run, event *fsmv1.St
 		return err
 	}
 
-	s.dropLease(run.StartVersion)
+	s.clearLease(token, leaseHeld)
 
 	// The run is finished from the flip: a waiter is released here, here and on any node, not
 	// after the cleanup. The distributed-execution addendum first published done after it; what a
@@ -1042,14 +1052,17 @@ func (s *objectStore) ListActive(ctx context.Context) ([]runSnapshot, error) {
 // A write that fails releases the run and reports ErrLeaseLost, so it is claimed and started again
 // rather than executed unrecorded or stranded under a lease nobody is running.
 func (s *objectStore) SetRunning(ctx context.Context, run Run) error {
-	epoch, ok := s.ownedEpoch(run.StartVersion)
-	if !ok {
+	token := acquisitionFor(run)
+	if !s.holds(token) {
 		return ErrLeaseLost
 	}
 
 	_, err := s.casManifest(ctx, run.StartVersion, func(m *fsmv1.RunManifest) error {
-		if err := s.checkFence(m, epoch); err != nil {
+		if err := s.checkFence(m, token.leaseEpoch); err != nil {
 			return err
+		}
+		if !s.holds(token) {
+			return ErrLeaseLost
 		}
 		switch m.Status {
 		case fsmv1.RunState_RUN_STATE_PENDING:
@@ -1062,28 +1075,32 @@ func (s *objectStore) SetRunning(ctx context.Context, run Run) error {
 		}
 	})
 	switch {
-	case err == nil, errors.Is(err, ErrLeaseLost), errors.Is(err, errRunSettled):
+	case err == nil && !s.holds(token):
+		// The lease can change while a successful CAS response is in flight.
+		return ErrLeaseLost
+	case errors.Is(err, ErrLeaseLost):
+		s.clearLease(token, leaseHeld)
+		return err
+	case err == nil, errors.Is(err, errRunSettled):
 		return err
 	}
 	// A run must not execute while its manifest says it never started — a cancel takes that as
 	// leave to settle it without finalizers — so hand it back to be claimed again instead.
 	releaseCtx, cancel := context.WithTimeout(context.Background(), leaseReleaseTimeout)
 	defer cancel()
-	s.releaseLease(releaseCtx, run.StartVersion, epoch)
+	s.releaseLease(releaseCtx, token, 0)
 	return fmt.Errorf("%w: run start not recorded: %w", ErrLeaseLost, err)
 }
 
-// ForgetRun releases this node's claim on the run after a failed resume so another node — or
-// this one, after the resume retry interval — can adopt it; the resource lock stays visible
-// until recovery succeeds. The deferral holds whether or not the lease was still held: a lost
-// lease does not make the run decodable.
+// ForgetRun releases a failed resume to peers and delays local retries.
 func (s *objectStore) ForgetRun(run Run) error {
-	if epoch, ok := s.ownedEpoch(run.StartVersion); ok {
-		ctx, cancel := context.WithTimeout(context.Background(), leaseReleaseTimeout)
-		defer cancel()
-		s.releaseLease(ctx, run.StartVersion, epoch)
+	token := acquisitionFor(run)
+	if token == nil {
+		return nil
 	}
-	s.deferClaim(run.StartVersion)
+	ctx, cancel := context.WithTimeout(context.Background(), leaseReleaseTimeout)
+	defer cancel()
+	s.releaseLease(ctx, token, withJitter(s.cfg.resumeRetryInterval()))
 	return nil
 }
 

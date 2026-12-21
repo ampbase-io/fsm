@@ -29,10 +29,6 @@ type Request[R, W any] struct {
 	base, logger *slog.Logger
 	run          Run
 
-	// leaseEpoch is the epoch this node holds the run's lease at, surfaced to handlers through
-	// FencingToken. Zero under a single-process backend, which has no leases.
-	leaseEpoch int64
-
 	// response is the last transition's marshaled W, stashed by the canceller (which already
 	// holds the codec) so the finisher can record it in the terminal record without a codec of
 	// its own.
@@ -58,6 +54,10 @@ func (r *Request[_, _]) Run() Run {
 	return r.run
 }
 
+type fenceable interface {
+	fence() FencingToken
+}
+
 // FencingToken is a run identity paired with the lease epoch its executing node holds. The epoch
 // increments on every lease takeover, so successive owners of the same run are strictly ordered.
 type FencingToken struct {
@@ -70,7 +70,10 @@ type FencingToken struct {
 // token: a handler hands it to an external system so writes from a superseded owner are rejected
 // after a takeover. The epoch is zero under a single-process backend — there is no lease to fence.
 func (r *Request[_, _]) FencingToken() FencingToken {
-	return FencingToken{RunVersion: r.run.StartVersion, LeaseEpoch: r.leaseEpoch}
+	if r.run.token == nil {
+		return FencingToken{RunVersion: r.run.StartVersion}
+	}
+	return r.run.token.fence()
 }
 
 func (r *Request[_, _]) withLogger(base *slog.Logger) {
@@ -114,10 +117,6 @@ func (r *Request[_, _]) withError(err RunErr) {
 	r.run.fsmErr = err
 }
 
-func (r *Request[_, _]) withLeaseEpoch(epoch int64) {
-	r.leaseEpoch = epoch
-}
-
 func (r *Request[_, _]) setResponse(b []byte) {
 	r.response = b
 }
@@ -146,8 +145,6 @@ type AnyRequest interface {
 	withTransition(*transition, ulid.ULID, int)
 
 	withError(RunErr)
-
-	withLeaseEpoch(int64)
 
 	setResponse([]byte)
 
@@ -243,6 +240,8 @@ func recordedRunErr(r outcomeRecord) RunErr {
 
 // Run contains the information associated with an active FSM.
 type Run struct {
+	token fenceable
+
 	StartVersion ulid.ULID
 
 	TransitionVersion ulid.ULID
@@ -509,6 +508,7 @@ func (m *Manager) resumeOne[R, W any](f *fsm) func(ctx context.Context, resource
 		r := Run{
 			ID:           resource.active.GetResourceId(),
 			StartVersion: resource.version,
+			token:        resource.token,
 			Action:       f.action,
 			ResourceName: f.alias,
 			TypeName:     f.typeName,
@@ -773,6 +773,7 @@ func (m *Manager) persistStart(ctx context.Context, f *fsm, id string, runVersio
 	if _, err := m.store.Start(ctx, run, f.startEvent(id), start); err != nil {
 		return Run{}, err
 	}
+	run.token = start.token
 	return run, nil
 }
 
@@ -886,7 +887,7 @@ func run(ctx context.Context, request AnyRequest, m *Manager, r runner, ri *runI
 		request.withMailbox(mb)
 
 		m.mu.Lock()
-		m.running[runVersion] = runHandle{cancel: cancel, stop: stop, mailbox: mb}
+		m.running[runVersion] = runHandle{token: run.token, cancel: cancel, stop: stop, mailbox: mb}
 		m.mu.Unlock()
 		defer func() {
 			span.End()
@@ -970,14 +971,8 @@ func run(ctx context.Context, request AnyRequest, m *Manager, r runner, ri *runI
 func (m *Manager) beginRun(ctx context.Context, request AnyRequest) error {
 	run := request.Run()
 
-	if f, ok := m.store.(fencer); ok {
-		epoch, owned := f.ownedEpoch(run.StartVersion)
-		if !owned {
-			return ErrLeaseLost
-		}
-		// The same lookup yields the lease epoch handlers read as their fencing token.
-		request.withLeaseEpoch(epoch)
-		trace.SpanFromContext(ctx).SetAttributes(attribute.Int64("fsm.lease_epoch", epoch))
+	if run.token != nil {
+		trace.SpanFromContext(ctx).SetAttributes(attribute.Int64("fsm.lease_epoch", run.token.fence().LeaseEpoch))
 	}
 
 	switch err := m.store.SetRunning(ctx, run); {

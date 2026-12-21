@@ -179,7 +179,7 @@ func TestObjectCancelBeforeExecutionDiscardsSignals(t *testing.T) {
 	run := startRun(t, s, "sig-canceled")
 	sig := recordTestSignal(t, s, run, "advance")
 
-	if err := s.cancelOwnedRun(ctx, run.StartVersion, &CancelError{Reason: "stop"}); err != nil {
+	if err := s.cancelOwnedRun(ctx, run.token, &CancelError{Reason: "stop"}); err != nil {
 		t.Fatalf("cancel: %v", err)
 	}
 	he, err := s.History(ctx, run.StartVersion)
