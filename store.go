@@ -504,11 +504,16 @@ func (s *boltStore) Active(ctx context.Context, key fsmKey) ([]*activeResource, 
 		// its still-live entry — takePending records the outcome before the FINISH that deletes the
 		// entry — so seeding the row PENDING here would undo the settle and let the resume run a
 		// canceled run. The row stands, and SetRunning refuses the resume that follows.
+		//
+		// A RUNNING row stands too. A run executing here is still incomplete, so a second Resume
+		// reads it again, and a record with no progress would seed it PENDING: the Manager
+		// refuses that dispatch, nothing would put the row back, and a cancel that found the run
+		// no longer registered would settle a started run as one that never ran.
 		row, err := runRow(txn, ae.version)
 		if err != nil {
 			return nil, err
 		}
-		if row.State == fsmv1.RunState_RUN_STATE_COMPLETE {
+		if row.State == fsmv1.RunState_RUN_STATE_COMPLETE || row.State == fsmv1.RunState_RUN_STATE_RUNNING {
 			continue
 		}
 

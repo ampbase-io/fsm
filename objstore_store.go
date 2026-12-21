@@ -364,7 +364,7 @@ func (s *objectStore) appendStart(ctx context.Context, run Run, event *fsmv1.Sta
 		if r == nil {
 			return &AlreadyRunningError{Version: run.StartVersion}
 		}
-		defer s.clearLease(r, leaseClaiming)
+		defer s.advance(r, claimAbandoned)
 	}
 
 	// 1. Acquire the resource lock. A 412 means another run holds it.
@@ -553,7 +553,7 @@ func (s *objectStore) appendMidRun(ctx context.Context, run Run, event *fsmv1.St
 		return nil
 	})
 	if errors.Is(err, ErrLeaseLost) {
-		s.clearLease(token, leaseHeld)
+		s.advance(token, leaseLost)
 	}
 	if err != nil {
 		return err
@@ -620,7 +620,7 @@ func (s *objectStore) appendFinish(ctx context.Context, run Run, event *fsmv1.St
 		s.logger.WarnContext(ctx, "manifest not found for finish event", versionAttr(run.StartVersion))
 		return nil
 	case errors.Is(err, ErrLeaseLost):
-		s.clearLease(token, leaseHeld)
+		s.advance(token, leaseLost)
 		return err
 	case err != nil:
 		// errRunStarted included: the run keeps its lease, and the FINISH object just put is
@@ -628,7 +628,7 @@ func (s *objectStore) appendFinish(ctx context.Context, run Run, event *fsmv1.St
 		return err
 	}
 
-	s.clearLease(token, leaseHeld)
+	s.advance(token, leaseLost)
 
 	// The run is finished from the flip: a waiter is released here, here and on any node, not
 	// after the cleanup. The distributed-execution addendum first published done after it; what a
@@ -1079,7 +1079,7 @@ func (s *objectStore) SetRunning(ctx context.Context, run Run) error {
 		// The lease can change while a successful CAS response is in flight.
 		return ErrLeaseLost
 	case errors.Is(err, ErrLeaseLost):
-		s.clearLease(token, leaseHeld)
+		s.advance(token, leaseLost)
 		return err
 	case err == nil, errors.Is(err, errRunSettled):
 		return err

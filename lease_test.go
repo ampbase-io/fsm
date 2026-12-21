@@ -1433,11 +1433,11 @@ func TestClaimReservationReplaced(t *testing.T) {
 			return
 		}
 		h.s3.SetPrePut(nil)
-		s.clearLease(old, leaseClaiming)
+		s.advance(old, claimAbandoned)
 		next <- s.reserveClaim(version)
 	})
 	m, err := s.claimReserved(t.Context(), old, "", s.claimable)
-	s.clearLease(old, leaseClaiming)
+	s.advance(old, claimAbandoned)
 	if m != nil || !errors.Is(err, errClaimLost) {
 		t.Fatalf("stale claim returned manifest=%v err=%v", m, err)
 	}
@@ -1449,7 +1449,7 @@ func TestClaimReservationReplaced(t *testing.T) {
 		t.Fatalf("in-flight claim did not commit at epoch 2, got %d", got)
 	}
 	// A late lease loss must not remove the new reservation either.
-	s.clearLease(old, leaseHeld)
+	s.advance(old, leaseLost)
 	if _, err := s.claimReserved(t.Context(), current, "", s.claimable); err != nil {
 		t.Fatal(err)
 	}
@@ -1471,7 +1471,7 @@ func TestDispatchLosesLeaseBeforeResponse(t *testing.T) {
 	var run Run
 	var replaced atomic.Bool
 	replace := func() {
-		s.clearLease(acquisitionFor(run), leaseHeld)
+		s.advance(acquisitionFor(run), leaseLost)
 		if _, err := s.claimManifest(t.Context(), run.StartVersion); err != nil {
 			t.Errorf("reclaim: %v", err)
 		}

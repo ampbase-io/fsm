@@ -19,14 +19,92 @@ const leaseReleaseTimeout = 5 * time.Second
 // errClaimLost reports that a competitor claimed the run first; the loser simply moves on.
 var errClaimLost = errors.New("run claimed by another node")
 
-// leaseState is this node's relationship to a run's lease.
+// leaseState is this node's relationship to a run's lease. Every state but leaseFree keeps the
+// run's slot, so reserveClaim refuses the run here without a write.
 type leaseState int
 
 const (
-	leaseClaiming leaseState = iota // START or claim in flight
-	leaseHeld                       // lease held at epoch; extended by the heartbeat
-	leaseDeferred                   // releasing or waiting to retry a failed resume
+	leaseFree               leaseState = iota // no slot: the run is claimable here
+	leaseClaiming                             // START or claim in flight
+	leaseHeld                                 // lease held at epoch, no goroutine running the run
+	leaseExecuting                            // lease held at epoch, the run's goroutine running
+	leaseUnwinding                            // not held; the run's goroutine has yet to return
+	leaseReleasing                            // not held; a release in flight, or its retry timer
+	leaseReleasingUnwinding                   // not held; both of those still to finish
 )
+
+// held reports whether the lease is this node's: extended by the heartbeat, and what a
+// fenced write is checked against.
+func (st leaseState) held() bool {
+	return st == leaseHeld || st == leaseExecuting
+}
+
+// leaseEvent is something that happens to a slot.
+type leaseEvent int
+
+const (
+	slotReserved   leaseEvent = iota // a START or claim begins
+	claimAbandoned                   // the START or claim ended without installing a lease
+	leaseInstalled                   // the START or claim won the lease
+	executionBegun                   // the run's goroutine takes the slot, before it registers
+	executionEnded                   // the run's goroutine returns, after it deregisters
+	leaseLost                        // the lease went without a release: lost, fenced or finished
+	releaseBegun                     // a release starts
+	releaseEnded                     // the release is done, or its retry timer fired
+)
+
+// on returns the state ev moves st to, and false for an event st has no use for: a cleanup
+// that arrives after its phase has passed changes nothing. It is the only place a slot's state
+// is decided.
+func (st leaseState) on(ev leaseEvent) (leaseState, bool) {
+	switch st {
+	case leaseFree:
+		if ev == slotReserved {
+			return leaseClaiming, true
+		}
+	case leaseClaiming:
+		switch ev {
+		case leaseInstalled:
+			return leaseHeld, true
+		case claimAbandoned:
+			return leaseFree, true
+		}
+	case leaseHeld:
+		switch ev {
+		case executionBegun:
+			return leaseExecuting, true
+		case releaseBegun:
+			return leaseReleasing, true
+		case leaseLost:
+			return leaseFree, true
+		}
+	case leaseExecuting:
+		switch ev {
+		case executionEnded:
+			return leaseHeld, true
+		case releaseBegun:
+			return leaseReleasingUnwinding, true
+		case leaseLost:
+			return leaseUnwinding, true
+		}
+	case leaseUnwinding:
+		if ev == executionEnded {
+			return leaseFree, true
+		}
+	case leaseReleasing:
+		if ev == releaseEnded {
+			return leaseFree, true
+		}
+	case leaseReleasingUnwinding:
+		switch ev {
+		case executionEnded:
+			return leaseReleasing, true
+		case releaseEnded:
+			return leaseUnwinding, true
+		}
+	}
+	return st, false
+}
 
 // An acquisition starts as a reservation. Installation sets leaseEpoch and
 // queue once, before publishing the token to the dispatcher or heartbeat.
@@ -51,8 +129,39 @@ type lease struct {
 
 	// deletedSignals are consumed signals whose markers this node has deleted, so the manifest
 	// need not keep their IDs: the next COMPLETE drops them from consumed_signals. They go with
-	// the lease, since only the lease holder writes the manifest.
+	// the lease, since only the lease holder writes the manifest: advance drops them when the
+	// lease is no longer held.
 	deletedSignals []string
+}
+
+// advance applies ev to the slot token owns and reports whether it did: every change to a slot's
+// state goes through here. An event from another acquisition, or one the slot's state has no use
+// for, changes nothing.
+func (s *objectStore) advance(token *acquisition, ev leaseEvent) bool {
+	s.leaseMu.Lock()
+	defer s.leaseMu.Unlock()
+	return s.advanceLocked(token, ev)
+}
+
+func (s *objectStore) advanceLocked(token *acquisition, ev leaseEvent) bool {
+	l := s.leases[token.version]
+	if l.state != leaseFree && l.token != token {
+		return false
+	}
+	next, ok := l.state.on(ev)
+	if !ok {
+		return false
+	}
+	if next == leaseFree {
+		delete(s.leases, token.version)
+		return true
+	}
+	l.state, l.token = next, token
+	if !next.held() {
+		l.deletedSignals = nil
+	}
+	s.leases[token.version] = l
+	return true
 }
 
 // checkFence returns ErrLeaseLost unless the manifest still records this node as owner at the
@@ -66,7 +175,7 @@ func (s *objectStore) checkFence(m *fsmv1.RunManifest, leaseEpoch int64) error {
 }
 
 func (l lease) holds(token *acquisition) bool {
-	return l.state == leaseHeld && l.token == token
+	return l.state.held() && l.token == token
 }
 
 func (s *objectStore) holds(f fenceable) bool {
@@ -91,7 +200,7 @@ func (s *objectStore) ownedByQueue() map[string][]*acquisition {
 	defer s.leaseMu.Unlock()
 	byQueue := map[string][]*acquisition{}
 	for _, l := range s.leases {
-		if l.state != leaseHeld || l.token.queue == "" {
+		if !l.state.held() || l.token.queue == "" {
 			continue
 		}
 		byQueue[l.token.queue] = append(byQueue[l.token.queue], l.token)
@@ -136,14 +245,21 @@ func (s *objectStore) forgetDeletedSignals(token *acquisition, ids []string) {
 	s.leases[token.version] = l
 }
 
-// Deferred cleanup must match both the attempt and its phase. A successful
-// installation keeps the same token as the reservation it replaced.
-func (s *objectStore) clearLease(token *acquisition, state leaseState) {
-	s.leaseMu.Lock()
-	defer s.leaseMu.Unlock()
-	if l := s.leases[token.version]; l.state == state && l.token == token {
-		delete(s.leases, token.version)
+// beginExecution takes the slot for the run's goroutine, and refuses a lease this node does not
+// hold or whose run a goroutine is already executing.
+func (s *objectStore) beginExecution(f fenceable) bool {
+	token := acquisitionOf(f)
+	return token != nil && s.advance(token, executionBegun)
+}
+
+// endExecution gives the goroutine's hold back. A lease still held stays held: the goroutine of
+// a run stopped at shutdown returns before Close releases it.
+func (s *objectStore) endExecution(f fenceable) {
+	token := acquisitionOf(f)
+	if token == nil {
+		return
 	}
+	s.advance(token, executionEnded)
 }
 
 func (s *objectStore) snapshotOwned() map[ulid.ULID]*acquisition {
@@ -151,7 +267,7 @@ func (s *objectStore) snapshotOwned() map[ulid.ULID]*acquisition {
 	defer s.leaseMu.Unlock()
 	owned := make(map[ulid.ULID]*acquisition, len(s.leases))
 	for version, l := range s.leases {
-		if l.state == leaseHeld {
+		if l.state.held() {
 			owned[version] = l.token
 		}
 	}
@@ -208,10 +324,10 @@ func (s *objectStore) extendLeases(ctx context.Context) {
 		case err == nil:
 			s.instruments.leaseRenewal(ctx, "extended")
 		case errors.Is(err, errRunSettled):
-			s.clearLease(token, leaseHeld)
+			s.advance(token, leaseLost)
 		case errors.Is(err, ErrLeaseLost), errors.Is(err, ErrFsmNotFound):
 			s.instruments.leaseRenewal(ctx, "lost")
-			s.clearLease(token, leaseHeld)
+			s.advance(token, leaseLost)
 		case errors.Is(err, context.Canceled):
 			// Shutdown mid-pass; Close releases the leases.
 		default:
@@ -246,11 +362,13 @@ func (s *objectStore) claimable(m *fsmv1.RunManifest, now time.Time) bool {
 func (s *objectStore) reserveClaim(version ulid.ULID) *acquisition {
 	s.leaseMu.Lock()
 	defer s.leaseMu.Unlock()
-	if _, ok := s.leases[version]; ok {
+	// Asked of the table before the token is allocated: a pass refuses every run this node
+	// already has a slot for.
+	if _, free := s.leases[version].state.on(slotReserved); !free {
 		return nil
 	}
 	r := &acquisition{version: version}
-	s.leases[version] = lease{state: leaseClaiming, token: r}
+	s.advanceLocked(r, slotReserved)
 	return r
 }
 
@@ -264,11 +382,10 @@ func (s *objectStore) reserved(r *acquisition) bool {
 func (s *objectStore) installLease(r *acquisition, leaseEpoch int64, queue string) bool {
 	s.leaseMu.Lock()
 	defer s.leaseMu.Unlock()
-	if l := s.leases[r.version]; l.state != leaseClaiming || l.token != r {
+	if !s.advanceLocked(r, leaseInstalled) {
 		return false
 	}
 	r.leaseEpoch, r.queue = leaseEpoch, queue
-	s.leases[r.version] = lease{state: leaseHeld, token: r}
 	return true
 }
 
@@ -280,7 +397,7 @@ func (s *objectStore) claimManifest(ctx context.Context, version ulid.ULID) (*ac
 	if r == nil {
 		return nil, errClaimLost
 	}
-	defer s.clearLease(r, leaseClaiming)
+	defer s.advance(r, claimAbandoned)
 	m, err := s.claimReserved(ctx, r, "", s.claimable)
 	if err != nil {
 		return nil, err
@@ -298,7 +415,7 @@ func (s *objectStore) claimPending(ctx context.Context, version ulid.ULID) (*acq
 	if r == nil {
 		return nil, errClaimLost
 	}
-	defer s.clearLease(r, leaseClaiming)
+	defer s.advance(r, claimAbandoned)
 	if _, err := s.claimReserved(ctx, r, "", s.unstarted); err != nil {
 		return nil, err
 	}
@@ -435,7 +552,7 @@ func (s *objectStore) claimQueued(ctx context.Context, key fsmKey, e lockEntry, 
 
 	// Keep the slot reserved through compensation so a local successor cannot
 	// be admitted while the old roster release is in flight.
-	defer s.clearLease(r, leaseClaiming)
+	defer s.advance(r, claimAbandoned)
 	switch admitted, err := s.admitQueued(ctx, queue, e.version); {
 	case err != nil:
 		s.logger.ErrorContext(ctx, "failed to admit queued run", "error", err, versionAttr(e.version), "queue", queue)
@@ -466,13 +583,7 @@ func (s *objectStore) claimQueued(ctx context.Context, key fsmKey, e lockEntry, 
 // Keep the local slot through both releases so a successor cannot reuse
 // a roster admission while this operation can still remove it.
 func (s *objectStore) beginRelease(token *acquisition) bool {
-	s.leaseMu.Lock()
-	defer s.leaseMu.Unlock()
-	if !s.leases[token.version].holds(token) {
-		return false
-	}
-	s.leases[token.version] = lease{state: leaseDeferred, token: token}
-	return true
+	return s.advance(token, releaseBegun)
 }
 
 func (s *objectStore) releaseLease(ctx context.Context, token *acquisition, retryAfter time.Duration) {
@@ -504,10 +615,10 @@ func (s *objectStore) releaseLease(ctx context.Context, token *acquisition, retr
 		}
 	}
 	if retryAfter > 0 {
-		time.AfterFunc(retryAfter, func() { s.clearLease(token, leaseDeferred) })
+		time.AfterFunc(retryAfter, func() { s.advance(token, releaseEnded) })
 		return
 	}
-	s.clearLease(token, leaseDeferred)
+	s.advance(token, releaseEnded)
 }
 
 func (s *objectStore) releaseLeases(ctx context.Context) {

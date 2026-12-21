@@ -573,6 +573,56 @@ func (m *Manager) cancelRunning(version ulid.ULID, cause error) bool {
 	return true
 }
 
+// beginExecution has a lease-coordinated backend hold the run's slot until its goroutine
+// returns, and reports false for a run whose lease this node no longer holds. The slot is taken
+// before the run registers and freed after it deregisters, so it is never free while its run is
+// registered: on such a backend the claim is what refuses a second dispatch, and register never
+// does.
+func (m *Manager) beginExecution(run Run) bool {
+	h, ok := m.store.(executionHolder)
+	return !ok || h.beginExecution(run.token)
+}
+
+func (m *Manager) endExecution(run Run) {
+	if h, ok := m.store.(executionHolder); ok {
+		h.endExecution(run.token)
+	}
+}
+
+// refuseDispatch accounts for a run register refused. On BoltDB that is Resume handing out a run
+// that is executing. On a lease-coordinated backend the slot should have refused the claim, so
+// the claim is given back as a failed resume's is rather than left held with nobody running it.
+func (m *Manager) refuseDispatch(ctx context.Context, logger *slog.Logger, run Run) {
+	if _, leased := m.store.(executionHolder); !leased {
+		logger.WarnContext(ctx, "run is still executing here, not dispatching it again")
+		return
+	}
+	logger.ErrorContext(ctx, "claimed a run that is still executing here")
+	if err := m.store.ForgetRun(run); err != nil {
+		logger.ErrorContext(ctx, "failed to give back the claim", "error", err)
+	}
+}
+
+// register records the run as executing here and reports whether it did: a run whose earlier
+// dispatch has not returned is refused, so there is one goroutine per run per process and the
+// entry a goroutine removes as it returns is always its own. BoltDB's only guard: its Resume
+// hands out every incomplete run, executing or not.
+func (m *Manager) register(version ulid.ULID, handle runHandle) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if _, busy := m.running[version]; busy {
+		return false
+	}
+	m.running[version] = handle
+	return true
+}
+
+func (m *Manager) deregister(version ulid.ULID) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	delete(m.running, version)
+}
+
 func (m *Manager) executing(version ulid.ULID) (runHandle, bool) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
