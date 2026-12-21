@@ -8,8 +8,9 @@
 | **Consumer** | `ampbase-io/ampbase` at `72266b2`, read-only                                     |
 
 **Summary.** #66 and #67 already deliver three of the four finisher rows and most of local
-precedence. What is missing is the fourth row: a FINISH that cannot be confirmed leaves its run
-under a lease that this node heartbeats and nothing executes (defect 7). Row 2 is merged: #71 (the
+precedence. What is missing is the fourth row: a FINISH that cannot be confirmed keeps its lease
+and is retried in place without bound, finalizers included, and is never offered to a peer or
+reconciled with what it may have committed (defect 7). Row 2 is merged: #71 (the
 acquisition) and #75 (the lease state machine and the execution registration). §4 says what
 row 3 builds from it.
 
@@ -23,6 +24,10 @@ row 3 builds from it.
 | First review, P2: the roster ETag does not refuse a late release | **Claim withdrawn, §3**, test 19 |
 | Cross review, P1: a failed settle must not relinquish a live execution | **Answered in §1** (who may relinquish), test 20 |
 | Cross review, P2: section 4 on the merged lease states | **Done, §4.** No new state or event |
+| Second review, P1: a failed cancellation FINISH can relinquish an executing run | The same finding. **Answered in §1**, test 20 |
+| Second review, P1: a resume into the finisher loses the response in History | **Reproduced on `main`. Answered in §3**; part of row 3. Tests 5 and 21 |
+| Second review, P2: a FINISH that cannot be serialized bypasses recovery | **Reproduced on both backends. Answered in §1**, tests 22 and 23 |
+| A correction of my own: the finisher is retried in place on `main` | **§1, Unconfirmed row.** Found while reproducing; an earlier revision said the opposite |
 | How long the relinquishing node waits before it retries a FINISH | **Decided by the owner: shorter than five minutes, and jittered.** Proposal in §3: one heartbeat period ±50%, 5 to 15 s at the defaults |
 | The unrecorded-halt and compensation hazard (§7, last row) | **Decided by the owner: tracked as its own plan item, not part of row 3, and a blocker for production rollout** |
 
@@ -35,8 +40,8 @@ All four observations are made in one place, `objstore_store.go:appendFinish`: t
 |---|---|---|---|
 | **Superseded** | `holds(token)` is false, or `objstore_lease.go:checkFence` fails inside the CAS. The fence already precedes the terminal check | `advance(token, leaseLost)`, which changes only this acquisition's slot; returns `ErrLeaseLost`; `fsm.go:execute` stops the run with no outcome | The missing test for the order |
 | **Winner** | The CAS succeeds, or the mutation finds `manifestTerminal(m)` with `EndEventKey` equal to its own key (`errManifestNoChange`, #66) | `advance(token, leaseLost)`, `completeFinish` (typed outcome), publish done, `cleanUpFinished` with its own event | Unchanged, plus one new way in: an unconfirmed attempt that re-enters the table. **The winner is known by its event key and never needs the slot** (below) |
-| **Loser** | The mutation finds a terminal manifest naming another key: `errRunSettled` | Returns before `completeFinish`, the publish and `cleanUpFinished`, so nothing is published and no history is written. **The lease stays held.** `fsm.go:execute` then records `errRunSettled` as the run's outcome and `fsm.go:run` observes a run metric for it | `leaseLost` on its own slot and, if that changed it, its roster entry. `execute` treats `errRunSettled` as a stop, like `ErrLeaseLost`: no outcome, no metric. `interceptor.go:canceller` stops on it too, where today it logs and runs the next transition |
-| **Unconfirmed** | Any other error from the event PUT or the CAS: a failed GET, a failed PUT whose re-read fails, exhausted CAS retries | Returns the error **holding the lease**. The finisher is not retried, the goroutine exits, `extendLeases` renews the lease for the life of the process, and `fsm.go:run` records the storage error as the outcome metric. Local waiters poll a manifest that never turns terminal | **Reconcile, then relinquish** (steps below), then return `ErrLeaseLost` wrapping the cause, as `SetRunning` already does for a start it could not record. A reconciling read that meets a terminal manifest **re-enters this table**: its own key makes it the winner, another key the loser |
+| **Loser** | The mutation finds a terminal manifest naming another key: `errRunSettled` | Returns before `completeFinish`, the publish and `cleanUpFinished`, so nothing is published and no history is written. **The lease stays held.** `interceptor.go:retry` takes `errRunSettled` for a plain error and runs the finisher again, finalizers included, until the heartbeat meets the terminal manifest and stops the run | `leaseLost` on its own slot and, if that changed it, its roster entry. `retry` treats `errRunSettled` as permanent and `execute` as a stop, like `ErrLeaseLost`: no retry, no outcome, no metric. `interceptor.go:canceller` stops on it too, where today it logs and runs the next transition |
+| **Unconfirmed** | Any other error from the event PUT or the CAS: a failed GET, a failed PUT whose re-read fails, exhausted CAS retries | Returns the error **holding the lease**, and the finisher is **retried in place**: `builder.go:End` wraps it in `interceptor.go:retry`, which retries a plain error without bound, 100 ms to 5 s apart. Each retry runs the finalizers again and appends a FINISH under a new event key. Measured on `5fad496` with the manifest PUT failing: seven finalizer runs in 3 s, lease held, goroutine live. The run is never offered to a peer, and an attempt whose CAS did commit is a loser to its own next retry. *An earlier revision said the finisher is not retried and the run sits idle under its lease. That was wrong; I had not run it* | **Reconcile, then relinquish** (steps below), then return `ErrLeaseLost` wrapping the cause, as `SetRunning` already does for a start it could not record; `retry` treats that as permanent, so the in-place retry ends. A reconciling read that meets a terminal manifest **re-enters this table**: its own key makes it the winner, another key the loser |
 
 Three details the table relies on:
 
@@ -102,6 +107,24 @@ give-up (test 16; a finisher still does its roster release and arms its retry). 
 FINISH had in fact committed leaves cleanup to the existing repairs: `acquireRunLock` reaps a
 terminal run's lock, History answers from the terminal manifest, the roster entry lapses, waiters
 poll for want of a done.
+
+**Failures before `appendFinish` (second review, P2).** `objstore_store.go:record` marshals the
+event before it dispatches on the type, so a FINISH that does not serialize never reaches
+`appendFinish`. Reproduced on `5fad496` with a halt whose message is not valid UTF-8
+(`Abort(errors.New("bad \xff bytes"))`): `proto.Marshal` fails with "string field contains
+invalid UTF-8", the lease stays held, and, because of the in-place retry, the finisher and its
+finalizers run again every 100 ms to 5 s without end. BoltDB fails the same way at
+`store.go:record` and its waiters block. The CANCEL for that halt fails first, for the same
+reason, and `canceller` logs it and goes on.
+
+| | Disposition | Why |
+|---|---|---|
+| The cause that is reachable | **Sanitize at the one writer.** `fsm.go:RunErr.stamp` writes `strings.ToValidUTF8(e.Err.Error(), "\uFFFD")`; `retry`'s ERROR event, which writes `err.Error()` itself, uses the same helper | The message is the only consumer-controlled string on a CANCEL or FINISH that storage has not already accepted: id, type, action and state went through START, signal IDs through their own events, and the response is bytes. One writer, both backends, and the recorded halt of §7's hazard becomes recordable too. The typed outcome a local waiter gets is untouched; a reconstructed one differs only in the replaced bytes |
+| Any other failure before the event PUT | **Not unconfirmed.** Nothing was written, so there is nothing to reconcile. The finisher relinquishes with `resumeRetryInterval` and returns `ErrLeaseLost`; a settle returns the error | It is deterministic, like a resume that cannot decode, and takes that path's interval: a retry in place, or at the short FINISH interval, fails identically each time and runs the finalizers each time. Ten lease timeouts per node, with an ERROR line, is the bound until a deploy fixes it |
+| BoltDB | The sanitizing fix covers it. A residual marshal failure keeps today's in-place retry | It has no lease to give back; §5's ruling stands |
+
+Not chosen: settling with a substituted error. It would hide a defect behind a made-up outcome,
+and the sanitizing writer already removes the one reachable cause.
 
 ## 2. Local outcome precedence
 
@@ -187,6 +210,18 @@ After a relinquish the next claimant resumes from the manifest: completed transi
 (`store.go:resumeAt`), the finisher runs, so **finalizers run again**. The halting transition
 runs again only when its halt was never recorded (§8, item 5).
 
+**The response across a resume (second review, P1).** Reproduced on `5fad496`, with an ordinary
+takeover between the last COMPLETE and the FINISH: `RunResult` returns `{"Status":"ok"}` (from
+the manifest's `latest_response`) and History's FINISH carries an empty response.
+`fsm.go:resumeOne` decodes `resource.response` into `W` for the handlers and never calls
+`request.setResponse`; `interceptor.go:finisher` copies `req.response` into the FINISH event.
+Once the manifest is archived, `objstore_store.go:RunResult` and BoltDB's both answer from
+History (`responseFromHistory`), so the result is then lost. The defect predates row 3, but a
+relinquished FINISH always resumes straight into the finisher, so row 3 makes it routine and
+**carries the fix**: `resumeOne` sets the request's response from the resumed bytes. It is shared
+code; BoltDB has the same hole after a restart between those two events (`store.go` folds the
+response at `resumedState`).
+
 ## 4. What row 3 builds on
 
 Row 2 is merged: #71 (the acquisition) and #75 (the lease state machine and the execution
@@ -204,7 +239,7 @@ acquisition or one the state has no use for.
 | R6 | One execution per run per process | `Manager.beginExecution` / `register` / `deregister` / `endExecution`; the view `executionHolder` | |
 | R7 | No local claim until the goroutine has returned and the retry has passed | The states `leaseUnwinding`, `leaseReleasing`, `leaseReleasingUnwinding` | Passes `finishRetryInterval` as `retryAfter` |
 | R8 | Heartbeat and release never write a terminal manifest | Yes (#71) | A slot assertion in test 14 |
-| R9 | The loser's lease and roster entry; the unconfirmed row, its reconciliation and its caller rule; the lease when the manifest is missing at FINISH; the stop on `errRunSettled` in `execute` and `canceller` | No. All three paths return with the lease as it was | All of it |
+| R9 | The loser's lease and roster entry; the unconfirmed row, its reconciliation and its caller rule; the lease when the manifest is missing at FINISH; the stop on `errRunSettled` in `retry`, `execute` and `canceller`; the response on resume; the sanitized message | No. All three paths return with the lease as it was | All of it |
 
 The event each finisher row raises:
 
@@ -220,7 +255,7 @@ The event each finisher row raises:
 **Row 3 adds no state and no event.** Its one rule about the machine is who may raise
 `releaseBegun` from `appendFinish`, and `run.unstarted` already tells the two callers apart.
 
-Row 3 owns R9, the last column, and tests 1 to 6, 12, 13 and 15 to 20. Already on `main`: 7, 11,
+Row 3 owns R9, the last column, and tests 1 to 6, 12, 13 and 15 to 23. Already on `main`: 7, 11,
 14 and the local half of 9 (`TestStaleAcquisition`, `TestStaleLeaseCleanup`,
 `TestTerminalLeaseMetadata`) and 10 (`execution_registration_test.go`). Row 3 adds what they
 leave: test 8's "claims it again and finishes it", test 9's "lapses at the roster timeout", and
@@ -252,7 +287,7 @@ control is the named rule reverted in the editor, the test seen failing, the rul
 | 2 | **Winner after a lost response.** Exists: `TestLostFinishResponse` | Drop the key-equality case |
 | 3 | **Loser.** A FINISH that meets a manifest naming another event: no done published, history's last event is the winner's, the manifest is byte-equal, the loser's slot is not held, the roster has no entry for it, and a heartbeat pass makes no PUT | Return `errRunSettled` without dropping the slot |
 | 4 | **Loser, through the Manager.** The run goroutine stops; one run metric is observed, the winner's; `Wait` returns the winner's outcome | Remove `errRunSettled` from the stop case in `execute` |
-| 5 | **Unconfirmed, not committed.** The manifest PUT fails at FINISH. The append returns `ErrLeaseLost`; the slot is `leaseReleasingUnwinding`; the manifest is unowned and not terminal; a peer claims at once, runs the finalizers and finishes; a waiter on the first node gets the peer's outcome | Return the error with the lease held |
+| 5 | **Unconfirmed, not committed.** The manifest PUT fails at FINISH. The append returns `ErrLeaseLost`; the slot is `leaseReleasingUnwinding`; the manifest is unowned and not terminal; a peer claims at once, runs the finalizers and finishes; a waiter on the first node gets the peer's outcome. The first node ran its finalizers once: no retry in place. The run's last response is in `RunResult` and in History's FINISH, before and after the manifest is archived | Return the error with the lease held; drop `setResponse` from `resumeOne` |
 | 6 | **Unconfirmed, committed: re-entry.** The CAS lands, its response is lost and the confirming read fails. The release meets the terminal manifest: done is published, history is written from this event, `Wait` returns the original error by identity, and the manifest is byte-equal after the release | Clear the owner without the terminal check |
 | 7 | **Owned → releasing in one step.** From inside the release CAS (`SetPrePut`), `reserveClaim` for the same version is refused | End the lease first and take the slot after |
 | 8 | **Failed manifest release.** The manifest still names this node. No claim here until both `executionEnded` and `releaseEnded`; after both, this node claims it again at the next epoch and finishes it. An older acquisition's timer does not free a later one's slot | Free the slot on `executionEnded` alone |
@@ -267,7 +302,10 @@ control is the named rule reverted in the editor, the test seen failing, the rul
 | 17 | **Heartbeat between the committed FINISH and its confirmation (P1), CAS retried.** The FINISH PUT commits and its response is lost. Before the re-read, the transport runs `extendLeases`, which meets the terminal manifest and ends the lease: the slot is `leaseUnwinding`, not free. The re-read succeeds. `Wait` returns the original error by identity, done is published once, history is written from this event, the lock and the roster entry are gone, the manifest is byte-equal | Test `holds(token)` before the event key in the FINISH mutation |
 | 18 | **The same, confirmation failed (P1).** As 17, but the re-read fails, so the CAS returns an error with the lease already ended. The reconciling read succeeds. The same assertions, and the slot stays `leaseUnwinding`, never a releasing state, and is free once the goroutine returns | Reconcile only when `releaseBegun` was applied |
 | 19 | **The roster limit (P2).** While a release call is running, a claim pass does not admit the run. Then the documented gap: a roster PUT held past its caller's deadline lands after this node has claimed the run again, whose admission wrote nothing; the entry is gone, the lease is still held, and the next `heartbeatQueues` restores the entry | Free the slot before `releaseQueued` returns (first half). The second half pins a limit, not a rule |
-| 20 | **A failed settle does not relinquish a live execution (cross review, P1).** A held run with a cancel sentinel. From the settle's first storage request the test begins the run's execution (`beginExecution`, `SetRunning`), then fails the settle's FINISH before its CAS: once at the event PUT, once at the manifest GET. The settle returns its error; the slot is still `leaseExecuting`; the manifest still names this node at the same epoch; the execution's next append succeeds; no retry timer is pending. The same failure with no execution leaves the slot `leaseHeld` | Raise `releaseBegun` for every caller of `appendFinish` |
+| 20 | **A failed settle does not relinquish a live execution (both reviews, P1).** Extends `TestCancelOwnedRunRefusedOnceTheRunStarts` with a failed event PUT. A held run with a cancel sentinel. From the settle's first storage request the test begins the run's execution (`beginExecution`, `SetRunning`), then fails the settle's FINISH before its CAS: once at the event PUT, once at the manifest GET. The settle returns its error; the slot is still `leaseExecuting`; the manifest still names this node at the same epoch; the execution's next append succeeds; no retry timer is pending. The same failure with no execution leaves the slot `leaseHeld` | Raise `releaseBegun` for every caller of `appendFinish` |
+| 21 | **The response survives a resume into the finisher** (both backends). The last transition returns a response; the run is taken over (object) or the process restarted (BoltDB) before FINISH. `RunResult` and History's FINISH carry the response, before and after archival | Drop `setResponse` from `resumeOne` |
+| 22 | **A halt whose message is not valid UTF-8 finishes** (both backends). `Wait` returns the original error by identity; the CANCEL and the FINISH are recorded with U+FFFD in place of the bad bytes; the finalizers ran once | Write `e.Err.Error()` unsanitized in `stamp` |
+| 23 | **A FINISH that cannot be marshalled is not retried in place.** A FINISH event built with an invalid string and appended for an executing run returns `ErrLeaseLost`; no event object is written; the manifest is unowned; the slot is releasing on `resumeRetryInterval`, not the FINISH interval; a settle with the same event returns the error and keeps its lease | Return the marshal error as it is |
 
 Tests 6, 9 and 16 to 20 need a request held or failed at an exact point. `SetPrePut`, `SetFailGet`,
 `SetFailPut` and `LostPuts` cover them, with a wrapped HTTP transport where a GET has to fail
@@ -291,8 +329,9 @@ and sweep jobs, `stripe_event`, `delete_channel`, parts of `internal/rollout`).
 
 **What row 3 changes for a consumer.** Nothing repeats that could not repeat already: a worker
 that dies between its finalizers and its FINISH is taken over today, and the claimant runs the
-finalizers again. Row 3 makes the same thing happen after a storage failure at FINISH while the
-process lives, where today the run is stranded until the process exits.
+finalizers again. After a storage failure at FINISH while the process lives, `main` already
+repeats them, in place, every 100 ms to 5 s for as long as the fault lasts (§1). Row 3 replaces
+that with one run of the finalizers per retry interval, on whichever node claims the run.
 
 | Question | Finding |
 |---|---|
@@ -310,7 +349,19 @@ produces it today when the CANCEL was lost) and row 3 does not widen the conditi
 ways to reach its second half. fsm could close it: carry an unrecorded halt into the relinquish
 by retrying the CANCEL append before FINISH. That is outside the reference's row 3 and I have not
 designed it. **The owner has decided: it is tracked as its own plan item, outside row 3, and must
-be resolved before production rollout.** Row 3 does not close it and does not depend on it.
+be resolved before production rollout.** Row 3 does not close it and does not depend on it. The
+sanitized message (§1) removes one way a halt goes unrecorded; a CANCEL append that fails on
+storage remains. What that item has to validate in ampbase, the consumer:
+
+- `internal/pool/provision.go` `control_apply`, `internal/tofu/tofurun.go` `launch` and
+  `internal/rollout` `reserve`, read in full: does each refuse to proceed on a record its own
+  finalizer has already closed?
+- One test per body that runs the transition again after its finalizer has run, as a takeover
+  with the CANCEL lost would.
+- `internal/rollout/audit.go`: whether a second `ROLLOUT_FAILED` row under a fresh `ulid.Make()`
+  is acceptable, or the row needs a key derived from the run.
+- The seven give-up counters: whether a repeated count is acceptable to the alert rules that
+  read them.
 
 One ampbase observation unrelated to row 3: `internal/jobs/client.go:Wait` reads History's last
 event without checking that it is a FINISH, unlike `halt.go:finishOf`. It is correct while `Wait`
@@ -330,6 +381,7 @@ returns only for a terminal run, which row 3 keeps.
 | 8 | Invariant A: "every mutation refuses a terminal manifest (#66)" | `extendLeases` and `releaseLease` did not at `442b76a`. #71 closed both (§1) |
 | 9 | (silent) the run metric | "Observed once, by the node that finishes it" (`fsm.go:run`) is false today for a loser and for an unconfirmed finisher. Row 3 makes it true |
 | 10 | (silent) a start that cannot be recorded | Known gap, left alone by rows 2 and 3: when `SetRunning`'s write fails it releases the run with no retry-after hold, so once the goroutine returns this node may claim it again on its next pass with no back-off. `main` behaves the same |
+| 11 | (silent) the retry interceptor around the finisher | The reference's unconfirmed row says the run is relinquished. `main` retries the finisher in place instead (§1). Row 3 follows the reference: every FINISH error the finisher returns is `ErrLeaseLost` or `errRunSettled`, both permanent to `retry`, so the in-place retry of a FINISH ends. A finalizer that panics is still retried in place, as today |
 
 What `main` at `5fad496` has of the reference's rows 2 and 3 (item 7):
 
@@ -340,6 +392,21 @@ What `main` at `5fad496` has of the reference's rows 2 and 3 (item 7):
 | #68 | 2 | `reservation` identity for a claim or a START in flight; a START reserves its slot before it writes the manifest; a claim's compensation keeps its reservation | PRs 71 and 75 |
 | #71 | 2, and row 3's invariant A | The acquisition on the run from reservation through release; authority by it at dispatch, append, heartbeat and release; the one-step release; no write to a terminal manifest from heartbeat or release | Durable admission identity: row 5b |
 | #75 | 2 | The lease state machine (`leaseState.on`, `advance`); one goroutine per run per process; no local claim until the goroutine has returned and the release has ended | Nothing of row 2 |
+
+## 9. Review findings, and what was verified
+
+| Finding | Answer | Verified | Not verified |
+|---|---|---|---|
+| First review P1: the heartbeat ends the lease between a committed FINISH and its confirmation | §1; tests 17, 18 | By reading `extendLeases`, `casManifest` and `appendFinish` | Not run: needs the transport hook the tests will add |
+| First review P2: the roster ETag | §3; test 19 | By reading `admitQueued` (`errQueueNoChange` for a job already owned) and `removeOwnedJob` | Not run. Whether `SetPrePut` can hold a PUT past its client's deadline |
+| Cross and second review P1: a failed settle relinquishes a live execution | §1; test 20 | By reading `sweepCancellations`, `cancelOwnedRun`, `beginExecution`, `SetRunning`. The hazard is in this note's earlier design, not in `main` | Not run |
+| Second review P1: the response in History | §3; tests 5, 21 | **By test on `5fad496`** (object backend, takeover inside a finalizer): `RunResult={"Status":"ok"}`, FINISH response empty | After archival, and BoltDB: by reading only |
+| Second review P2: serialization | §1; tests 22, 23 | **By test on `5fad496`, both backends**: "string field contains invalid UTF-8", lease held, finisher retried, `Wait` blocked | The fix itself: no code written |
+| Cross review P2 and documentation: merged lease states | §3, §4 | By reading `objstore_lease.go` at `5fad496`; no boolean hold, `freeSlot` or `clearLease` is named in this note | |
+| Mine: the finisher is retried in place | §1, §7, §8 item 11 | **By test on `5fad496`**: seven finalizer runs in 3 s under a failing manifest PUT | The loser's retry loop: by reading; with a 100 ms heartbeat the run stopped after one finalizer run |
+
+The reproductions were throwaway tests, run with `-race` and deleted; none is in this pull
+request. No verify loop was run, since nothing but this file changed.
 
 Style: I found no conflict between fsm's `CLAUDE.md` and ampbase's `STYLE.md` that affects this
 design. Stage 2 will report any it meets.
