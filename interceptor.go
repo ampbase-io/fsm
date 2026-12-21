@@ -266,13 +266,12 @@ func retry(tracer trace.Tracer, instruments *instruments, store appender) Transi
 // endedByContext reports whether the transition's context, not an attempt, ended the retries:
 // err is then a bare error no attempt classified — RetryNotify's own ctx.Err() from its sleep,
 // or the last attempt's — rather than a halt an attempt recorded or a lost lease, which passes
-// through unrecorded, as does a run found already finished. Such an end is the transition's
-// outcome when an operator canceled it.
+// through unrecorded. Such an end is the transition's outcome when an operator canceled it.
 func endedByContext(ctx context.Context, err error) bool {
 	if err == nil || ctx.Err() == nil {
 		return false
 	}
-	return !isHalt(err) && !errors.Is(err, ErrLeaseLost) && !errors.Is(err, errRunSettled)
+	return !isHalt(err) && !errors.Is(err, ErrLeaseLost)
 }
 
 // haltOnCancel turns err into a halt carrying the operator's reason when ctx was ended by
