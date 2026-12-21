@@ -171,11 +171,9 @@ func (s *objectStore) admitQueued(ctx context.Context, name string, version ulid
 }
 
 // releaseQueued removes this node's job for r's run from the queue roster, freeing its slot. The
-// job is r's only while the lease slot is: a release that finds the slot gone to a later
-// acquisition leaves the job, which is that acquisition's admission now, and one left behind by
-// mistake lapses at the roster heartbeat timeout. Checked on every CAS attempt, since the slot can
-// change hands between them. Owner-checked too, so a slot taken over by another node is left
-// intact; a missing job or a missing roster is a no-op.
+// job is r's only while the lease slot is: once a later acquisition has the slot the job is that
+// acquisition's admission, and is left. A job taken over by another node, a missing job and a
+// missing roster are no-ops too.
 func (s *objectStore) releaseQueued(ctx context.Context, name string, r *reservation) error {
 	_, err := s.casQueue(ctx, name, func(q *fsmv1.QueueFile) error {
 		if !s.reserved(r) || !removeOwnedJob(q, r.version, s.node) {

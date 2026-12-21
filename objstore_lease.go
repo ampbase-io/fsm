@@ -262,7 +262,7 @@ func (s *objectStore) reserved(r *reservation) bool {
 	return s.leases[r.version].reservation == r
 }
 
-// claiming reports whether l is r's claim still in flight. The caller holds leaseMu.
+// claiming reports whether l is r's claim still in flight.
 func (l lease) claiming(r *reservation) bool {
 	return l.reservation == r && l.state == leaseClaiming
 }
@@ -451,16 +451,16 @@ func (s *objectStore) deferLease(r *reservation) (lease, bool) {
 	return l, true
 }
 
-// deferClaim reserves the slot for r if it is empty, and reports whether r has it deferred.
+// deferClaim takes an empty slot as deferred for r and reports whether it did. A slot with a
+// holder is left alone: a later acquisition fails the same way and defers then.
 func (s *objectStore) deferClaim(r *reservation) bool {
 	s.leaseMu.Lock()
 	defer s.leaseMu.Unlock()
-	l, ok := s.leases[r.version]
-	if !ok {
-		s.leases[r.version] = lease{state: leaseDeferred, reservation: r}
-		return true
+	if _, taken := s.leases[r.version]; taken {
+		return false
 	}
-	return l.reservation == r && l.state == leaseDeferred
+	s.leases[r.version] = lease{state: leaseDeferred, reservation: r}
+	return true
 }
 
 // clearDeferral frees the slot r deferred, leaving any other holder alone.

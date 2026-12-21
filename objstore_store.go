@@ -1,7 +1,6 @@
 package fsm
 
 import (
-	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -1081,12 +1080,13 @@ func (s *objectStore) SetRunning(ctx context.Context, run Run) error {
 // ForgetRun relinquishes this node's claim on the run after a failed resume so another node — or
 // this one, after the resume retry interval — can adopt it; the resource lock stays visible
 // until recovery succeeds. The slot is deferred whether or not the lease was still held: a lost
-// lease does not make the run decodable. Only an empty slot is taken for that: a later
-// acquisition keeps its own, fails the same way, and defers then. Jittered so peers that heard
-// the same wakeup do not retry in lockstep. The timer's clear touches only the map, so one
-// outliving Close is harmless.
+// lease does not make the run decodable. Jittered so peers that heard the same wakeup do not
+// retry in lockstep. The timer's clear touches only the map, so one outliving Close is harmless.
 func (s *objectStore) ForgetRun(run Run) error {
-	r := cmp.Or(run.reservation, &reservation{version: run.StartVersion})
+	r := run.reservation
+	if r == nil {
+		return nil
+	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), leaseReleaseTimeout)
 	defer cancel()
