@@ -49,6 +49,11 @@ type lease struct {
 	state leaseState
 	token *acquisition
 
+	// A deferred slot comes free when both holds are gone. executing is the run's goroutine,
+	// from beginExecution until it returns; releasing is a release in flight or its retry timer.
+	executing bool
+	releasing bool
+
 	// deletedSignals are consumed signals whose markers this node has deleted, so the manifest
 	// need not keep their IDs: the next COMPLETE drops them from consumed_signals. They go with
 	// the lease, since only the lease holder writes the manifest.
@@ -141,9 +146,57 @@ func (s *objectStore) forgetDeletedSignals(token *acquisition, ids []string) {
 func (s *objectStore) clearLease(token *acquisition, state leaseState) {
 	s.leaseMu.Lock()
 	defer s.leaseMu.Unlock()
-	if l := s.leases[token.version]; l.state == state && l.token == token {
-		delete(s.leases, token.version)
+	l := s.leases[token.version]
+	if l.state != state || l.token != token {
+		return
 	}
+	s.freeSlot(lease{token: token, executing: l.executing})
+}
+
+// freeSlot frees the slot unless one of l's holds remains, which keeps it deferred:
+// reserveClaim refuses the run without a write. The caller holds leaseMu.
+func (s *objectStore) freeSlot(l lease) {
+	if !l.executing && !l.releasing {
+		delete(s.leases, l.token.version)
+		return
+	}
+	l.state = leaseDeferred
+	s.leases[l.token.version] = l
+}
+
+func (s *objectStore) beginExecution(token *acquisition) bool {
+	s.leaseMu.Lock()
+	defer s.leaseMu.Unlock()
+	if token == nil {
+		return false
+	}
+	l := s.leases[token.version]
+	if !l.holds(token) {
+		return false
+	}
+	l.executing = true
+	s.leases[token.version] = l
+	return true
+}
+
+// endExecution drops the goroutine's hold. A lease still held stays held: the goroutine of a
+// run stopped at shutdown returns before Close releases it.
+func (s *objectStore) endExecution(token *acquisition) {
+	s.leaseMu.Lock()
+	defer s.leaseMu.Unlock()
+	if token == nil {
+		return
+	}
+	l := s.leases[token.version]
+	if l.token != token {
+		return
+	}
+	l.executing = false
+	if l.state != leaseDeferred {
+		s.leases[token.version] = l
+		return
+	}
+	s.freeSlot(l)
 }
 
 func (s *objectStore) snapshotOwned() map[ulid.ULID]*acquisition {
@@ -468,10 +521,11 @@ func (s *objectStore) claimQueued(ctx context.Context, key fsmKey, e lockEntry, 
 func (s *objectStore) beginRelease(token *acquisition) bool {
 	s.leaseMu.Lock()
 	defer s.leaseMu.Unlock()
-	if !s.leases[token.version].holds(token) {
+	l := s.leases[token.version]
+	if !l.holds(token) {
 		return false
 	}
-	s.leases[token.version] = lease{state: leaseDeferred, token: token}
+	s.leases[token.version] = lease{state: leaseDeferred, token: token, executing: l.executing, releasing: true}
 	return true
 }
 

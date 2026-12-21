@@ -36,6 +36,18 @@ type fencer interface {
 	holds(token fenceable) bool
 }
 
+// executionHolder is a backend whose lease slot outlives the lease while the run's goroutine is
+// live, so the run is not claimed again here until that goroutine has returned.
+type executionHolder interface {
+	// beginExecution marks the held lease as executing, and reports false for a lease this node
+	// no longer holds.
+	beginExecution(token *acquisition) bool
+	// endExecution records that the goroutine has returned.
+	endExecution(token *acquisition)
+	// releaseClaim gives back a claim whose dispatch was refused, to be retried later.
+	releaseClaim(run Run)
+}
+
 // cancelSweeper is the coordinate loop's cancel-sweep view: find the cancels covering runs this
 // node owns and drive each owned-but-idle run to a terminal canceled state.
 type cancelSweeper interface {

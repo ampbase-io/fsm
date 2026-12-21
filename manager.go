@@ -573,6 +573,37 @@ func (m *Manager) cancelRunning(version ulid.ULID, cause error) bool {
 	return true
 }
 
+// register records the run as executing here and reports whether it did: a run whose earlier
+// dispatch has not returned is refused, so there is one goroutine per run per process and the
+// entry a goroutine removes as it returns is always its own.
+func (m *Manager) register(version ulid.ULID, handle runHandle) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if _, busy := m.running[version]; busy {
+		return false
+	}
+	m.running[version] = handle
+	return true
+}
+
+// endRun is the last thing a run's goroutine does. The registration goes first, so a claim the
+// freed slot admits finds the registry free too.
+func (m *Manager) endRun(run Run) {
+	m.mu.Lock()
+	delete(m.running, run.StartVersion)
+	m.mu.Unlock()
+	if h, ok := m.store.(executionHolder); ok {
+		h.endExecution(run.token)
+	}
+}
+
+// releaseClaim hands back the claim a refused dispatch arrived with.
+func (m *Manager) releaseClaim(run Run) {
+	if h, ok := m.store.(executionHolder); ok {
+		h.releaseClaim(run)
+	}
+}
+
 func (m *Manager) executing(version ulid.ULID) (runHandle, bool) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()

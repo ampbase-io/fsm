@@ -1,0 +1,237 @@
+package fsm
+
+import (
+	"context"
+	"errors"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	fsmv1 "github.com/ampbase-io/fsm/gen/fsm/v1"
+
+	"github.com/oklog/ulid/v2"
+	"google.golang.org/protobuf/proto"
+)
+
+// peerTakesOver rewrites the manifest as a peer's claim would.
+func peerTakesOver(t *testing.T, s *objectStore, version ulid.ULID) {
+	t.Helper()
+	_, err := s.casManifest(context.Background(), version, func(m *fsmv1.RunManifest) error {
+		m.OwnerNode = "peer"
+		m.LeaseEpoch++
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("failed to take the run over: %v", err)
+	}
+}
+
+// peerHandsBack rewrites the manifest as a peer's release would.
+func peerHandsBack(t *testing.T, s *objectStore, version ulid.ULID) {
+	t.Helper()
+	_, err := s.casManifest(context.Background(), version, func(m *fsmv1.RunManifest) error {
+		m.OwnerNode = ""
+		m.LeaseExpiry = 0
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("failed to hand the run back: %v", err)
+	}
+}
+
+// countingFSM registers a one-transition FSM whose first execution reports on entered and then
+// waits for unblock, ignoring its context as a finalizer or a slow handler does. It counts every
+// execution and the most that were ever inside the transition at once.
+func countingFSM(t *testing.T, m *Manager, action string, entered chan<- struct{}, unblock <-chan struct{}) (start Start[orderReq, orderResp], resume Resume, entries, peak *atomic.Int32) {
+	t.Helper()
+
+	var inside atomic.Int32
+	entries, peak = new(atomic.Int32), new(atomic.Int32)
+	start, resume, err := m.Register[orderReq, orderResp](action).
+		Start("work", func(context.Context, *Request[orderReq, orderResp]) (*Response[orderResp], error) {
+			now := inside.Add(1)
+			defer inside.Add(-1)
+			for seen := peak.Load(); now > seen && !peak.CompareAndSwap(seen, now); seen = peak.Load() {
+			}
+			if entries.Add(1) == 1 {
+				entered <- struct{}{}
+				<-unblock
+			}
+			return nil, nil
+		}).
+		End("done").
+		Build(context.Background())
+	if err != nil {
+		t.Fatalf("failed to build %s FSM: %v", action, err)
+	}
+	return start, resume, entries, peak
+}
+
+// TestResumeDoesNotRedispatchExecutingRun verifies a run registered as executing is not
+// dispatched a second time in the same process.
+func TestResumeDoesNotRedispatchExecutingRun(t *testing.T) {
+	t.Parallel()
+	runBackends(t, testResumeDoesNotRedispatchExecutingRun)
+}
+
+func testResumeDoesNotRedispatchExecutingRun(t *testing.T, b *backend) {
+	t.Parallel()
+	ctx := context.Background()
+	m, _ := b.newManager(nil)
+
+	entered, unblock := make(chan struct{}, 1), make(chan struct{})
+	start, resume, entries, _ := countingFSM(t, m, "redispatch", entered, unblock)
+
+	version, err := start(ctx, "redispatch-1", NewRequest(&orderReq{}, &orderResp{}))
+	if err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	within(t, entered, 5*time.Second, "the run's first execution")
+
+	if err := resume(ctx); err != nil {
+		t.Fatalf("resume: %v", err)
+	}
+	// A second dispatch does not block, so it would finish the run under the first.
+	waitCtx, cancel := context.WithTimeout(ctx, 200*time.Millisecond)
+	defer cancel()
+	if err := m.Wait(waitCtx, version); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected the run still executing once, got %v after %d executions", err, entries.Load())
+	}
+
+	// The refused dispatch left the first one's handle in place, so a cancel still reaches it.
+	if err := m.Cancel(ctx, version, "stop"); err != nil {
+		t.Fatalf("cancel: %v", err)
+	}
+	close(unblock)
+	if _, canceled := errors.AsType[*CancelError](m.Wait(ctx, version)); !canceled {
+		t.Fatal("expected the cancel to reach the run's first and only execution")
+	}
+	if got := entries.Load(); got != 1 {
+		t.Fatalf("expected one execution, got %d", got)
+	}
+	eventually(t, 5*time.Second, func() bool {
+		_, executing := m.executing(version)
+		return !executing
+	}, "the run stayed registered after its goroutine returned")
+}
+
+// TestUnwindingRunIsNotClaimed verifies a run this node lost is not claimed here again while the
+// goroutine of its dispatch has yet to return, although its manifest is claimable: the claim pass
+// writes nothing for it, and the pass after the goroutine returns claims and executes it. Object
+// backend only: BoltDB dispatches a run again only through Resume, covered above.
+func TestUnwindingRunIsNotClaimed(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	b := newObjectBackendWith(t, func(cfg *ObjectStorageConfig) {
+		// The test drives the heartbeat and the claim pass itself.
+		cfg.HeartbeatPeriod = time.Hour
+		cfg.ClaimInterval = time.Hour
+	})
+	m, _ := b.newManager(nil)
+	s := m.store.(*objectStore)
+
+	entered, unblock := make(chan struct{}, 1), make(chan struct{})
+	start, _, entries, peak := countingFSM(t, m, "reclaim", entered, unblock)
+
+	version, err := start(ctx, "reclaim-1", NewRequest(&orderReq{}, &orderResp{}))
+	if err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	within(t, entered, 5*time.Second, "the run's first execution")
+
+	peerTakesOver(t, s, version)
+	s.extendLeases(ctx)
+	m.cancelUnleased(s)
+	peerHandsBack(t, s, version)
+	released := mustManifest(t, s, version)
+
+	m.claimPass(ctx, s)
+	if got := mustManifest(t, s, version); !proto.Equal(got, released) {
+		t.Fatalf("the claim pass wrote the manifest of a run whose goroutine had not returned: owner %q at epoch %d", got.GetOwnerNode(), got.GetLeaseEpoch())
+	}
+
+	close(unblock)
+	eventually(t, 5*time.Second, func() bool {
+		m.claimPass(ctx, s)
+		return entries.Load() == 2
+	}, "the run was never claimed and executed after its goroutine returned")
+	if err := m.Wait(ctx, version); err != nil {
+		t.Fatalf("wait: %v", err)
+	}
+	if got := peak.Load(); got != 1 {
+		t.Fatalf("expected one execution at a time, saw %d at once", got)
+	}
+	if got := entries.Load(); got != 2 {
+		t.Fatalf("expected the run executed again after its first goroutine returned, got %d executions", got)
+	}
+}
+
+// TestDeferredSlotHasTwoHolds verifies when a released run may be claimed here again: not while
+// its goroutine has yet to return, not while the release's retry timer still holds it back, and at
+// once when both are gone, whichever goes last. A clear or an exit from an earlier acquisition of
+// the same run frees nothing. The manifest release fails throughout, so the manifest still names
+// this node and only the slot keeps a claim pass from taking the run.
+func TestDeferredSlotHasTwoHolds(t *testing.T) {
+	t.Parallel()
+	retryCleared := func(s *objectStore, token *acquisition) { s.clearLease(token, leaseDeferred) }
+	for _, tc := range []struct {
+		name        string
+		first, last func(*objectStore, *acquisition)
+	}{
+		{"goroutine returns last", retryCleared, (*objectStore).endExecution},
+		{"retry hold cleared last", (*objectStore).endExecution, retryCleared},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			h := newLeaseHarness(t)
+			s := h.store("node-a", 10*time.Second)
+			ctx := context.Background()
+
+			run := startRun(t, s, "holds-1")
+			if !s.beginExecution(run.token) {
+				t.Fatal("expected the held run to begin executing")
+			}
+			epoch := mustManifest(t, s, run.StartVersion).GetLeaseEpoch()
+
+			h.s3.SetFailPut(s.manifestKey(run.StartVersion))
+			s.releaseLease(ctx, run.token, time.Hour)
+			h.s3.SetFailPut("")
+			if owner := mustManifest(t, s, run.StartVersion).GetOwnerNode(); owner != "node-a" {
+				t.Fatalf("expected the failed release to leave the manifest naming this node, got %q", owner)
+			}
+
+			unclaimed := func(when string) {
+				t.Helper()
+				puts := h.s3.Puts()
+				if claimed, err := s.claimRuns(ctx, []fsmKey{deployKey}); err != nil || len(claimed) != 0 {
+					t.Fatalf("%s: expected no claim, got %v (err=%v)", when, claimed, err)
+				}
+				if got := h.s3.Puts() - puts; got != 0 {
+					t.Fatalf("%s: expected the claim pass to write nothing, got %d puts", when, got)
+				}
+			}
+			unclaimed("with both holds")
+			tc.first(s, run.token)
+			unclaimed("with one hold left")
+			tc.last(s, run.token)
+
+			claimed, err := s.claimRuns(ctx, []fsmKey{deployKey})
+			if err != nil || len(claimed) != 1 {
+				t.Fatalf("expected the run claimed once both holds were gone, got %v (err=%v)", claimed, err)
+			}
+			if got := mustManifest(t, s, run.StartVersion).GetLeaseEpoch(); got != epoch+1 {
+				t.Fatalf("expected the claim at epoch %d, got %d", epoch+1, got)
+			}
+
+			// The later acquisition is executing; the earlier one's exit and clear arrive late.
+			successor := claimed[0].resource.token
+			if !s.beginExecution(successor) {
+				t.Fatal("expected the successor to begin executing")
+			}
+			s.clearLease(successor, leaseHeld)
+			s.endExecution(run.token)
+			s.clearLease(run.token, leaseDeferred)
+			unclaimed("after an exit from an earlier acquisition")
+		})
+	}
+}

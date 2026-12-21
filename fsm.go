@@ -886,14 +886,15 @@ func run(ctx context.Context, request AnyRequest, m *Manager, r runner, ri *runI
 		defer mb.close()
 		request.withMailbox(mb)
 
-		m.mu.Lock()
-		m.running[runVersion] = runHandle{token: run.token, cancel: cancel, stop: stop, mailbox: mb}
-		m.mu.Unlock()
+		defer span.End()
+		if !m.register(runVersion, runHandle{token: run.token, cancel: cancel, stop: stop, mailbox: mb}) {
+			logger.WarnContext(ctx, "run is still executing here, not dispatching it again")
+			m.releaseClaim(run)
+			stop(nil)
+			return
+		}
 		defer func() {
-			span.End()
-			m.mu.Lock()
-			delete(m.running, runVersion)
-			m.mu.Unlock()
+			m.endRun(run)
 			stop(nil)
 		}()
 
@@ -971,6 +972,9 @@ func run(ctx context.Context, request AnyRequest, m *Manager, r runner, ri *runI
 func (m *Manager) beginRun(ctx context.Context, request AnyRequest) error {
 	run := request.Run()
 
+	if h, ok := m.store.(executionHolder); ok && !h.beginExecution(run.token) {
+		return ErrLeaseLost
+	}
 	if run.token != nil {
 		trace.SpanFromContext(ctx).SetAttributes(attribute.Int64("fsm.lease_epoch", run.token.fence().LeaseEpoch))
 	}
