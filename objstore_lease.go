@@ -164,7 +164,8 @@ func (s *objectStore) freeSlot(l lease) {
 	s.leases[l.token.version] = l
 }
 
-func (s *objectStore) beginExecution(token *acquisition) bool {
+func (s *objectStore) beginExecution(f fenceable) bool {
+	token := acquisitionOf(f)
 	s.leaseMu.Lock()
 	defer s.leaseMu.Unlock()
 	if token == nil {
@@ -181,7 +182,8 @@ func (s *objectStore) beginExecution(token *acquisition) bool {
 
 // endExecution drops the goroutine's hold. A lease still held stays held: the goroutine of a
 // run stopped at shutdown returns before Close releases it.
-func (s *objectStore) endExecution(token *acquisition) {
+func (s *objectStore) endExecution(f fenceable) {
+	token := acquisitionOf(f)
 	s.leaseMu.Lock()
 	defer s.leaseMu.Unlock()
 	if token == nil {

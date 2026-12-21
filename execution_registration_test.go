@@ -237,10 +237,10 @@ func TestLeaseLostBeforeStartIsNotClaimed(t *testing.T) {
 // this node and only the slot keeps a claim pass from taking the run.
 func TestDeferredSlotHasTwoHolds(t *testing.T) {
 	t.Parallel()
-	retryCleared := func(s *objectStore, token *acquisition) { s.clearLease(token, leaseDeferred) }
+	retryCleared := func(s *objectStore, token fenceable) { s.clearLease(acquisitionOf(token), leaseDeferred) }
 	for _, tc := range []struct {
 		name        string
-		first, last func(*objectStore, *acquisition)
+		first, last func(*objectStore, fenceable)
 	}{
 		{"goroutine returns last", retryCleared, (*objectStore).endExecution},
 		{"retry hold cleared last", (*objectStore).endExecution, retryCleared},
@@ -258,7 +258,7 @@ func TestDeferredSlotHasTwoHolds(t *testing.T) {
 			epoch := mustManifest(t, s, run.StartVersion).GetLeaseEpoch()
 
 			h.s3.SetFailPut(s.manifestKey(run.StartVersion))
-			s.releaseLease(ctx, run.token, time.Hour)
+			s.releaseLease(ctx, acquisitionFor(run), time.Hour)
 			h.s3.SetFailPut("")
 			if owner := mustManifest(t, s, run.StartVersion).GetOwnerNode(); owner != "node-a" {
 				t.Fatalf("expected the failed release to leave the manifest naming this node, got %q", owner)
@@ -288,13 +288,13 @@ func TestDeferredSlotHasTwoHolds(t *testing.T) {
 			}
 
 			// The later acquisition is executing; the earlier one's exit and clear arrive late.
-			successor := claimed[0].resource.token
+			successor := acquisitionOf(claimed[0].resource.token)
 			if !s.beginExecution(successor) {
 				t.Fatal("expected the successor to begin executing")
 			}
 			s.clearLease(successor, leaseHeld)
 			s.endExecution(run.token)
-			s.clearLease(run.token, leaseDeferred)
+			s.clearLease(acquisitionFor(run), leaseDeferred)
 			unclaimed("after an exit from an earlier acquisition")
 		})
 	}
@@ -340,7 +340,7 @@ func TestRefusedDispatchGivesBackItsClaim(t *testing.T) {
 	if err != nil || len(claimed) != 1 {
 		t.Fatalf("expected the freed slot to admit a claim, got %v (err=%v)", claimed, err)
 	}
-	refused := claimed[0].resource.token
+	refused := acquisitionOf(claimed[0].resource.token)
 	m.claimPass(ctx, claimedRuns(claimed))
 
 	eventually(t, 5*time.Second, func() bool {

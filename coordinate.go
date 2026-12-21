@@ -41,9 +41,9 @@ type fencer interface {
 type executionHolder interface {
 	// beginExecution marks the held lease as executing, and reports false for a lease this node
 	// no longer holds or one already marked.
-	beginExecution(token *acquisition) bool
+	beginExecution(token fenceable) bool
 	// endExecution records that the goroutine has returned.
-	endExecution(token *acquisition)
+	endExecution(token fenceable)
 }
 
 // cancelSweeper is the coordinate loop's cancel-sweep view: find the cancels covering runs this
