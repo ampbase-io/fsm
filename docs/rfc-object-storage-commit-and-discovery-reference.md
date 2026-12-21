@@ -6,17 +6,45 @@ table, case, test and cost figure. Read the RFC first; come here for the detail 
 |               |                                                                                   |
 |---------------|-----------------------------------------------------------------------------------|
 |**Created**    |2026-12-19                                                                         |
-|**Revision**   |6                                                                                  |
+|**Revision**   |7. Answers the node-liveness workstream's review of revision 6; see *Changes in revision 7*|
 |**Status**     |Draft, for review. Design only: nothing here is implemented                        |
 |**Owner**      |JP                                                                                 |
 |**Parent**     |[Object Storage Backend](rfc-object-storage-backend.md), [Distributed Execution](rfc-object-storage-addendum-distributed-execution.md), [Node Liveness](rfc-addendum-node-liveness.md)|
 |**Target**     |ampbase-io/fsm v2                                                                  |
-|**Baseline**   |`main` at `4a0a445` (#65 and #66 merged). #54, #59 and #64 are open and are not baseline|
+|**Baseline**   |`main` at `e1d2915` (#65 to #71 and #73 merged). #54, #59 and #64 are open and are not baseline. #72 and #75 are in flight for rows 2 and 3|
 
 This document follows the HashiCorp RFC template: Overview, Background, Proposal, Abandoned
 Ideas, then the implementation sections, grouped under **correctness**, **scalability** and
 **UX**.
 
+## Changes in revision 7
+
+Revision 6 was reviewed by the node-liveness workstream at `442b76a`. Each finding was checked
+against this document and the code on `main`, and all are accepted. Nothing in the model, the
+offline migration or the layouts of the permanent records changes.
+
+| Finding | Change | Section |
+|---|---|---|
+| A finished run's manifest keeps format 1 ownership fields, and verification refuses them | Conversion clears ownership on every manifest, terminal included | *Conversion*, *Verification* |
+| A delayed release can remove a successor's queue admission, because the roster matches version and node name | Each admission carries a durable identity, checked on every roster CAS. A new plan row, 5b | *Object layouts*, *Queues*, *Implementation Plan* |
+| A resumed verification accepted `generation` as proof of a correct fencing token | Verification compares every token with an independent source inventory, and blocks activation without one | *Procedure*, *Verification* |
+| A format 1 lock create that lands after activation has no decoding rule | A narrow legacy-lock rule, failing closed on anything else | *Ownership*, *Quiescence* |
+| Conversion incremented `lease_epoch`, against the resolved decision to preserve it | Conversion never changes the token; every acquisition increments it | *Conversion*, *Cases* |
+| A child link written late, after its abort was collected, has no repairer | Named as an accepted orphan, with a late FINISH event | *Lifecycle* |
+| The queue table read as a limit on concurrent execution | Capacity bounds admissions. Execution is a soft limit, stated | *Queues* |
+| Experimental liveness records had no validation or recovery rule | Source validation and high-water evidence | *Conversion*, *Verification* |
+| Invariant E overclaimed | Restated as five separate guarantees | *Invariants* |
+
+The owner's review of this revision asked for four corrections, all made here: compact records
+built from history are exempt from the token comparison, since they have no token; verification
+also runs from the inventory to the destination, so a source run that is missing blocks
+activation; a heartbeat never creates an admission for a run another admission already holds; and
+invariant E no longer bounds how long two processes can overlap. A second round added two more:
+the recovery point and inventory are retaken after any change to the source, with a source check
+before the first write; and re-admission requires a non-terminal manifest and a still-current
+local acquisition. Administrative `release` no
+longer increments `lease_epoch`, which the acquisition-only rule contradicted. The seven
+proposals this revision made are accepted (see *Decisions, Decided on 2026-12-21*).
 ## Overview
 
 The object backend writes a run's index marker and parent link *before* the manifest that commits
@@ -197,7 +225,8 @@ and it cannot stop a binary that predates it.
 | `children/` | `<parent>/<child>` | child START, before the commit | after the completion entry is durable; or with its abort |
 | `archive-due/` | `<stamp>/<version>` | FINISH, before the flip; an abort | the archive pass |
 | `nodes/<node_id>`, `nodes-epoch` | as the liveness addendum | registration, renewal, fence | never |
-| `events/`, `history/`, `queues/`, `cancel/`, `signals/` | unchanged | unchanged | `events/` only by the archive pass |
+| `queues/` | as today; **each admission entry carries an admission identity** (see *Queues*) | admission, heartbeat, release | — |
+| `events/`, `history/`, `cancel/`, `signals/` | unchanged | unchanged | `events/` only by the archive pass |
 
 `<~version>` is the version with all 128 bits inverted, written as a ULID: an ascending listing
 returns the greatest version first. `<stamp>` is ten digits of Unix seconds from the finisher's
@@ -220,7 +249,9 @@ Shapes of `runs/<version>`:
 
 The node-liveness addendum's protocol, with one representation. Three identities stay distinct:
 `owner_epoch` is a node incarnation; `lease_epoch` is the per-run fencing token, incremented by
-every claim and never reset; a reservation identity is process-local.
+every acquisition and by nothing else, the migration included, and never reset; a reservation identity is
+process-local; an admission identity is durable and names one admission to a queue (see
+*Queues*).
 
 | `owner_node` | `owner_epoch` | State | A claim pass |
 |---|---|---|---|
@@ -245,6 +276,26 @@ without reading any lock: its cancel of a never-started run claims the manifest 
 credential isolation remains mandatory, and the unreadable lock only narrows what a mistake can
 do.
 
+**A format 2 reader can meet a format 1 lock**, one way only: a lock create that the old fleet
+sent before it stopped and that lands after activation (see *Quiescence*). Its body is a bare
+textual ULID. The rule for it is narrow:
+
+- **Recognition.** The lock decoder accepts a format 2 message, or a body that is exactly one
+  textual ULID. The second is a *legacy lock*: it names that version, with no parent. Any other
+  body is an unreadable lock: logged at Error with its key, counted, skipped by the scan, and a
+  START over it is refused. Nothing guesses at malformed data.
+- **A legacy lock authorizes nothing.** It is never rewritten into a format 2 body, never claimed
+  through, and never grounds for executing a run under format 1 rules. It is only resolved.
+- **Resolution** reads `runs/<version>` and applies the permanent-occupation rules that every
+  lock is under. An empty key: the ordinary abort, with no wait beyond the stale age, since the
+  version's own time is from before the stop. An abort, exclusion, terminal or compact record:
+  the marker is ensured where the rules require one, then the lock is deleted. A non-terminal
+  manifest: an integrity violation, reported, and the lock is left. No path produces that,
+  because conversion gives every non-terminal manifest its format 2 lock, so a late create at its
+  key is refused.
+- **Every removal is conditional on the ETag the reader observed.** A resolution that completes
+  late cannot delete a lock a format 2 START has taken at the same key since: that lock's body
+  names another version.
 ### Lifecycle
 
 **START.** (1) cPUT the lock. (2) cPUT the START event, and the parent link, together.
@@ -292,10 +343,23 @@ named key once:
 | redundant due marker | a FINISH attempt that did not win | the pass that reaches it |
 | events and link of an aborted START | — | the aborting starter; else the abort's archive pass |
 
-**Accepted orphans**, collected only by an offline sweep: an event written by a starter that
-stalled past its own abort's collection. Nothing else is left without a repairer: a starter that
-cannot delete its own pre-commit objects keeps its lock (below), so a scan aborts the version and
-the abort's pass collects them.
+**Accepted orphans**, collected only by an offline sweep. Each is a write that its sender had
+already been answered for, or had given up on, and that lands after the pass that would have
+collected it:
+
+- an event written by a starter that stalled past its own abort's collection;
+- **a parent link** written by such a starter. The abort's pass has deleted the link and its due
+  marker, so nothing schedules a second collection. The link names a child whose key holds an
+  abort record, which every read path already reads as not a child (see *Reads*);
+- **a FINISH event** that lands after its run's archive pass compacted the manifest. No record
+  names it, and history was written from the winning event before the events were deleted.
+
+The offline sweep lists `events/` and `children/` and removes what names an abort, exclusion or
+compact record. A late due marker and a late resource entry are not orphans: the pass that
+reaches a redundant marker deletes it, and an entry is a create-if-absent of a record the run is
+entitled to. Nothing else is left without a repairer: a starter that cannot delete its own
+pre-commit objects keeps its lock (below), so a scan aborts the version and the abort's pass
+collects them.
 
 ### Reads
 
@@ -338,12 +402,27 @@ BoltDB implements the same contract from its own tables.
 | **T**, **G** | A terminal or compact record has its resource entry; a terminal manifest has the marker it names | Written and acknowledged before the flip |
 | **R** | A terminal manifest's FINISH event exists until its history record does | Events are deleted only by the archive pass, after history |
 | **D**, **D′** | Every committed run is named by a lock or a resource entry; every committed child by a link or a completion entry | K, T; the link precedes the commit and is deleted after the entry |
-| **E** | A run is executed only under a lease its node holds at its captured, current epoch, by at most one goroutine per process | The liveness addendum's scoping and guard rules; the ownership table |
+| **E** | Execution is fenced at the manifest and single within a process; it is not exclusive across processes. The five statements below | The liveness addendum's scoping and guard rules; the ownership table; row 2 of the plan |
 | **F** | A node holds a lease on a non-terminal run only while a goroutine executes it or a recovery is scheduled | *FINISH outcome and recovery* |
 
 They hold for a bucket created in format 2, and for a migrated bucket once its verification has
 passed. *Differences that remain* lists the two places a migrated run carries less information.
 
+**Invariant E, stated separately.** A node can keep executing between the moment it is durably
+fenced and the moment it finds out, and a manifest write can commit before a takeover changes
+that manifest's owner. So E is five guarantees, and no more:
+
+1. Once a node incarnation's invalidation is detected locally, no operation from it installs
+   ownership or dispatches a run.
+2. Every manifest mutation checks its captured owner tuple and the run's `lease_epoch` on each
+   CAS attempt, not once before the loop.
+3. A takeover that succeeded refuses every later manifest mutation from the previous owner.
+4. At most one execution of a run is registered in a process, through final persistence, panic
+   recovery and unwind.
+5. Two processes can overlap on one run, **with no bound**: a node cut off from storage keeps
+   executing until it can read that it was fenced, and the liveness addendum puts no limit on how
+   long a partition lasts. Nothing it writes to the run is accepted. What a transition does outside the
+   bucket needs idempotence, or the fencing token checked by the external system.
 ### Retention classes
 
 | Promise | Record | Collected | If lost |
@@ -408,8 +487,8 @@ operation holds the winning event key; never by a loser's own.
 |---|---|---|
 | lease slot: owned → deferred | one step under the lease table's lock | cannot fail |
 | manifest release | the fence, inside the CAS | the manifest still names this node's current epoch; it re-claims by the own-epoch rule |
-| queue entry | version and the reservation's identity | the roster's heartbeat timeout |
-| redispatch here | refused while the run's goroutine is registered as running | next pass |
+| queue entry | the admission's identity. On format 1, where the entry has none, version and node name, protected only inside one process by the deferred slot | the roster's heartbeat timeout |
+| redispatch here | refused while the run's goroutine is registered as running, or a retry hold stands | the first pass after both are gone |
 
 Finalizers may run again on the next claimant, as may the transition that halted the run on an
 error. Completed transitions do not.
@@ -445,7 +524,7 @@ line naming the operator's reason. Neither is ever invoked by the migration or b
 
 | Operation | For | Does | The operator asserts |
 |---|---|---|---|
-| **release** | a manifest in a protocol-violation ownership state | sets `generation`, clears the owner, increments `lease_epoch` | no process is executing that run. The increment fences one that is |
+| **release** | a manifest in a protocol-violation ownership state | sets `generation`, clears the owner. `lease_epoch` is left alone: only an acquisition increments it | no process is executing that run. One that is, is refused at its next manifest mutation, which checks the owner tuple it captured; the next claimant acquires at a higher token |
 | **settle** | a run that cannot be reached to cancel | records a FINISH with a cancellation outcome through the winner rule | the run's finalizers **will not run**; external state they would have released is cleaned up by hand |
 
 ## Migration
@@ -477,10 +556,10 @@ the format, counts, an estimate of the window, and any conflict visible. `apply`
 | 1 | `inspect` | Resolve conflicts while the fleet can still do so (see *Ownership conflicts*) |
 | 2 | Stop ingress, then every worker and background process | A clean shutdown releases its leases |
 | 3 | Revoke every credential the fleet used. Issue the migration credential. Wait the settle interval | *Quiescence* |
-| 4 | Establish a recovery point and verify it is readable | The only way back |
+| 4 | Establish a recovery point and verify it is readable. Choose the migration identifier; `verify` records the **source inventory** under it and stores it with the recovery point | The only way back, and the only independent evidence of the source's fencing tokens and node epochs (see *Verification*). Both describe the source as it stood when they were taken, so both are taken again after any change to it (step 6) |
 | 5 | `apply` validates the source, read-only | Stops on any fatal finding. Nothing has been written |
-| 6 | Resolve what step 5 reported; repeat it until clean | |
-| 7 | `apply` creates `2 / MIGRATING` with its migration identifier | Conditional create. **The point of no return for format 1** |
+| 6 | Resolve what step 5 reported; repeat step 5 until clean. **If anything in the source was changed** to resolve it, an administrative `settle` above all, repeat step 4 as well: a fresh recovery point and a fresh inventory, under the same identifier, replacing the earlier ones | A `settle` turns a non-terminal run terminal and adds its FINISH event. An inventory from before it would have verification reject a correct conversion, after the point of no return; a recovery point from before it would restore the conflict |
+| 7 | `verify` confirms the source still matches the inventory, record for record. Then `apply` creates `2 / MIGRATING` with the migration identifier chosen at step 4 | The source check is read-only and is the last thing before the first write; a difference sends the operator back to step 4. Conditional create. **The point of no return for format 1** |
 | 8 | `apply` converts | *Conversion* |
 | 9 | Issue format 2 worker credentials; set bucket protections and lifecycle exclusions; `storageprobe` confirms | Before verification, so verification covers the bucket workers will meet |
 | 10 | `verify` | Read-only, independent of the conversion |
@@ -533,10 +612,10 @@ What a format 1 request can do if it completes late, at any time, including afte
 | **manifest create** (a START's last write) | refused | Every version that reached a START's second write has a START event. Conversion fills the key of every such version, with an exclusion record if nothing else belongs there, **before** it deletes any lock |
 | manifest CAS (transition, FINISH, heartbeat, release, claim) | refused | Conversion rewrites every non-terminal manifest, so no earlier ETag matches |
 | lock delete (release, reap) | refused | They are conditional, and conversion rewrites every lock it keeps |
-| lock create (a START's first write) | lands; harmless | A lock over an empty key. A format 2 scan aborts it at the stale age. Its process is gone, so nothing follows it |
+| lock create (a START's first write) | lands; resolved | A legacy lock over an empty key. A format 2 scan or START recognizes it and aborts the version, conditionally (see *Ownership*). Its process is gone, so nothing follows it |
 | event, index marker, history create | lands; harmless | Inert, unread, or what an archive pass would have written |
-| parent link create | lands; harmless | A link whose child key is empty or excluded reads as not a child |
-| queue roster CAS | lands or is refused; harmless | An admission for a node that no longer exists lapses by the roster's own timeout |
+| parent link create | lands; harmless | A link whose child key is empty, aborted or excluded reads as not a child. It is an accepted orphan (see *Lifecycle*) |
+| queue roster CAS | lands or is refused; harmless | An admission for a node that no longer exists, carrying no admission identity, matches no format 2 holder and lapses by the roster's own timeout |
 | cancel or signal create | lands; correct | A pending request, applied by the run's next owner |
 | **archive delete** of a manifest, a link, an event or a signal marker | **lands. Not preventable** | The delete is unconditional and was authorized when sent |
 
@@ -572,8 +651,8 @@ conditional delete of a lock, or idempotent delete of a record whose key can nev
 |---|---|---|
 | **history record with no manifest** (an archived run) | the same record, plus a compact record, a resource entry and, for a child, a completion entry | GET the record; create each. No due marker: format 1 already collected its events |
 | **history record whose manifest is retained** | unchanged | Not read. The manifest is the source, below |
-| **terminal manifest**, retained | the same manifest, plus its resource entry, its completion entry if a child, and its due marker | One CAS sets `generation` and moves the completion time to the new field, clearing the old one. The marker is stamped with that time. A zero `completed_at` is set, with the marker, to the migration's time, so its retention counts from the migration. Compaction is left to the archive pass |
-| **non-terminal manifest** (pending, running, delayed, queued) | the same manifest, unowned | One CAS: set `generation`, clear `owner_node` and `lease_expiry`, **increment `lease_epoch`**. A manifest already carrying `generation` is left alone, so a resumed migration never increments twice. Status, transitions, retries, responses, parent, signals and options are untouched |
+| **terminal manifest**, retained | the same manifest, unowned, plus its resource entry, its completion entry if a child, and its due marker | One CAS sets `generation`, moves the completion time to the new field, clearing the old one, **and clears `owner_node`, `lease_expiry` and any experimental `owner_epoch`**: format 1's FINISH drops its local lease and leaves all three in the manifest. `lease_epoch` and the outcome are untouched. The marker is stamped with the completion time. A zero `completed_at` is set, with the marker, to the migration's time, so its retention counts from the migration. Compaction is left to the archive pass |
+| **non-terminal manifest** (pending, running, delayed, queued) | the same manifest, unowned | One CAS: set `generation`, clear `owner_node`, `lease_expiry` and any experimental `owner_epoch`. **`lease_epoch` is preserved**: the rewrite already changes the ETag, which is what refuses a late format 1 CAS, and the first format 2 acquisition increments the token. A never-owned submission stays at zero. A manifest already carrying `generation` is left alone. Status, transitions, retries, responses, parent, signals and options are untouched |
 | **a version with an event, lock or link and an empty key** | an exclusion record | Created only when no history record exists for the version. Cause *excluded at migration*: the record says a START left objects and no run record, **and that whether it ran is not known**. It is not listed by `Runs`; `Wait` returns a distinct error |
 | **lock**, key holds a non-terminal manifest | the same key, format 2 body | Replace under its ETag, adding the parent from the manifest |
 | **lock**, key holds anything else | — | Delete **under the ETag observed**, after step 4. A migration delete that completes late, after activation, must not remove a lock a new START has taken at that key; the new lock's body differs, so the delete is refused |
@@ -581,12 +660,28 @@ conditional delete of a lock, or idempotent delete of a record whose key can nev
 | **two non-terminal manifests on one exclusive key** | — | **None. Fatal at step 5** |
 | **link**, child non-terminal | unchanged; created if missing | From the child's manifest, whatever the parent's state |
 | **link**, child finished or excluded | — | Delete, after the child's completion entry exists. Unconditional is safe here: that child version can never be live again, so a late delete removes nothing that matters |
-| **queue roster** | the same object | CAS: keep `capacity`, drop every admission |
+| **queue roster** | the same object | CAS: keep `capacity`, drop every admission. No format 1 admission has an identity, and none survives |
 | **cancel sentinel, signal marker, consumed-signal list** | unchanged | — |
 | **`index/` marker** | none | Never read. Removed afterwards by a lifecycle rule |
-| **liveness objects and the epoch counter** from an experimental deployment | kept | Epochs only grow, so keeping them prevents reuse. No converted manifest names an epoch |
+| **liveness objects and the epoch counter** from an experimental deployment | kept, validated, and every surviving incarnation fenced | Epochs only grow, so keeping them prevents reuse. See *Experimental registrations*, below. No converted manifest names an epoch |
 | events, history | unchanged | — |
 
+**Fencing tokens.** `lease_epoch` is the value an external system may have been given as a
+fencing token, so it never moves backwards and never repeats. The conversion does not change it
+on any manifest. Source validation (step 5) is fatal on a negative token and on one at the
+maximum value, which no acquisition could increment; a format 2 claim that meets a token at the
+maximum refuses the run as a protocol violation.
+
+**Experimental registrations.** A bucket that ran the liveness experiment holds `nodes/` records
+and `nodes-epoch`. Source validation is fatal, before step 7, on: a `nodes/` record with no
+counter; a counter below any epoch a `nodes/` record or a manifest's `owner_epoch` holds; a record
+or counter of an unknown version; an epoch at the maximum value. Conversion then fences every
+surviving incarnation with a conditional write, while the fleet is stopped, so no process from the
+experiment can renew into format 2. A recovery point is a consistent old snapshot and can hold
+both a lower counter and older node records, which no check inside the bucket can see; the source
+inventory (see *Verification*) records the counter and every node's epoch so that a restore, or a
+resumed migration, is held to the high-water marks. Without that evidence the migration stops for
+an explicit repair by an operator.
 **Child relationships come from the child.** A manifest or a history record names its own parent,
 so the relationship is rebuilt from it regardless of whether the parent was archived, and
 regardless of whether a link survived.
@@ -626,7 +721,7 @@ unchanged.
 | Case | Destination guarantee |
 |---|---|
 | a run that was executing, and a newer pending run, one free slot | Either may be admitted first. A run that had progressed gets no priority; its completed transitions are durable and it resumes when admitted |
-| several upgraded workers claiming at once | The roster CAS admits at most `capacity` |
+| several upgraded workers claiming at once | The roster CAS admits at most `capacity` admissions |
 | a cancel pending for a run that never started | Settled without admission, by the existing arbiter |
 | a cancel pending for a run that had started | Applied when it is next claimed, which needs admission; until then it holds its lock |
 | a queued run whose run-after dependency has finished | Evaluated at claim from the manifest, as today |
@@ -634,10 +729,52 @@ unchanged.
 | capacity configured, and no worker registers the type | The run stays pending under its lock |
 | a node id reused across the cutover | No old admission survives to be mistaken for its own |
 | delayed and run-after runs outside a queue | No admission; claimed when unowned and due |
-| a stale release meeting a successor's admission | Refused: a release matches the reservation's identity, not the node name |
+| a stale release, compensation or heartbeat meeting a successor's admission of the same run | Refused: each matches the admission's identity, on every CAS attempt. Version and node name are not an identity: a successor under the same node name shares both |
+| a heartbeat that committed and whose response was lost | The next renewal succeeds: it matches the identity, not the timestamp it last wrote |
+| a live owner whose admission was reclaimed while it was paused | It keeps the run, which its manifest ownership decides. It does not put its entry back over `capacity`, and it is counted as executing unadmitted (below) |
+| a heartbeat that finds its entry gone while the run's FINISH is committing | Creates nothing that outlives the FINISH (re-admission rule 1, below) |
+| a stale holder's heartbeat arriving after a successor admitted the same run | Creates nothing. The successor's entry is untouched; the stale holder revalidates the run and finds it is superseded |
 
-The last row is the liveness workstream's operation-identity requirement, and the admission
-entry's shape is that workstream's to define.
+**Admission identity.** Format 1's roster entry holds a run version and a node name, and the
+reservation that #68 and #71 match on is a pointer in one process. Neither survives a retry
+across a replacement: a release stalls, a successor admits the same version under the same node
+name, the release's next CAS attempt finds both fields equal and removes the successor's entry.
+Format 2 gives each admission an identity minted when the entry is added and stored in it. The
+holder captures it with the acquisition and presents it on admission compensation, release and
+heartbeat; each of those re-reads the roster on every CAS attempt and acts only on an entry
+carrying that identity. The entry's exact shape is the liveness workstream's to define (plan row
+5b), reviewed with the lock message and the manifest's ownership fields before row 6. Roster
+heartbeats stay independent of node renewal.
+
+**Capacity bounds admissions, not execution.** A paused worker keeps its manifest ownership
+while a peer reclaims its stale roster entry and admits another run; both then execute. Format
+1's refresh puts a missing entry back without looking at `capacity`. Format 2 does not. A
+heartbeat renews an entry carrying its own identity and does nothing else to the roster. When
+that identity is gone, **the heartbeat creates nothing**; the holder goes back through the
+ordinary admission path, under three rules:
+
+1. **It first revalidates the run, and all three conditions must hold.** Its local acquisition
+   is still current: the slot is held by the acquisition the heartbeat started from, not
+   released, deferred or replaced. The manifest is **not terminal**. And the manifest's owner
+   tuple and `lease_epoch` are the ones it captured. A holder that has been superseded, or whose
+   run has finished, stops there. The local condition is checked again inside the roster CAS, on
+   every attempt, and the new identity is recorded on the acquisition before the CAS is sent.
+   FINISH gives up the local acquisition at the flip, before its cleanup releases the roster
+   entry, so a re-admission racing a FINISH either is refused inside its CAS or lands first and
+   is removed by that release. It cannot recreate a finished run's admission.
+2. **It never adds, replaces or re-attributes an entry for a run that already has one.** An entry
+   for that run version under any other identity belongs to a successor's admission, and a stale
+   holder must not turn its lost heartbeat into a fresh admission beside or over it. Format 1's
+   refresh, which re-attributes another node's entry to itself, has no format 2 equivalent.
+3. **It is a new admission, with a new identity, subject to `capacity`.** If the queue is full
+   the run keeps executing unadmitted until a slot frees or the run ends.
+
+**Unadmitted execution is measured.** Required, per queue: a gauge of runs this node is executing
+with no admission, a counter of admissions found gone at heartbeat, and a counter of
+re-admissions refused for capacity. Without them the soft limit cannot be seen to be exceeded. A durable identity stops stale roster mutations; it cannot stop the original workflow
+from running. Queue capacity is therefore a soft limit on concurrent execution, as it is today,
+and that is the documented guarantee. A hard limit would need the owner to stop at its next
+transition boundary on losing admission, which is a protocol this RFC does not adopt.
 
 ### Verification
 
@@ -646,28 +783,51 @@ counts. The fleet is stopped, so every check is exact. Each record is checked in
 
 | From | Check |
 |---|---|
-| every `runs/` record | **every manifest and compact record:** `generation` set, and format 1's `completed_at` and `lease_expiry` zero. **non-terminal manifest:** `generation` set, unowned, named by exactly one lock at its expected key, with its link if it has a parent. **terminal manifest:** its resource entry, its completion entry if a child, the marker it names. **compact record:** its resource entry, its completion entry if a child. **abort or exclusion record:** no entry, and no history record for that version |
+| every `runs/` record | **every manifest and compact record:** `generation` set; format 1's `completed_at` and `lease_expiry` zero. **every manifest:** `lease_epoch` equal to the source inventory's value for that version. **terminal manifest:** unowned (`owner_node` empty, `owner_epoch` zero); its resource entry, its completion entry if a child, the marker it names. **non-terminal manifest:** unowned, named by exactly one lock at its expected key, with its link if it has a parent. **compact record:** its resource entry, its completion entry if a child; **no token is compared**, because a compact record carries none and the history-only run it was built from had no manifest to inventory one from. **abort or exclusion record:** no entry, and no history record for that version |
 | every lock | a format 2 body; its key holds a non-terminal manifest for that resource and action; no other lock on an exclusive key |
 | every resource entry | its key holds a terminal or compact record with that type, id, action and version |
 | every completion entry | the child's record is terminal or compact and names that parent |
 | every link | the child's manifest is non-terminal and names that parent |
 | every due marker | its key holds a terminal manifest with that stamp |
 | every history record | its key holds a terminal manifest, or a compact record, with the same identity and outcome; a compact record exists only where no manifest did |
+| **every source inventory entry** | **manifest entry:** the destination holds a manifest at that version, in the same terminal or non-terminal class, with that `lease_epoch`. **history-only entry:** the destination holds a compact record at that version. A source run with nothing at its key is fatal, however well the surviving records validate |
 | every version named under `events/` | its key is occupied |
 | every roster | capacity present, no admission |
 | every pending cancel and signal marker | its key is occupied |
-| liveness objects, if any | parse, and the counter is at least every epoch they hold |
+| liveness objects, if any | parse; the counter is at least every epoch they hold and at least the source inventory's counter; no node's epoch is below its inventory value; every surviving incarnation is fenced |
 | the bucket | worker credentials are refused a delete under each permanent prefix and `format`; no lifecycle rule covers a protected prefix; the format 1 credentials are refused |
 
-Fencing tokens: the source validation at step 5 records each non-terminal manifest's
-`lease_epoch` in a local report, and verification requires the destination's to be greater.
-Where that report is not available, on a resume from another machine, verification requires
-`generation` on every non-terminal manifest, which the conversion sets only in the CAS that
-increments.
+**The source inventory.** Verification needs the source's fencing tokens and node epochs, and
+it may not take them from the conversion: a defective converter that set `generation` and reset
+a token to zero would otherwise vouch for itself. So the inventory is produced by the
+verification code, not the conversion's, at step 4, from the stopped source: for every manifest
+its version, whether it is terminal, and its `lease_epoch`; for every history record with no
+manifest its version alone, since an archived run has no token left to record; and the epoch
+counter and each node's epoch where they exist. It
+carries the migration identifier, which is therefore chosen at step 4 and recorded by step 7,
+and it is stored with the recovery point, outside the machine that runs `apply`.
+
+**The inventory must describe the source that is converted.** Between step 4 and step 7 the
+operator may still change the source: step 6 resolves conflicts, and an administrative `settle`
+changes a run's class from non-terminal to terminal. An inventory taken before that would call a
+correct conversion wrong, and the error would surface at step 10, when format 1 can no longer be
+restarted. So any change to the source after step 4 voids the recovery point and the inventory
+together, and both are taken again. This is enforced and not left to the runbook: immediately
+before step 7, `verify` compares the stopped source with the inventory, every manifest's version,
+class and token, every history-only version, the counter and each node's epoch, and `apply` does
+not create `MIGRATING` unless that comparison is clean.
+
+`verify` requires an inventory whose identifier matches the `MIGRATING` record. On a resume from
+another machine it reads the retained inventory, or rebuilds one from the verified recovery
+point with the same code. With neither, the historical floor cannot be established and that is a
+fatal finding: `generation` is not evidence of anything about a token. The comparison runs both ways. From the destination: every manifest's token must equal its
+inventory value, and a negative, exhausted or lower value is fatal; compact records are exempt,
+as the table says. From the inventory: every entry must be found at the destination, so a run
+the conversion lost or skipped blocks activation even when everything that survived is correct.
 
 | Class | Examples | Effect |
 |---|---|---|
-| **Fatal** | two non-terminal manifests on one exclusive key; a history record contradicting an abort or exclusion record; an unparseable authoritative record; a failed or undetermined protection check | No activation. The operator resolves it |
+| **Fatal** | two non-terminal manifests on one exclusive key; a history record contradicting an abort or exclusion record; an unparseable authoritative record; a failed or undetermined protection check; **a manifest's fencing token or a node epoch that differs from the source inventory; a source inventory entry with no destination record; no inventory that can be established** | No activation. The operator resolves it |
 | **Repairable** | any missing lock, link, entry, marker or compact record | **No activation.** `apply` is resumed, then `verify` runs again in full |
 | **Unrecoverable history** | versions excluded at migration | Reported; acknowledged by count |
 | **Accepted orphans** | events of excluded versions; `index/` | Reported |
@@ -704,7 +864,7 @@ cannot be undone by deleting anything: cleared ownership, emptied admissions, de
 locks, rewritten manifests. There is no abandon, downgrade or reverse migration.
 
 **Abort criteria**, all before step 7: a fatal finding that cannot be resolved; the recovery
-point not verified; an unexpired lease found; step 0 not in effect for the planned period, or a retained manifest
+point not verified; the source differing from the inventory; an unexpired lease found; step 0 not in effect for the planned period, or a retained manifest
 still eligible for archive under the configured retention.
 
 **A format 1 binary started after activation.** With its credentials revoked it cannot
@@ -736,8 +896,10 @@ Format 2 is the liveness addendum's steady state from its first write.
 | Queue rosters by node liveness | Still a separate, later phase. Roster heartbeats continue |
 
 Ownership requirements this migration places on that workstream: the ownership validity table;
-the message-shaped lock body; `generation` on the manifest; a claim that increments `lease_epoch`
-from whatever value it finds; an admission entry matched by reservation identity. #64 as it
+the message-shaped lock body; `generation` on the manifest; an acquisition that increments `lease_epoch`
+from whatever value it finds, and a conversion that does not; a durable admission identity on the
+roster entry, checked on every roster CAS (plan row 5b); the ownership-specific conversion rules
+and fixtures for the shared migration suite. #64 as it
 stands implements the mixed-format design and would be reworked by its owner. This RFC changes
 that plan on paper and touches neither the addendum nor the pull request.
 
@@ -804,7 +966,18 @@ that plan on paper and touches neither the addendum nor the pull request.
 | An archived run whose history expires after migration | **P.** Its compact record and entries remain; `Wait` answers the outcome |
 | A child whose parent was archived | **D′.** The completion entry is built from the child's own record |
 | An owner with a zero epoch | **E.** Protocol violation: never claimed, reported, released only by an operator |
-| A fencing token through repeated migration attempts | Incremented once, in the CAS that sets `generation`; later attempts skip it; every claim increments |
+| A fencing token through repeated migration attempts | Never changed by conversion, so a retry cannot advance it; every acquisition increments it; verification compares it with the source inventory |
+| A run finished by the real format 1 path, then converted | Its manifest still names its last owner and a `lease_expiry`. Conversion clears both; verification would refuse it otherwise |
+| Verification resumed on another machine, the local report gone | The retained inventory, or one rebuilt from the recovery point. Neither: fatal |
+| A conflict settled at step 6, after the first inventory | The recovery point and inventory are taken again; the source check before step 7 refuses a stale one. Verification then expects the settled run terminal |
+| A heartbeat that finds its roster entry gone while the run's FINISH is committing | No admission is created for a finished run: the manifest is terminal, or the local acquisition is gone by the time the roster CAS runs |
+| A source run missing from the destination, every surviving record valid | Fatal: verification walks the inventory as well as the destination |
+| An archived run with only a history record | A compact record with no token; nothing to compare, and its inventory entry requires only that the record exists |
+| A format 1 lock create landing after activation | A legacy lock: recognized narrowly, the version aborted, the lock deleted under its observed ETag. Malformed bodies fail closed |
+| A delayed release, compensation or heartbeat after the same node re-admitted the run | Refused by admission identity; the successor stays admitted and renewable |
+| A paused owner whose roster entry was reclaimed | **Accepted limitation:** both runs execute. Capacity is a soft limit on execution |
+| A parent link or FINISH event landing after its collection | **Accepted orphan**, removed by the offline sweep |
+| A recovery point older than the liveness records' high-water marks | Held to the inventory's counter and epochs, or stopped for repair |
 | A previously admitted queued run competing after restart | Either may win; capacity holds; no ordering was promised |
 | A pending cancel racing the first upgraded claim | The existing arbiter: a never-started run is settled or started, never both; a started run is cancelled by its claimant |
 | A missing exclusive lock | Recreated, conditionally |
@@ -1006,26 +1179,35 @@ The control is the rule reverted in the editor, the test shown failing, and the 
 | Format record | Each row of the start-up table. Two workers initialize an empty prefix: one record. A lost create response. A prefix holding one object is never initialized | Create without the emptiness check; create unconditionally |
 | Late requests | A format 1 manifest create replayed after conversion, for a version whose lock was deleted: refused | Delete locks before writing exclusion records |
 | | A format 1 CAS and a format 1 conditional lock delete replayed after conversion: refused | Skip the rewrite of an already-unowned manifest; keep the lock body |
-| | A late lock create is aborted by a format 2 scan | — |
+| | An actual format 1 lock create delivered after activation: the scan and a START both recognize it, the version is aborted and the resource is usable again. A resolution delayed past a new START does not delete the new lock. A body that is neither shape is reported and left | Decode strictly, so the legacy lock is unreadable; delete it unconditionally |
 | Single executor | A second `apply` stops on `MIGRATING`. A resume requires the identifier. A lost activation response | Unconditional `MIGRATING` write; treat a lost response as failure |
-| Interruption | `apply` killed after each destructive step, then resumed: one final state; `lease_epoch` incremented exactly once | Increment whenever unowned |
+| Interruption | `apply` killed after each destructive step, then resumed: one final state; every `lease_epoch` equal to its source value | Increment in the conversion CAS |
 | Conversion | History record to compact record, field by field; a record with no halt kind; a child of an archived parent gets its completion entry | Build relationships from links |
 | | A version with both a retained terminal manifest and a history record keeps its manifest and gets a due marker; no compact record is attempted | Convert every history record |
 | | A version with only an event, only a lock, only a link: excluded, never called aborted. The same version with a history record: a compact record | Abort cause on exclusion; skip the history check |
 | | Missing lock recreated; stacked run at its qualified key; two live runs fatal with nothing written | Recreate unconditionally |
 | | Rosters keep capacity and lose admissions; a queued run is admitted afterwards | Keep entries |
+| | A run finished through the real format 1 FINISH path, its manifest retained, converted and verified: unowned, token and outcome unchanged | Leave ownership on terminal manifests: verification fails |
+| | Experimental registrations: a missing counter, a counter below a node's epoch, an unknown record version, an exhausted epoch are each fatal before step 7; a surviving incarnation cannot renew afterwards | Keep the records unread |
 | | A pending cancel and a consumed signal survive: applied once, not redelivered | — |
 | Verification | Each fatal and each repairable finding blocks activation, from a destination built by hand and not by the conversion | — |
 | | Each check fails in its reverse direction: an entry with no record, a marker with no manifest, a link to a finished child | Check forward only |
-| Ownership | Each row of the validity table; a violation is never claimed and does not stop the pass; `release` increments the token | Read owner with zero epoch as unowned |
+| | A destination with one source manifest removed, and one with a history-only run's compact record removed, every other record valid: activation refused. A compact record built from history passes with no token in the inventory | Verify from the destination only; require a token for every inventory entry |
+| | A run settled between the inventory and `apply`: `apply` refuses to create `MIGRATING` until the recovery point and inventory are retaken, and the conversion then verifies | Skip the source check before step 7; reuse the first inventory |
+| | Conversion interrupted and resumed on another machine, with a `generation` 2 manifest whose token regressed injected: activation is refused with no local report; and refused when no inventory can be established | Accept `generation` as evidence of the token |
+| Ownership | Each row of the validity table; a violation is never claimed and does not stop the pass; `release` leaves the token alone, a mutation by the released holder is refused, and the next claim increments | Read owner with zero epoch as unowned; check `lease_epoch` alone in a mutation |
 | | The liveness addendum's tests, minus its mixed-version group | As there |
 | Old binary | A format 1 archive pass over format 2 terminal and compact records deletes nothing | Write the old `completed_at` |
 | | A format 1 store against a format 2 bucket claims nothing by scan, reaps nothing, and cannot start over a held id; a run it starts on a free id is reported and unclaimed. Its version-addressed cancel of a pending run is pinned as a known gap | Bare-version lock body |
 | Queues | Each row of the queue table | As in the liveness workstream |
+| | Release, admission compensation and heartbeat each delayed across a replacement of the admission, separately: the successor stays admitted and renewable. A heartbeat commits and its response is dropped: the next renewal succeeds | Match on version and node name; match the last written timestamp |
+| | A paused owner whose entry was reclaimed in a full queue does not put it back; the run keeps executing, and the unadmitted gauge and both counters move | Re-add a missing job without reading `capacity` |
+| | A heartbeat finds its entry gone and is held before its roster CAS while FINISH flips the manifest and releases the roster: the finished run has no entry afterwards. The same with the re-admission landing first: FINISH's release removes it | Revalidate the owner tuple only; check the local acquisition once, outside the CAS |
+| | A stale holder's heartbeat after a successor admitted the same run: the roster is unchanged, the successor renews, the stale holder stops at revalidation | Let the heartbeat upsert; re-attribute the entry to the caller |
 | START | Each outcome; Not started keeps its lock when a delete fails; Unknown keeps its lock | Release the lock regardless |
 | Abort | An aborter stopped after the record: the next reader writes the marker, then deletes the lock | Delete the lock on sight |
 | FINISH | Competing finishers; fence before terminal; typed outcome before and after the local winner; the relinquish contract row by row | As in *FINISH outcome and recovery* |
-| Discovery | A run finishing between the two listings; a child whose flip was refused stays active; query errors; queries write nothing | Index first; entry before the flip; log and skip |
+| Discovery | A run finishing between the two listings; a child whose flip was refused stays active; a link whose child key holds an abort record is not a child; query errors; queries write nothing | Index first; entry before the flip; log and skip |
 | Bounded `Runs`; `WaitByID` | Newest *n* across two types with active runs, deduplicated, oldest first, on both backends; locks listed once | List the prefix; call `ActiveRuns` then `Runs` |
 | Archive | No manifest past the cutoff is read; a live run's marker survives; a marker over an empty key is kept and reported; a block of unprocessable markers does not stop later work | Bucket by day; delete the marker; stop at the first failure |
 | History | Event absent: reconstructed and flagged. Event read fails: the error propagates. A reconstruction never replaces a record | Reconstruct on any error; write unconditionally |
@@ -1084,23 +1266,32 @@ and `verify` on a copy of the real bucket, which sets the window.
 
 ## Implementation Plan
 
-Each row is its own pull request, reviewable alone, updating the documents it touches. None is
-begun, and this list authorizes none.
+Each row is its own pull request, reviewable alone, updating the documents it touches. This list
+authorizes none. As of revision 7: row 1 is merged as #73, with its run against a real bucket from
+two regions still owed; row 2 is #71 (the acquisition model, merged) with #75 (execution
+registration) open on top of it; row 3's design note is #72 and its code waits for row 2. No
+format 2 row is begun, and none begins before this revision is approved.
 
 | # | Pull request | Kind | Depends on |
 |---|---|---|---|
 | 1 | `storageprobe` LIST, key-scoped delete denial (measured by hand; automated here), revocation and lifecycle checks; `fake.S3` pagination, denial and held requests | independent | — |
-| 2 | Local execution identity: identified reservations, the running registration until return, owned → deferred in one step, queue release by identity. With the liveness workstream | independent fix | — |
+| 2 | Local execution identity: identified reservations, the running registration until return, owned → deferred in one step, queue release by identity as far as one process can check it. #71 and #75. The durable half of queue identity is row 5b | independent fix | — |
 | 3 | FINISH outcome, local precedence and recovery. Design note first | independent fix | 2 |
 | 4 | The format record and fresh-prefix initialization | format 2 | — |
-| 5 | Epoch-based ownership: the validity table, the lock body, `generation`. Owned by the liveness workstream | format 2 | 2, 4 |
-| 6 | Permanent occupation: abort arbitration, START outcomes. Reuses #59's concurrent writes and tests | format 2 | 4, 5 |
+| 5 | Epoch-based ownership: the validity table, the lock body and its legacy-lock rule, `generation`. Owned by the liveness workstream | format 2 | 2, 4 |
+| 5b | Durable queue admission identity: the entry's shape, checked admission, compensation, release and heartbeat, no re-add over capacity. Owned by the liveness workstream | format 2 | 2, 4 |
+| 6 | Permanent occupation: abort arbitration, START outcomes. Reuses #59's concurrent writes and tests. Starts after the shared schema of rows 4, 5 and 5b is reviewed together | format 2 | 4, 5, 5b |
 | 7 | Committed discovery: resource entry at FINISH, child completion and link eviction, read paths, query error propagation | format 2 | 3, 4 |
 | 8 | Bounded `Runs` on both backends | format 2 | 7 |
 | 9 | Archive: stamped markers, compaction in place, history reconstruction, progress. Design note first | format 2 | 3, 4, 7 |
 | 10 | Administrative `settle`. `release` is accepted but may be left out to reduce work; without it a run in an invalid ownership state stays reported and unclaimed until `settle` ends it | format 2 | 5, 9 |
-| 11 | The migration tool, its independent verification, the runbook | migration | 4–10 |
-| 12 | Activation: the library constructs the format 2 store, and the format 1 store is deleted in the same change | activation | all above |
+| 11 | The migration tool, the source inventory and independent verification, the runbook. The liveness workstream supplies the ownership conversion rules and fixtures | migration | 4–10 |
+| 12 | Activation: the library constructs the format 2 store, and the format 1 store is deleted in the same change. Approved jointly, after the storage, migration, recovery, correctness and performance checks pass | activation | all above |
+**Who defines the shared records.** This workstream owns the format record, permanent START
+occupation, the discovery entries and queries, archive, administrative settlement, the migration
+tool and the runbook. The liveness workstream proposes the lock message, the manifest's
+`generation` and ownership fields, and the admission identity. The three are one schema and are
+reviewed together before row 6.
 
 **How development stays safe without a compatibility path.** Rows 4–10 build the format 2 store
 as its own implementation of `Store`, exercised only against fresh fake and scratch prefixes. The
@@ -1154,7 +1345,27 @@ parent-and-child and deployment sections.
 | Overwrite protection | **No object lock.** The suite-wide guard plus detection. Object lock was measured: it makes an overwrite recoverable but keeps a version for every rewrite, can only be enabled at bucket creation, and cannot be turned off. A periodic bucket snapshot is the fallback if recoverability is wanted later |
 | Key revocation and LIST completeness | Probe both before implementation starts |
 
+### Decided on 2026-12-21
+
+| | Decision |
+|---|---|
+| Row 2 | #71 carries the acquisition model and #75 the execution registration (the liveness review's A4). The liveness workstream does not build a second one |
+| Relinquishing | One step from owned to deferred, a checked release, and no redispatch here until the run's goroutine has returned and the retry hold has passed |
+| Incomplete protection checks | Withhold approval, exactly as a failed one does |
+
+### Accepted on 2026-12-21, from revision 7
+
+| | Decision |
+|---|---|
+| `lease_epoch` | Preserved through conversion and through administrative `release`; incremented only by an acquisition |
+| Queue guarantee | A durable admission identity as its own change (row 5b). Execution capacity is a soft limit |
+| A live owner that lost its admission | Keeps executing. It may be admitted again only as a new admission, never from a heartbeat and never beside a successor's entry. Unadmitted execution is measured |
+| Verification across a machine change | An independent source inventory, bound to the migration identifier and kept with the recovery point, checked in both directions; no activation without it |
+| Late format 1 locks | The narrow legacy-lock rule; malformed data fails closed |
+| Shared records | Discovery owns the format record; liveness proposes the lock message, `generation`, the ownership fields and the admission identity; reviewed together before row 6 |
+| Activation | Approved jointly |
+
 ### Open
 
-None. Cross-region LIST behaviour is the one storage property still unmeasured, and the first
-pull request automates it with the other probes.
+Cross-region LIST behaviour is still unmeasured, and no probe has run against a real bucket from
+two regions; row 1 automates the check and the run is owed.
