@@ -277,7 +277,9 @@ type Run struct {
 	iterated bool
 
 	// reservation is the lease acquisition this process executes the run under: process-local,
-	// and nil on a backend without leases.
+	// and nil on a backend without leases. On a lease backend every run handed to the run loop
+	// carries one (an owned START, a claim and a cancel's claim each set it): a registered run
+	// without one is stopped as having lost its lease (cancelUnleased).
 	reservation *reservation
 
 	// unstarted is set on a run a settle finishes without executing it, so its FINISH is refused

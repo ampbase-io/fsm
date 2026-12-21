@@ -1090,10 +1090,13 @@ func (s *objectStore) ForgetRun(run Run) error {
 
 	ctx, cancel := context.WithTimeout(context.Background(), leaseReleaseTimeout)
 	defer cancel()
-	if _, relinquished := s.relinquish(ctx, r); !relinquished && !s.deferClaim(r) {
+	if _, relinquished := s.relinquish(ctx, r); relinquished {
+		s.retryLater(r)
 		return nil
 	}
-	s.retryLater(r)
+	if s.deferClaim(r) {
+		s.retryLater(r)
+	}
 	return nil
 }
 

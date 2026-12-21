@@ -66,6 +66,7 @@ func peerHandsBack(t *testing.T, s *objectStore, version ulid.ULID) {
 // claims the same run again, and its refused write leaves the new lease alone. Object backend
 // only: BoltDB has no leases.
 func TestStaleHolderIsFencedFromSuccessorsLease(t *testing.T) {
+	t.Parallel()
 	h := newLeaseHarness(t)
 	s := h.store("node-a", 10*time.Second)
 	ctx := context.Background()
@@ -135,10 +136,12 @@ func countingFSM(t *testing.T, m *Manager, action string, entered chan<- struct{
 // TestResumeDoesNotRedispatchExecutingRun verifies a run registered as executing is not
 // dispatched a second time in the same process.
 func TestResumeDoesNotRedispatchExecutingRun(t *testing.T) {
+	t.Parallel()
 	runBackends(t, testResumeDoesNotRedispatchExecutingRun)
 }
 
 func testResumeDoesNotRedispatchExecutingRun(t *testing.T, b *backend) {
+	t.Parallel()
 	ctx := context.Background()
 	m, _ := b.newManager(nil)
 
@@ -183,6 +186,7 @@ func testResumeDoesNotRedispatchExecutingRun(t *testing.T, b *backend) {
 // writes nothing for it, and the pass after the goroutine returns claims and executes it. Object
 // backend only: BoltDB dispatches a run again only through Resume, covered above.
 func TestUnwindingRunIsNotClaimed(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	b := newObjectBackendWith(t, func(cfg *ObjectStorageConfig) {
 		// The test drives the heartbeat and the claim pass itself.
@@ -238,6 +242,7 @@ func TestUnwindingRunIsNotClaimed(t *testing.T) {
 // same run frees nothing. The manifest release fails throughout, so the manifest still names this
 // node and only the slot keeps a claim pass from taking the run.
 func TestDeferredSlotHasTwoHolds(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name        string
 		first, last func(*objectStore, *reservation)
@@ -246,6 +251,7 @@ func TestDeferredSlotHasTwoHolds(t *testing.T) {
 		{"retry hold cleared last", (*objectStore).endExecution, (*objectStore).clearDeferral},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			h := newLeaseHarness(t)
 			s := h.store("node-a", 10*time.Second)
 			ctx := context.Background()
@@ -302,6 +308,7 @@ func TestDeferredSlotHasTwoHolds(t *testing.T) {
 // TestRelinquishLeavesTerminalManifest verifies a release that meets a finished run writes
 // nothing and hands the terminal manifest back, where a live run's release hands back none.
 func TestRelinquishLeavesTerminalManifest(t *testing.T) {
+	t.Parallel()
 	h := newLeaseHarness(t)
 	s := h.store("node-a", 10*time.Second)
 	ctx := context.Background()
@@ -337,6 +344,7 @@ func TestRelinquishLeavesTerminalManifest(t *testing.T) {
 // the slot taken, so the run this node cannot decode is not claimed straight back. Object backend
 // only: BoltDB has no claim to defer.
 func TestForgetRunLeavesNoGapForAClaim(t *testing.T) {
+	t.Parallel()
 	h := newLeaseHarness(t)
 	s := h.store("node-a", 10*time.Second)
 	ctx := context.Background()
@@ -375,6 +383,7 @@ func TestForgetRunLeavesNoGapForAClaim(t *testing.T) {
 // leaves the entry, which is the later acquisition's admission, so the queue's capacity holds.
 // Object backend only: BoltDB's queue is a per-process count with no entries to match.
 func TestQueueReleaseSparesSuccessorsAdmission(t *testing.T) {
+	t.Parallel()
 	h := newLeaseHarness(t)
 	s := h.queueStore("node-a", 10*time.Second, map[string]int{"deploys": 1})
 	ctx := context.Background()
@@ -415,6 +424,7 @@ func TestQueueReleaseSparesSuccessorsAdmission(t *testing.T) {
 // about to remove; and that an entry whose release failed is left to lapse, not refreshed by the
 // heartbeat.
 func TestRelinquishHoldsSlotThroughQueueRelease(t *testing.T) {
+	t.Parallel()
 	h := newLeaseHarness(t)
 	s := h.queueStore("node-a", 10*time.Second, map[string]int{"deploys": 1})
 	ctx := context.Background()
