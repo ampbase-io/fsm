@@ -3,14 +3,20 @@
 |               |                                                                          |
 |---------------|--------------------------------------------------------------------------|
 |**Created**    |2026-12-19                                                                |
-|**Revision**   |6, condensed                                                              |
+|**Revision**   |7, condensed                                                              |
 |**Status**     |Draft, for review. Design only: nothing here is implemented               |
 |**Owner**      |JP                                                                        |
-|**Baseline**   |`main` at `4a0a445`. #54, #59 and #64 are open and are not baseline       |
+|**Baseline**   |`main` at `442b76a`. #54, #59 and #64 are open and are not baseline       |
 |**Detail**     |[Reference](rfc-object-storage-commit-and-discovery-reference.md): every table, case, test and cost figure|
 
 This is the whole proposal at reading length. Each section ends with the name of the reference
 section that holds its detail.
+
+Revision 7 answers the node-liveness workstream's review of revision 6. The model and the offline
+migration are unchanged. What changed: conversion clears ownership on finished runs too and never
+changes a fencing token; verification checks tokens against an independent inventory of the
+source; a lock written late by the old fleet has a defined recovery; queue admissions get a
+durable identity; and two guarantees are stated more narrowly. *Reference: Changes in revision 7.*
 
 ## Overview
 
@@ -119,16 +125,19 @@ The procedure:
    stops deleting things. (Longer than the wait is not enough: runs already older than the new
    value would still be collected.)
 2. Run `inspect` against the live bucket. It reports size, an estimated window, and conflicts.
-3. Stop everything. Revoke the old credentials. Take a backup and check it.
+3. Stop everything. Revoke the old credentials. Take a backup and check it. Record an inventory
+   of every run's fencing token with the backup.
 4. Run `apply`: it validates, converts every record, and stops on anything it cannot resolve.
 5. Set the new worker credentials and bucket protections.
-6. Run `verify`: a separate, read-only check of every record in both directions.
+6. Run `verify`: a separate, read-only check of every record in both directions, and of every
+   fencing token against the inventory. Without the inventory it refuses.
 7. Activate, revoke the migration credential, start one worker, check it, start the rest.
 
 What conversion does: every archived run gets its permanent outcome record and index entries
 (a finished run whose manifest still exists keeps the manifest);
-every active run is made unowned so an upgraded worker picks it up where it left off; stale
-locks and links are cleaned; queue capacity is kept and admissions are cleared.
+every run is made unowned, so an upgraded worker picks an active one up where it left off;
+fencing tokens are kept exactly as they were; stale locks and links are cleaned; queue capacity
+is kept and admissions are cleared.
 
 Estimated window, not yet measured, for conversion plus verification:
 
@@ -185,12 +194,18 @@ Risks that remain and are accepted or need a decision:
   delete.
 - **Two live runs on one resource** left by defect 4 stop the migration until an operator ends
   one by name. The tool never chooses.
+- **Queue capacity limits admissions, not running work.** A paused worker can lose its queue
+  slot to another run and keep executing its own. Format 2 stops a stale worker from damaging
+  the roster; it does not stop the overlap. Accepted, as today.
+- **One run can briefly execute in two processes** between a node being fenced and noticing.
+  Every write to the run's record is refused for the stale one; what a transition does outside
+  the bucket needs to be idempotent or to check the fencing token.
 
 *Reference: Correctness (storage properties, Cases), Regression tests.*
 
 ## Implementation Plan
 
-Twelve pull requests, each separate. None is started.
+Thirteen pull requests, each separate. Rows 1 to 3 are in flight; no format 2 row is started.
 
 | # | Pull request |
 |---|---|
@@ -199,13 +214,14 @@ Twelve pull requests, each separate. None is started.
 | 3 | FINISH outcome and recovery |
 | 4 | The format record |
 | 5 | Node-epoch ownership (liveness workstream) |
+| 5b | Durable queue admission identity (liveness workstream) |
 | 6 | Permanent occupation and START arbitration |
 | 7 | Committed discovery |
 | 8 | Bounded `Runs` |
 | 9 | Archive |
 | 10 | Administrative `settle` (`release` accepted, may be left out) |
 | 11 | Migration tool, verification, runbook |
-| 12 | Activation: switch to format 2 and delete format 1 |
+| 12 | Activation: switch to format 2 and delete format 1. Approved jointly |
 
 Rows 1–3 are useful on today's format. Rows 4–11 build format 2 as a separate store that only
 tests can reach, so `main` stays releasable until row 12.
@@ -221,5 +237,14 @@ no queue order promised after cutover; administrative `release` accepted and opt
 first delivery; key revocation and LIST completeness probed before implementation starts; no
 Object Lock, with a test-suite guard plus detection covering overwrites.
 
-Open: none. Cross-region LIST behaviour is the one storage property still unmeasured; the first
-pull request automates it with the other probes.
+Decided on 2026-12-21: row 2 is #71 plus #75; a protection check that could not complete
+withholds approval.
+
+Proposed in revision 7, awaiting the owner: fencing tokens preserved through conversion; a
+durable queue admission identity as its own row, with execution capacity a soft limit; an
+independent source inventory required for verification; a narrow recovery rule for late format 1
+locks; the shared lock, manifest and roster schema reviewed jointly before START arbitration;
+joint approval of activation.
+
+Open: cross-region LIST behaviour is still unmeasured; the first pull request automates it and
+the real-bucket run is owed.
