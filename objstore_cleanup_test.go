@@ -79,13 +79,17 @@ func TestFailedCleanupDoesNotRepeatFinalizers(t *testing.T) {
 			s3 := fake.NewS3(t)
 			reader := sdkmetric.NewManualReader()
 			logs := &logCapture{}
+			cfg := &ObjectStorageConfig{
+				Bucket:              s3.Bucket(),
+				Client:              s3.Client(),
+				WaitPollInterval:    time.Millisecond,
+				WaitPollMaxInterval: 10 * time.Millisecond,
+			}
+			// A heartbeat that sweeps the run between its FINISH and its last step stops it before
+			// it observes its outcome, and one's PUT would clear the fault armed for the record.
+			quietLeases(cfg)
 			m, err := New(Config{
-				ObjectStorage: &ObjectStorageConfig{
-					Bucket:              s3.Bucket(),
-					Client:              s3.Client(),
-					WaitPollInterval:    time.Millisecond,
-					WaitPollMaxInterval: 10 * time.Millisecond,
-				},
+				ObjectStorage: cfg,
 				NodeID:        "node-1",
 				Logger:        slog.New(slog.NewTextHandler(logs, nil)),
 				MeterProvider: sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader), sdkmetric.WithView(durationView)),
