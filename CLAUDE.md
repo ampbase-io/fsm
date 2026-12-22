@@ -140,7 +140,9 @@ backend's distributed-execution design is the active work.
   process stand until they are stale, for the same node id's next process too.
 - `objstore_node.go` — the node's registration: `register`, the timer that ends one gone unrenewed
   (`lapse`: at `registration.until`, a tenth of the lease before peers may fence it, on the monotonic
-  clock from the sending of the last acknowledged renewal), the renewal goroutine (`maintain`,
+  clock from the sending of the last acknowledged renewal; the next registration then waits, tick by
+  tick, while a run is still returning and the record still keeps peers off, `errRunsReturning`: a
+  later epoch is a death, so peers would take the run at once), the renewal goroutine (`maintain`,
   apart from the coordination loop, which a claim pass can hold up), `fence`/`judge` for a peer's
   death, and `handOver` at Close. `registration` and `retired` live under `leaseMu` with the slots:
   `reserve` pins the current registration on the acquisition, and `loseRegistration` ends it and

@@ -154,8 +154,8 @@ func TestRegistrationIsCountedOnFromTheLastAnswer(t *testing.T) {
 }
 
 // TestLateRenewalDoesNotReinstate verifies a renewal that lands once the registration has lapsed
-// gives nothing back: its leases have ended and their runs were stopped. The same tick registers the
-// node at a new epoch, under which it may claim them again.
+// gives nothing back: its leases have ended and their runs were stopped. The node registers at a new
+// epoch once they have returned, and may claim them again under it.
 func TestLateRenewalDoesNotReinstate(t *testing.T) {
 	t.Parallel()
 	h := newNodeHarness(t)
@@ -170,6 +170,15 @@ func TestLateRenewalDoesNotReinstate(t *testing.T) {
 	}))
 	h.self.maintain(context.Background())
 
+	if now := h.self.currentRegistration(); now != nil {
+		t.Fatalf("the registration is %v with the run's goroutine still running, want none", now)
+	}
+	if got := slot(h.self, run.StartVersion); got != leaseUnwinding {
+		t.Errorf("the run's slot is %v, want its goroutine's until it returns", got)
+	}
+	h.self.endExecution(run.token)
+	h.self.maintain(context.Background())
+
 	now := h.self.currentRegistration()
 	if now == nil || now.epoch <= before.epoch {
 		t.Fatalf("the registration is %v after %v, want a later one", now, before)
@@ -177,17 +186,13 @@ func TestLateRenewalDoesNotReinstate(t *testing.T) {
 	if got := h.node("self").live; got.GetEpoch() != now.epoch || got.GetFenced() {
 		t.Errorf("the record is %v, want epoch %d", got, now.epoch)
 	}
-	if got := slot(h.self, run.StartVersion); got != leaseUnwinding {
-		t.Errorf("the run's slot is %v, want its goroutine's until it returns", got)
-	}
-	if claimed := h.claim(); len(claimed) != 0 {
-		t.Errorf("claimed %v with the run's goroutine still running", claimed)
-	}
-	if h.self.endExecution(run.token); len(h.claim()) != 1 {
+	if len(h.claim()) != 1 {
 		t.Error("the run was not claimed again once its goroutine had returned")
 	}
-	if lost := counterValue(t, collect(t, h.reader), "fsm.lease.renewals", attrLeaseResult, "lost"); lost != 1 {
-		t.Errorf("%d registrations counted lost, want 1", lost)
+	for result, want := range map[string]int64{"lost": 1, "extended": 0} {
+		if got := counterValue(t, collect(t, h.reader), "fsm.lease.renewals", attrLeaseResult, result); got != want {
+			t.Errorf("%d renewals counted %s, want %d", got, result, want)
+		}
 	}
 }
 
@@ -274,5 +279,65 @@ func TestLateHeartbeatIsWarnedOf(t *testing.T) {
 		if got := strings.Count(logged.String(), "HeartbeatPeriod is too long"); got != warned {
 			t.Errorf("a heartbeat of %v is warned of %d times, want %d", heartbeat, got, warned)
 		}
+	}
+}
+
+// TestRegistrationWaitsForTheRunsItStopped verifies a node whose registration lapsed does not publish
+// the next one while a run it stopped is still returning and its record still keeps peers off: they
+// take a later epoch for the death of the last, and would run the transition beside it.
+func TestRegistrationWaitsForTheRunsItStopped(t *testing.T) {
+	t.Parallel()
+	for name, tc := range map[string]struct {
+		then  func(t *testing.T, h *nodeHarness, run Run)
+		waits bool
+	}{
+		"still returning": {then: func(*testing.T, *nodeHarness, Run) {}, waits: true},
+		"returned":        {then: func(_ *testing.T, h *nodeHarness, run Run) { h.self.endExecution(run.token) }},
+		"record expired":  {then: func(t *testing.T, h *nodeHarness, _ Run) { expireRecord(t, h.self) }},
+		"record fenced": {then: func(_ *testing.T, h *nodeHarness, _ Run) {
+			h.rewriteNode("self", func(l *fsmv1.NodeLiveness) { l.Fenced = true })
+		}},
+		"wall clock set back": {then: func(_ *testing.T, h *nodeHarness, run Run) {
+			h.rewriteNode("self", func(l *fsmv1.NodeLiveness) { l.Expiry = time.Now().Add(time.Hour).UnixMilli() })
+			h.self.leaseMu.Lock()
+			defer h.self.leaseMu.Unlock()
+			run.token.(*acquisition).registration.until = time.Now().Add(-time.Minute)
+		}},
+		"run of an earlier registration": {then: func(t *testing.T, h *nodeHarness, _ Run) {
+			h.rewriteNode("self", func(l *fsmv1.NodeLiveness) { l.Fenced = true })
+			h.self.maintain(context.Background())
+			h.self.extendRegistration(time.Now())
+			eventually(t, 5*time.Second, func() bool { return h.self.currentRegistration() == nil }, "the second registration never lapsed")
+		}},
+		// Peers never take a missing record for a death, so nothing else would free the node's runs.
+		"record deleted": {then: func(t *testing.T, h *nodeHarness, _ Run) {
+			if err := h.self.deleteObject(context.Background(), h.self.nodeKey("self")); err != nil {
+				t.Fatalf("failed to delete the record: %v", err)
+			}
+		}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			h := newNodeHarness(t)
+			ctx := context.Background()
+			run := startRun(t, h.self, "stopping")
+			if !h.self.beginExecution(run.token) {
+				t.Fatal("failed to begin the run")
+			}
+			h.self.extendRegistration(time.Now())
+			eventually(t, 5*time.Second, func() bool { return h.self.currentRegistration() == nil }, "the registration never lapsed")
+
+			tc.then(t, h, run)
+			h.self.maintain(ctx)
+			if registered := h.self.currentRegistration() != nil; registered == tc.waits {
+				t.Fatalf("registered again=%v, want %v", registered, !tc.waits)
+			}
+			if !tc.waits {
+				return
+			}
+			if claimed, err := h.peer.claimRuns(ctx, []fsmKey{deployKey}); err != nil || len(claimed) != 0 {
+				t.Errorf("a peer claimed %v (err=%v) while the run was still returning", claimed, err)
+			}
+		})
 	}
 }
