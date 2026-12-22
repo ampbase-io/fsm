@@ -13,6 +13,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	fsmv1 "github.com/ampbase-io/fsm/gen/fsm/v1"
@@ -215,6 +216,9 @@ type objectStore struct {
 	finishMu sync.Mutex
 	finishes map[ulid.ULID]*runFinish
 
+	// failedScan is the resource type whose scan ended the last claim pass that failed.
+	failedScan atomic.Pointer[string]
+
 	// The archive loop's lifecycle. archiveCancel stops it (from Close); archiveDone closes when
 	// it has exited, so Close blocks until the in-flight pass returns; archiveCh is a test-only
 	// signal that wakes the loop between intervals. (boltStore overloads one archiveCh for both
@@ -262,9 +266,13 @@ func newObjectStore(ctx context.Context, logger *slog.Logger, instruments *instr
 	}
 	s.settled = sync.NewCond(&s.leaseMu)
 
-	// A START's own check does not cover it: a node writes this key before it has any run.
+	// A START's own check does not cover these: a node writes the first before it has any run, and
+	// no run could be admitted to a queue whose key does not fit.
 	if key := s.nodeKey(nodeID); len(key) > maxKeyBytes {
 		return nil, fmt.Errorf("node id is too long: its %d-byte key exceeds storage's limit of %d", len(key), maxKeyBytes)
+	}
+	if err := s.checkQueueKeysFit(); err != nil {
+		return nil, err
 	}
 
 	// Before the first goroutine and the first write: a refused store leaves nothing behind.
