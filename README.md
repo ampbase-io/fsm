@@ -249,10 +249,10 @@ and `Region` are then the client's. The client must address the bucket path-styl
 `New` reads the prefix's format record before it starts, and gives an empty prefix one. It returns
 an error matching `fsm.ErrStorageFormat` for a prefix on another storage format, one being
 converted, and one that holds objects and no record; trying again finds the same. Any other error
-from the check means storage failed or did not answer, and may pass. The record is the object
-`format` under the prefix, written once: no S3 lifecycle rule may expire it. v0.1.x does not read
-the record, and neither does v0.2.0-alpha.0, so nothing stops either running on a newer version's
-prefix: never let one share it.
+from the check means storage failed, did not answer or gave an answer that cannot be used, and may
+pass. The record is the object `format` under the prefix, written once: no S3 lifecycle rule may
+expire it. v0.1.x does not read the record, and neither does v0.2.0-alpha.0, so nothing stops
+either running on a newer version's prefix: never let one share it.
 
 Each `Manager` registers its `Config.NodeID` under the prefix and renews that one record for all of
 its runs; peers take them once the record has expired and they have fenced it, or at once after a

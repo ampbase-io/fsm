@@ -146,8 +146,8 @@ backend's distributed-execution design is the active work.
   any 200 as an empty one. Any object refuses a prefix with no record, `storageprobe`'s leftovers and a
   console's folder marker included: never skip a key by name. A create that did not succeed settles nothing — the record,
   read again, says who won — and neither does a listing with objects in it, which may be a peer's
-  record. Only a permanent refusal wraps `ErrStorageFormat`; storage that failed or did not answer
-  within the check's deadline does not. `testdata/format1.json` is what v0.1.0 wrote:
+  record. Only a permanent refusal wraps `ErrStorageFormat`; storage that failed, did not answer
+  within the check's deadline, or answered with what is no listing or no record does not. `testdata/format1.json` is what v0.1.0 wrote:
   never regenerate it with a later build.
 - `coordinate.go` — the lease-coordinated background loop (`leaseCoordinator`): heartbeat
   (refresh queue rosters, sweep for lost leases and cancels), jittered claim pass, event-driven wakeups.
