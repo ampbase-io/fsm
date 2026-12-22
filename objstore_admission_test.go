@@ -1,8 +1,10 @@
 package fsm
 
 import (
+	"bytes"
 	"context"
 	"fmt"
+	"io"
 	"net/http"
 	"slices"
 	"testing"
@@ -178,6 +180,121 @@ func TestUnansweredAdmission(t *testing.T) {
 	})
 }
 
+// keeps is a fault on a write that has yet to land when its sender is told of a failure: late sends it,
+// and returns the status storage answers.
+func keeps(late *func() int) func(*http.Request, sender) (*http.Response, error) {
+	return func(req *http.Request, send sender) (*http.Response, error) {
+		body, err := io.ReadAll(req.Body)
+		if err != nil {
+			return nil, err
+		}
+		kept := req.Clone(context.Background())
+		kept.Body = io.NopCloser(bytes.NewReader(body))
+		*late = func() int {
+			resp, err := send(kept)
+			if err != nil {
+				return 0
+			}
+			resp.Body.Close()
+			return resp.StatusCode
+		}
+		return reply(req, unanswered, ""), nil
+	}
+}
+
+// TestLateAdmissionCannotLand has storage apply an admission after its node gave up on it, under
+// ETags of both kinds: one for every write, and the body's MD5, which comes back with the body.
+// Whatever became of the roster in between, no entry nobody holds appears on it.
+func TestLateAdmissionCannotLand(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	// claimFails has self claim run, and give up on an admission that storage has yet to apply.
+	claimFails := func(h *nodeHarness, late *func() int) Run {
+		run := startQueuedRun(h.t, h.peer, "late", "deploys")
+		h.next(putRoster, keeps(late))
+		if claimed := h.claim(); len(claimed) != 0 {
+			h.t.Fatalf("claimed %v on an admission nobody confirmed", claimed)
+		}
+		return run
+	}
+	peerRuns := func(h *nodeHarness, run Run) {
+		h.t.Helper()
+		claimed, err := h.peer.claimRuns(ctx, []fsmKey{deployKey})
+		if err != nil || len(claimed) != 1 {
+			h.t.Fatalf("the peer claimed %v: %v", claimed, err)
+		}
+		run.token = claimed[0].resource.token
+		finishRun(h.t, h.peer, run)
+	}
+	for _, tc := range []struct {
+		name string
+		do   func(h *nodeHarness, late *func() int)
+	}{
+		{name: "no roster yet", do: func(h *nodeHarness, late *func() int) { claimFails(h, late) }},
+		{name: "a drained roster", do: func(h *nodeHarness, late *func() int) {
+			h.rewriteRoster(evict)
+			claimFails(h, late)
+		}},
+		{name: "run by a peer meanwhile", do: func(h *nodeHarness, late *func() int) {
+			h.rewriteRoster(evict)
+			peerRuns(h, claimFails(h, late))
+		}},
+		// The run is not admitted again in the heartbeat that finds its entry missing.
+		{name: "a re-admission", do: func(h *nodeHarness, late *func() int) {
+			run := h.admitted("late")
+			h.rewriteRoster(evict)
+			h.nth(putRoster, 2, keeps(late))
+			h.self.heartbeatQueues(ctx)
+			h.next(getRun(run), answers(unanswered, ""))
+			h.self.heartbeatQueues(ctx)
+		}},
+	} {
+		for _, content := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/content=%t", tc.name, content), func(t *testing.T) {
+				t.Parallel()
+				h := newBareHarness(t)
+				h.s3.ContentETags = content
+				h.peer = h.queueStore("peer", time.Minute, map[string]int{"deploys": 4})
+				h.self = h.open(nil)
+				var late func() int
+				tc.do(h, &late)
+				if late == nil {
+					t.Fatal("no admission was kept back")
+				}
+				if jobs := h.roster(); len(jobs) != 0 {
+					t.Fatalf("the roster is %v before the late admission", jobs)
+				}
+				if status, jobs := late(), h.roster(); status != http.StatusPreconditionFailed || len(jobs) != 0 {
+					t.Errorf("the late admission was answered %d and left %v, want it refused", status, jobs)
+				}
+			})
+		}
+	}
+}
+
+// TestRosterNeverRepeats verifies a run that comes and goes does not bring the roster back to the
+// bytes it had.
+func TestRosterNeverRepeats(t *testing.T) {
+	t.Parallel()
+	h := newNodeHarness(t)
+	seen := map[string]bool{}
+	for i := range 3 {
+		run := h.admitted(fmt.Sprintf("run-%d", i))
+		if err := appendFinished(h.self, run); err != nil {
+			t.Fatal(err)
+		}
+		h.self.endExecution(run.token)
+		body, _, err := h.peer.getObject(context.Background(), h.peer.queueKey("deploys"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if seen[string(body)] {
+			t.Fatalf("round %d: the drained roster is %x again", i, body)
+		}
+		seen[string(body)] = true
+	}
+}
+
 // TestHeartbeatKeepsAdmission verifies a heartbeat goes by the admission's identity and not by the
 // time it last wrote: one whose answer was lost costs the next nothing, and an entry this node was
 // late to renew is still its own while nobody has reclaimed it.
@@ -296,7 +413,7 @@ func TestReadmissionMeetsFinish(t *testing.T) {
 		// cross arranges for finish to run during the heartbeat that admits the run again.
 		cross func(h *nodeHarness, run Run, finish func())
 	}{
-		// The heartbeat reads the roster once to renew, and the re-admission reads it again.
+		// The heartbeat reads and writes the roster once to renew, and the re-admission does again.
 		{name: "finished before the roster is read", cross: func(h *nodeHarness, _ Run, finish func()) {
 			h.nth(getRoster, 2, after(finish))
 		}},
@@ -304,18 +421,18 @@ func TestReadmissionMeetsFinish(t *testing.T) {
 			h.next(getRun(run), after(finish))
 		}},
 		{name: "finished once the entry is on the roster", cross: func(h *nodeHarness, _ Run, finish func()) {
-			h.next(putRoster, func(req *http.Request, send sender) (*http.Response, error) {
+			h.nth(putRoster, 2, func(req *http.Request, send sender) (*http.Response, error) {
 				resp, err := send(req)
 				finish()
 				return resp, err
 			})
 		}},
-		// FINISH finds no entry and writes nothing, so the write lands on the roster it read.
+		// FINISH finds no entry, and writes the roster so that the write is refused.
 		{name: "finished between the read and the write", cross: func(h *nodeHarness, _ Run, finish func()) {
-			h.next(putRoster, after(finish))
+			h.nth(putRoster, 2, after(finish))
 		}},
 		{name: "finished between the read and an unanswered write", cross: func(h *nodeHarness, _ Run, finish func()) {
-			h.next(putRoster, func(req *http.Request, send sender) (*http.Response, error) {
+			h.nth(putRoster, 2, func(req *http.Request, send sender) (*http.Response, error) {
 				finish()
 				return losesAnswer(unanswered)(req, send)
 			})
@@ -381,7 +498,7 @@ func TestReadmissionMeetsLostLease(t *testing.T) {
 			h := newNodeHarness(t)
 			run := h.admitted("lost")
 			h.rewriteRoster(evict)
-			h.next(putRoster, tc.cross(func() { h.self.loseRegistration() }))
+			h.nth(putRoster, 2, tc.cross(func() { h.self.loseRegistration() }))
 
 			h.self.heartbeatQueues(context.Background())
 			if got := slot(h.self, run.StartVersion); got != leaseUnwinding {
@@ -395,6 +512,47 @@ func TestReadmissionMeetsLostLease(t *testing.T) {
 				t.Errorf("the run's goroutine returned, and it keeps a slot: %v", jobs)
 			}
 		})
+	}
+}
+
+// TestReadmissionAfterAFailedRemoval has a run's goroutine fail to give back the entry a
+// re-admission has just added: the re-admission, which knows by then that nobody holds it, does.
+func TestReadmissionAfterAFailedRemoval(t *testing.T) {
+	t.Parallel()
+	h := newNodeHarness(t)
+	run := h.admitted("lost")
+	h.rewriteRoster(evict)
+	h.nth(putRoster, 2, func(req *http.Request, send sender) (*http.Response, error) {
+		resp, err := send(req)
+		h.self.loseRegistration()
+		h.next(getRoster, answers(unanswered, ""))
+		h.self.endExecution(run.token)
+		if jobs := h.roster(); len(jobs) != 1 {
+			t.Errorf("the roster is %v, want the entry whose removal failed", jobs)
+		}
+		return resp, err
+	})
+	h.self.heartbeatQueues(context.Background())
+	if jobs := h.roster(); len(jobs) != 0 {
+		t.Errorf("a run nobody holds keeps a slot: %v", jobs)
+	}
+}
+
+// TestFinishedRunLeavesItsQueueOnce verifies a run's goroutine does not ask for what its FINISH
+// has given back.
+func TestFinishedRunLeavesItsQueueOnce(t *testing.T) {
+	t.Parallel()
+	h := newNodeHarness(t)
+	run := h.admitted("finished")
+	sent := h.sentBy(func() {
+		if err := appendFinished(h.self, run); err != nil {
+			t.Error(err)
+		}
+		h.self.endExecution(run.token)
+	})
+	sent = slices.DeleteFunc(sent, func(name string) bool { return name != getRoster && name != putRoster })
+	if want := []string{getRoster, putRoster}; !slices.Equal(sent, want) {
+		t.Errorf("the run's end sent %q to the roster, want %q", sent, want)
 	}
 }
 
@@ -443,7 +601,8 @@ func TestReadmissionAsksTheManifest(t *testing.T) {
 			h.rewriteRoster(evict)
 			disturb(h, run)
 			sent := h.sentBy(func() { h.self.heartbeatQueues(context.Background()) })
-			if slices.Contains(sent, putRoster) || len(h.roster()) != 0 {
+			// The one write is the renewal's, which found the entry gone.
+			if want := []string{getRoster, putRoster, getRun(run)}; !slices.Equal(sent, want) || len(h.roster()) != 0 {
 				t.Errorf("the run was admitted again: %q, %v", sent, h.roster())
 			}
 			if counted := h.violations(violationOwnership) == 1; counted != (name == "invalid") {
@@ -526,7 +685,7 @@ func TestFullQueueIsAskedOnce(t *testing.T) {
 	h.admitted("evicted-2")
 	h.rewriteRoster(fill)
 	sent := h.sentBy(func() { h.self.heartbeatQueues(context.Background()) })
-	if len(sent) != 3 || sent[0] != getRoster || sent[2] != getRoster {
+	if len(sent) != 4 || sent[0] != getRoster || sent[1] != putRoster || sent[3] != getRoster {
 		t.Errorf("the heartbeat sent %q, want one renewal and one run asked about", sent)
 	}
 	if got, want := h.queueMetrics(), (queueMetrics{unadmitted: 2, lost: 2, refused: 1}); got != want {
