@@ -37,7 +37,8 @@ backend's distributed-execution design is the active work.
   counted, claimed by nobody, never written over — its own node included: every write to an
   unfinished manifest asks `checkOwnership`, and a holder that meets one loses the lease and gives
   back its queue slot (`endFenced`), since no node will take the run. A manifest that does not name
-  its run is unusable to every reader (`getManifest`), and the claim pass counts it (`resolveLock`).
+  its run is unusable to every reader (`getManifest`), and the claim pass counts it (`resolveLock`):
+  an owner's write reads it again a few times (`casOwned`) before it gives the run up.
   Epochs come from `nodes-epoch` alone, whose write must be acknowledged. Neither may be deleted or
   expired.
 - **The object-storage event log is the source of truth.** The bus is an accelerator: publish

@@ -355,7 +355,7 @@ func isPreconditionFailed(err error) bool {
 }
 
 // isUpdateRefused reports a write under an ETag that storage refused because the object is no longer
-// the one the ETag was read from. When there is no object any more S3 says 404 and others 412;
+// the one the ETag was read from. When there is no object any more Tigris and S3 say 404 and others 412;
 // either way the object has to be read again.
 func isUpdateRefused(err error) bool {
 	return isPreconditionFailed(err) || isNotFound(err)

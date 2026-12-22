@@ -16,6 +16,9 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
+// maxManifestRereads bounds how often an owner reads again a manifest that does not name its run.
+const maxManifestRereads = 3
+
 // maxManifestCASRetries bounds re-read-and-retry loops on manifest If-Match failures. In
 // practice contention on a single run's manifest is near-zero because one goroutine drives a
 // run sequentially; the bound exists for Phase 4, where lease takeovers introduce competitors.
@@ -137,6 +140,27 @@ func (s *objectStore) casManifest(ctx context.Context, runVersion ulid.ULID, mut
 		return nil, err
 	}
 	return updated, nil
+}
+
+// casOwned is casManifest for a write this node makes as the run's owner. A manifest that does not
+// name its run is read again first: it may have been one bad answer, and what the write records, a
+// transition that has run, would be done again if it were lost. A release does without, since it is
+// sent again on a timer of its own.
+func (s *objectStore) casOwned(ctx context.Context, runVersion ulid.ULID, mutate func(*fsmv1.RunManifest) error) (*fsmv1.RunManifest, error) {
+	var updated *fsmv1.RunManifest
+	op := func() error {
+		var err error
+		updated, err = s.casManifest(ctx, runVersion, mutate)
+		if errors.Is(err, errManifestMismatch) {
+			return err
+		}
+		if err != nil {
+			return backoff.Permanent(err)
+		}
+		return nil
+	}
+	err := backoff.Retry(op, retryBackoff(ctx, maxManifestRereads))
+	return updated, err
 }
 
 func (s *objectStore) Start(ctx context.Context, run Run, event *fsmv1.StateEvent, start *startRecord) (ulid.ULID, error) {
@@ -586,7 +610,7 @@ func (s *objectStore) appendMidRun(ctx context.Context, run Run, event *fsmv1.St
 
 	// A COMPLETE also prunes the consumed IDs whose markers this node has since deleted.
 	pruned := s.deletedSignals(token)
-	_, err := s.casManifest(ctx, run.StartVersion, func(m *fsmv1.RunManifest) error {
+	_, err := s.casOwned(ctx, run.StartVersion, func(m *fsmv1.RunManifest) error {
 		if err := s.checkFence(m, token); err != nil {
 			return err
 		}
@@ -621,6 +645,15 @@ func (s *objectStore) appendMidRun(ctx context.Context, run Run, event *fsmv1.St
 		}
 		return nil
 	})
+	if errors.Is(err, errManifestMismatch) {
+		// Every read of it said so. Tried again in place, the transition would run again each time, for
+		// as long as the manifest is so. The release is sent until it reads one it can give back.
+		s.reportMisnamed(ctx, err, "run", run.StartVersion.String())
+		releaseCtx, cancel := context.WithTimeout(ctx, leaseReleaseTimeout)
+		defer cancel()
+		s.releaseLease(releaseCtx, token, 0)
+		return fmt.Errorf("%w: %w", ErrLeaseLost, err)
+	}
 	if errors.Is(err, ErrLeaseLost) || errors.Is(err, errRunSettled) {
 		s.endFenced(ctx, token, err)
 	}
@@ -724,7 +757,7 @@ func (s *objectStore) commitFinish(ctx context.Context, run Run, token *acquisit
 		return nil, err
 	}
 
-	return s.casManifest(ctx, run.StartVersion, func(m *fsmv1.RunManifest) error {
+	return s.casOwned(ctx, run.StartVersion, func(m *fsmv1.RunManifest) error {
 		if err := s.checkFence(m, token); err != nil {
 			return err
 		}
@@ -1052,7 +1085,7 @@ func (s *objectStore) resolveLock(ctx context.Context, lockKey string) (*lockEnt
 		return nil, nil
 	case errors.Is(err, errManifestMismatch):
 		// Reading it again finds the same, so it must not keep the other runs from being claimed.
-		s.violation(ctx, violationOwnership, "manifest names no run or another, leaving it", "error", err, "key", lockKey)
+		s.reportMisnamed(ctx, err, "key", lockKey)
 		return nil, nil
 	case err != nil:
 		return nil, err
@@ -1233,7 +1266,7 @@ func (s *objectStore) SetRunning(ctx context.Context, run Run) error {
 		return ErrLeaseLost
 	}
 
-	_, err := s.casManifest(ctx, run.StartVersion, func(m *fsmv1.RunManifest) error {
+	_, err := s.casOwned(ctx, run.StartVersion, func(m *fsmv1.RunManifest) error {
 		if err := s.checkFence(m, token); err != nil {
 			return err
 		}

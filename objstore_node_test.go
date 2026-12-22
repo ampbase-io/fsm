@@ -185,8 +185,21 @@ func (h *nodeHarness) remove(key string) {
 // spoil replaces an object by bytes that are no message.
 func (h *nodeHarness) spoil(key string) {
 	h.t.Helper()
-	h.remove(key)
-	seed(h.t, h.s3, key, []byte("\xff not a record"))
+	h.replace(key, []byte("\xff not a record"))
+}
+
+// replace puts body where there is an object, in one step: a run read between a delete and a write
+// is a run that is gone.
+func (h *nodeHarness) replace(key string, body []byte) {
+	h.t.Helper()
+	ctx := context.Background()
+	_, etag, err := h.peer.getObject(ctx, key)
+	if err == nil {
+		err = h.peer.putIfMatch(ctx, key, body, etag)
+	}
+	if err != nil {
+		h.t.Errorf("failed to replace %s: %v", key, err)
+	}
 }
 
 func (h *nodeHarness) epoch() int64 {
@@ -1202,14 +1215,14 @@ func TestLostRegistrationMeetsASuccessor(t *testing.T) {
 }
 
 // TestMissingRecordRefusesUpdate verifies an update of an object that is gone is a refusal to read
-// again, whichever way storage says so: AWS S3 answers it with a 404 and others with a 412.
+// again, whichever way storage says so: Tigris and AWS S3 answer it with a 404 and others with a 412.
 func TestMissingRecordRefusesUpdate(t *testing.T) {
 	t.Parallel()
-	for name, notFound := range map[string]bool{"404": true, "412": false} {
+	for name, failsPrecondition := range map[string]bool{"404": false, "412": true} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			h := newNodeHarness(t)
-			h.s3.MissingNotFound = notFound
+			h.s3.MissingFailsPrecondition = failsPrecondition
 			before := h.epoch()
 
 			h.remove("fsm/nodes/self")
@@ -1479,6 +1492,17 @@ func TestReleaseLeavesASuccessor(t *testing.T) {
 	}
 }
 
+// readsEmpty answers a read as storage would, with an empty body.
+func readsEmpty(req *http.Request, send sender) (*http.Response, error) {
+	resp, err := send(req)
+	if err != nil {
+		return nil, err
+	}
+	resp.Body.Close()
+	resp.Body, resp.ContentLength = io.NopCloser(strings.NewReader("")), 0
+	return resp, nil
+}
+
 // TestReleaseLeavesAnUnusableManifest verifies a release writes nothing over a manifest that was
 // read as empty. It parses as a run at no lease epoch, one short of a started run's first, which
 // would pass for the one its claim was written over.
@@ -1488,15 +1512,7 @@ func TestReleaseLeavesAnUnusableManifest(t *testing.T) {
 	h.self.cfg.HeartbeatPeriod = 20 * time.Millisecond
 	run := startRun(t, h.self, "misread")
 	before := mustManifest(t, h.peer, run.StartVersion)
-	h.next(getRun(run), func(req *http.Request, send sender) (*http.Response, error) {
-		resp, err := send(req)
-		if err != nil {
-			return nil, err
-		}
-		resp.Body.Close()
-		resp.Body, resp.ContentLength = io.NopCloser(strings.NewReader("")), 0
-		return resp, nil
-	})
+	h.next(getRun(run), readsEmpty)
 	h.self.releaseLease(context.Background(), acquisitionFor(run), 0)
 	if after := mustManifest(t, h.peer, run.StartVersion); !proto.Equal(before, after) {
 		t.Fatalf("the release changed %v to %v", before, after)

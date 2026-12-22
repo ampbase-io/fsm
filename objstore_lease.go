@@ -412,6 +412,11 @@ func (s *objectStore) reportOwnership(ctx context.Context, err error) {
 	}
 }
 
+// reportMisnamed reports a manifest that names no run, or another than the one it is stored under.
+func (s *objectStore) reportMisnamed(ctx context.Context, err error, where ...any) {
+	s.violation(ctx, violationOwnership, "manifest names no run or another, leaving it", append([]any{"error", err}, where...)...)
+}
+
 // errSlotTaken refuses a run this node already claims, holds or has yet to let go of.
 var errSlotTaken = errors.New("run is already claimed here")
 

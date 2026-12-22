@@ -55,9 +55,10 @@ type S3 struct {
 	// removal that succeeds server-side while its response is lost.
 	LostDeletes int
 
-	// MissingNotFound answers an If-Match PUT of a key that does not exist with 404, as AWS S3
-	// does, instead of 412. Either way nothing is written.
-	MissingNotFound bool
+	// MissingFailsPrecondition answers an If-Match PUT of a key that does not exist with 412, as some
+	// S3-compatible stores do, instead of the 404 NoSuchKey of Tigris and AWS S3. Either way nothing
+	// is written.
+	MissingFailsPrecondition bool
 
 	// PageSize caps how many keys one listing page returns, whatever max-keys asks for, so a test
 	// can make a handful of objects span several pages. Zero leaves S3's own cap of 1000.
@@ -316,8 +317,8 @@ func (f *S3) put(w http.ResponseWriter, r *http.Request, key string) {
 		w.WriteHeader(http.StatusPreconditionFailed)
 		return
 	}
-	if ifMatch != "" && !exists && f.MissingNotFound {
-		w.WriteHeader(http.StatusNotFound)
+	if ifMatch != "" && !exists && !f.MissingFailsPrecondition {
+		noSuchKey(w)
 		return
 	}
 	if ifMatch != "" && (!exists || ifMatch != f.etag(key)) {
@@ -396,7 +397,7 @@ func (f *S3) get(w http.ResponseWriter, r *http.Request, bucket, key string) {
 	}
 	body, ok := f.objects[key]
 	if !ok {
-		w.WriteHeader(http.StatusNotFound)
+		noSuchKey(w)
 		return
 	}
 	w.Header().Set("ETag", f.etag(key))
@@ -509,4 +510,11 @@ func (f *S3) countRead(r *http.Request) {
 		return
 	}
 	f.nonConsistentReads++
+}
+
+// noSuchKey answers a request for an object that is not there.
+func noSuchKey(w http.ResponseWriter) {
+	w.Header().Set("Content-Type", "application/xml")
+	w.WriteHeader(http.StatusNotFound)
+	io.WriteString(w, "<Error><Code>NoSuchKey</Code><Message>The specified key does not exist.</Message></Error>")
 }
