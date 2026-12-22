@@ -383,7 +383,7 @@ The background archive loop is simplified compared to the BoltDB version. There 
    names the marker. A marker over an archived run, or one finished under another marker, is deleted;
    over anything else it is kept and counted.
 1. Verify the history object exists (write it if not, idempotently) and is this run's: its run, end
-   event and outcome are the manifest's. If they are not, stop, and leave the run whole.
+   event, outcome and response are the manifest's. If they are not, stop, and leave the run whole.
 1. For a child, verify its `runs-by-parent/` entry the same way, then delete its link under
    `children/`. The links to this run's own children are theirs, and stay.
 1. Delete event objects under `events/<id>/<action>/<run_version>/`, and any signals left under

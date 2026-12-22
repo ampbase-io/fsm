@@ -655,13 +655,16 @@ func TestArchiveKeepsARunWhoseRecordIsNotIts(t *testing.T) {
 			he.LastEvent.HaltKind = fsmv1.HaltKind_HALT_KIND_CANCELED
 		}),
 		"another halting state": altered(func(he *fsmv1.HistoryEvent) { he.LastEvent.ErrorState = "other" }),
+		"another response":      altered(func(he *fsmv1.HistoryEvent) { he.LastEvent.Response = []byte("other") }),
+		"an empty response":     altered(func(he *fsmv1.HistoryEvent) { he.LastEvent.Response = []byte{} }),
 
-		"another event of its own":    alteredEvent(func(e *fsmv1.StateEvent) { e.Type = fsmv1.EventType_EVENT_TYPE_CANCEL }),
-		"an event of another version": alteredEvent(func(e *fsmv1.StateEvent) { e.RunVersion = version }),
-		"an event of another type":    alteredEvent(func(e *fsmv1.StateEvent) { e.ResourceType = "other" }),
-		"an event of another id":      alteredEvent(func(e *fsmv1.StateEvent) { e.Id = "other" }),
-		"an event of another action":  alteredEvent(func(e *fsmv1.StateEvent) { e.Action = "other" }),
-		"an event of another outcome": alteredEvent(func(e *fsmv1.StateEvent) { e.Error = "other" }),
+		"another event of its own":     alteredEvent(func(e *fsmv1.StateEvent) { e.Type = fsmv1.EventType_EVENT_TYPE_CANCEL }),
+		"an event of another version":  alteredEvent(func(e *fsmv1.StateEvent) { e.RunVersion = version }),
+		"an event of another type":     alteredEvent(func(e *fsmv1.StateEvent) { e.ResourceType = "other" }),
+		"an event of another id":       alteredEvent(func(e *fsmv1.StateEvent) { e.Id = "other" }),
+		"an event of another action":   alteredEvent(func(e *fsmv1.StateEvent) { e.Action = "other" }),
+		"an event of another outcome":  alteredEvent(func(e *fsmv1.StateEvent) { e.Error = "other" }),
+		"an event of another response": alteredEvent(func(e *fsmv1.StateEvent) { e.Response = []byte("other") }),
 		"an end event key of another run": func(t *testing.T, s *objectStore, run, other Run) {
 			event := history(t, s, run).GetLastEvent()
 			deleteHistory(t, s, run.StartVersion)
