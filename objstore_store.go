@@ -1397,6 +1397,11 @@ func (s *objectStore) RunResult(ctx context.Context, runVersion ulid.ULID) ([]by
 // recordedOutcome reads a finished run's outcome off its manifest, which holds it for as long as
 // the manifest or its compact record is there; history is the operator's to expire.
 func (s *objectStore) recordedOutcome(ctx context.Context, runVersion ulid.ULID) (RunErr, error) {
+	// What this process finished itself it knows for longer than storage may, as WaitRun does.
+	if runErr, state := s.localFinish(runVersion); state == finishDone {
+		return runErr, nil
+	}
+
 	switch manifest, _, err := s.getManifest(ctx, runVersion); {
 	case errors.Is(err, ErrFsmNotFound):
 		return historyRunErr(ctx, s, runVersion)

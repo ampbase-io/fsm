@@ -107,7 +107,8 @@ func (s *adminServer) Wait(ctx context.Context, req *connect.Request[fsmv1.WaitR
 	// TODO(follow-up): RunResult re-reads the terminal manifest WaitRun's last poll already
 	// fetched; have WaitRun return the response bytes to drop this second GET.
 	result, err := s.m.RunResult(ctx, version)
-	if err != nil {
+	// A run can outlive its history, and its outcome is still the answer, without the result.
+	if err != nil && !errors.Is(err, ErrFsmNotFound) {
 		return nil, s.recordError(ctx, version, err)
 	}
 
@@ -116,9 +117,10 @@ func (s *adminServer) Wait(ctx context.Context, req *connect.Request[fsmv1.WaitR
 		return connect.NewResponse(resp), nil
 	}
 	// The halting state is on the record, not the error; only a halted run pays the read.
+	// Not-found is then a run forgotten since the wait ended, whose outcome is still the answer.
 	outcome, err := s.m.store.recordedOutcome(ctx, version)
-	if err != nil {
-		return nil, connect.NewError(connect.CodeInternal, err)
+	if err != nil && !errors.Is(err, ErrFsmNotFound) {
+		return nil, s.waitError(ctx, version, err)
 	}
 	resp.Error = errorText(waitErr)
 	resp.ErrorState = outcome.State
