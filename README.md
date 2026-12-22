@@ -254,6 +254,10 @@ from the check means storage failed or did not answer, and may pass. The record 
 the record, and neither does v0.2.0-alpha.0, so nothing stops either running on a newer version's
 prefix: never let one share it.
 
+An id's finished runs, and a parent's finished children, are listed from the objects under
+`runs-by-resource/` and `runs-by-parent/`. The library never deletes them, and no S3 lifecycle rule
+may expire them. An id whose key there would exceed S3's 1,024 bytes is refused by `Start`.
+
 A run whose persisted request no longer decodes with the registered definition cannot be
 resumed. The node that fails it releases the run and leaves it for ten lease timeouts (five
 minutes at the default) before trying again, while peers try on their own schedules; a restart
@@ -379,7 +383,7 @@ come from the global tracer provider.
 | `fsm.lease.renewals` | counter | `fsm.lease.result` |
 | `fsm.queue.depth` | gauge | `fsm.queue` |
 | `fsm.queue.commits` | counter | `fsm.queue` |
-| `fsm.run.cleanup.failures` | counter | `fsm.cleanup.step` (`lock`, `cancel_sentinel`, `history`, `queue_slot`) |
+| `fsm.run.cleanup.failures` | counter | `fsm.cleanup.step` (`lock`, `cancel_sentinel`, `history`, `completion_entry`, `child_link`, `queue_slot`) |
 
 A run is recorded once, when its finisher returns, by the node that finishes it. Its duration
 runs from submission through its finalizers, whether it succeeded or halted. A run resumed after a

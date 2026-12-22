@@ -40,6 +40,10 @@ var (
 	// errInvalidResource reports that an opaque Start payload did not decode against the FSM's
 	// request codec.
 	errInvalidResource = errors.New("invalid resource payload")
+
+	// errIDTooLong refuses a Start of a run the object backend could never finish, because the key
+	// that records it finished would be longer than storage allows.
+	errIDTooLong = errors.New("resource id is too long")
 )
 
 // AlreadyRunningError reports that a Start found an unfinished run of the same type, id and

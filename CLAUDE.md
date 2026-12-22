@@ -6,8 +6,9 @@ behind one `Store` interface: **BoltDB** (embedded, single-process) and **object
 backend's distributed-execution design is the active work.
 
 ## Design docs (authoritative — read before changing the object backend, leases, or the bus)
-- `docs/rfc-object-storage-backend.md` — the object backend: manifests, `locks/`, `index/`,
-  `events/`, leases.
+- `docs/rfc-object-storage-backend.md` — the object backend: manifests, `locks/`,
+  `events/`, leases. `docs/rfc-object-storage-commit-and-discovery-reference.md` supersedes it where
+  the two differ: `runs-by-resource/` and `runs-by-parent/` replace its `index/`.
 - `docs/rfc-object-storage-addendum-distributed-execution.md` — RPC ingress, the EventBus, and
   subject-addressed cancel.
 - `docs/rfc-addendum-signals.md` — signals: typed handles, at-least-once delivery consumed at
@@ -21,7 +22,7 @@ backend's distributed-execution design is the active work.
   credentials; the request tier is a thin Connect client. Submission durability lives in the
   ingress — the RPC `Start` persists then acks, synchronously.
 - **Manifests are keyed by run version alone** (`runs/<run_version>`). Id/tuple lookups go
-  through `locks/` (active) and `index/` (history). Don't re-key. Whether a run's key carries its
+  through `locks/` (active) and `runs-by-resource/` (finished). Don't re-key. Whether a run's key carries its
   version is `Run.stacks()` (fsm.go) — queued and not exclusive — and both backends' key builders
   ask it: `objectStore.lockKey` and bolt's `activeKey`. Don't re-derive that rule at a call site.
   A start's queueing is resolved once, in `fsm.resolveStart`, against the FSM's `RunsExclusively`
@@ -120,6 +121,21 @@ backend's distributed-execution design is the active work.
   record. Only a permanent refusal wraps `ErrStorageFormat`; storage that failed or did not answer
   within the check's deadline does not. `testdata/format1.json` is what v0.1.0 wrote:
   never regenerate it with a later build.
+- `objstore_discovery.go` — how a run is found by resource and a child by parent. Not finished: by
+  its lock, or its link under `children/`. Finished: by its permanent entry, `runs-by-resource/`
+  (version inverted, so the newest lists first) or `runs-by-parent/`. **The entry always exists
+  before the lock or link it takes over from goes.** So `commitFinish` writes the resource entry
+  beside the event and awaits both before the flip (a failure is an unconfirmed FINISH), and
+  `completeChild` writes the completion entry after the flip and only then deletes the link, in
+  `cleanUpFinished` and again in the archive pass, before the manifest that names the parent goes.
+  A link belongs to the child: reaping a parent leaves it. START writes no entry, and refuses an id
+  whose entry key storage would not take (`checkEntryFits`), which only its FINISH would meet.
+  **A query lists locks or links first and entries second, sends no write, and returns every
+  storage error**: a listed key that does not parse, an object that contradicts the one that led to
+  it, a page that says there are more and not where (`listPages`). A lock or link with no manifest
+  is a START that has not made its run, and not a run; `ActiveRuns` alone reports the lock, in
+  `RUN_STATE_UNSPECIFIED`. Queries read locks through `readLocks`. `scanLocks` is the claim pass's:
+  it skips a lock it cannot read and deletes terminal and stale ones, so never build a query on it.
 - `coordinate.go` — the lease-coordinated background loop (`leaseCoordinator`): heartbeat
   (extend leases, sweep for lost leases and cancels), jittered claim pass, event-driven wakeups.
   The sweep (`cancelUnleased`) stops a run whose own FINISH ended its lease too, being unable to
