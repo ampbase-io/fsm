@@ -303,12 +303,14 @@ func (s *objectStore) endExecution(f fenceable) {
 	if token == nil {
 		return
 	}
-	s.leaveLost(token)
 	s.advance(token, executionEnded)
+	// After the event, not before: a lease lost in between would be taken for one still held.
+	s.leaveLost(token)
 }
 
 // leaveLost gives back the queue admission of a lease that ended with nobody to release it. This
-// node's own next claim of the run would otherwise be refused by the entry until it is stale.
+// node's own next claim of the run would otherwise be refused by the entry until it is stale, which
+// is still what bounds it when the write fails or the store has retired.
 func (s *objectStore) leaveLost(token *acquisition) {
 	if token.queue == "" || s.admissionOf(token) == nil || s.holds(token) || s.begin() != nil {
 		return
