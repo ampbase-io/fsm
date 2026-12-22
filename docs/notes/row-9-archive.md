@@ -20,7 +20,8 @@ bucket.
 2. The pass becomes: read the marker's run once, make its history and child records durable, delete
    its events, replace its manifest with a compact record, delete the marker. Every crash point is
    repaired by the marker still being there (§4).
-3. Compaction closes defect b. Defect c needs a rule: **a halted run has no result**.
+3. Compaction closes defect b. Defect c needs a rule: **a halted run's
+   result is the last response it recorded**, before and after archival. The consumer relies on it.
 4. The reference is wrong or silent in thirteen places (§9). The two that matter most: a
    reconstructed response is not "exact", and a late finisher must not take a compact record for
    its own win.
@@ -94,7 +95,7 @@ The error text is not truncated, so there is no fixed bound.
 | Field | Value |
 |---|---|
 | id, type, action, error, halt kind, error state | The manifest's |
-| response | The manifest's, for a successful run. **None for a halted run** (§9, 1) |
+| response | The manifest's, whatever the outcome. Exact once the FINISH CAS sets it (§8, c) |
 | state | The last of `transitions`; for a run settled before it ran, `canceled` |
 | retry count, iterations, consumed signals | **Unset**, as on a real FINISH (§9, 2) |
 | discarded signals | Unavailable |
@@ -251,59 +252,75 @@ conditional DELETE per run.
 
 ### c. A halted run's `RunResult` changes when it is archived
 
-**Confirmed [T], and it is not only halted runs.**
+**Confirmed, and it is not only halted runs.** Every state was run on both backends, on `main` at
+`6435a1a` **[T]**. The run's first transition returns `first`; its second ends it.
 
-| Run | Backend | Before archival | After |
+| The run | `RunResult`, object: before archival | Object: after | BoltDB: before and after |
 |---|---|---|---|
-| Halted after a transition returned a response | object | That partial response, over the RPC `Wait` too | none |
-| The same | BoltDB | none | none |
-| **Successful**, but the manifest write of its last COMPLETE failed | object | **The previous transition's response** | The right one |
+| Succeeds, returning `second` | `second` | `second` | `second` |
+| Aborts, fails for good, or is canceled in the second | **`first`** | **nil** | **nil** |
+| Aborts, and returns a response with the error | **`first`** | **nil** | **nil** |
+| Aborts, having recorded no response | nil | nil | nil |
+| Succeeds, but the manifest write of its last COMPLETE failed | **`first`** | `second` | Not possible: one transaction |
+
+| | `History` |
+|---|---|
+| Either backend, before or after archival | The record, with the halt kind and the state. **For a halted run its FINISH carries no response, always**, even where `RunResult` answers `first` |
+| Object, before archival, history record lost | The same, rebuilt from the manifest and the event. `RunResult` still answers from the manifest |
+| Object, after archival, history expired | Not found, for any run. `RunResult` answers nil with no error, for any run |
 
 The manifest keeps the last recorded response whatever the outcome. The FINISH event carries one only
-if the run did not halt (`interceptor.go:36`), "a halted run's is its error". In the third case the
-canceller logs the failed append and goes on (`interceptor.go:143`), and FINISH does not correct the
-manifest (`objstore_store.go:673`).
-
-**Placement: row 9 fixes it, in a pull request of its own, held until JP rules.** It has two halves
-that can be ruled on apart:
-
-- **A successful FINISH writes its event's response into the manifest**, in the CAS it already sends.
-  That costs no request, and it is what makes a reconstructed response exact. It adds no field and
-  changes no answer that was right, so v0.1.x can take it as it is.
-- **A halted run has no result**, before or after, on both backends.
+if the run did not halt (`interceptor.go:36`), and history and BoltDB have nothing else to answer
+from. In the last row of the first table the canceller logs the failed append and goes on
+(`interceptor.go:143`), and FINISH does not correct the manifest (`objstore_store.go:673`).
 
 **What the consumer does.** `ampbase-io/ampbase` calls `RunResult` in five places. The lead read
-them; I have not, so this is their account.
+them and their callers; I have not, so this is their account.
 
-| Call site | A nil result | A halted run's partial response | Not-found |
-|---|---|---|---|
-| `pool/provision.go:211`, `tofu/tofurun.go:148`, `directory/teardown.go:134`, `directory/deleteorg.go:317` | Decodes to an empty message | Never seen: they call it only after a `Wait` with no error and no halt | Returned as an error, "outcome unknown" or "read … result" |
-| `configstore/deploy_run.go:741`, `resultOf`, documented as "the W ended run v recorded, empty when it recorded none" | Empty, as documented | **Seen today**, until archival: it does not check for success first | **An error where it gets an empty result today** |
+| Call site | Reads | An error from `RunResult` |
+|---|---|---|
+| `pool/provision.go:211`, `tofu/tofurun.go:148`, `directory/teardown.go:134`, `directory/deleteorg.go:317` | Successful runs only, after a `Wait` with no error and no halt. Nil decodes to an empty message | Returned, as "outcome unknown" or "read … result" |
+| `configstore/deploy_run.go:741`, `resultOf`, from `deployMoves` | A run that `deployOutcome` found finished without error | Returned, as a failed read |
+| The same, from `deployOutcome` (`:803` to `:822`) | **A halted run.** It decides from that response whether the deploy was refused, and with which cause, or only unfinished | Returned, as a failed read |
 
-- The halted-run rule does not reach the first four. For `resultOf` it replaces the partial response
-  with the empty one it gets after archival anyway.
-- **The stale response of a successful run reaches all five.** Until archival they decode the
-  previous transition's response as if it were final. The first half above closes that.
-- Not-found can be kept narrow. The compact record says whether a run halted, so a halted run
-  answers nil for good, with or without history. Only a successful run whose history has expired, and
-  a version with no run, answer not-found. In the first case the answer today is an empty result that
-  is wrong.
+So the consumer depends on what the object backend answers before archival. An earlier revision of
+this note recommended that a halted run have no result; that would have made every refused deploy
+read as unfinished, and is withdrawn. The same happens today to a refused deploy first asked about
+after its run was archived.
 
-**For the lead to verify in ampbase before JP rules:** what `resultOf`'s callers do with an error,
-and whether any of them asks about a run older than the history lifecycle rule or one that never
-existed.
+**The rule: `RunResult` is the last response the run recorded, whatever its outcome, on both
+backends, before and after archival. Nil means it recorded none.** Two changes in one pull request:
+
+1. **The finisher puts the last recorded response on every FINISH event**, halted or not. BoltDB and
+   history then have it, so archival keeps it. The compact record need not carry it.
+2. **The FINISH CAS copies the event's response to the manifest.** That mends the stale result, which
+   every one of the five calls can read today, and makes a reconstructed response exact.
+
+Neither costs a request or adds a field. I tried both in a throwaway copy: every bold cell above
+that says nil became `first`, no other cell of the first table changed, and the root test suite
+passed **[T]**. I did not run the last row, the failed COMPLETE, with the change in.
+
+- **Visible beyond `RunResult`:** `History` of a halted run gains a response, on both backends.
+- **It is not retroactive.** A halted run whose FINISH was written before the change answers nil once
+  archived, as now.
+- **A response returned together with the error that halts the run is not recorded**, by any version:
+  the CANCEL event carries none (the third row). The rule keeps that. A transition that means to
+  explain a refusal has to do it in an earlier transition's response, or in the error.
+- v0.1.x can take both changes as they are.
+
+**Placement: row 9 fixes it, in a pull request of its own, held until JP rules.**
 
 ## 9. Where the reference is ambiguous or wrong
 
 | # | The reference | The problem | What I would build |
 |---|---|---|---|
-| 1 | Reconstructed response: "manifest's latest response, exact" | Wrong for a halted run, and stale after a failed COMPLETE (§8, c) | None for a halted run; set at the flip otherwise |
+| 1 | Reconstructed response: "manifest's latest response, exact" | Stale after a failed COMPLETE, and more than a halted run's own FINISH carries (§8, c) | The last recorded response on every FINISH event, and on the manifest at the flip. Then "exact" is right |
 | 2 | Retry count, iterations, consumed signals: "derived: the last recorded values" | A real FINISH carries none of them (`finishEvent`, `interceptor.go:57`). A run that retried twice had none in its event **[T]**. A reconstruction would claim more than the record it replaces | Leave them unset |
 | 3 | "Each further transition adds two DELETEs" | It writes one COMPLETE event, so one **[T]** | Correct the text |
 | 4 | Capacity in workers, as if they add up; "a restart begins at the oldest marker" | Nodes that walk one list in one order meet the same runs. Two nodes over 40 due runs sent 374 and 408 requests: nearly everything twice **[T]**, on today's pass, which has the same shape | A random start for each sweep. Dividing the work between nodes stays out, as the reference says |
 | 5 | "The manifest names **its** event: the winner … runs cleanup with its event", and "the fence check precedes the terminal check" | A compact record names its winning event. A FINISH confirmed only after archival would run cleanup from it and could write a gutted history record **[T]**. The record has no fence to check either | `ARCHIVED` is asked first and answers `errRunSettled`, as CLAUDE.md already rules for an archived manifest. `reconcileFinish` counts a win only on `COMPLETE` |
 | 6 | The pass handles an abort record, and row 6 is not among row 9's dependencies | The record does not exist yet. Whether its marker waits out the retention period is not said | An unknown shape is kept and counted. Whichever row lands second adds the branch. The same cutoff applies |
-| 7 | "`History` and `RunResult` answer not-found" once history expires | Today `RunResult` answers nil with no error, which also means "no response" | Not-found for a successful run whose history has expired and for a version with no run; nil for a halted run (§8, c). Both backends. RPC `Wait` then answers from the compact record with no result, not with an error |
+| 7 | "`History` and `RunResult` answer not-found" once history expires | Today `RunResult` answers nil with no error, which also means "no response" | Not-found for an archived run whose history has expired, halted or not, since the compact record cannot say whether it recorded a response, and for a version with no run. Both backends. RPC `Wait` then answers from the compact record with no result, not with an error |
 | 8 | "Until the pass runs, `History` returns … *history unavailable*" | Read literally, it would refuse a run whose event is still there, which `main` answers today | Only when the event is absent as well |
 | 9 | "No lifecycle rule may cover `events/`" | `ArchiveDisabled` is documented for "operators who bound growth with S3 lifecycle rules alone" (`objstore.go:58`). With it set everywhere, nothing is reclaimed or repaired | Keep it as a per-node switch. Document that at least one node must run the loop |
 | 10 | Accepted orphans: three kinds | A cancel checks the run and then writes, so its sentinel can land after the pass (`objstore_cancel.go:34`). A signal checks again and withdraws, but not if its sender stops in between (`objstore_signal.go:40`). A stray sentinel is listed by every heartbeat sweep | Add `cancel/` and `signals/` to the offline sweep |
@@ -342,7 +359,7 @@ points meet:
 | # | Pull request | Needs | Generation |
 |---|---|---|---|
 | 1 | BoltDB archive: loss and crash (defect a). Candidate for v0.1.x | — | — |
-| 2 | A halted run has no result, and the FINISH CAS records the response (defect c) | row 4 | +1: what a manifest holds changes |
+| 2 | Every FINISH carries the last recorded response, and its CAS puts it on the manifest (defect c) | row 4 | +1: what a manifest holds changes |
 | 3 | Every reader accepts a compact record. `RunResult`'s not-found waits for question 4. Nothing writes one yet | — | — |
 | 4 | The stamp, its field and the marker at FINISH. The present pass reads the new field and deletes the marker it names | 7 | +1 |
 | 5 | The marker-driven pass: compaction, the child step, progress, metrics (defect b) | 3, 4 | +1 |
@@ -376,7 +393,7 @@ write it hits. Each control is the rule reverted in the editor.
 | Lock DELETE fails at FINISH, then the pass runs (b) | The next start succeeds with no claim scan; a queued run's lock too | Delete the manifest; drop `queue` |
 | Each reader over a compact record, with and without history | §6 | — |
 | A FINISH confirmed after its run was compacted | `errRunSettled`; history unchanged | Accept `ARCHIVED` as a win |
-| `RunResult` of a halted run, and of one whose last COMPLETE failed, before and after archival, over the RPC (c) | The same answer both times | Drop either half of the fix |
+| `RunResult` of a halted run, and of one whose last COMPLETE failed, before and after archival, over the RPC (c) | The last recorded response both times; nil only if there was none | Drop either half of the fix |
 | The whole archive suite with `DenyDeletes` on every permanent prefix | Passes | Delete the manifest |
 | Request counts of §7 | — | — |
 | BoltDB: history write refused | Events and archive entry kept; done on the next pass | Discard the error |
@@ -391,9 +408,9 @@ Today's tests that assert a missing manifest after archival, and
 |---|---|---|
 | 1 | Release the BoltDB fix (defect a) as v0.1.1, before any of row 9? | **Yes.** v0.1.0 can crash the process and lose runs |
 | 2 | Backport the small lock fix (defect b) to v0.1.x? | **Yes.** Two requests per archived run |
-| 3 | A halted run has no result, on both backends and over the RPC (defect c)? | **Yes**, on `main`. Not on v0.1.x: a caller may read the partial response today, and ampbase's `resultOf` can (§8, c) |
-| 3a | A successful FINISH puts its response on the manifest, on `main` and on v0.1.x? | **Yes**, both. All five of ampbase's callers can decode the wrong response today |
-| 4 | `RunResult` answers not-found, not nil, for a successful run whose history has expired or a run that never existed? | **Yes**, once ampbase's `resultOf` is checked: it would get an error where it gets an empty result today (§8, c) |
+| 3 | A halted run's `RunResult` is the last response it recorded, on both backends, before and after archival (§8, c)? | **Yes**, on `main` and on v0.1.x. ampbase decides from it whether a deploy was refused, and archival loses it today |
+| 3a | A successful FINISH puts its response on the manifest, on `main` and on v0.1.x? | **Yes**, both. All of ampbase's calls can read the wrong response today |
+| 4 | `RunResult` answers not-found, not nil, for an archived run whose history has expired or a run that never existed? | **Yes**, on `main`. By the lead's reading, ampbase returns it as a failed read and never asks about old runs |
 | 5 | Sweeps start at a random marker, where the reference says the oldest? | **Yes.** Otherwise more workers mostly repeat each other |
 | 6 | Keep `ArchiveDisabled`, documented as needing at least one node without it? | **Yes** |
 | 7 | An archived run answers a late finisher `errRunSettled`, ahead of the fence check? | **Yes.** It is what `main` answers now |
