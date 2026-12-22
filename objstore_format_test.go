@@ -82,12 +82,12 @@ func answered(status int, body string) func(*http.Request) (*http.Response, erro
 // openStoreOn builds a store over wire, and closes it if it started.
 func openStoreOn(t *testing.T, wire *formatWire) error {
 	t.Helper()
-	return openStoreWith(t, wire.config(), io.Discard)
+	return openStoreWith(t, wire.config())
 }
 
-func openStoreWith(t *testing.T, cfg *ObjectStorageConfig, logs io.Writer) error {
+func openStoreWith(t *testing.T, cfg *ObjectStorageConfig) error {
 	t.Helper()
-	store, err := newObjectStore(context.Background(), slog.New(slog.NewTextHandler(logs, nil)), testInstruments(t), cfg, "node", nil, nil)
+	store, err := newObjectStore(context.Background(), slog.New(slog.DiscardHandler), testInstruments(t), cfg, "node", nil, nil)
 	if err != nil {
 		return err
 	}
@@ -119,7 +119,7 @@ func TestNewerFormatIsRefused(t *testing.T) {
 			cfg := wire.config()
 			cfg.ArchiveInterval = time.Millisecond
 
-			err := openStoreWith(t, cfg, io.Discard)
+			err := openStoreWith(t, cfg)
 			if err == nil || !strings.Contains(err.Error(), "test-bucket/fsm/ holds an object at fsm/format,") {
 				t.Fatalf("got %v, want a refusal naming the record", err)
 			}
@@ -191,9 +191,10 @@ func TestStoreStartsWithoutAFormatObject(t *testing.T) {
 	}
 }
 
-// TestStoreStartsOnAnUnreadableFormat: storage that cannot say whether there is a record is asked
-// until the deadline and no longer, and then the store starts, with a warning of what storage did.
-func TestStoreStartsOnAnUnreadableFormat(t *testing.T) {
+// TestUnreadableFormatStopsTheStart: storage that cannot say whether there is a record is asked
+// until the deadline and no longer, and then the store does not start. The error is not the
+// refusal, and says what storage did.
+func TestUnreadableFormatStopsTheStart(t *testing.T) {
 	silent := func(req *http.Request) (*http.Response, error) {
 		<-req.Context().Done()
 		return nil, req.Context().Err()
@@ -213,26 +214,26 @@ func TestStoreStartsOnAnUnreadableFormat(t *testing.T) {
 			f := fake.NewS3(t)
 			synctest.Test(t, func(t *testing.T) {
 				wire := &formatWire{fake: f, answer: tc.answer}
-				logs := &logCapture{}
+				limit := wire.config().leaseTimeout()
 				began := time.Now()
 				opened := make(chan error, 1)
-				go func() { opened <- openStoreWith(t, wire.config(), logs) }()
-				if err := within(t, opened, time.Hour, "the store to start"); err != nil {
-					t.Errorf("the store did not start: %v", err)
+				go func() { opened <- openStoreOn(t, wire) }()
+				err := within(t, opened, time.Hour, "the start to end")
+				if err == nil || !strings.Contains(err.Error(), "cannot tell whether") || !strings.Contains(err.Error(), tc.says) {
+					t.Errorf("got %v, want an error that it cannot tell, saying %q", err, tc.says)
 				}
-				logged := strings.Join(logs.lines(), "\n")
-				if !strings.Contains(logged, "level=WARN") || !strings.Contains(logged, "cannot tell whether") || !strings.Contains(logged, tc.says) {
-					t.Errorf("logged %q, want a warning that it cannot tell, saying %q", logged, tc.says)
-				}
-				if took := time.Since(began); took > leaseReleaseTimeout {
-					t.Errorf("the start took %s, want at most %s", took, leaseReleaseTimeout)
+				if took := time.Since(began); took > limit {
+					t.Errorf("the start took %s, want at most %s", took, limit)
 				}
 				if got := len(wire.requests()); !tc.once && got < 2 {
 					t.Errorf("the read was sent %d times, want it tried again", got)
 				}
+				if took := time.Since(began); took < limit/2 {
+					t.Errorf("the start gave up after %s, want it to go on towards %s", took, limit)
+				}
 			})
 			if got := f.Puts(); got != 0 {
-				t.Errorf("starting wrote %d objects, want none", got)
+				t.Errorf("a store that did not start wrote %d objects", got)
 			}
 		})
 	}

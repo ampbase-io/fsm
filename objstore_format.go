@@ -10,17 +10,17 @@ import (
 	"github.com/cenkalti/backoff/v4"
 )
 
-// refuseNewerFormat is an error when an object exists at format under the store's prefix. Versions
-// after v0.1 keep their format record there and store runs in a layout this one would corrupt.
-// v0.1 never writes the key.
+// refuseNewerFormat is an error when an object exists at format under the store's prefix, or when
+// storage does not say whether one does. Versions after v0.1 keep their format record there and
+// store runs in a layout this one would corrupt. v0.1 never writes the key.
 //
 // Whatever storage answers as that object refuses, and its body is not read: one this version
 // cannot make sense of is no evidence that there is no record. A read that failed, for want of
 // permission too, is no evidence either way. It is tried again until the deadline, which is the
-// check's own because New has no context of its caller's. Then it is logged and the store starts,
-// as v0.1.0 does: a storage outage at start-up is no new way for New to fail.
+// check's own because New has no context of its caller's, and then the store does not start. The
+// deadline leaves a cold process time to find its credentials and connect.
 func (s *objectStore) refuseNewerFormat(ctx context.Context) error {
-	ctx, cancel := context.WithTimeout(ctx, leaseReleaseTimeout)
+	ctx, cancel := context.WithTimeout(ctx, max(leaseReleaseTimeout, s.cfg.leaseTimeout()))
 	defer cancel()
 
 	key := s.key("format")
@@ -36,8 +36,7 @@ func (s *objectStore) refuseNewerFormat(ctx context.Context) error {
 		return err
 	}
 	if err := backoff.Retry(op, backoff.WithContext(expBackoff(50*time.Millisecond, time.Second), ctx)); err != nil {
-		s.logger.WarnContext(ctx, "cannot tell whether a version after v0.1 uses this prefix, starting without knowing", "key", key, "error", cause)
-		return nil
+		return fmt.Errorf("cannot tell whether a version after v0.1 uses object storage prefix %s/%s, not starting: read %s: %w", s.cfg.Bucket, s.key(""), key, cause)
 	}
 	if held {
 		return fmt.Errorf("object storage prefix %s/%s holds an object at %s, where versions after v0.1 keep their format record: v0.1 cannot run on such a store; upgrade this worker, or use another prefix", s.cfg.Bucket, s.key(""), key)
