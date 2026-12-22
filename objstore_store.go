@@ -132,16 +132,24 @@ func (s *objectStore) casManifest(ctx context.Context, runVersion ulid.ULID, mut
 }
 
 func (s *objectStore) Start(ctx context.Context, run Run, event *fsmv1.StateEvent, start *startRecord) (ulid.ULID, error) {
+	if err := s.beginStart(); err != nil {
+		return ulid.ULID{}, err
+	}
+	defer s.end()
 	return s.record(ctx, run, event, start)
 }
 
 func (s *objectStore) Append(ctx context.Context, run Run, event *fsmv1.StateEvent) (ulid.ULID, error) {
+	if err := s.begin(); err != nil {
+		return ulid.ULID{}, fmt.Errorf("%w: %w", ErrLeaseLost, err)
+	}
+	defer s.end()
 	return s.record(ctx, run, event, nil)
 }
 
 // record writes an event object and updates the run manifest according to the event type. It
 // is the object storage implementation of the single mutation path all run state flows through;
-// start is set for START only.
+// start is set for START only. Its two callers bracket it with begin and end.
 func (s *objectStore) record(ctx context.Context, run Run, event *fsmv1.StateEvent, start *startRecord) (ulid.ULID, error) {
 	// Persistence must complete even when the run itself is being canceled — the CANCEL and
 	// FINISH events are appended from an already-canceled run context, and BoltDB's local
@@ -151,14 +159,6 @@ func (s *objectStore) record(ctx context.Context, run Run, event *fsmv1.StateEve
 	if start == nil && event.GetType() == fsmv1.EventType_EVENT_TYPE_START {
 		return ulid.ULID{}, errors.New("start record must be set")
 	}
-
-	switch err := s.begin(); {
-	case err != nil && start == nil:
-		return ulid.ULID{}, fmt.Errorf("%w: %w", ErrLeaseLost, err)
-	case err != nil:
-		return ulid.ULID{}, err
-	}
-	defer s.end()
 
 	if run.StartVersion.Compare(ulid.ULID{}) == 0 {
 		return ulid.ULID{}, errors.New("runVersion must be set")

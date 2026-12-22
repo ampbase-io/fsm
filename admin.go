@@ -226,6 +226,9 @@ func startError(err error) error {
 		return connect.NewError(connect.CodeNotFound, err)
 	case errors.Is(err, errAmbiguousAction), errors.Is(err, errInvalidResource), errors.Is(err, errQueueConflict):
 		return connect.NewError(connect.CodeInvalidArgument, err)
+	case errors.Is(err, ErrNodeUnregistered), errors.Is(err, ErrNodeSuperseded), errors.Is(err, ErrShutdown):
+		// Refused before anything was written, so the client can send it again, to any worker.
+		return connect.NewError(connect.CodeUnavailable, err)
 	default:
 		return connect.NewError(connect.CodeInternal, err)
 	}

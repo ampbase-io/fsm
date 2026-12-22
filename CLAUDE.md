@@ -140,8 +140,11 @@ backend's distributed-execution design is the active work.
   request (`errOwnerUnjudged` asks its caller to), and a pass reads each foreign owner once
   (`verdicts`). A claim that gives up on an unanswered write changes the manifest (`clearOwner`), so
   the write cannot land later and name a live node that is not running the run. Every store entry
-  point that can write run state is bracketed by `begin`/`end`: Close refuses new ones, waits for those in flight, and fences the node only if no run's goroutine
-  is left (`quiet`); otherwise its runs wait out the lease. A new such entry point needs the bracket.
+  point that can write run state is bracketed by `begin`/`end`: Close refuses new ones, waits for
+  those in flight, and fences the node only if no run's goroutine is left (`quiet`); otherwise its
+  runs wait out the lease. A new such entry point needs the bracket. A START's is `beginStart`, which
+  also refuses it with no registration, owned or not: the one place that rule is asked of a start,
+  so no start path checks it for itself.
 - `objstore_format.go` — the storage format check, `openFormat`: `newObjectStore` calls it once,
   before the first goroutine and any other write, so a refused store leaves nothing behind (keep
   anything that writes or spawns after it). One GET when there is a record; an empty prefix is

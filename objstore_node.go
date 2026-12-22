@@ -330,7 +330,7 @@ func (s *objectStore) retire(why error) []*acquisition {
 	return s.loseRegistrationLocked()
 }
 
-// refusal is why the store takes no new run of its own: it retired, or is between registrations.
+// refusal is why the store takes no new run: it retired, or is between registrations.
 func (s *objectStore) refusal() error {
 	s.leaseMu.Lock()
 	defer s.leaseMu.Unlock()
@@ -568,8 +568,22 @@ func (s *objectStore) fenceSelf(ctx context.Context) bool {
 func (s *objectStore) begin() error {
 	s.leaseMu.Lock()
 	defer s.leaseMu.Unlock()
-	if s.retired != nil {
-		return s.retired
+	return s.beginLocked(s.retired)
+}
+
+// beginStart is begin for a START, which needs a registration as well, whether or not the run will
+// be this node's: a queued run and one started over the RPC are recorded unowned, and are refused
+// alike. It is asked once, before the first write. A START let in goes on if the registration is
+// lost meanwhile, since any node can take the run it records.
+func (s *objectStore) beginStart() error {
+	s.leaseMu.Lock()
+	defer s.leaseMu.Unlock()
+	return s.beginLocked(s.refusalLocked())
+}
+
+func (s *objectStore) beginLocked(refusal error) error {
+	if refusal != nil {
+		return refusal
 	}
 	s.operations++
 	return nil

@@ -31,7 +31,7 @@ var (
 	// restarted, under an id no other process uses.
 	ErrNodeSuperseded = errors.New("node superseded by another process with its id")
 
-	// ErrNodeUnregistered refuses a Start while this node has no registration in the object storage
+	// ErrNodeUnregistered refuses every Start, queued or not, in Go or over the RPC, while this node has no registration in the object storage
 	// backend: a peer declared it dead, and it is registering again. A later Start can succeed.
 	ErrNodeUnregistered = errors.New("node is not registered")
 
