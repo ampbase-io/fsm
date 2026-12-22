@@ -235,6 +235,10 @@ backend's distributed-execution design is the active work.
   bucket's region rather than a laptop (`objstore_bench_test.go`; skipped when the bucket is
   unset). The idle test holds its runs for a minute. A change to the object backend's request pattern reports before and
   after from it.
+- **What the provider answers** (listing fields, the status of a conditional write on a missing key,
+  `NoSuchKey`) is asked of a real bucket by `TestBucketAnswers` (`objstore_answers_test.go`, skipped
+  unless `FSM_ANSWERS_BUCKET` is set) and recorded in `docs/notes/bucket-answers.md`. Before relying on
+  an answer only the fake has given, add the question there.
 - **Proto:** regenerate with `go run github.com/bufbuild/buf/cmd/buf@v1.28.1 generate`.
 - **Storage prerequisite:** the backend assumes conditional writes are exclusive and reads
   linearizable **across every region a node runs in**. That is a property of the bucket's location
