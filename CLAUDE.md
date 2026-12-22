@@ -104,7 +104,10 @@ backend's distributed-execution design is the active work.
   (extend leases, sweep for lost leases and cancels), jittered claim pass, event-driven wakeups.
   The sweep (`cancelUnleased`) stops a run whose own FINISH ended its lease too, being unable to
   tell it from a lost one; `execute` disregards any stop once the finisher (`transition.finishes`)
-  returned without error, or the run's outcome would never be observed.
+  returned without error, or the run's outcome would never be observed. So **a FINISH append
+  returns nil only when that FINISH is the run's outcome**, on both backends: any other end is an
+  error, `errRunSettled` when the run finished without it — a manifest already archived and a
+  stale BoltDB dispatch included.
 - `eventbus.go` — `EventPublisher`/`EventSubscriber`/`EventBus`, the protobuf `fsmv1.RunEvent`
   payload, run-addressed subjects, no-op default.
 - `manager.go` / `fsm.go` / `builder.go` / `runner.go` / `interceptor.go` — the `Manager` API,

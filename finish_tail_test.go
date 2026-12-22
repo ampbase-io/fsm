@@ -3,6 +3,7 @@ package fsm
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"strings"
@@ -11,8 +12,10 @@ import (
 	"time"
 
 	"github.com/ampbase-io/fsm/fsmtest/fake"
+	fsmv1 "github.com/ampbase-io/fsm/gen/fsm/v1"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	smithyhttp "github.com/aws/smithy-go/transport/http"
+	"github.com/oklog/ulid/v2"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 )
 
@@ -288,4 +291,162 @@ func testLeaseTakenByPeer(t *testing.T) {
 	if got := lostLeaseLines(logs); got != 1 {
 		t.Errorf("the lost lease was logged %d times, want once:\n%s", got, strings.Join(logs.lines(), "\n"))
 	}
+}
+
+// outrunFSM is an FSM whose finalizer has another writer finish the run first. finalized counts
+// the finalizer's runs, and tracer holds the finisher once its own FINISH is answered.
+type outrunFSM struct {
+	start     Start[orderReq, orderResp]
+	finalized atomic.Int32
+	tracer    *parkingTracer
+}
+
+func newOutrunFSM(t *testing.T, m *Manager, finishFirst func(ctx context.Context, run Run)) *outrunFSM {
+	t.Helper()
+	f := &outrunFSM{tracer: newParkingTracer(t, "done")}
+	m.tracer = f.tracer
+	start, _, err := m.Register[orderReq, orderResp]("outrun").
+		Start("created", func(context.Context, *Request[orderReq, orderResp]) (*Response[orderResp], error) {
+			return nil, nil
+		}).
+		End("done", WithFinalizers(func(ctx context.Context, req *Request[orderReq, orderResp], _ RunErr) {
+			if f.finalized.Add(1) == 1 {
+				finishFirst(ctx, req.Run())
+			}
+		})).
+		Build(context.Background())
+	if err != nil {
+		t.Fatalf("failed to build FSM: %v", err)
+	}
+	f.start = start
+	return f
+}
+
+// check drives a run to its end and asserts its execution counted for nothing: no outcome
+// observed, no finalizer run again, and a waiter given the winner's outcome. behind runs while
+// the finisher is held.
+func (f *outrunFSM) check(t *testing.T, m *Manager, reader *sdkmetric.ManualReader, winner error, behind func()) {
+	t.Helper()
+	ctx := context.Background()
+
+	version, err := f.start(ctx, "outrun-1", NewRequest(&orderReq{}, &orderResp{}))
+	if err != nil {
+		t.Fatalf("failed to start FSM: %v", err)
+	}
+	within(t, f.tracer.parked, 5*time.Second, "the finisher's span to end")
+	behind()
+	f.tracer.resume()
+	// The parked finisher shows the run is registered, so its absence can only mean it returned.
+	eventually(t, 5*time.Second, func() bool { return !executing(m, version) }, "the outrun run did not stop")
+
+	if got := runsObserved(t, collect(t, reader)); got != 0 {
+		t.Errorf("an execution whose FINISH did not settle the run observed %d outcomes, want none", got)
+	}
+	if got := f.finalized.Load(); got != 1 {
+		t.Errorf("the finalizer ran %d times, want once", got)
+	}
+	if err := m.Wait(ctx, version); !isA[*AbortError](err) || err.Error() != winner.Error() {
+		t.Errorf("Wait = %v, want an abort carrying %q", err, winner)
+	}
+}
+
+// TestArchivedWinnerLeavesNoOutcome verifies a FINISH that finds no manifest, because the one that
+// beat it has been archived already, is a loser as any other: a stop behind it or not, its
+// execution observes no outcome.
+func TestArchivedWinnerLeavesNoOutcome(t *testing.T) {
+	for _, swept := range []bool{true, false} {
+		t.Run(fmt.Sprintf("swept=%t", swept), func(t *testing.T) {
+			b := newObjectBackendWith(t, quietLeases)
+			reader := metricsReader(b)
+			m, _ := b.newManager(nil)
+			s := m.store.(*objectStore)
+			winner := Abort(errors.New("the winner's outcome"))
+
+			f := newOutrunFSM(t, m, func(ctx context.Context, run Run) {
+				twin, other := sameNodeStore(t, s, nil, run.StartVersion)
+				if err := finishWith(twin, other, winner); err != nil {
+					t.Errorf("the winning FINISH: %v", err)
+				}
+				if err := twin.reapRun(ctx, run.StartVersion, mustManifest(t, twin, run.StartVersion)); err != nil {
+					t.Errorf("failed to archive the run: %v", err)
+				}
+			})
+			f.check(t, m, reader, winner, func() {
+				if swept {
+					m.cancelUnleased(s)
+				}
+			})
+		})
+	}
+}
+
+// TestFinishedElsewhereLeavesNoOutcome verifies the same on both backends of a run its own store
+// finished under the execution: the FINISH that follows records nothing, and says so.
+func TestFinishedElsewhereLeavesNoOutcome(t *testing.T) {
+	runBackends(t, testFinishedElsewhereLeavesNoOutcome)
+}
+
+func testFinishedElsewhereLeavesNoOutcome(t *testing.T, b *backend) {
+	reader := metricsReader(b)
+	m, _ := b.newManager(nil)
+	winner := Abort(errors.New("the winner's outcome"))
+	f := newOutrunFSM(t, m, func(ctx context.Context, run Run) {
+		run.fsmErr = RunErr{Err: winner, State: "created"}
+		if _, err := m.store.Append(ctx, run, finishEvent(run, "done")); err != nil {
+			t.Errorf("the winning FINISH: %v", err)
+		}
+	})
+	f.check(t, m, reader, winner, func() {})
+}
+
+// TestSettleOfArchivedRunIsNoFailure verifies a cancel that takes a run nobody started, and finds
+// it finished and archived by the time it records the cancel, has nothing to do: that is no
+// failure on the object backend, whose sweep would log it, and an unknown run on BoltDB, as for
+// any other finished one.
+func TestSettleOfArchivedRunIsNoFailure(t *testing.T) {
+	ctx := context.Background()
+	cause := &CancelError{Reason: "not needed"}
+
+	t.Run("object", func(t *testing.T) {
+		h := newLeaseHarness(t)
+		reads := &manifestReads{}
+		s := h.faultyStore("worker", nil, nil, reads)
+		run := startRun(t, s, "settle-1")
+		deleted := false
+		reads.arm(func(n int) bool {
+			// The first read finds the run pending; the second is its FINISH's.
+			if n != 2 {
+				return false
+			}
+			deleted = true
+			if err := s.deleteObject(ctx, s.manifestKey(run.StartVersion)); err != nil {
+				t.Errorf("failed to delete the manifest: %v", err)
+			}
+			return false
+		})
+		if err := s.cancelOwnedRun(ctx, run.token, cause); err != nil {
+			t.Errorf("cancelOwnedRun = %v, want nil", err)
+		}
+		if !deleted {
+			t.Error("the manifest was not deleted under the settle")
+		}
+		if got := slot(s, run.StartVersion); got != leaseFree {
+			t.Errorf("slot is %v, want leaseFree", got)
+		}
+	})
+
+	t.Run("bolt", func(t *testing.T) {
+		m, _ := newBoltBackend(t).newManager(nil)
+		s := m.store.(*boltStore)
+		// A row waiting to start, for a run no ACTIVE entry names.
+		run := Run{ID: "settle-1", StartVersion: ulid.Make(), Action: "outrun", TypeName: "orderReq", ResourceName: "orderReq"}
+		txn := s.memDB.Txn(true)
+		if err := txn.Insert(fsmTable, runSnapshot{Run: run, State: fsmv1.RunState_RUN_STATE_PENDING}); err != nil {
+			t.Fatalf("failed to plant the row: %v", err)
+		}
+		txn.Commit()
+		if err := m.Cancel(ctx, run.StartVersion, cause.Reason); !errors.Is(err, ErrFsmNotFound) {
+			t.Errorf("Cancel = %v, want ErrFsmNotFound", err)
+		}
+	})
 }

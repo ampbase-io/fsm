@@ -211,8 +211,8 @@ func TestFinishWithoutManifestEndsLease(t *testing.T) {
 	if err := s.deleteObject(ctx, s.manifestKey(run.StartVersion)); err != nil {
 		t.Fatalf("failed to delete the manifest: %v", err)
 	}
-	if err := appendFinished(s, run); err != nil {
-		t.Fatalf("FINISH without a manifest returned %v", err)
+	if err := appendFinished(s, run); !errors.Is(err, errRunSettled) {
+		t.Fatalf("FINISH without a manifest returned %v, want errRunSettled", err)
 	}
 	if owns(s, run.StartVersion) {
 		t.Error("the lease of a run with no manifest is still held")

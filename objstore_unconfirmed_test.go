@@ -387,6 +387,7 @@ func TestDecidedFinishFreesRoster(t *testing.T) {
 				}
 				return a, run
 			},
+			want:   errRunSettled,
 			waited: ErrFsmNotFound,
 		},
 	} {

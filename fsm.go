@@ -1042,8 +1042,10 @@ func execute(runCtx, ctx context.Context, req AnyRequest, t *transition, iterati
 	_, err := t.impl(ctx, req)
 
 	if t.finishes && err == nil {
-		// The run has its outcome. A stop that arrived behind its FINISH, from a sweep that
-		// found the lease the FINISH ended or from a shutdown, has nothing left to stop.
+		// A nil from the finisher means this execution's FINISH is the run's outcome: a store
+		// answers any other FINISH with an error (appendFinish, boltStore.record). A stop that
+		// arrived behind it, from a sweep that found the lease the FINISH ended or from a
+		// shutdown, has nothing left to stop.
 		return stepNext
 	}
 
