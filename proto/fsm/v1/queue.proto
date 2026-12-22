@@ -15,6 +15,10 @@ message QueueFile {
   // jobs is the roster of currently admitted runs — one entry per in-flight run. len(jobs) is the
   // queue's in-flight count; admission requires len(jobs) < capacity.
   repeated QueueJob jobs = 2;
+
+  // revision is raised by every write, so no two states of a roster have the same bytes, nor the
+  // same ETag where an ETag is a hash of them. A write sent on an earlier state can then never land.
+  int64 revision = 3;
 }
 
 // QueueJob is a single admitted run's slot in a queue roster.

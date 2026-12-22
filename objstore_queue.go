@@ -75,6 +75,9 @@ func (s *objectStore) getQueue(ctx context.Context, name string) (*fsmv1.QueueFi
 // out to the caller rather than accumulating it across attempts. mutate may return
 // errQueueNoChange to skip the write when the roster already holds the desired state — leaving a
 // not-yet-created roster uncreated. It returns the roster as written (or as read, for a no-op).
+//
+// Every write raises the roster's revision. An ETag may be a hash of the body, and a queue that
+// drains would otherwise come back to the ETag it had, letting a write its sender gave up on land.
 func (s *objectStore) casQueue(ctx context.Context, name string, mutate func(*fsmv1.QueueFile) error) (*fsmv1.QueueFile, error) {
 	key := s.queueKey(name)
 	var result *fsmv1.QueueFile
@@ -104,6 +107,7 @@ func (s *objectStore) casQueue(ctx context.Context, name string, mutate func(*fs
 			return backoff.Permanent(mErr)
 		}
 
+		queue.Revision++
 		body, err := proto.Marshal(queue)
 		if err != nil {
 			return backoff.Permanent(fmt.Errorf("marshal queue %s: %w", name, err))
@@ -252,7 +256,7 @@ func (s *objectStore) dropAdmission(token *acquisition, id []byte) {
 
 // releaseQueued removes the roster entry of token's admission, freeing its slot. It goes by the
 // admission's identity, so whenever it lands it touches no other acquisition's entry, this node's
-// next one included. A token with no admission, or whose entry is gone, has nothing to free.
+// next one included. A token with no admission has nothing to free.
 func (s *objectStore) releaseQueued(ctx context.Context, name string, token *acquisition) error {
 	if token == nil {
 		return nil
@@ -280,39 +284,22 @@ func (s *objectStore) leaveQueue(ctx context.Context, name string, tokens []*acq
 	if len(ids) == 0 {
 		return nil
 	}
-	removed, err := s.removeAdmissions(ctx, name, slices.Collect(maps.Values(ids)))
+	named := slices.Collect(maps.Values(ids))
+	// Written even with none of them there: the write that adds one may still be on its way, given
+	// up on by this node or sent by a readmit, and this one has it refused.
+	_, err := s.casQueue(ctx, name, func(q *fsmv1.QueueFile) error {
+		q.Jobs = slices.DeleteFunc(q.Jobs, func(job *fsmv1.QueueJob) bool {
+			return slices.ContainsFunc(named, func(id []byte) bool { return bytes.Equal(job.GetAdmission(), id) })
+		})
+		return nil
+	})
 	if err != nil {
 		return err
 	}
-	// One that was not there is kept: the write that adds it may be in flight (readmit), and the
-	// run's goroutine asks once more as it returns (leaveLost).
 	for token, id := range ids {
-		if _, gone := removed[string(id)]; gone {
-			s.dropAdmission(token, id)
-		}
+		s.dropAdmission(token, id)
 	}
 	return nil
-}
-
-// removeAdmissions takes the entries of the admissions named by ids off the roster, and returns the
-// identities of those that were on it.
-func (s *objectStore) removeAdmissions(ctx context.Context, name string, ids [][]byte) (map[string]struct{}, error) {
-	removed := map[string]struct{}{}
-	_, err := s.casQueue(ctx, name, func(q *fsmv1.QueueFile) error {
-		clear(removed)
-		q.Jobs = slices.DeleteFunc(q.Jobs, func(job *fsmv1.QueueJob) bool {
-			named := slices.ContainsFunc(ids, func(id []byte) bool { return bytes.Equal(job.GetAdmission(), id) })
-			if named {
-				removed[string(job.GetAdmission())] = struct{}{}
-			}
-			return named
-		})
-		if len(removed) == 0 {
-			return errQueueNoChange
-		}
-		return nil
-	})
-	return removed, err
 }
 
 // heartbeatQueues renews the admissions of the runs this node holds, one CAS per queue, and asks
@@ -361,7 +348,8 @@ func (s *objectStore) readmitAll(ctx context.Context, byName map[string][]*acqui
 
 // renewAdmissions refreshes the entries of the admissions tokens hold, reclaims the stale ones of
 // others, and drops the admissions whose entry is gone. It adds nothing: an entry that is gone
-// gave its slot away, and another run may have it.
+// gave its slot away, and another run may have it. One that is gone may also have yet to land, sent
+// by a readmit that got no answer, so finding one gone is written too, which has it refused.
 func (s *objectStore) renewAdmissions(ctx context.Context, name string, tokens []*acquisition) error {
 	gone := map[*acquisition][]byte{}
 	roster, err := s.casQueue(ctx, name, func(q *fsmv1.QueueFile) error {
@@ -374,7 +362,7 @@ func (s *objectStore) renewAdmissions(ctx context.Context, name string, tokens [
 			}
 			job := findAdmission(q, id)
 			if job == nil {
-				gone[token] = id
+				gone[token], changed = id, true
 				continue
 			}
 			job.Heartbeat, changed = now, true
@@ -405,10 +393,10 @@ func (s *objectStore) renewAdmissions(ctx context.Context, name string, tokens [
 
 // readmit asks for a new admission for a run this node holds and has none for. The run may be
 // finishing meanwhile, and its FINISH removes the entry of whatever identity is recorded: so the
-// lease is asked for on every attempt of the write, which the identity is recorded before, and once
-// more after it. The last is for a FINISH that read the roster before this entry was on it, found
-// nothing to remove and wrote nothing, which leaves this write to land on the roster it read. The
-// entry then goes when the run's goroutine returns, or here if it has.
+// lease is asked for on every attempt of the write, which the identity is recorded before. A FINISH
+// that finds no entry writes the roster all the same, so this write is refused and the next attempt
+// finds the lease gone. It is asked once more after the write, for a lease lost with no FINISH and
+// for a removal that failed: the entry then goes when the run's goroutine returns, or here if it has.
 // It reports false when the queue had no room.
 func (s *objectStore) readmit(ctx context.Context, name string, token *acquisition) bool {
 	manifest, _, err := s.getManifest(ctx, token.version)
@@ -437,11 +425,11 @@ func (s *objectStore) readmit(ctx context.Context, name string, token *acquisiti
 			// gives it back (leaveLost).
 			return true
 		}
-		// The write may have landed whatever became of it, and the goroutine asked before it did. So
-		// the entry is removed here, on a context a shutdown does not end.
+		// Nothing to do if the goroutine gave the admission back. If that failed the entry may be
+		// there, and is removed here, on a context a shutdown does not end.
 		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), leaseReleaseTimeout)
 		defer cancel()
-		if _, err := s.removeAdmissions(ctx, name, [][]byte{id}); err != nil {
+		if err := s.releaseQueued(ctx, name, token); err != nil {
 			s.logger.ErrorContext(ctx, "failed to release queue slot", "error", err, versionAttr(token.version), "queue", name)
 		}
 		return true

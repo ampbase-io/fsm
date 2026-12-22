@@ -103,7 +103,8 @@ backend's distributed-execution design is the active work.
   under the index writer: `SetRunning` refuses any other run, and a FINISH from one writes nothing
   and drops only an incomplete row. A missing row is never the evidence — `ForgetRun` leaves one
   for a run whose start is still to dispatch it. An id may hold the key separator, so `Runs` asks
-  the event, not the key, whose run it is when the key has more parts than its form (`eventRun`).
+  the event, not the key, whose run it is when the key has more parts than its form (`eventRun`), and
+  holds either answer to `isEventUnder`, the one rule for what a run's event key is.
   `Active` holds the index writer across its scan,
   so it cannot seed a row for a run that finished meanwhile.
   A slice bbolt hands out is valid only inside its transaction: `bytes.Clone` one that leaves it. The
@@ -192,12 +193,15 @@ backend's distributed-execution design is the active work.
   matches on it. Admit, release and heartbeat each go by identity, so a late one never touches a
   successor's entry, the same node's included. A heartbeat adds nothing: a held run whose entry is
   gone is counted and asks for a new admission (`readmit`), within capacity, and executes without one
-  meanwhile. `readmit` asks whether the lease is held on every attempt and again after its write,
-  because a FINISH that read the roster first found nothing to remove; a lease gone by then leaves
-  the entry to the run's goroutine if that has yet to return. So a release forgets only an identity
-  it took off the roster. Every queue is renewed before any run is admitted again. A lost lease
-  keeps its entry until the run's goroutine returns (`leaveLost`). A reclaim spares the entries of runs this node holds. The entries of a crashed
-  process stand until they are stale, for the same node id's next process too.
+  meanwhile. **Every write raises the roster's `revision`**, since an ETag may be a hash of the body:
+  a drained queue must not come back to the ETag an abandoned admission was sent under. And
+  **whoever gives an admission up, or finds it gone, writes the roster even with no entry to change**,
+  which has a write still on its way refused; only then is the identity forgotten. `readmit` asks
+  whether the lease is held on every attempt and again after its write; a lease gone by then leaves
+  the entry to the run's goroutine if that has yet to return. Every queue is renewed before any run is
+  admitted again. A lost lease keeps its entry until the run's goroutine returns (`leaveLost`). A
+  reclaim spares the entries of runs this node holds. The entries of a crashed process stand until
+  they are stale, for the same node id's next process too.
 - `objstore_node.go` — the node's registration: `register`, the timer that ends one gone unrenewed
   (`lapse`: at `registration.until`, a tenth of the lease before peers may fence it, on the monotonic
   clock from the sending of the last acknowledged renewal; the next registration then waits, tick by
@@ -246,7 +250,8 @@ backend's distributed-execution design is the active work.
   is a START that has not made its run, and not a run; `ActiveRuns` alone reports the lock, in
   `RUN_STATE_UNSPECIFIED`. One over an abort record is nothing at all. `lockOwner` reads a lock whole:
   the holder is the one its body names, and a key that names another is a violation. A limit on `Runs` (`WithNewest`) reads the newest entries off the
-  listing's order, so `newestEntries` refuses keys that are out of it; it reads every lock whatever
+  listing's order, so `newestEntries` refuses keys that are out of it and two entries of one run
+  (`errEntryUnusable`, reported as a violation), over the whole of each page it reads; it reads every lock whatever
   the limit, and an unfinished run older than the newest *n* is left out. Queries read locks through `readLocks`. `scanLocks` is the claim pass's:
   it skips a lock it cannot read and deletes terminal and stale ones, so never build a query on it.
   **`lockHolder` alone decides whether a lock is that of the run it names**: go from a lock to a
