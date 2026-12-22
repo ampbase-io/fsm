@@ -8,13 +8,13 @@ only by our own choice. These are the answers of a real bucket, measured on 2026
 | **Bucket** | Single-region, by the owner's statement. Two APIs agree. S3's `GetBucketLocation` answers the one region `iad`, as measured here. Tigris's management API lists the bucket with regions `["iad"]`, type Regular, private, as read by the lead through the owner's Tigris connector on 2026-12-22, not by this test |
 | **Endpoint** | `https://t3.storage.dev`, path-style, from one machine outside the bucket's region and through its HTTPS proxy |
 | **How** | `TestBucketAnswers` (`objstore_answers_test.go`), which records the response before the SDK interprets it. Retries are off |
-| **Volume** | Each question 3 times with the leader-routing header and 3 times without; each read-back 50 times with and 50 without |
-| **Left behind** | Nothing: 236 objects under one prefix, deleted, and a listing of it is empty. The bucket was empty before, and is not versioned |
+| **Runs** | Two, the same day. For the first the key could not read the lifecycle configuration; the owner then gave it the Admin role on the bucket. Every other answer was the same in both |
+| **Volume** | In each run: each question 3 times with the leader-routing header and 3 times without; each read-back 50 times with and 50 without |
+| **Left behind** | Nothing: 236 objects a run under a prefix of its own, deleted, and a listing of it is empty. The bucket was empty before, and is not versioned |
 
 **Result.** Every answer is one that #92, #104, #110, #111 and #116 expect. There is one mismatch, on
 `main` and on the branches without #104: a PUT with `If-Match` to a key that is gone answers 404, and
-they take only 412 for "changed since it was read". One question is still open: this key may not read
-the lifecycle configuration. **Leader routing changed no answer.** That says nothing about consistency
+they take only 412 for "changed since it was read". **Leader routing changed no answer.** That says nothing about consistency
 between regions, since one machine asked.
 
 ## Answers
@@ -23,7 +23,7 @@ Each was the same every time, with the header and without.
 
 | Asked | Answered |
 |---|---|
-| LIST, 120 pages: an empty prefix, a prefix just emptied, one key, five keys at `max-keys` 1, 2, 5 and the default, and `start-after` a key, between keys and past the last | 200. `KeyCount` and `IsTruncated` on every page. `KeyCount` is the number of keys on the page |
+| LIST, 120 pages a run: an empty prefix, a prefix just emptied, one key, five keys at `max-keys` 1, 2, 5 and the default, and `start-after` a key, between keys and past the last | 200. `KeyCount` and `IsTruncated` on every page. `KeyCount` is the number of keys on the page |
 | The same, the continuation token | Present exactly when `IsTruncated` is true. Never repeated in a listing. Every key once, in order |
 | PUT `If-Match`, key never written, or deleted and sent its last ETag | **404 `NoSuchKey`** |
 | PUT `If-Match`, key exists with another ETag | 412 `PreconditionFailed` |
@@ -35,8 +35,9 @@ Each was the same every time, with the header and without.
 | DELETE `If-Match`, key exists with another ETag | 412 `PreconditionFailed` |
 | DELETE `If-Match`, the current ETag | 204 |
 | DELETE, key never written or deleted | 204 |
-| GET after a create and after an overwrite, 600 and 4,096 bytes, 400 reads | 200 with the body and ETag just written, every time. No empty body and no older one |
-| `GetBucketLifecycleConfiguration` | 403 `AccessDenied` |
+| GET after a create and after an overwrite, 600 and 4,096 bytes, 400 reads a run | 200 with the body and ETag just written, every time. No empty body and no older one |
+| `GetBucketLifecycleConfiguration`, no rule set, a key with the Admin role | **404 `NoSuchLifecycleConfiguration`** |
+| The same, before the key had that role | 403 `AccessDenied` |
 | `GetBucketLocation` | 200, `iad` |
 | `HeadBucket` | 200. No header names a region or location type |
 
@@ -47,7 +48,7 @@ Each was the same every time, with the header and without.
 | **#92** A listing page without `KeyCount` or `IsTruncated` is refused, so a provider that omits one could never start on a fresh prefix | **Holds.** Both were on every page, the empty prefix included |
 | **#92** A page names a token exactly when there is more, and a repeated token is a fault | **Holds** |
 | **#92** An empty page can say there is more | **Not seen.** Nothing here makes a bucket answer that way, and the handling costs nothing if it never does |
-| **#92, #104, #110** A 200 with an empty body is a failure of storage, never "no record" | **Consistent.** None in 400 reads, so refusing one refuses no ordinary answer |
+| **#92, #104, #110** A 200 with an empty body is a failure of storage, never "no record" | **Consistent.** None in 800 reads, so refusing one refuses no ordinary answer |
 | **#104** A write under an ETag whose object is gone answers 404 or 412, and either is a refusal | **Holds.** It is 404 |
 | **#110** A missing roster is a 404 on GET, and a roster that goes between the read and the write is read again | **Holds**, through #104's `isUpdateRefused` |
 | **#111** `StartAfter` resumes a listing, together with continuation tokens. It had only been tried on the fake | **Holds**, whether or not the key it names exists |
@@ -73,10 +74,15 @@ default for all three, since it is what the provider does.
 
 ## The lifecycle question
 
-Whether a bucket with no rules answers `NoSuchLifecycleConfiguration` or an empty configuration is
-**not answered**: the key used here is refused the read. `storageprobe` reports that refusal as
-`INCONCLUSIVE`, which withholds the format 2 approval, so **the probe's own key must be allowed to
-read the lifecycle configuration**. Rerun this test with such a key to settle it.
+A bucket with no rules says so with an error, `NoSuchLifecycleConfiguration`, and not with an empty
+configuration. That is what `storageprobe` expects. Its lifecycle check, run alone against this bucket,
+passes: no rule can expire a guarded prefix. An empty configuration, which it treats as an answer nobody
+could read, was not seen.
+
+**The probe's own key must be allowed to read the lifecycle configuration.** A key that may not is
+answered 403, which the probe reports as `INCONCLUSIVE`, and that withholds the format 2 approval. The
+Admin role on the bucket is enough. Whether a narrower permission is was not tried. What a bucket *with*
+rules answers was not asked, since that would mean setting one.
 
 ## Not checked
 
