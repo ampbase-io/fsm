@@ -247,9 +247,8 @@ middleware — passes it as `ObjectStorageConfig.Client` and the library uses it
 and `Region` are then the client's. The client must address the bucket path-style.
 
 v0.1.x cannot run on a prefix a later version uses. From v0.1.1 `New` returns an error when the
-prefix holds the later version's `format` object. It also returns one when storage does not say
-within five seconds whether there is such an object, a refused read included: `New` can now fail
-when storage is unreachable at start, where v0.1.0 started and failed later. v0.1.0 does not look.
+prefix holds the later version's `format` object. If storage does not say within five seconds
+whether there is one, a refused read included, it logs a warning and starts. v0.1.0 does not look.
 
 A run whose persisted request no longer decodes with the registered definition cannot be
 resumed. The node that fails it releases the run and leaves it for ten lease timeouts (five
