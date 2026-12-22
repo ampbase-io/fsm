@@ -73,10 +73,6 @@ func (s *objectStore) lockResourcePrefix(resourceType, resourceID string) string
 // errManifestMismatch reports a manifest object that does not name the run it is stored under.
 var errManifestMismatch = errors.New("manifest does not name its run")
 
-// errRecordMismatch reports a history record or FINISH event that is not the one of the run it was
-// read for.
-var errRecordMismatch = errors.New("record is not of its run")
-
 // getManifest reads a run manifest with a consistent read, returning the manifest and the ETag
 // to CAS against.
 func (s *objectStore) getManifest(ctx context.Context, runVersion ulid.ULID) (*fsmv1.RunManifest, string, error) {
@@ -886,21 +882,6 @@ func historyFromManifest(m *fsmv1.RunManifest, finishEvent *fsmv1.StateEvent) *f
 	}
 }
 
-// checkHistory refuses a history record that is not version's own: another run's, or one put together
-// from two. It is all that can be asked without the manifest, and every read of a record asks it.
-func checkHistory(version ulid.ULID, he *fsmv1.HistoryEvent) error {
-	start, finish := he.GetActiveEvent(), he.GetLastEvent()
-	switch {
-	case finish.GetType() != fsmv1.EventType_EVENT_TYPE_FINISH:
-		return fmt.Errorf("%w: history of %s holds no finish event", errRecordMismatch, version)
-	case string(start.GetStartVersion()) != version.String(), string(finish.GetRunVersion()) != version.String():
-		return fmt.Errorf("%w: history of %s is of %q and %q", errRecordMismatch, version, start.GetStartVersion(), finish.GetRunVersion())
-	case start.GetResourceId() != finish.GetId(), start.GetAction() != finish.GetAction():
-		return fmt.Errorf("%w: history of %s holds the finish of another resource or action", errRecordMismatch, version)
-	}
-	return nil
-}
-
 // checkHistoryOf refuses a history record that checkHistory passed and that does not tell what the
 // finished run's manifest, or its compact record, tells.
 func checkHistoryOf(m *fsmv1.RunManifest, he *fsmv1.HistoryEvent) error {
@@ -1435,6 +1416,11 @@ func (s *objectStore) RunResult(ctx context.Context, runVersion ulid.ULID) ([]by
 // recordedOutcome reads a finished run's outcome off its manifest, which holds it for as long as
 // the manifest or its compact record is there; history is the operator's to expire.
 func (s *objectStore) recordedOutcome(ctx context.Context, runVersion ulid.ULID) (RunErr, error) {
+	// What this process finished itself it knows for longer than storage may, as WaitRun does.
+	if runErr, state := s.localFinish(runVersion); state == finishDone {
+		return runErr, nil
+	}
+
 	switch manifest, _, err := s.getManifest(ctx, runVersion); {
 	case errors.Is(err, ErrFsmNotFound):
 		return historyRunErr(ctx, s, runVersion)
