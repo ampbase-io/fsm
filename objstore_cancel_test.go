@@ -232,9 +232,11 @@ func TestCancelOwnedRunTerminalNoop(t *testing.T) {
 	if err := s.cancelOwnedRun(ctx, run.token, errors.New("already done")); err != nil {
 		t.Fatalf("cancelOwnedRun on a terminal run should be a no-op, got %v", err)
 	}
-	// The guard returns before the finish path, so the lease is left as-is (not dropped).
-	if _, ok := s.ownedEpoch(run.StartVersion); !ok {
-		t.Fatal("cancelOwnedRun ran the finish path on an already-terminal run")
+	if _, err := s.readHistory(ctx, run.StartVersion); !errors.Is(err, ErrFsmNotFound) {
+		t.Fatalf("cancelOwnedRun ran the finish path on an already-terminal run: history read returned %v", err)
+	}
+	if owns(s, run.StartVersion) {
+		t.Fatal("cancelOwnedRun kept a lease on a run with nothing left to do")
 	}
 }
 
@@ -275,7 +277,7 @@ func TestCancelPendingLeavesStartedRunToTakeover(t *testing.T) {
 		t.Fatalf("SetRunning: %v", err)
 	}
 	eventually(t, 5*time.Second, func() bool {
-		return peer.claimable(mustManifest(t, peer, run.StartVersion), time.Now())
+		return peer.mayTake(ctx, run.StartVersion, mustManifest(t, peer, run.StartVersion), verdicts{})
 	}, "the owner's lease to expire")
 
 	if err := peer.cancelPending(ctx, run.StartVersion, &CancelError{Reason: "too late"}); err != nil {
@@ -287,7 +289,7 @@ func TestCancelPendingLeavesStartedRunToTakeover(t *testing.T) {
 	if owns(peer, run.StartVersion) {
 		t.Fatal("the cancel kept a lease on a run it did not settle")
 	}
-	if _, err := peer.claimManifest(ctx, run.StartVersion); err != nil {
+	if _, err := peer.claimManifest(ctx, run.StartVersion, verdicts{}); err != nil {
 		t.Fatalf("expected the takeover to claim the run, got %v", err)
 	}
 }

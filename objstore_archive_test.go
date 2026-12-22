@@ -86,9 +86,6 @@ func TestFinishNamesItsMarker(t *testing.T) {
 	if objectGone(t, s, markerOf(t, s, run.StartVersion)) {
 		t.Fatal("the marker the manifest names does not exist")
 	}
-	if got := m.GetCompletedAt(); got != 0 {
-		t.Fatalf("completed_at = %d, want it never written", got)
-	}
 }
 
 func TestArchiveReapsCompletedRun(t *testing.T) {
@@ -112,6 +109,9 @@ func TestArchiveReapsCompletedRun(t *testing.T) {
 	if !isArchived(t, s, run.StartVersion) {
 		t.Fatal("expected the run archived")
 	}
+	if m := mustManifest(t, s, run.StartVersion); m.GetGeneration() != storageGeneration || m.GetOwnerNode() != "" || m.GetOwnerEpoch() != 0 {
+		t.Errorf("the compact record is of generation %d, owned by %q under %d; want %d and no owner", m.GetGeneration(), m.GetOwnerNode(), m.GetOwnerEpoch(), storageGeneration)
+	}
 	if keys, _ := s.listKeys(ctx, eventPrefix); len(keys) != 0 {
 		t.Fatalf("expected events deleted, %d remain", len(keys))
 	}
@@ -123,7 +123,7 @@ func TestArchiveReapsCompletedRun(t *testing.T) {
 	if _, err := s.History(ctx, run.StartVersion); err != nil {
 		t.Fatalf("history must survive archival, got %v", err)
 	}
-	runs, err := s.Runs(ctx, run.TypeName, run.ID)
+	runs, err := s.Runs(ctx, run.TypeName, run.ID, 0)
 	if err != nil {
 		t.Fatalf("Runs failed: %v", err)
 	}
@@ -137,7 +137,7 @@ func TestArchiveKeepsWithinRetentionAndActive(t *testing.T) {
 	s := h.store("node-a", 10*time.Second)
 	ctx := context.Background()
 
-	// Completed but fresh: completed_at is now, within the default 7-day retention.
+	// Completed but fresh: its stamp is now, within the default 7-day retention.
 	fresh := startRun(t, s, "arch-fresh")
 	finishRun(t, s, fresh)
 

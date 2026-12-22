@@ -17,6 +17,9 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
+// maxManifestRereads bounds how often an owner reads again a manifest that does not name its run.
+const maxManifestRereads = 3
+
 // maxManifestCASRetries bounds re-read-and-retry loops on manifest If-Match failures. In
 // practice contention on a single run's manifest is near-zero because one goroutine drives a
 // run sequentially; the bound exists for Phase 4, where lease takeovers introduce competitors.
@@ -73,10 +76,6 @@ func (s *objectStore) lockResourcePrefix(resourceType, resourceID string) string
 // errManifestMismatch reports a manifest object that does not name the run it is stored under.
 var errManifestMismatch = errors.New("manifest does not name its run")
 
-// errRecordMismatch reports a history record or FINISH event that is not the one of the run it was
-// read for.
-var errRecordMismatch = errors.New("record is not of its run")
-
 // getManifest reads a run manifest with a consistent read, returning the manifest and the ETag
 // to CAS against.
 func (s *objectStore) getManifest(ctx context.Context, runVersion ulid.ULID) (*fsmv1.RunManifest, string, error) {
@@ -100,7 +99,8 @@ var errManifestNoChange = errors.New("manifest unchanged")
 
 // casManifest retries mutate against fresh state on an If-Match conflict.
 // Returning errManifestNoChange accepts the current manifest without a write.
-// Any other mutation error aborts the CAS.
+// Any other mutation error aborts the CAS, and one that says the manifest's ownership is invalid is
+// reported here, for every writer.
 func (s *objectStore) casManifest(ctx context.Context, runVersion ulid.ULID, mutate func(*fsmv1.RunManifest) error) (*fsmv1.RunManifest, error) {
 	key := s.manifestKey(runVersion)
 	var updated *fsmv1.RunManifest
@@ -137,22 +137,52 @@ func (s *objectStore) casManifest(ctx context.Context, runVersion ulid.ULID, mut
 		}
 	}
 	if err := backoff.Retry(op, retryBackoff(ctx, maxManifestCASRetries)); err != nil {
+		s.reportOwnership(ctx, err)
 		return nil, err
 	}
 	return updated, nil
 }
 
+// casOwned is casManifest for a write this node makes as the run's owner. A manifest that does not
+// name its run is read again first: it may have been one bad answer, and what the write records, a
+// transition that has run, would be done again if it were lost. A release does without, since it is
+// sent again on a timer of its own.
+func (s *objectStore) casOwned(ctx context.Context, runVersion ulid.ULID, mutate func(*fsmv1.RunManifest) error) (*fsmv1.RunManifest, error) {
+	var updated *fsmv1.RunManifest
+	op := func() error {
+		var err error
+		updated, err = s.casManifest(ctx, runVersion, mutate)
+		if errors.Is(err, errManifestMismatch) {
+			return err
+		}
+		if err != nil {
+			return backoff.Permanent(err)
+		}
+		return nil
+	}
+	err := backoff.Retry(op, retryBackoff(ctx, maxManifestRereads))
+	return updated, err
+}
+
 func (s *objectStore) Start(ctx context.Context, run Run, event *fsmv1.StateEvent, start *startRecord) (ulid.ULID, error) {
+	if err := s.beginStart(); err != nil {
+		return ulid.ULID{}, err
+	}
+	defer s.end()
 	return s.record(ctx, run, event, start)
 }
 
 func (s *objectStore) Append(ctx context.Context, run Run, event *fsmv1.StateEvent) (ulid.ULID, error) {
+	if err := s.begin(); err != nil {
+		return ulid.ULID{}, fmt.Errorf("%w: %w", ErrLeaseLost, err)
+	}
+	defer s.end()
 	return s.record(ctx, run, event, nil)
 }
 
 // record writes an event object and updates the run manifest according to the event type. It
 // is the object storage implementation of the single mutation path all run state flows through;
-// start is set for START only.
+// start is set for START only. Its two callers bracket it with begin and end.
 func (s *objectStore) record(ctx context.Context, run Run, event *fsmv1.StateEvent, start *startRecord) (ulid.ULID, error) {
 	// Persistence must complete even when the run itself is being canceled — the CANCEL and
 	// FINISH events are appended from an already-canceled run context, and BoltDB's local
@@ -257,15 +287,43 @@ func (s *objectStore) publishTransition(run Run, event *fsmv1.StateEvent, eventV
 // lockOwner reads the run version a resource lock records as its holder, and the ETag a delete
 // of that holder's lock is conditioned on.
 func (s *objectStore) lockOwner(ctx context.Context, lockKey string) (ulid.ULID, string, error) {
-	owner, etag, err := s.getObject(ctx, lockKey)
+	body, etag, err := s.getObject(ctx, lockKey)
 	if err != nil {
 		return ulid.ULID{}, "", fmt.Errorf("resource lock %s is held but unreadable: %w", lockKey, err)
 	}
-	ownerVersion, err := ulid.ParseStrict(string(owner))
+	holder, err := parseLock(body)
 	if err != nil {
+		s.violation(ctx, violationLock, "resource lock is unreadable, leaving it", "error", err, "key", lockKey)
 		return ulid.ULID{}, "", fmt.Errorf("resource lock %s has invalid owner: %w", lockKey, err)
 	}
-	return ownerVersion, etag, nil
+	return holder, etag, nil
+}
+
+// lockBody is what a run writes in its resource lock.
+func lockBody(run Run) ([]byte, error) {
+	return proto.Marshal(&fsmv1.ResourceLock{
+		RunVersion: versionBytes(run.StartVersion),
+		Parent:     optionalVersionBytes(run.Parent),
+	})
+}
+
+// parseLock returns the run a lock's body names. Nothing is guessed at: a body with no version, or
+// with a version or parent that is not one, names nobody.
+func parseLock(body []byte) (ulid.ULID, error) {
+	var lock fsmv1.ResourceLock
+	if err := proto.Unmarshal(body, &lock); err != nil {
+		return ulid.ULID{}, err
+	}
+	if parent := lock.GetParent(); len(parent) != 0 {
+		if _, err := ulid.ParseStrict(string(parent)); err != nil {
+			return ulid.ULID{}, fmt.Errorf("parent: %w", err)
+		}
+	}
+	version, err := ulid.ParseStrict(string(lock.GetRunVersion()))
+	if err != nil {
+		return ulid.ULID{}, fmt.Errorf("run version: %w", err)
+	}
+	return version, nil
 }
 
 // releaseLock deletes a resource lock only while it still records version as its holder. Once a
@@ -305,9 +363,13 @@ const maxLockAttempts = 3
 // acquireRunLock takes the resource lock, trying again at once when the run holding it turns out
 // to have finished: a caller that restarts a resource right after waiting on its completion is
 // ahead of that run's own lock delete, and must not see a spurious AlreadyRunning.
-func (s *objectStore) acquireRunLock(ctx context.Context, lockKey string, version ulid.ULID, runVersionBytes []byte) error {
+func (s *objectStore) acquireRunLock(ctx context.Context, lockKey string, run Run) error {
+	body, err := lockBody(run)
+	if err != nil {
+		return fmt.Errorf("marshal lock %s: %w", lockKey, err)
+	}
 	op := func() error {
-		switch err := s.takeLock(ctx, lockKey, version, runVersionBytes); {
+		switch err := s.takeLock(ctx, lockKey, run.StartVersion, body); {
 		case err == nil:
 			return nil
 		case errors.Is(err, errLockFreed):
@@ -326,8 +388,8 @@ func (s *objectStore) acquireRunLock(ctx context.Context, lockKey string, versio
 //
 // A 412 on a lock that names this run is this run's own lock: a create that landed but whose
 // answer was lost, re-sent by the S3 client's retryer.
-func (s *objectStore) takeLock(ctx context.Context, lockKey string, version ulid.ULID, runVersionBytes []byte) error {
-	switch err := s.putIfAbsent(ctx, lockKey, runVersionBytes); {
+func (s *objectStore) takeLock(ctx context.Context, lockKey string, version ulid.ULID, body []byte) error {
+	switch err := s.putIfAbsent(ctx, lockKey, body); {
 	case err == nil:
 		return nil
 	case !errors.Is(err, errPreconditionFailed):
@@ -374,16 +436,19 @@ func (s *objectStore) appendStart(ctx context.Context, run Run, event *fsmv1.Sta
 	// A local claim pass can see the manifest before its PUT returns.
 	var r *acquisition
 	if !start.Unowned {
-		r = s.reserveClaim(run.StartVersion)
-		if r == nil {
+		r, err = s.reserve(run.StartVersion)
+		switch {
+		case errors.Is(err, errSlotTaken):
 			return &AlreadyRunningError{Version: run.StartVersion}
+		case err != nil:
+			return err
 		}
 		defer s.advance(r, claimAbandoned)
 	}
 
 	// 1. Acquire the resource lock. A 412 means another run holds it.
 	lockKey := s.lockKey(run)
-	if err := s.acquireRunLock(ctx, lockKey, run.StartVersion, runVersionBytes); err != nil {
+	if err := s.acquireRunLock(ctx, lockKey, run); err != nil {
 		return err
 	}
 
@@ -403,7 +468,7 @@ func (s *objectStore) appendStart(ctx context.Context, run Run, event *fsmv1.Sta
 	}
 
 	// 4. Create the manifest, leased to this node: the run exists from here.
-	manifestBytes, err := s.startManifest(ctx, run, event, start, eventKey, runVersionBytes)
+	manifestBytes, err := s.startManifest(ctx, run, event, start, eventKey, runVersionBytes, r)
 	if err != nil {
 		return err
 	}
@@ -416,19 +481,23 @@ func (s *objectStore) appendStart(ctx context.Context, run Run, event *fsmv1.Sta
 	return nil
 }
 
+// startLeaseEpoch is the lease epoch of a run its own START acquires, the first there can be.
+const startLeaseEpoch = 1
+
 // startManifest materializes a new run's initial manifest. By default it is leased to this node
-// from the start — the embedded start executes the run immediately and heartbeats from the first
-// tick. An unowned START (the RPC ingress' persist-then-ack) leaves the lease empty so the claim
-// loop distributes the run across the worker pool; its epoch is bumped from zero on the first
+// from the start, under the registration r captured — the embedded start executes the run
+// immediately. An unowned START (the RPC ingress' persist-then-ack) has no r and names no owner,
+// so the claim loop distributes the run across the worker pool; its epoch is bumped from zero on
+// the first
 // claim.
-func (s *objectStore) startManifest(ctx context.Context, run Run, event *fsmv1.StateEvent, start *startRecord, eventKey string, runVersionBytes []byte) ([]byte, error) {
-	ownerNode := s.node
-	leaseExpiry := time.Now().Add(s.cfg.leaseTimeout()).UnixMilli()
-	leaseEpoch := int64(1)
-	if start.Unowned {
-		ownerNode = ""
-		leaseExpiry = 0
-		leaseEpoch = 0
+func (s *objectStore) startManifest(ctx context.Context, run Run, event *fsmv1.StateEvent, start *startRecord, eventKey string, runVersionBytes []byte, r *acquisition) ([]byte, error) {
+	var (
+		by         owner
+		leaseEpoch int64
+	)
+	if r != nil {
+		by = s.ownerUnder(r)
+		leaseEpoch = startLeaseEpoch
 	}
 
 	manifest := &fsmv1.RunManifest{
@@ -447,8 +516,9 @@ func (s *objectStore) startManifest(ctx context.Context, run Run, event *fsmv1.S
 		Parent:         optionalVersionBytes(run.Parent),
 		DelayUntil:     delayMillis(start.DelayUntil),
 		RunAfter:       optionalVersionBytes(start.RunAfter),
-		OwnerNode:      ownerNode,
-		LeaseExpiry:    leaseExpiry,
+		Generation:     storageGeneration,
+		OwnerNode:      by.node,
+		OwnerEpoch:     by.epoch,
 		LeaseEpoch:     leaseEpoch,
 		TraceContext:   map[string]string{},
 		CreatedAt:      time.Now().Unix(),
@@ -465,9 +535,7 @@ func (s *objectStore) startManifest(ctx context.Context, run Run, event *fsmv1.S
 func (s *objectStore) createRunManifest(ctx context.Context, run Run, lockKey string, manifestBytes []byte, r *acquisition) error {
 	switch err := s.putIfAbsent(ctx, s.manifestKey(run.StartVersion), manifestBytes); {
 	case err == nil:
-		if r != nil && !s.installLease(r, 1, "") {
-			return ErrLeaseLost
-		}
+		s.leaseStarted(ctx, r, startLeaseEpoch, "")
 		return nil
 	case errors.Is(err, errPreconditionFailed):
 		return s.adoptRunManifest(ctx, run, lockKey, r)
@@ -477,10 +545,13 @@ func (s *objectStore) createRunManifest(ctx context.Context, run Run, lockKey st
 }
 
 // adoptRunManifest resumes a START whose earlier attempt already created the manifest; the
-// existing manifest is authoritative. Its lease is adopted if this node still owns it — but
-// never from a terminal manifest: a START retry arriving after the run finished must not
+// existing manifest is authoritative. Its lease is adopted if it is the one this START would have
+// written, under the registration it captured: an earlier process of this node id shares its name
+// and not its epoch. But never from a terminal manifest: a START retry arriving after the run
+// finished must not
 // re-execute it, and the lock the retry re-acquired is undone so the duplicate leaves no
-// trace. An unowned START has no lease to adopt: the run is persisted, whoever has claimed it.
+// trace. An unowned START has no lease to adopt: the run is persisted, whoever has claimed it, and
+// even if its manifest has since become one that nobody may.
 func (s *objectStore) adoptRunManifest(ctx context.Context, run Run, lockKey string, r *acquisition) error {
 	existing, _, err := s.getManifest(ctx, run.StartVersion)
 	if err != nil {
@@ -493,15 +564,29 @@ func (s *objectStore) adoptRunManifest(ctx context.Context, run Run, lockKey str
 		}
 		return &AlreadyRunningError{Version: run.StartVersion}
 	}
+	invalid := checkOwnership(run.StartVersion, existing)
+	s.reportOwnership(ctx, invalid)
 	switch {
 	case r == nil:
 		return nil
-	case existing.GetOwnerNode() != s.node:
-		return ErrLeaseLost
-	case !s.installLease(r, existing.GetLeaseEpoch(), admissionQueue(existing)):
+	case invalid != nil:
+		return fmt.Errorf("%w: %w", ErrLeaseLost, invalid)
+	case ownerOf(existing) != s.ownerUnder(r), existing.GetLeaseEpoch() != startLeaseEpoch:
 		return ErrLeaseLost
 	}
+	s.leaseStarted(ctx, r, startLeaseEpoch, admissionQueue(existing))
 	return nil
+}
+
+// leaseStarted installs the lease of a run whose START is durable, if the START was an owned one.
+// The registration may have been lost while its manifest was being written, and then there is none:
+// the run exists all the same, so the START succeeds, its dispatch here is refused on the token,
+// and a claim takes it.
+func (s *objectStore) leaseStarted(ctx context.Context, r *acquisition, leaseEpoch int64, queue string) {
+	if r == nil || s.installLease(r, leaseEpoch, queue) {
+		return
+	}
+	s.logger.WarnContext(ctx, "run lease lost while its start was being recorded, leaving it to a claim", versionAttr(r.version))
 }
 
 // linkParent records the parent-child relationship for runs started with a parent.
@@ -526,8 +611,8 @@ func (s *objectStore) appendMidRun(ctx context.Context, run Run, event *fsmv1.St
 
 	// A COMPLETE also prunes the consumed IDs whose markers this node has since deleted.
 	pruned := s.deletedSignals(token)
-	_, err := s.casManifest(ctx, run.StartVersion, func(m *fsmv1.RunManifest) error {
-		if err := s.checkFence(m, token.leaseEpoch); err != nil {
+	_, err := s.casOwned(ctx, run.StartVersion, func(m *fsmv1.RunManifest) error {
+		if err := s.checkFence(m, token); err != nil {
 			return err
 		}
 		switch {
@@ -561,8 +646,17 @@ func (s *objectStore) appendMidRun(ctx context.Context, run Run, event *fsmv1.St
 		}
 		return nil
 	})
-	if errors.Is(err, ErrLeaseLost) {
-		s.advance(token, leaseLost)
+	if errors.Is(err, errManifestMismatch) {
+		// Every read of it said so. Tried again in place, the transition would run again each time, for
+		// as long as the manifest is so. The release is sent until it reads one it can give back.
+		s.reportMisnamed(ctx, err, "run", run.StartVersion.String())
+		releaseCtx, cancel := context.WithTimeout(ctx, leaseReleaseTimeout)
+		defer cancel()
+		s.releaseLease(releaseCtx, token, 0)
+		return fmt.Errorf("%w: %w", ErrLeaseLost, err)
+	}
+	if errors.Is(err, ErrLeaseLost) || errors.Is(err, errRunSettled) {
+		s.endFenced(ctx, token, err)
 	}
 	if err != nil {
 		return err
@@ -606,7 +700,8 @@ func (s *objectStore) appendFinish(ctx context.Context, run Run, event *fsmv1.St
 		s.endSettled(ctx, token)
 		return errRunSettled
 	case errors.Is(err, ErrLeaseLost):
-		s.advance(token, leaseLost)
+		decided()
+		s.endFenced(ctx, token, err)
 		return err
 	case errors.Is(err, errRunSettled):
 		decided()
@@ -667,8 +762,8 @@ func (s *objectStore) commitFinish(ctx context.Context, run Run, token *acquisit
 		return nil, err
 	}
 
-	return s.casManifest(ctx, run.StartVersion, func(m *fsmv1.RunManifest) error {
-		if err := s.checkFence(m, token.leaseEpoch); err != nil {
+	return s.casOwned(ctx, run.StartVersion, func(m *fsmv1.RunManifest) error {
+		if err := s.checkFence(m, token); err != nil {
 			return err
 		}
 		// Only the FINISH that committed this key may continue its cleanup.
@@ -730,7 +825,7 @@ func unconfirmed(err error) bool {
 // reconcileFinish decides a FINISH that failed with cause from what the manifest says now. A
 // manifest settled under eventKey makes this attempt the winner, and it is handed back for the
 // cleanup; one settled under another key makes it a loser. That is read off the manifest alone,
-// never the slot: a heartbeat may already have ended the lease of a run it found finished.
+// never the slot: the lease may have been lost meanwhile.
 // Otherwise the run is not finished, or nothing could be read: the run's own goroutine has
 // given its lease back and reports it lost, and a settle reports why it failed.
 //
@@ -741,16 +836,17 @@ func (s *objectStore) reconcileFinish(ctx context.Context, run Run, token *acqui
 	ctx, cancel := context.WithTimeout(ctx, leaseReleaseTimeout)
 	defer cancel()
 
-	settled, began := s.settledAfter(ctx, run, token)
+	rel := s.settledAfter(ctx, run, token)
+	settled := rel.settled
 	// A compact record names the winning event too, but the winner's cleanup is long done by then
 	// and cannot be repeated from a record without the run's resource, options and transitions.
 	won := settled != nil && !manifestArchived(settled) && string(settled.GetEndEventKey()) == eventKey
 	switch {
-	case began && won:
+	case rel.began && won:
 		s.advance(token, releaseEnded)
-	case began:
+	case rel.began:
 		decided()
-		s.endRelease(ctx, token, settled, s.finishRetryInterval())
+		s.endRelease(ctx, token, rel, s.finishRetryInterval())
 	}
 
 	switch {
@@ -764,27 +860,28 @@ func (s *objectStore) reconcileFinish(ctx context.Context, run Run, token *acqui
 	return nil, fmt.Errorf("%w: finish not confirmed: %w", ErrLeaseLost, cause)
 }
 
-// settledAfter returns the terminal manifest of a run whose FINISH could not be confirmed, or
-// nil when the run is not finished or its manifest cannot be read. Only the run's own goroutine
+// settledAfter returns the terminal manifest of a run whose FINISH could not be confirmed, as a
+// release's settled, or none when the run is not finished or its manifest cannot be read. Only
+// the run's own goroutine
 // gives the lease back on the way, so a peer can finish the run: the release is then the read,
 // and began reports one the caller has to end. A settle only reads: its run never started, and
 // the lease it holds may by now belong to an execution that began under it, which a failure of
 // the settle must not end.
-func (s *objectStore) settledAfter(ctx context.Context, run Run, token *acquisition) (settled *fsmv1.RunManifest, began bool) {
+func (s *objectStore) settledAfter(ctx context.Context, run Run, token *acquisition) release {
 	if !run.unstarted {
-		if settled, began := s.releaseManifest(ctx, token); began {
-			return settled, true
+		if rel := s.releaseManifest(ctx, token); rel.began {
+			return rel
 		}
 	}
 	manifest, _, err := s.getManifest(ctx, run.StartVersion)
 	if err != nil {
 		s.logger.WarnContext(ctx, "failed to read the manifest after an unconfirmed finish", "error", err, versionAttr(run.StartVersion))
-		return nil, false
+		return release{}
 	}
 	if !manifestTerminal(manifest) {
-		return nil, false
+		return release{}
 	}
-	return manifest, false
+	return release{settled: manifest}
 }
 
 // cleanUpFinished removes what a finished run no longer needs and writes its history record. It
@@ -837,7 +934,7 @@ func (s *objectStore) cleanUpFinished(ctx context.Context, run Run, manifest *fs
 	// stale reclaim can also bring about, so this is not proof that the call removed anything;
 	// admission reads the roster and counts capacity itself, and needs none.
 	if releaseQueue := admissionQueue(manifest); releaseQueue != "" {
-		switch err := s.releaseQueued(ctx, releaseQueue, run.StartVersion); {
+		switch err := s.releaseQueued(ctx, releaseQueue, acquisitionFor(run)); {
 		case err != nil:
 			failed(cleanupQueueSlot, "failed to release queue slot", err, "queue", releaseQueue)
 		case busIsLive(s.bus):
@@ -885,21 +982,6 @@ func historyFromManifest(m *fsmv1.RunManifest, finishEvent *fsmv1.StateEvent) *f
 		ActiveEvent: activeEventFromManifest(m),
 		LastEvent:   finishEvent,
 	}
-}
-
-// checkHistory refuses a history record that is not version's own: another run's, or one put together
-// from two. It is all that can be asked without the manifest, and every read of a record asks it.
-func checkHistory(version ulid.ULID, he *fsmv1.HistoryEvent) error {
-	start, finish := he.GetActiveEvent(), he.GetLastEvent()
-	switch {
-	case finish.GetType() != fsmv1.EventType_EVENT_TYPE_FINISH:
-		return fmt.Errorf("%w: history of %s holds no finish event", errRecordMismatch, version)
-	case string(start.GetStartVersion()) != version.String(), string(finish.GetRunVersion()) != version.String():
-		return fmt.Errorf("%w: history of %s is of %q and %q", errRecordMismatch, version, start.GetStartVersion(), finish.GetRunVersion())
-	case start.GetResourceId() != finish.GetId(), start.GetAction() != finish.GetAction():
-		return fmt.Errorf("%w: history of %s holds the finish of another resource or action", errRecordMismatch, version)
-	}
-	return nil
 }
 
 // checkHistoryOf refuses a history record that checkHistory passed and that does not tell what the
@@ -1055,7 +1137,7 @@ func (s *objectStore) resolveLock(ctx context.Context, lockKey string) (*lockEnt
 		return nil, nil
 	case errors.Is(err, errManifestMismatch):
 		// Reading it again finds the same, so it must not keep the other runs from being claimed.
-		logger.ErrorContext(ctx, "lock held but manifest unusable, skipping", "error", err)
+		s.reportMisnamed(ctx, err, "key", lockKey)
 		return nil, nil
 	case err != nil:
 		return nil, err
@@ -1226,13 +1308,18 @@ func (s *objectStore) ListActive(ctx context.Context) ([]runSnapshot, error) {
 // A write that fails releases the run and reports ErrLeaseLost, so it is claimed and started again
 // rather than executed unrecorded or stranded under a lease nobody is running.
 func (s *objectStore) SetRunning(ctx context.Context, run Run) error {
+	if err := s.begin(); err != nil {
+		return fmt.Errorf("%w: %w", ErrLeaseLost, err)
+	}
+	defer s.end()
+
 	token := acquisitionFor(run)
 	if !s.holds(token) {
 		return ErrLeaseLost
 	}
 
-	_, err := s.casManifest(ctx, run.StartVersion, func(m *fsmv1.RunManifest) error {
-		if err := s.checkFence(m, token.leaseEpoch); err != nil {
+	_, err := s.casOwned(ctx, run.StartVersion, func(m *fsmv1.RunManifest) error {
+		if err := s.checkFence(m, token); err != nil {
 			return err
 		}
 		if !s.holds(token) {
@@ -1252,11 +1339,14 @@ func (s *objectStore) SetRunning(ctx context.Context, run Run) error {
 	case err == nil && !s.holds(token):
 		// The lease can change while a successful CAS response is in flight.
 		return ErrLeaseLost
-	case errors.Is(err, ErrLeaseLost):
-		s.advance(token, leaseLost)
+	case errors.Is(err, ErrLeaseLost), errors.Is(err, errRunSettled):
+		// The run's own context may be ending, and nothing would ask for its queue slot again.
+		endCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), leaseReleaseTimeout)
+		defer cancel()
+		s.endFenced(endCtx, token, err)
 		return err
-	case err == nil, errors.Is(err, errRunSettled):
-		return err
+	case err == nil:
+		return nil
 	}
 	// A run must not execute while its manifest says it never started — a cancel takes that as
 	// leave to settle it without finalizers — so hand it back to be claimed again instead.
@@ -1272,6 +1362,11 @@ func (s *objectStore) ForgetRun(run Run) error {
 	if token == nil {
 		return nil
 	}
+	if s.begin() != nil {
+		// Closed: the lease has gone with the node's registration.
+		return nil
+	}
+	defer s.end()
 	ctx, cancel := context.WithTimeout(context.Background(), leaseReleaseTimeout)
 	defer cancel()
 	s.releaseLease(ctx, token, withJitter(s.cfg.resumeRetryInterval()))
@@ -1443,6 +1538,11 @@ func (s *objectStore) RunResult(ctx context.Context, runVersion ulid.ULID) ([]by
 // recordedOutcome reads a finished run's outcome off its manifest, which holds it for as long as
 // the manifest or its compact record is there; history is the operator's to expire.
 func (s *objectStore) recordedOutcome(ctx context.Context, runVersion ulid.ULID) (RunErr, error) {
+	// What this process finished itself it knows for longer than storage may, as WaitRun does.
+	if runErr, state := s.localFinish(runVersion); state == finishDone {
+		return runErr, nil
+	}
+
 	switch manifest, _, err := s.getManifest(ctx, runVersion); {
 	case errors.Is(err, ErrFsmNotFound):
 		return historyRunErr(ctx, s, runVersion)
@@ -1453,9 +1553,14 @@ func (s *objectStore) recordedOutcome(ctx context.Context, runVersion ulid.ULID)
 	}
 }
 
-// Close stops the archive loop and releases every lease this node still holds so peers can claim
-// its runs immediately instead of waiting out the lease timeout.
+// Close stops the archive loop and hands this node's runs to its peers, so they can claim them
+// immediately instead of waiting out the lease timeout. The store refuses writes from then on.
 func (s *objectStore) Close() error {
+	s.closing.Do(s.shutDown)
+	return nil
+}
+
+func (s *objectStore) shutDown() {
 	s.logger.Info("shutting down object store")
 
 	if s.archiveCancel != nil {
@@ -1465,6 +1570,5 @@ func (s *objectStore) Close() error {
 
 	ctx, cancel := context.WithTimeout(context.Background(), leaseReleaseTimeout)
 	defer cancel()
-	s.releaseLeases(ctx)
-	return nil
+	s.handOver(ctx)
 }

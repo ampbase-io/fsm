@@ -5,13 +5,16 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"runtime/debug"
+	"slices"
 	"sync"
 	"testing"
 	"time"
 
 	fsmv1 "github.com/ampbase-io/fsm/gen/fsm/v1"
 
+	"connectrpc.com/connect"
 	"github.com/oklog/ulid/v2"
 	"go.etcd.io/bbolt"
 	"google.golang.org/protobuf/proto"
@@ -324,6 +327,225 @@ func TestBoltArchive_ClearsAnEntryLeftBehind(t *testing.T) {
 	assertHistory(t, s, run)
 	s.runArchive(ctx)
 	assertArchived(t, s, run)
+}
+
+// TestBoltArchive_KeepsARunWhoseRecordIsNotIts: while an archive entry, FINISH event or history record
+// of a run is not that run's, the pass writes and deletes nothing, of it or of the run it names, and
+// History does not answer with the other's.
+func TestBoltArchive_KeepsARunWhoseRecordIsNotIts(t *testing.T) {
+	ctx := context.Background()
+	dateBucket := func(run Run) []byte {
+		return historyDateBucket(ulid.Time(run.StartVersion.Time()).Format(time.DateOnly))
+	}
+	plantRecord := func(t *testing.T, s *boltStore, run Run, he *fsmv1.HistoryEvent) {
+		t.Helper()
+		if err := s.history.Update(func(tx *bbolt.Tx) error {
+			b, err := tx.CreateBucketIfNotExists(dateBucket(run))
+			if err != nil {
+				return err
+			}
+			return putProto(b, []byte(run.StartVersion.String()), he)
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	plantState := func(t *testing.T, s *boltStore, bucket, key []byte, m proto.Message) {
+		t.Helper()
+		if err := s.db.Update(func(tx *bbolt.Tx) error { return putProto(tx.Bucket(bucket), key, m) }); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// recovered loses run's FINISH, so that all there is of its end is its own record with one change.
+	recovered := func(change func(he, other *fsmv1.HistoryEvent)) func(*testing.T, *boltStore, Run, *fsmv1.HistoryEvent, *fsmv1.HistoryEvent) {
+		return func(t *testing.T, s *boltStore, run Run, he, other *fsmv1.HistoryEvent) {
+			change(he, other)
+			plantRecord(t, s, run, he)
+			deleteFinishEvent(t, s, run)
+		}
+	}
+	entry := func(change func(ae, other *fsmv1.ActiveEvent)) func(*testing.T, *boltStore, Run, *fsmv1.HistoryEvent, *fsmv1.HistoryEvent) {
+		return func(t *testing.T, s *boltStore, run Run, he, other *fsmv1.HistoryEvent) {
+			change(he.ActiveEvent, other.ActiveEvent)
+			plantState(t, s, archiveBucket, []byte(run.StartVersion.String()), he.ActiveEvent)
+		}
+	}
+	event := func(change func(e, other *fsmv1.StateEvent)) func(*testing.T, *boltStore, Run, *fsmv1.HistoryEvent, *fsmv1.HistoryEvent) {
+		return func(t *testing.T, s *boltStore, _ Run, he, other *fsmv1.HistoryEvent) {
+			change(he.LastEvent, other.LastEvent)
+			plantState(t, s, eventsBucket, he.GetActiveEvent().GetEndEvent(), he.LastEvent)
+		}
+	}
+
+	for name, tc := range map[string]struct {
+		plant func(t *testing.T, s *boltStore, run Run, he, other *fsmv1.HistoryEvent)
+		// answers: the run's entry and events are sound, so History still tells how it ended.
+		answers bool
+	}{
+		"record: another run's":            {plant: recovered(func(he, other *fsmv1.HistoryEvent) { proto.Reset(he); proto.Merge(he, other) })},
+		"record: another run's entry":      {plant: recovered(func(he, other *fsmv1.HistoryEvent) { he.ActiveEvent = other.ActiveEvent })},
+		"record: another run's FINISH":     {plant: recovered(func(he, other *fsmv1.HistoryEvent) { he.LastEvent = other.LastEvent })},
+		"record: no FINISH":                {plant: recovered(func(he, _ *fsmv1.HistoryEvent) { he.LastEvent = nil })},
+		"record: another event":            {plant: recovered(func(he, _ *fsmv1.HistoryEvent) { he.LastEvent.Type = fsmv1.EventType_EVENT_TYPE_COMPLETE })},
+		"record: a FINISH of another id":   {plant: recovered(func(he, _ *fsmv1.HistoryEvent) { he.LastEvent.Id = "other" })},
+		"record: another action's FINISH":  {plant: recovered(func(he, _ *fsmv1.HistoryEvent) { he.LastEvent.Action = "other" })},
+		"record: another version's FINISH": {plant: recovered(func(he, other *fsmv1.HistoryEvent) { he.LastEvent.RunVersion = other.LastEvent.RunVersion })},
+		"record: another end event":        {plant: recovered(func(he, other *fsmv1.HistoryEvent) { he.ActiveEvent.EndEvent = other.ActiveEvent.EndEvent })},
+		"record: another start event":      {plant: recovered(func(he, other *fsmv1.HistoryEvent) { he.ActiveEvent.StartEvent = other.ActiveEvent.StartEvent })},
+
+		"entry: another run's":       {plant: entry(func(ae, other *fsmv1.ActiveEvent) { proto.Reset(ae); proto.Merge(ae, other) })},
+		"entry: another version":     {plant: entry(func(ae, other *fsmv1.ActiveEvent) { ae.StartVersion = other.StartVersion })},
+		"entry: another start event": {plant: entry(func(ae, other *fsmv1.ActiveEvent) { ae.StartEvent = other.StartEvent })},
+		"entry: another end event":   {plant: entry(func(ae, other *fsmv1.ActiveEvent) { ae.EndEvent = other.EndEvent })},
+		"entry: past another run's end, and a record that agrees": {plant: func(t *testing.T, s *boltStore, run Run, he, other *fsmv1.HistoryEvent) {
+			he.ActiveEvent.EndEvent = append(bytes.Clone(other.ActiveEvent.EndEvent), 'x')
+			plantState(t, s, archiveBucket, []byte(run.StartVersion.String()), he.ActiveEvent)
+			plantRecord(t, s, run, he)
+		}},
+
+		"event: another run's": {plant: event(func(e, other *fsmv1.StateEvent) { proto.Reset(e); proto.Merge(e, other) })},
+		"event: not a FINISH":  {plant: event(func(e, _ *fsmv1.StateEvent) { e.Type = fsmv1.EventType_EVENT_TYPE_COMPLETE })},
+
+		"record: another run's, over a sound run": {answers: true, plant: func(t *testing.T, s *boltStore, run Run, _, other *fsmv1.HistoryEvent) {
+			plantRecord(t, s, run, other)
+		}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s := boltStoreOf(t)
+			// "a" sorts before "b", so a range that runs from one's events to the other's is not empty.
+			run, other := mustFinishBoltRun(t, s, "a"), mustFinishBoltRun(t, s, "b")
+			he, err := s.History(ctx, run.StartVersion)
+			if err != nil {
+				t.Fatal(err)
+			}
+			otherHistory, err := s.History(ctx, other.StartVersion)
+			if err != nil {
+				t.Fatal(err)
+			}
+			tc.plant(t, s, run, he, otherHistory)
+
+			// The other run's own history write is refused, so its events are all there is of it.
+			if err := s.history.Update(func(tx *bbolt.Tx) error {
+				b, err := tx.CreateBucketIfNotExists(dateBucket(other))
+				if err != nil {
+					return err
+				}
+				_, err = b.CreateBucket([]byte(other.StartVersion.String()))
+				return err
+			}); err != nil {
+				t.Fatal(err)
+			}
+
+			switch got, err := s.History(ctx, run.StartVersion); {
+			case tc.answers && (err != nil || got.GetLastEvent().GetId() != run.ID):
+				t.Errorf("History = %v, %v; want the run's own", got, err)
+			case !tc.answers && !errors.Is(err, errRecordMismatch):
+				t.Errorf("History = %v, %v; want %v", got, err, errRecordMismatch)
+			}
+			if !tc.answers {
+				if result, err := s.RunResult(ctx, run.StartVersion); !errors.Is(err, errRecordMismatch) {
+					t.Errorf("RunResult = %q, %v; want %v", result, err, errRecordMismatch)
+				}
+			}
+
+			before := contents(t, s.db, s.history)
+			s.runArchive(ctx)
+			if after := contents(t, s.db, s.history); !maps.Equal(after, before) {
+				t.Errorf("the pass left %q, want %q", slices.Sorted(maps.Keys(after)), slices.Sorted(maps.Keys(before)))
+			}
+			assertHistory(t, s, other)
+		})
+	}
+}
+
+// TestBoltHistory_IsNotAnotherRuns: once a run is archived its record is all there is of it, and one
+// that is another's answers for nobody.
+func TestBoltHistory_IsNotAnotherRuns(t *testing.T) {
+	ctx := context.Background()
+	s := boltStoreOf(t)
+	run, other := mustFinishBoltRun(t, s, "a"), mustFinishBoltRun(t, s, "b")
+	s.runArchive(ctx)
+	he, err := s.History(ctx, other.StartVersion)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.history.Update(func(tx *bbolt.Tx) error {
+		date := ulid.Time(run.StartVersion.Time()).Format(time.DateOnly)
+		return putProto(tx.Bucket(historyDateBucket(date)), []byte(run.StartVersion.String()), he)
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	if got, err := s.History(ctx, run.StartVersion); !errors.Is(err, errRecordMismatch) {
+		t.Errorf("History = %v, %v; want %v", got, err, errRecordMismatch)
+	}
+	if got, err := s.RunResult(ctx, run.StartVersion); !errors.Is(err, errRecordMismatch) {
+		t.Errorf("RunResult = %q, %v; want %v", got, err, errRecordMismatch)
+	}
+	if err := historyOutcome(ctx, s, run.StartVersion); !errors.Is(err, errRecordMismatch) {
+		t.Errorf("the outcome = %v, want %v", err, errRecordMismatch)
+	}
+
+	// Over the RPC a client is told not to ask again, whether the outcome is still in the index or, as
+	// after a restart, is not.
+	admin, version := &adminServer{m: &Manager{logger: s.logger, store: s}}, run.StartVersion.String()
+	check := func(when string) {
+		t.Helper()
+		if _, err := admin.Wait(ctx, connect.NewRequest(&fsmv1.WaitRequest{Version: version})); connect.CodeOf(err) != connect.CodeDataLoss {
+			t.Errorf("%s the RPC Wait = %v, want DataLoss", when, err)
+		}
+		if _, err := admin.History(ctx, connect.NewRequest(&fsmv1.HistoryRequest{RunVersion: version})); connect.CodeOf(err) != connect.CodeDataLoss {
+			t.Errorf("%s the RPC History = %v, want DataLoss", when, err)
+		}
+	}
+	check("with the run's row")
+	if err := s.ForgetRun(run); err != nil {
+		t.Fatal(err)
+	}
+	check("without it")
+}
+
+// TestRPCWaitTellsAnOutcomeFromAFailure: a run that halted on what it was told of another run, that it
+// is unknown or its record is not its own, is answered for by its own outcome.
+func TestRPCWaitTellsAnOutcomeFromAFailure(t *testing.T) {
+	ctx := context.Background()
+	for _, cause := range []error{ErrFsmNotFound, errRecordMismatch} {
+		s := boltStoreOf(t)
+		run := Run{ID: "parent", StartVersion: ulid.Make(), Action: "deploy", TypeName: "orderReq"}
+		if _, err := s.Start(ctx, run, &fsmv1.StateEvent{
+			Type: fsmv1.EventType_EVENT_TYPE_START, Id: run.ID, ResourceType: run.TypeName, Action: run.Action,
+		}, &startRecord{Resource: []byte("{}"), Transitions: []string{"one", "done"}}); err != nil {
+			t.Fatal(err)
+		}
+		run.fsmErr = RunErr{Err: halt(Abort(fmt.Errorf("child: %w", cause))), State: "one"}
+		if _, err := s.Append(ctx, run, finishEvent(run, "done")); err != nil {
+			t.Fatal(err)
+		}
+
+		admin := &adminServer{m: &Manager{logger: s.logger, store: s}}
+		resp, err := admin.Wait(ctx, connect.NewRequest(&fsmv1.WaitRequest{Version: run.StartVersion.String()}))
+		if err != nil || resp.Msg.GetHaltKind() != fsmv1.HaltKind_HALT_KIND_ABORT || resp.Msg.GetErrorState() != "one" {
+			t.Errorf("a run that aborted on %q: Wait = %v, %v; want its abort", cause, resp, err)
+		}
+	}
+}
+
+// contents reads every key of the databases, with its value.
+func contents(t *testing.T, dbs ...*bbolt.DB) map[string]string {
+	t.Helper()
+	all := map[string]string{}
+	for _, db := range dbs {
+		if err := db.View(func(tx *bbolt.Tx) error {
+			return tx.ForEach(func(name []byte, b *bbolt.Bucket) error {
+				return b.ForEach(func(k, v []byte) error {
+					all[string(name)+"/"+string(k)] = string(v)
+					return nil
+				})
+			})
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return all
 }
 
 func gatheredEvents(s *boltStore) []*archiveEvent {

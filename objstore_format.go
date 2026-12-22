@@ -19,7 +19,7 @@ import (
 // building it must never pass as a finished one. Every pull request that changes what is stored
 // raises it by one, so two builds with different layouts refuse each other's buckets. 2 is
 // reserved for the release, which sets it here.
-const storageGeneration int32 = 1007
+const storageGeneration int32 = 1011
 
 // firstDevelopmentGeneration is where the generations no release runs begin.
 const firstDevelopmentGeneration int32 = 1001
@@ -45,7 +45,7 @@ func (s *objectStore) openFormat(ctx context.Context) error {
 
 	// The prefix ends in a slash, so a neighbour that merely starts with the same letters is not in
 	// it.
-	switch first, err := s.firstKey(ctx, s.key(""), nil); {
+	switch first, err := s.firstKey(ctx, s.key("")); {
 	case err != nil:
 		return s.formatUnknown(err)
 	case first != "":

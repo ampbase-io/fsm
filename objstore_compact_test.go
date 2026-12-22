@@ -132,7 +132,7 @@ func TestCompactRecord_Readers(t *testing.T) {
 			if _, err := peer.liveRun(ctx, version); !errors.Is(err, ErrFsmNotFound) {
 				t.Errorf("liveRun: %v, want not found", err)
 			}
-			if _, err := peer.claimManifest(ctx, version); !errors.Is(err, errClaimLost) {
+			if _, err := peer.claimManifest(ctx, version, verdicts{}); !errors.Is(err, errClaimLost) {
 				t.Errorf("claim: %v, want it refused", err)
 			}
 			children, err := peer.ActiveChildren(ctx, parent.StartVersion)

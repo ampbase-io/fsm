@@ -290,11 +290,9 @@ func TestCompactRecordDecidesEveryField(t *testing.T) {
 		// Of a run in progress.
 		"completed_states", "retry_count", "latest_event_key", "event_count", "iterations", "consumed_signals", "updated_at",
 		// Of the run's owner: an archived run has none.
-		"owner_node", "lease_expiry", "lease_epoch",
+		"owner_node", "owner_epoch", "lease_epoch",
 		// The run version tells it.
 		"created_at",
-		// Never written.
-		"completed_at",
 	}
 
 	manifest := &fsmv1.RunManifest{}
