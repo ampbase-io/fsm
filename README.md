@@ -260,7 +260,9 @@ clean `Shutdown`. **No two live processes may share a `NodeID`** — leave it em
 process's own. If two do, the later to start takes the id over: the earlier stops its runs, and
 from then on refuses starts with `fsm.ErrNodeSuperseded` until it is restarted under another id. A
 `Start` returns `fsm.ErrNodeUnregistered` in the moments a node declared dead takes to register
-again; it is safe to retry. The records are the objects under `nodes/` and `nodes-epoch`, and no S3
+again; it is safe to retry. Both refuse every start alike, queued ones and those over the RPC
+included, before anything is written. The RPC answers them, and a start on a `Manager` that has shut
+down, with `unavailable`, and another worker can take the same request. The records are the objects under `nodes/` and `nodes-epoch`, and no S3
 lifecycle rule may expire them: with `nodes-epoch` gone, a node whose own record is not there does
 not start. `fsm.object_storage.violations` counts objects no version of the library writes, which
 it leaves alone for an operator.
