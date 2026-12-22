@@ -39,6 +39,12 @@
 // Neither may be restarted during a run. Every answer names the process that gave it, and a run
 // answered by more than one on the far side is reported in full and approves nothing.
 //
+// The driver deletes everything it wrote before it reports, also when it is told to end by SIGINT
+// or SIGTERM, which stops the checks and refuses the run. An object it could not delete is named
+// in the output and the report. A driver that is killed deletes nothing: remove what is under
+// fsm-probe/ and, inside the store's key prefix, under fsm-probe/ there, or a store with no format
+// record yet will find the prefix in use and refuse to start.
+//
 // A check that does not pass says which of three things went wrong, and none of them approves a
 // bucket: FAIL, the provider does not do it; NOT-CONFIGURED, the provider can and this bucket is
 // not set up so; INCONCLUSIVE, the probe could not tell.
@@ -86,10 +92,12 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"os/signal"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 	"unicode"
 
@@ -1034,10 +1042,10 @@ func (p *peer) reach(ctx context.Context, doubt error) {
 		if p.gone() != "" || p.alive(ctx) {
 			return
 		}
-	}
-	// A probe cut short by its caller says nothing about the far side.
-	if ctx.Err() != nil {
-		return
+		// A probe cut short by its caller says nothing about the far side.
+		if ctx.Err() != nil {
+			return
+		}
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -1126,5 +1134,16 @@ func run(ctx context.Context) error {
 		say(os.Stdout, "serving in %s on %s", cfg.region, cfg.listen)
 		return cfg.secrets.cleanErr(http.ListenAndServe(cfg.listen, handler(s)))
 	}
+	ctx, stop := interruptible(ctx)
+	defer stop()
 	return newDriver(ctx, s, cfg).drive()
+}
+
+// interruptible is ctx until the process is told to end. The driver then stops its checks, deletes
+// what it wrote and leaves its report. A second signal ends it at once, as either does the serving
+// side, which has nothing of its own to delete.
+func interruptible(ctx context.Context) (context.Context, context.CancelFunc) {
+	ctx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
+	context.AfterFunc(ctx, stop)
+	return ctx, stop
 }

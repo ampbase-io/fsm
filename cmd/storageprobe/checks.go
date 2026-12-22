@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -12,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/cenkalti/backoff/v4"
 	"github.com/oklog/ulid/v2"
 )
 
@@ -234,6 +236,11 @@ type driver struct {
 	patience time.Duration
 	stopped  string
 
+	// interrupted is set when the run was told to end before its checks were done, and left is
+	// every key it wrote that its cleanup could not delete.
+	interrupted bool
+	left        []string
+
 	// eligibility is the bucket's location type judged on its own. A deployment needs both this
 	// and the verification below: measurements say what this bucket did under this load, and the
 	// location type says what it is promised to do under any.
@@ -262,8 +269,10 @@ func newDriver(ctx context.Context, s *store, cfg settings) *driver {
 // drive runs every check and concludes. Every way out of it is through conclude, so a run that
 // had a driver leaves a report, including one that could not begin.
 func (d *driver) drive() error {
-	here := side{name: d.cfg.region, do: func(r request) answer { return d.store.do(d.ctx, r) }}
-	there := d.far.follow(side{name: d.cfg.peerRegion, do: func(r request) answer { return d.cfg.secrets.cleanAnswer(d.peer.do(d.ctx, r)) }})
+	sending, stop := lingering(d.ctx)
+	defer stop()
+	here := d.untilInterrupted(side{name: d.cfg.region, do: func(r request) answer { return d.store.do(sending, r) }})
+	there := d.far.follow(d.untilInterrupted(side{name: d.cfg.peerRegion, do: func(r request) answer { return d.cfg.secrets.cleanAnswer(d.peer.do(sending, r)) }}))
 
 	d.say("bucket=%s mode=%s rounds=%d burst=%d prefix=%s", d.store.bucket, d.cfg.mode, d.cfg.rounds, d.cfg.burst, d.prefix)
 	if err := d.await(there); err != nil {
@@ -285,8 +294,12 @@ func (d *driver) drive() error {
 		d.allChecks(here, there, true)
 	}
 	d.checkProtections(here, there)
+	d.interrupted = d.ctx.Err() != nil
 
-	d.cleanUp(here)
+	// Whatever ended the checks, what they wrote is deleted, on a context an interruption has not
+	// ended. An object left under the store's key prefix would make it look in use.
+	outlasting := context.WithoutCancel(d.ctx)
+	d.cleanUp(side{name: here.name, do: func(r request) answer { return d.store.do(outlasting, r) }})
 	return d.conclude()
 }
 
@@ -391,19 +404,40 @@ func (d *driver) allChecks(here, there side, routed bool) {
 			d.listOrder,
 			d.listPagination,
 		} {
-			d.whilePeerAnswers(func() { check(pair[0], pair[1], routed) })
+			d.unlessOver(func() { check(pair[0], pair[1], routed) })
 		}
 	}
-	d.whilePeerAnswers(func() { d.exclusiveUpdate(here, there, routed) })
-	d.whilePeerAnswers(func() { d.exclusiveCreate(here, there, routed) })
-	d.whilePeerAnswers(func() { d.counter(here, there, routed, false) })
-	d.whilePeerAnswers(func() { d.counter(here, there, routed, true) })
+	d.unlessOver(func() { d.exclusiveUpdate(here, there, routed) })
+	d.unlessOver(func() { d.exclusiveCreate(here, there, routed) })
+	d.unlessOver(func() { d.counter(here, there, routed, false) })
+	d.unlessOver(func() { d.counter(here, there, routed, true) })
 }
 
-// whilePeerAnswers runs a check unless the far side has gone. None of them can show anything
-// without it, and the run is refused for having lost it (refusals).
-func (d *driver) whilePeerAnswers(check func()) {
-	if d.peer.gone() == "" {
+// lingerCap is how long the requests already out when a run is interrupted are given to finish.
+const lingerCap = 2 * time.Second
+
+// lingering is ctx, lasting lingerCap longer. A write cut off on its way may still land, after the
+// cleanup has deleted its key, so what is out is waited for.
+func lingering(ctx context.Context) (context.Context, context.CancelFunc) {
+	longer, stop := context.WithCancel(context.WithoutCancel(ctx))
+	unwatch := context.AfterFunc(ctx, func() { time.AfterFunc(lingerCap, stop) })
+	return longer, func() { unwatch(); stop() }
+}
+
+// untilInterrupted is s, sending nothing more once the run has been told to end.
+func (d *driver) untilInterrupted(s side) side {
+	return side{name: s.name, do: func(r request) answer {
+		if d.ctx.Err() != nil {
+			return answer{Err: "the run was interrupted, so this was not sent"}
+		}
+		return s.do(r)
+	}}
+}
+
+// unlessOver runs a check unless the far side has gone or the run was told to end. None of them
+// can show anything then, and the run is refused for it (refusals).
+func (d *driver) unlessOver(check func()) {
+	if d.peer.gone() == "" && d.ctx.Err() == nil {
 		check()
 	}
 }
@@ -547,6 +581,9 @@ func (d *driver) refusals() []string {
 	if lost := d.peer.gone(); lost != "" {
 		why = append(why, inconclusive("the run stopped before its checks were done: %s", lost))
 	}
+	if d.interrupted {
+		why = append(why, inconclusive("the run was interrupted before its checks were done"))
+	}
 	if d.uncompared {
 		why = append(why, inconclusive("the two sides' clocks were never compared, so no race here was shown to be one"))
 	}
@@ -585,7 +622,11 @@ func (d *driver) await(there side) error {
 		if left <= 0 {
 			return fmt.Errorf("the peer in %s at %s was not ready within %s, %s", there.name, d.peer.addr, d.patience, describe(a))
 		}
-		time.Sleep(min(between, left))
+		select {
+		case <-d.ctx.Done():
+			return errors.New("the run was interrupted while it waited for the peer")
+		case <-time.After(min(between, left)):
+		}
 	}
 }
 
@@ -1399,14 +1440,46 @@ func (d *driver) pairs(tally map[verdict]int) string {
 		d.cfg.rounds, tally[passes], tally[fails], tally[unclear])
 }
 
+const (
+	// cleanUpTries is how often a delete that went unanswered is sent, and cleanUpCap how long each
+	// may take. A delete is safe to repeat, and one lost answer should not leave an object behind.
+	cleanUpTries = 4
+	cleanUpCap   = 10 * time.Second
+
+	// cleanUpMisses is how many keys may go unanswered through every try before storage is taken to
+	// have stopped answering, so that a run does not wait out the cap on each of hundreds.
+	cleanUpMisses = 3
+)
+
+// cleanUp deletes what the run wrote, newest first. The objects under the store's key prefix are
+// the last written and the ones that matter most: they make the prefix look in use, and a machine
+// that is being stopped may not leave time for all of them.
 func (d *driver) cleanUp(here side) {
-	gone, left := 0, 0
-	for _, key := range d.written {
-		if here.do(request{Op: "delete", Key: key}).OK {
-			gone++
+	misses := 0
+	for _, key := range slices.Backward(d.written) {
+		if misses == cleanUpMisses {
+			d.left = append(d.left, key)
 			continue
 		}
-		left++
+		var got answer
+		again := backoff.WithMaxRetries(backoff.NewExponentialBackOff(), cleanUpTries-1)
+		_ = backoff.Retry(func() error {
+			got = here.do(request{Op: "delete", Key: key, Abort: int(cleanUpCap.Milliseconds())})
+			if got.unanswered() {
+				return errors.New(got.Err)
+			}
+			return nil
+		}, again)
+		if got.OK {
+			continue
+		}
+		if got.unanswered() {
+			misses++
+		}
+		d.left = append(d.left, key)
 	}
-	d.say("cleanup: %d objects deleted, %d refused", gone, left)
+	d.say("cleanup: %d objects deleted, %d left behind", len(d.written)-len(d.left), len(d.left))
+	for _, key := range d.left {
+		d.say("               left behind: %s", key)
+	}
 }

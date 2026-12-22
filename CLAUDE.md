@@ -205,7 +205,10 @@ backend's distributed-execution design is the active work.
   under aborts too. Every S3 client is built by `newClient`,
   which never retries: the SDK's own retry of a conditional write is refused by its first attempt,
   and that 412 is not the provider's fault. What a check does after a write whose answer was lost must allow for its having
-  landed; a peer that stops answering ends the run in an `INCONCLUSIVE` refusal (`peer.reach`). Every run checks LIST from both regions: list-after-create and
+  landed; a peer that stops answering ends the run in an `INCONCLUSIVE` refusal (`peer.reach`), and so
+  does a `SIGINT` or `SIGTERM` (`interruptible`). Every way a run ends goes through `cleanUp` once
+  it may have written: an object left under the store's prefix makes the prefix look in use, so
+  name every key through `d.key` or `controlKey`, which record it. Every run checks LIST from both regions: list-after-create and
   -delete, byte order and `max-keys=1`, and pagination under concurrent creates and deletes.
   `FSM_PROBE_PROTECTIONS=require` adds what storage format 2 needs of the bucket's settings, and
   is off by default because today's format deletes under `runs/`: a worker key

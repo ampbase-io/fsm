@@ -130,6 +130,20 @@ func TestMalformedCounterFailsUnderAborts(t *testing.T) {
 	}
 }
 
+// TestCounterReadsFromOneUp: the counter is created holding 1, so a read of less is no count.
+func TestCounterReadsFromOneUp(t *testing.T) {
+	t.Parallel()
+
+	for _, body := range []string{"0", "-5"} {
+		s := storeWith(t, &wire{next: network(t), real: true, applied: true, status: http.StatusOK, body: body,
+			picked: func(_ int64, req *http.Request) bool { return req.Method == http.MethodGet }})
+		s.do(t.Context(), request{Op: "put-if-absent", Key: "counter", Body: "1"})
+		if got := s.do(t.Context(), request{Op: "burst", Key: "counter", N: 1}); got.Wrong != 1 {
+			t.Errorf("a counter that reads %q: %+v, want one wrong answer", body, got)
+		}
+	}
+}
+
 // TestMalformedCounterFailsBesideSilence: nor does the other side's silence explain it.
 func TestMalformedCounterFailsBesideSilence(t *testing.T) {
 	t.Parallel()
