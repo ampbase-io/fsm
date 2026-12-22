@@ -6,16 +6,34 @@ table, case, test and cost figure. Read the RFC first; come here for the detail 
 |               |                                                                                   |
 |---------------|-----------------------------------------------------------------------------------|
 |**Created**    |2026-12-19                                                                         |
-|**Revision**   |7. Answers the node-liveness workstream's review of revision 6; see *Changes in revision 7*|
-|**Status**     |Draft, for review. Design only: nothing here is implemented                        |
+|**Revision**   |8. Format 2 is built in place, after v0.1.0; see *Changes in revision 8*|
+|**Status**     |Draft, for review. Rows 1 to 3 of the plan are merged; see *Implementation Plan*   |
 |**Owner**      |JP                                                                                 |
 |**Parent**     |[Object Storage Backend](rfc-object-storage-backend.md), [Distributed Execution](rfc-object-storage-addendum-distributed-execution.md), [Node Liveness](rfc-addendum-node-liveness.md)|
 |**Target**     |ampbase-io/fsm v2                                                                  |
-|**Baseline**   |`main` at `e1d2915` (#65 to #71 and #73 merged). #54, #59 and #64 are open and are not baseline. #72 and #75 are in flight for rows 2 and 3|
+|**Baseline**   |`main` at `6435a1a`. #54, #59 and #64 are open and are not baseline|
 
 This document follows the HashiCorp RFC template: Overview, Background, Proposal, Abandoned
 Ideas, then the implementation sections, grouped under **correctness**, **scalability** and
 **UX**.
+
+## Changes in revision 8
+
+JP directed on 2026-12-22 that v0.1.0 is released first and format 2 is then built in place, where
+revision 7 built it as a second implementation of `Store` that only tests could reach. Row 4's
+design note, `docs/notes/row-4-format-record.md` (#91), worked out what follows. Nothing in the
+model, the layouts or the migration's conversion changes.
+
+| Change | Section |
+|---|---|
+| Format 2 is built in the existing object store on `main`; format 1 lives on `release/v0.1` | *Implementation Plan* |
+| A development generation until the release, so a bucket written part way through never passes as format 2 | *The storage format record* |
+| The start-up table reads the record a second time after a listing that is not empty. Followed literally, revision 7's table refused a correct store that a peer had just initialized | *The storage format record* |
+| The listing does not set `max-keys=1`, follows pages that hold no key, and must prove what it is | *The storage format record* |
+| Initialization is safe only when no format 1 process can write to the prefix, an empty one included | *The storage format record* |
+| v0.1.1 refuses a prefix that has a format record. Revision 7 had abandoned the idea | *Abandoned Ideas* |
+| Rows 1 to 3 are recorded as merged | *Implementation Plan* |
+| Cross-region LIST is no longer listed as unmeasured, which contradicted *What storage must provide* | *Open* |
 
 ## Changes in revision 7
 
@@ -53,7 +71,8 @@ every reader must choose between trusting them (wrong) and reading a manifest or
 per listed entry (correct, and linear in history length). The same ordering leaves a lock whose
 reaping is decided by elapsed time, which cannot prove the starter stopped.
 
-This RFC defines **storage format 2**. What exists on `main` is format 1. Format 2 is:
+This RFC defines **storage format 2**. What v0.1.x runs is format 1, and where this document compares
+with `main` it means `main` as it was then, before row 4. Format 2 is:
 
 1. **`runs/<version>` is decided once and stays occupied.** A START's conditional create commits
    the run; a conditional create of an *abort record* at the same key is the only way to give up
@@ -91,7 +110,7 @@ trip, and an idle run writes nothing at all.
 | #59 write a START's inert objects together | **open**, held | Its read repair costs one or two GETs per listed version. Its concurrent writes and tests are reused |
 | #54 held lock, START window | **open**, parked | "Lock without manifest" has two meanings |
 
-### Format 1 (`main`)
+### Format 1 (v0.1.x)
 
 | Prefix | Key | Written | Deleted | Existence proves |
 |---|---|---|---|---|
@@ -183,7 +202,7 @@ One object, `format`, under the configured prefix:
 
 ```protobuf
 message StorageFormat {
-  int32 generation = 1;   // 2 for this RFC
+  int32 generation = 1;   // 2 at the release; a development generation until then
   State state      = 2;   // MIGRATING or ACTIVE
   string migration = 3;   // identifies the migration that wrote MIGRATING
 }
@@ -192,23 +211,53 @@ message StorageFormat {
 A worker reads it **once, at start-up**. Formats do not change while workers run, so nothing is
 gained by reading it again.
 
+**The generation.** A binary runs exactly one, *g* below. The release's is 2. Until then it is a
+development generation, counted from 1001: every pull request that changes what is stored raises
+it by one, and none is reused. A build therefore refuses a bucket whose layout is not its own,
+the released format's included. There is no conversion between development generations and none
+from one to 2: a development bucket is emptied.
+
 | What a starting worker finds | It |
 |---|---|
-| no record, and the prefix is empty | creates the record at `2 / ACTIVE` with `If-None-Match`, then starts |
-| no record, and the prefix holds any object | does not start: format 1, and the message names the migration tool |
-| `2 / MIGRATING` | does not start |
-| `2 / ACTIVE` | starts |
+| no record, and the prefix is empty | creates the record at *g* / `ACTIVE` with `If-None-Match`, then starts |
+| no record, and the prefix holds any object | reads the record again and follows this table; if there is still none, does not start. The message names the first object and what it may be |
+| *g* / `MIGRATING` | does not start |
+| *g* / `ACTIVE` | starts |
 | any other generation or state | does not start |
-| a record it cannot read or parse | does not start; the error is returned to the supervisor, which may retry |
+| an answer for the record that is an error, is empty or does not parse | does not start; an ordinary error, which the supervisor may retry |
+| a listing that fails or cannot be used | does not start; the same |
 
-- "Empty" is one LIST of the prefix with `max-keys=1`, made only after the GET answered
-  not-found. A worker never creates the record over a prefix that holds anything.
+- **Permanent refusals are one exported error**, `ErrStorageFormat`: the three rows that found
+  another format, a migration, or objects with no record. The rest may pass.
+- **"Empty" is a complete listing of the prefix**, made only after the GET answered not-found. A
+  worker never creates the record over a prefix that holds anything, a leftover of
+  `storageprobe`'s or a console's folder marker included.
+  - A page with no key that says there are more is followed. A versioned prefix that was emptied
+    can answer with pages of nothing but delete markers.
+  - The page size is storage's own. With `max-keys=1` each such marker could cost a round trip.
+  - Every page must count its keys, say whether there are more, and hold only keys of this prefix.
+    The client reads any 200, an unrelated document included, as a page with no key.
+- **Why the second read.** A peer may initialize the prefix between this worker's GET and its
+  listing, which then returns the peer's record. A worker writes its record before anything else,
+  so the second read finds it.
 - **Concurrent initialization.** One create wins; the refused worker reads the record again and
   follows the table.
-- **Lost create response.** The worker reads the record again. `2 / ACTIVE` is success whoever
+- **Lost create response.** The worker reads the record again. *g* / `ACTIVE` is success whoever
   wrote it.
+- **The check has a deadline**, the longer of the lease timeout and the lease-release timeout: 30
+  seconds at the defaults. `New` takes no context that could end it.
 - The record is written only by conditional create and conditional replace, and worker
-  credentials cannot delete it.
+  credentials cannot delete it. No lifecycle rule may expire it: a prefix that lost it is refused.
+
+**Initialization needs a stopped format 1 fleet, on an empty prefix too.** The create proves there
+was no record, not that the prefix was still empty, and a format 1 START can land after it. An
+idle format 1 fleet writes nothing, so its prefix looks empty. Nothing in the library can check
+this; the operator ensures that no format 1 process can write to the prefix.
+
+**v0.1.x and later versions never share a prefix**, at the same time or in turn, other than
+through the migration. A later version refuses a v0.1.x store that holds data. v0.1.0 does not read
+the record, and neither does v0.2.0-alpha.0, tagged on `main` before row 4. v0.1.1 is to refuse a
+prefix that holds one (#102, in review); what it does when the read fails is *Open*.
 
 The record identifies the protocol and an interrupted migration. It is not a coordination object,
 and it cannot stop a binary that predates it.
@@ -540,7 +589,7 @@ Three programs exist, and none overlaps another:
 
 | Program | Runs |
 |---|---|
-| the existing binary | format 1, until the maintenance window. It is not changed |
+| a v0.1.x binary | format 1, until the maintenance window |
 | the migration tool | offline, once. It reads format 1 and writes format 2. It executes no run |
 | the upgraded binary | format 2 only |
 
@@ -911,8 +960,14 @@ that plan on paper and touches neither the addendum nor the pull request.
   run archived between two listings is missed, and an entry prepared from a history record can
   outlive it. It may return as an optimization if a measured window demands one. It is not
   designed here.
-- **A transitional release that runs format 1 and understands the format record.** The fleet is
-  stopped by the operator, so nothing needs it.
+- **A transitional release that runs format 1 and writes or follows the format record.** The fleet
+  is stopped by the operator, so nothing needs it. One part of the idea is taken back up: v0.1.1
+  refuses to start when a record exists. Two incompatible lines are now in use at once for as long as
+  format 2 takes to build, and a deployment rolled back by reflex is otherwise stopped by
+  credentials alone.
+- **Building format 2 as a second `Store` implementation until activation** (revision 7). `main`
+  would have stayed releasable for format 1, at the price of two object stores and a switch at the
+  end. The v0.1 line does the same with one.
 - **Reading the format record on every renewal.** One request per node per period, to detect a
   transition that is prohibited while workers run.
 - **`abandon`.** Deleting the record does not undo a conversion.
@@ -1360,18 +1415,23 @@ and `verify` on a copy of the real bucket, which sets the window.
 
 ## Implementation Plan
 
-Each row is its own pull request, reviewable alone, updating the documents it touches. This list
-authorizes none. As of revision 7: row 1 is merged as #73, with its run against a real bucket from
-two regions still owed; row 2 is #71 (the acquisition model, merged) with #75 (execution
-registration) open on top of it; row 3's design note is #72 and its code waits for row 2. No
-format 2 row is begun, and none begins before this revision is approved.
+Each row is one or more pull requests, reviewable alone, updating the documents they touch. As of
+2026-12-22:
+
+| Row | State |
+|---|---|
+| 1 | Merged: #73, and the probe's report, #84. The two-region run against a real bucket was made on 2026-12-21 (*Storage verification*). #87, on how a missing answer is reported, is open |
+| 2 | Merged: #71, the acquisition model, and #75, execution registration |
+| 3 | Merged: #72, the design note; #80, #81, #83, #85, #86, #88 and #89 |
+| 4 | In review: #91, the design note, and #92 |
+| 5 to 12 | None merged |
 
 | # | Pull request | Kind | Depends on |
 |---|---|---|---|
 | 1 | `storageprobe` LIST, key-scoped delete denial (measured by hand; automated here), revocation and lifecycle checks; `fake.S3` pagination, denial and held requests | independent | — |
 | 2 | Local execution identity: identified reservations, the running registration until return, owned → deferred in one step, queue release by identity as far as one process can check it. #71 and #75. The durable half of queue identity is row 5b | independent fix | — |
 | 3 | FINISH outcome, local precedence and recovery. Design note first | independent fix | 2 |
-| 4 | The format record and fresh-prefix initialization | format 2 | — |
+| 4 | The format record and fresh-prefix initialization. After v0.1.0 is tagged | format 2 | — |
 | 5 | Epoch-based ownership: the validity table, the lock body and its legacy-lock rule, `generation`. Owned by the liveness workstream | format 2 | 2, 4 |
 | 5b | Durable queue admission identity: the entry's shape, checked admission, compensation, release and heartbeat, no re-add over capacity. Owned by the liveness workstream | format 2 | 2, 4 |
 | 6 | Permanent occupation: abort arbitration, START outcomes. Reuses #59's concurrent writes and tests. Starts after the shared schema of rows 4, 5 and 5b is reviewed together | format 2 | 4, 5, 5b |
@@ -1380,23 +1440,39 @@ format 2 row is begun, and none begins before this revision is approved.
 | 9 | Archive: stamped markers, compaction in place, history reconstruction, progress. Design note first | format 2 | 3, 4, 7 |
 | 10 | Administrative `settle`. `release` is accepted but may be left out to reduce work; without it a run in an invalid ownership state stays reported and unclaimed until `settle` ends it | format 2 | 5, 9 |
 | 11 | The migration tool, the source inventory and independent verification, the runbook. The liveness workstream supplies the ownership conversion rules and fixtures | migration | 4–10 |
-| 12 | Activation: the library constructs the format 2 store, and the format 1 store is deleted in the same change. Approved jointly, after the storage, migration, recovery, correctness and performance checks pass | activation | all above |
+| 12 | Release: the generation becomes 2, in a release that can run a migrated bucket. Approved jointly, after the storage, migration, recovery, correctness and performance checks pass | release | all above |
+
 **Who defines the shared records.** This workstream owns the format record, permanent START
 occupation, the discovery entries and queries, archive, administrative settlement, the migration
 tool and the runbook. The liveness workstream proposes the lock message, the manifest's
 `generation` and ownership fields, and the admission identity. The three are one schema and are
 reviewed together before row 6.
 
-**How development stays safe without a compatibility path.** Rows 4–10 build the format 2 store
-as its own implementation of `Store`, exercised only against fresh fake and scratch prefixes. The
-library's constructor keeps building the format 1 store, unchanged, until row 12, so every
-release cut from `main` before then is the existing binary. No binary ever chooses a format at
-run time. Row 12 switches the constructor and removes format 1 in one change; the migration tool
-keeps the format 1 readers it needs. A production bucket meets format 2 only after rows 4–11 are
-complete.
+**Two lines.** v0.1.0 is tagged at `8a8dac6`, after rows 1 to 3 apart from #84. `release/v0.1`
+starts there and carries the fixes for format 1. `main` is tagged v0.2.0-alpha.0 just after, so
+that a module update does not move a user of `main` to v0.1.x, and from row 4 on it is format 2.
 
-Rows 2 and 3 fix defects in process-local code and are worth having on format 1. If the cutover
-is close they could instead be built only into the format 2 store; that is a scheduling choice.
+**How development stays safe without a compatibility path.** Format 2 is built in the existing
+object store, one row at a time, and reached through `New` like any other version. What keeps it
+from real data:
+
+| Risk | What stops it |
+|---|---|
+| A build of `main` runs on a format 1 bucket | It finds objects and no record, and refuses |
+| A build of `main` runs on another build's layout | The generation differs, and it refuses. This holds only if every pull request that changes what is stored raises it |
+| A bucket from before the release passes as format 2 | Its generation is a development one, which the release refuses |
+| v0.1.x runs on a bucket of `main`'s | v0.1.0: nothing in code. The prefix must be one no older worker can write to. v0.1.1 is to refuse at start-up |
+
+What this costs, and is accepted:
+
+- **No release can be cut from `main` for a user with format 1 data** until the migration tool
+  exists. A fix such a user needs goes to `release/v0.1`, and usually to `main` as well.
+- **A pre-release of `main` cannot be upgraded from.** Its buckets are thrown away.
+
+No binary ever chooses a format at run time. Row 12 sets the generation to 2 and removes the
+development warning; there is no constructor to switch and no second store to delete. The migration
+tool reads format 1 with readers of its own, taken from v0.1. A production bucket meets format 2
+only after rows 4–11 are complete.
 
 **Made unnecessary.** The liveness plan's expand release, sentinel, mixed-format claim rules and
 tests. A transitional runtime release. An intermediate optimization of the legacy model, which is
@@ -1459,7 +1535,30 @@ parent-and-child and deployment sections.
 | Shared records | Discovery owns the format record; liveness proposes the lock message, `generation`, the ownership fields and the admission identity; reviewed together before row 6 |
 | Activation | Approved jointly |
 
+### Decided on 2026-12-22
+
+By JP, relayed by the lead, on the questions row 4's design note asked.
+
+| | Decision |
+|---|---|
+| Releases | v0.1.0 first, from `main`; then format 2 in place on `main`. Row 4 starts before this amendment is written |
+| Second read of the record after a listing that is not empty | Yes |
+| Deadline on the start-up check | The longer of the lease timeout and the lease-release timeout |
+| Development generation | From 1001, raised by every change to what is stored; 2 reserved for the release |
+| `ErrStorageFormat` | Exported |
+| v0.1.x and the record | v0.1.1 refuses to start if one exists. Whether it starts when the read fails was decided as yes, and is asked again under *Open* |
+| A pre-release tag on `main` after v0.1.0 | Yes: v0.2.0-alpha.0 |
+
+Left to row 11's runbook: the wording of the stopped-fleet requirement, the probe's approval of a
+fresh bucket, how a mistaken record is removed, and the order of the probe and the first worker.
+
 ### Open
 
-Cross-region LIST behaviour is still unmeasured, and no probe has run against a real bucket from
-two regions; row 1 automates the check and the run is owed.
+- **To confirm by JP.** The lead ruled that a format record that is empty or does not parse is an
+  ordinary error. It was a permanent refusal when the decisions above were made.
+- **To confirm by JP.** v0.1.1, as built in #102 on the lead's recommendation, does not start when it
+  cannot read whether a record exists. The decision above was that it starts. Starting gives way
+  just when storage misbehaves; not starting makes a storage outage at start-up fail `New`.
+- Whether a listing from Tigris carries `KeyCount` and `IsTruncated` on every page. The start-up
+  check refuses one that does not, so a provider that omits either cannot start on a fresh prefix.
+- How storage pages over delete markers.

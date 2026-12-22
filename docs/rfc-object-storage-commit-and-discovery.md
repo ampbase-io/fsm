@@ -3,20 +3,19 @@
 |               |                                                                          |
 |---------------|--------------------------------------------------------------------------|
 |**Created**    |2026-12-19                                                                |
-|**Revision**   |7, condensed                                                              |
-|**Status**     |Draft, for review. Design only: nothing here is implemented               |
+|**Revision**   |8, condensed                                                              |
+|**Status**     |Draft, for review. Rows 1 to 3 of the plan are merged                      |
 |**Owner**      |JP                                                                        |
-|**Baseline**   |`main` at `e1d2915`. #54, #59 and #64 are open and are not baseline       |
+|**Baseline**   |`main` at `6435a1a`. #54, #59 and #64 are open and are not baseline       |
 |**Detail**     |[Reference](rfc-object-storage-commit-and-discovery-reference.md): every table, case, test and cost figure|
 
 This is the whole proposal at reading length. Each section ends with the name of the reference
 section that holds its detail.
 
-Revision 7 answers the node-liveness workstream's review of revision 6. The model and the offline
-migration are unchanged. What changed: conversion clears ownership on finished runs too and never
-changes a fencing token; verification checks tokens against an independent inventory of the
-source; a lock written late by the old fleet has a defined recovery; queue admissions get a
-durable identity; and two guarantees are stated more narrowly. *Reference: Changes in revision 7.*
+Revision 8 changes how format 2 is built, not what it is. v0.1.0 is released first and its line
+carries format 1. `main` then becomes format 2 in place, behind a format record that names a
+development generation until the release. The model and the offline migration are unchanged.
+*Reference: Changes in revision 8.*
 
 ## Overview
 
@@ -31,7 +30,7 @@ offline maintenance operation.
 
 ## Background
 
-What goes wrong on `main` today:
+What goes wrong on format 1:
 
 1. `WaitByID` can resolve to a start that failed, hiding the last real outcome.
 2. `Runs(id)` and `Children` list starts that never happened.
@@ -115,7 +114,7 @@ million records a future format change gets slow, and that is the point to plan 
 One offline operation, in place, with every worker stopped. No binary runs both formats, and
 there is no rollback other than restoring a backup.
 
-Three programs: the existing binary (unchanged), a migration tool, and the upgraded binary
+Three programs: a v0.1.x binary (format 1 only), a migration tool, and the upgraded binary
 (format 2 only). A small `format` record in the bucket tells the upgraded binary whether it may
 start.
 
@@ -180,7 +179,7 @@ What was measured on 2026-12-20, by hand, against scratch Single-region buckets:
 | A worker key can be denied deletes under the permanent prefixes | **Works** |
 | A worker key can be forced to make only conditional writes there | **Not available on Tigris** |
 | A revoked key stops working | **Works**, within seconds (one trial) |
-| LIST sees every write, in order, across pages | **Works** from one region; across regions not yet measured |
+| LIST sees every write, in order, across pages | **Works**, from one region on 2026-12-20 and across two on 2026-12-21, on one bucket |
 | An overwritten record can be recovered | **Works** on a snapshots-enabled bucket, at the cost of one kept version per rewrite |
 
 Risks that remain and are accepted or need a decision:
@@ -210,26 +209,37 @@ Risks that remain and are accepted or need a decision:
 
 ## Implementation Plan
 
-Thirteen pull requests, each separate. Row 1 is merged, rows 2 and 3 are in flight, and no format 2 row is started.
+Each row is one or more pull requests, separate from the others. As of 2026-12-22, rows 1 to 3 are
+merged and row 4 is in review.
 
-| # | Pull request |
-|---|---|
-| 1 | Storage probe checks for LIST, delete denial, revocation |
-| 2 | Local execution identity (with the liveness workstream) |
-| 3 | FINISH outcome and recovery |
-| 4 | The format record |
-| 5 | Node-epoch ownership (liveness workstream) |
-| 5b | Durable queue admission identity (liveness workstream) |
-| 6 | Permanent occupation and START arbitration |
-| 7 | Committed discovery |
-| 8 | Bounded `Runs` |
-| 9 | Archive |
-| 10 | Administrative `settle` (`release` accepted, may be left out) |
-| 11 | Migration tool, verification, runbook |
-| 12 | Activation: switch to format 2 and delete format 1. Approved jointly |
+| # | Row | State |
+|---|---|---|
+| 1 | Storage probe checks for LIST, delete denial, revocation | Merged: #73, #84. A small fix, #87, is open |
+| 2 | Local execution identity (with the liveness workstream) | Merged: #71, #75 |
+| 3 | FINISH outcome and recovery | Merged: #72 (design note), #80, #81, #83, #85, #86, #88, #89 |
+| 4 | The format record | In review: #91 (design note), #92 |
+| 5 | Node-epoch ownership (liveness workstream) | |
+| 5b | Durable queue admission identity (liveness workstream) | |
+| 6 | Permanent occupation and START arbitration | |
+| 7 | Committed discovery | |
+| 8 | Bounded `Runs` | |
+| 9 | Archive | |
+| 10 | Administrative `settle` (`release` accepted, may be left out) | |
+| 11 | Migration tool, verification, runbook | |
+| 12 | Release: the format 2 generation becomes 2. Approved jointly | |
 
-Rows 1–3 are useful on today's format. Rows 4–11 build format 2 as a separate store that only
-tests can reach, so `main` stays releasable until row 12.
+**Two lines.** v0.1.0 was cut from `main` with rows 1 to 3 in it, except #84. `release/v0.1`
+carries fixes for format 1, and is what anyone with data on object storage runs until the
+migration tool exists.
+`main` is format 2 under construction.
+
+**One store, changed in place.** From row 4 on, `main` refuses a format 1 bucket. Until the
+release its format record carries a development generation, counted from 1001 and raised by every
+change to what is stored, so two builds with different layouts refuse each other's buckets. 2 is
+reserved for the release. A development bucket is thrown away, never converted.
+
+**The two lines never share a prefix.** `main` refuses a v0.1.x store. v0.1.0 does not read the
+record, and v0.1.1 is to refuse a prefix that has one.
 
 *Reference: Implementation Plan.*
 
@@ -252,5 +262,13 @@ inventory required for verification, checked in both directions; a narrow recove
 format 1 locks; the shared lock, manifest and roster schema reviewed jointly before START
 arbitration; joint approval of activation.
 
-Open: cross-region LIST behaviour is still unmeasured; the first pull request automates it and
-the real-bucket run is owed.
+Decided on 2026-12-22: v0.1.0 is released first, and format 2 is then built in place on `main`; a
+development generation from 1001, with 2 reserved for the release; a second read of the format
+record after a listing that is not empty; a deadline on the start-up check; an exported
+`ErrStorageFormat`; v0.1.1 refuses a prefix that has a format record.
+
+To confirm: a format record that is empty or does not parse is an error that may pass, not a
+permanent refusal; and v0.1.1 does not start when it cannot read whether a record exists, where the
+decision above had it start.
+
+Open: whether Tigris answers a listing with every field the start-up check requires.
