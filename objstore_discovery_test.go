@@ -290,6 +290,24 @@ func TestFailedStartIsNotARun(t *testing.T) {
 	if version, err := m.resolveRun(ctx, run.ID); err != nil || version != (ulid.ULID{}) {
 		t.Errorf("WaitByID would wait for %v, %v; want no run", version, err)
 	}
+
+	// The version ActiveRuns gave answers as any unknown one, at once, and as the run's if the START
+	// is sent again and creates it.
+	waitCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	if err := s.WaitRun(waitCtx, run.StartVersion); !errors.Is(err, ErrFsmNotFound) {
+		t.Errorf("WaitRun = %v, want ErrFsmNotFound", err)
+	}
+	if result, err := s.RunResult(ctx, run.StartVersion); err != nil || result != nil {
+		t.Errorf("RunResult = %q, %v; want neither a result nor an error", result, err)
+	}
+	if err := appendStarted(s, &run); err != nil {
+		t.Fatalf("the START sent again: %v", err)
+	}
+	finishRun(t, s, run)
+	if err := s.WaitRun(waitCtx, run.StartVersion); err != nil {
+		t.Errorf("WaitRun of the finished run = %v", err)
+	}
 }
 
 // TestRunFinishingBetweenListings: a run that finishes after a query's first listing and before its
@@ -826,8 +844,8 @@ func TestStartRefusesAnIDItCannotFinish(t *testing.T) {
 	long := run
 	long.ID, long.StartVersion, long.token = run.ID+"x", ulid.Make(), nil
 	sent := len(wire.requests())
-	if err := appendStarted(s, &long); !errors.Is(err, errIDTooLong) {
-		t.Errorf("START = %v, want errIDTooLong", err)
+	if err := appendStarted(s, &long); !errors.Is(err, ErrIDTooLong) {
+		t.Errorf("START = %v, want ErrIDTooLong", err)
 	}
 	if got := wire.since(sent); len(got) != 0 {
 		t.Errorf("the refused START sent %q", got)

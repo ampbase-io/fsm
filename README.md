@@ -256,7 +256,8 @@ prefix: never let one share it.
 
 An id's finished runs, and a parent's finished children, are listed from the objects under
 `runs-by-resource/` and `runs-by-parent/`. The library never deletes them, and no S3 lifecycle rule
-may expire them. An id whose key there would exceed S3's 1,024 bytes is refused by `Start`.
+may expire them. An id whose key there would exceed S3's 1,024 bytes is refused by `Start` with
+`fsm.ErrIDTooLong`; trying again with the same id is refused again.
 
 A run whose persisted request no longer decodes with the registered definition cannot be
 resumed. The node that fails it releases the run and leaves it for ten lease timeouts (five

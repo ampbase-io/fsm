@@ -413,7 +413,8 @@ type ActiveSet map[ActiveKey]fsmv1.RunState
 //
 // On the object storage backend a state of RUN_STATE_UNSPECIFIED is a start under way, or one that
 // failed part way. It holds the resource, so another start is refused, but there is no run to wait
-// for and there may never be.
+// for and there may never be: until there is, Wait on its version returns ErrFsmNotFound at once, and
+// RunResult nil, as for any version not known.
 func (m *Manager) Active(ctx context.Context, id string) (ActiveSet, error) {
 	active := ActiveSet{}
 	for _, typeName := range m.registeredTypes() {

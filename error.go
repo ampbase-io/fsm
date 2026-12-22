@@ -26,6 +26,12 @@ var (
 	// was unreachable.
 	ErrStorageFormat = errors.New("unsupported storage format")
 
+	// ErrIDTooLong reports that a Start was refused because the object storage backend could never
+	// finish the run: the key that records it finished, built from its type, id and action, would be
+	// longer than storage allows. Nothing was written, and trying again with the same id is refused
+	// again.
+	ErrIDTooLong = errors.New("resource id is too long")
+
 	// errFSMNotRegistered reports that no FSM matches the (type, action) an opaque Start named.
 	errFSMNotRegistered = errors.New("no FSM registered")
 
@@ -40,10 +46,6 @@ var (
 	// errInvalidResource reports that an opaque Start payload did not decode against the FSM's
 	// request codec.
 	errInvalidResource = errors.New("invalid resource payload")
-
-	// errIDTooLong refuses a Start of a run the object backend could never finish, because the key
-	// that records it finished would be longer than storage allows.
-	errIDTooLong = errors.New("resource id is too long")
 )
 
 // AlreadyRunningError reports that a Start found an unfinished run of the same type, id and

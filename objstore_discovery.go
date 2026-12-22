@@ -62,7 +62,7 @@ func (s *objectStore) checkEntryFits(event *fsmv1.StateEvent, version ulid.ULID)
 	if len(key) <= maxKeyBytes {
 		return nil
 	}
-	return fmt.Errorf("%w: its %d-byte key exceeds storage's limit of %d", errIDTooLong, len(key), maxKeyBytes)
+	return fmt.Errorf("%w: its %d-byte key exceeds storage's limit of %d", ErrIDTooLong, len(key), maxKeyBytes)
 }
 
 // entryVersion is the run a resource entry's key names.
