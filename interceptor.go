@@ -136,6 +136,10 @@ func canceller(store appender, codec Codec) TransitionInterceptorFunc {
 				// itself succeeded; swallowing it would keep executing without a durable record.
 				logger.WarnContext(ctx, "append fenced, halting run", "error", appendErr)
 				return resp, appendErr
+			case errors.Is(appendErr, errRunSettled):
+				// The run finished under this execution: there is no next transition to run.
+				logger.InfoContext(ctx, "run already finished, halting", "error", appendErr)
+				return resp, appendErr
 			case appendErr != nil:
 				logger.ErrorContext(ctx, "failed to append complete event", "error", appendErr)
 			default:
@@ -175,9 +179,10 @@ func retry(tracer trace.Tracer, instruments *instruments, store appender) Transi
 				retryCount = RetryFromContext(ctx)
 				lastErr    = errors.New("initial error")
 				resp       AnyResponse
-			)
-			err := backoff.RetryNotify(
-				func() (err error) {
+
+				// attempt runs the transition once. Its error is permanent when the retries end
+				// with it.
+				attempt = func() (err error) {
 					defer func() {
 						if r := recover(); r != nil {
 							observe("panic")
@@ -208,6 +213,11 @@ func retry(tracer trace.Tracer, instruments *instruments, store appender) Transi
 						observe("lease_lost")
 						logger.WarnContext(transitionCtx, "run lease lost, halting", "error", err)
 						return backoff.Permanent(err)
+					case errors.Is(err, errRunSettled):
+						// The run has its outcome, and it is not this attempt's: another try
+						// would only run the body again to be refused again.
+						logger.InfoContext(transitionCtx, "run already finished, halting", "error", err)
+						return backoff.Permanent(err)
 					case ctx.Err() != nil:
 						// Classified below, once, together with a cancel that lands in the sleep
 						// between attempts.
@@ -217,27 +227,54 @@ func retry(tracer trace.Tracer, instruments *instruments, store appender) Transi
 						logger.WarnContext(transitionCtx, "transition failed, retrying", "error", err)
 						return err
 					}
+				}
+				// recordError records a failed attempt's error when it differs from the last one
+				// recorded, and reports whether the run is still this execution's to retry: an
+				// append refused because the run was taken over or has finished is not.
+				recordError = func(err error) error {
+					if lastErr.Error() == err.Error() {
+						return nil
+					}
+					logger.DebugContext(transitionCtx, "recording transition error")
+					_, appendErr := store.Append(ctx, run, &fsmv1.StateEvent{
+						Type:         fsmv1.EventType_EVENT_TYPE_ERROR,
+						Id:           run.ID,
+						ResourceType: run.TypeName,
+						Action:       run.Action,
+						State:        run.CurrentState,
+						Error:        errorText(err),
+						RetryCount:   retryCount,
+					})
+					switch {
+					case errors.Is(appendErr, ErrLeaseLost):
+						logger.WarnContext(transitionCtx, "run lease lost, halting", "error", appendErr)
+						return appendErr
+					case errors.Is(appendErr, errRunSettled):
+						logger.InfoContext(transitionCtx, "run already finished, halting", "error", appendErr)
+						return appendErr
+					case appendErr != nil:
+						logger.WarnContext(transitionCtx, "failed to record transition error", "error", appendErr)
+					}
+					return nil
+				}
+			)
+			err := backoff.RetryNotify(
+				// The error is recorded here, not in the notifier: the notifier cannot stop the
+				// retries, and it runs before a sleep a stopped run should not wait out.
+				func() error {
+					err := attempt()
+					if _, permanent := errors.AsType[*backoff.PermanentError](err); err == nil || permanent {
+						return err
+					}
+					if stop := recordError(err); stop != nil {
+						return backoff.Permanent(stop)
+					}
+					return err
 				},
 				boff,
 				func(err error, _ time.Duration) {
 					switch {
 					case lastErr.Error() != err.Error(), retryCount%10 == 0:
-						logger.DebugContext(transitionCtx, "recording transition error")
-						if lastErr.Error() != err.Error() {
-							store.Append(ctx,
-								run,
-								&fsmv1.StateEvent{
-									Type:         fsmv1.EventType_EVENT_TYPE_ERROR,
-									Id:           run.ID,
-									ResourceType: run.TypeName,
-									Action:       run.Action,
-									State:        run.CurrentState,
-									Error:        errorText(err),
-									RetryCount:   retryCount,
-								},
-							)
-						}
-
 						transitionSpan.SetAttributes(attribute.Int("fsm.retry_count", int(retryCount)))
 						transitionSpan.SetStatus(codes.Error, err.Error())
 						transitionSpan.End()
@@ -269,13 +306,16 @@ func retry(tracer trace.Tracer, instruments *instruments, store appender) Transi
 
 // endedByContext reports whether the transition's context, not an attempt, ended the retries:
 // err is then a bare error no attempt classified — RetryNotify's own ctx.Err() from its sleep,
-// or the last attempt's — rather than a halt an attempt recorded or a lost lease, which passes
-// through unrecorded. Such an end is the transition's outcome when an operator canceled it.
+// or the last attempt's — rather than a halt an attempt recorded. Such an end is the
+// transition's outcome when an operator canceled it. A refused append is an answer whatever the
+// context did meanwhile, and passes through unrecorded: a run whose lease is lost is another
+// node's to cancel, and one that has finished has an outcome no cancel can replace. Taken for a
+// cancel, either would have this node run finalizers for a run that is not its own.
 func endedByContext(ctx context.Context, err error) bool {
 	if err == nil || ctx.Err() == nil {
 		return false
 	}
-	return !isHalt(err) && !errors.Is(err, ErrLeaseLost)
+	return !isHalt(err) && !errors.Is(err, ErrLeaseLost) && !errors.Is(err, errRunSettled)
 }
 
 // haltOnCancel turns err into a halt carrying the operator's reason when ctx was ended by

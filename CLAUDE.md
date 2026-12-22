@@ -110,6 +110,10 @@ backend's distributed-execution design is the active work.
   standing. Nil means none supplied: `marshalResponse` is the one place a response is encoded and
   never returns nil. Test a response for nil, never for length, and in a test never with
   `bytes.Equal` alone (`sameResponse`).
+  An append that finds the run finished under another event (`errRunSettled`) stops the run like a
+  lost lease does, in `retry`, `canceller` and `execute`: no retry, no outcome, no run metric. On
+  the object backend the losing FINISH also gives up its lease and roster entry (`endSettled`,
+  objstore_lease.go).
 - `repeat.go` — `RepeatWhile`: a repeated transition's predicate is a gate inside retry and
   outside the caller's interceptors; the run loop iterates it (`iterate`), each
   iteration's COMPLETE carries `iterations_completed`, a RepeatDone records a COMPLETE with zero

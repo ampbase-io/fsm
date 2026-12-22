@@ -618,9 +618,13 @@ func (s *objectStore) appendFinish(ctx context.Context, run Run, event *fsmv1.St
 	switch {
 	case errors.Is(err, ErrFsmNotFound):
 		s.logger.WarnContext(ctx, "manifest not found for finish event", versionAttr(run.StartVersion))
+		s.endSettled(ctx, token)
 		return nil
 	case errors.Is(err, ErrLeaseLost):
 		s.advance(token, leaseLost)
+		return err
+	case errors.Is(err, errRunSettled):
+		s.endSettled(ctx, token)
 		return err
 	case err != nil:
 		// errRunStarted included: the run keeps its lease, and the FINISH object just put is

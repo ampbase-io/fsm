@@ -66,6 +66,11 @@ func TestTerminalDispatch(t *testing.T) {
 	if err := appendFinished(s, r); !errors.Is(err, errRunSettled) {
 		t.Errorf("competing FINISH returned %v", err)
 	}
+	// The loser shares the winner's acquisition, so it ended the lease the winner's confirmation
+	// has yet to end; the winner is known by its event key and completes without the slot.
+	if owns(s, r.StartVersion) {
+		t.Error("losing FINISH kept the lease")
+	}
 	if _, state := s.localFinish(r.StartVersion); state != finishInFlight {
 		t.Error("losing FINISH removed the winner's in-flight registration")
 	}
