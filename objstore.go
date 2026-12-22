@@ -186,6 +186,11 @@ type objectStore struct {
 }
 
 func newObjectStore(ctx context.Context, logger *slog.Logger, instruments *instruments, cfg *ObjectStorageConfig, nodeID string, bus EventBus, queues map[string]int) (*objectStore, error) {
+	// The store reads its own copy: the format check below is of one bucket and prefix, and a caller
+	// that changed its config later would otherwise move the store to one nobody checked.
+	own := *cfg
+	cfg = &own
+
 	if cfg.Bucket == "" {
 		return nil, errors.New("object storage bucket is required")
 	}
@@ -556,9 +561,10 @@ func (s *objectStore) firstKey(ctx context.Context, prefix string, pageSize *int
 }
 
 // listPages hands visit each page of the listing under prefix, until it returns false or there are
-// no more. A page that says there are more must say where they start, and not where it started
-// itself. The SDK's paginator ends the listing without an error on the first, which would pass a
-// partial listing off as a whole one, and asks for the same page for ever on the second.
+// no more. Every page has to be usable (usablePage), and one that says there are more must not send
+// the listing back to where that page started. The SDK's paginator checks neither: it ends the
+// listing without an error at a page that does not say where the rest is, which passes a partial
+// listing off as a whole one, and asks for a repeated page for ever.
 func (s *objectStore) listPages(ctx context.Context, prefix string, pageSize *int32, visit func([]s3types.Object) bool) error {
 	in := &s3.ListObjectsV2Input{Bucket: &s.cfg.Bucket, Prefix: &prefix, MaxKeys: pageSize}
 	for {
@@ -568,13 +574,16 @@ func (s *objectStore) listPages(ctx context.Context, prefix string, pageSize *in
 		if err != nil {
 			return fmt.Errorf("list objects with prefix %s: %w", prefix, err)
 		}
+		if err := s.usablePage(page, prefix); err != nil {
+			return fmt.Errorf("list objects with prefix %s: unusable answer: %w", prefix, err)
+		}
 		if !visit(page.Contents) || !aws.ToBool(page.IsTruncated) {
 			return nil
 		}
 
 		next := aws.ToString(page.NextContinuationToken)
-		if next == "" || next == aws.ToString(in.ContinuationToken) {
-			return fmt.Errorf("list objects with prefix %s: a page says there are more and not where", prefix)
+		if next == aws.ToString(in.ContinuationToken) {
+			return fmt.Errorf("list objects with prefix %s: unusable answer: it says there are more where it started", prefix)
 		}
 		in.ContinuationToken = &next
 	}

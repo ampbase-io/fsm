@@ -449,7 +449,7 @@ func truncated(key, token string) string {
 	var escaped strings.Builder
 	_ = xml.EscapeText(&escaped, []byte(key))
 	contents := "<Contents><Key>" + escaped.String() + "</Key></Contents>"
-	return strings.Replace(emptyPage(token), "<KeyCount>0</KeyCount>", contents, 1)
+	return strings.Replace(emptyPage(token), "<KeyCount>0</KeyCount>", "<KeyCount>1</KeyCount>"+contents, 1)
 }
 
 // history is one parent's two runs of one resource, the first finished and the second live. The
@@ -491,7 +491,7 @@ func TestQueriesReturnEveryStorageError(t *testing.T) {
 	}
 	// The third page would end the listing, so one that follows the token back succeeds.
 	repeated := func(name, body string) fault {
-		again, end := answers(http.StatusOK, body), answers(http.StatusOK, "<ListBucketResult/>")
+		again, end := answers(http.StatusOK, body), answers(http.StatusOK, "<ListBucketResult><IsTruncated>false</IsTruncated><KeyCount>0</KeyCount></ListBucketResult>")
 		return fault{name, []func(*http.Request, sender) (*http.Response, error){again, again, end}}
 	}
 
@@ -510,6 +510,7 @@ func TestQueriesReturnEveryStorageError(t *testing.T) {
 	}
 	listFaults := func(q query, list string) []fault {
 		faults := []fault{refused,
+			answer("not a page", http.StatusOK, ""),
 			answer("empty page, more and not where", http.StatusOK, emptyPage("")),
 			repeated("empty page, more where it was read", emptyPage("again")),
 		}

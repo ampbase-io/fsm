@@ -115,7 +115,8 @@ backend's distributed-execution design is the active work.
   before the first goroutine and any other write, so a refused store leaves nothing behind (keep
   anything that writes or spawns after it). One GET when there is a record; an empty prefix is
   given one by a conditional create, and a listing page with no key is not empty while it says
-  there are more. Any object refuses a prefix with no record, `storageprobe`'s leftovers and a
+  there are more, or unless it proves itself a page of this listing (`usablePage`): the SDK reads
+  any 200 as an empty one. Any object refuses a prefix with no record, `storageprobe`'s leftovers and a
   console's folder marker included: never skip a key by name. A create that did not succeed settles nothing — the record,
   read again, says who won — and neither does a listing with objects in it, which may be a peer's
   record. Only a permanent refusal wraps `ErrStorageFormat`; storage that failed or did not answer
@@ -132,7 +133,7 @@ backend's distributed-execution design is the active work.
   whose entry key storage would not take (`checkEntryFits`), which only its FINISH would meet.
   **A query lists locks or links first and entries second, sends no write, and returns every
   storage error**: a listed key that does not parse, an object that contradicts the one that led to
-  it, a page that says there are more and not where (`listPages`). A lock or link with no manifest
+  it, a page that is not a whole answer (`listPages`, `usablePage`). A lock or link with no manifest
   is a START that has not made its run, and not a run; `ActiveRuns` alone reports the lock, in
   `RUN_STATE_UNSPECIFIED`. Queries read locks through `readLocks`. `scanLocks` is the claim pass's:
   it skips a lock it cannot read and deletes terminal and stale ones, so never build a query on it.
