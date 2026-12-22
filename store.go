@@ -90,11 +90,20 @@ var fsmSchema = &memdb.DBSchema{
 // rebuilt with its type, and no record at all as the History error — the backend does not know
 // the run, and a caller must be able to tell that from a success.
 func historyOutcome(ctx context.Context, s Store, version ulid.ULID) error {
-	he, err := s.History(ctx, version)
+	outcome, err := historyRunErr(ctx, s, version)
 	if err != nil {
 		return err
 	}
-	return recordedRunErr(he.GetLastEvent()).Err
+	return outcome.Err
+}
+
+// historyRunErr is a completed run's outcome, the state it halted in included, from its history.
+func historyRunErr(ctx context.Context, s Store, version ulid.ULID) (RunErr, error) {
+	he, err := s.History(ctx, version)
+	if err != nil {
+		return RunErr{}, err
+	}
+	return recordedRunErr(he.GetLastEvent()), nil
 }
 
 // resumeAt is the index in transitions a run executes next, and resumes at: the one after the
@@ -1322,6 +1331,10 @@ func (s *boltStore) History(ctx context.Context, runVersion ulid.ULID) (*fsmv1.H
 		return nil, err
 	}
 	return history, nil
+}
+
+func (s *boltStore) recordedOutcome(ctx context.Context, runVersion ulid.ULID) (RunErr, error) {
+	return historyRunErr(ctx, s, runVersion)
 }
 
 // RunResult returns the run's marshaled response from the FINISH record, written into the
