@@ -179,7 +179,7 @@ func TestStaleEtagCannotRemoveTheSuccessorsLock(t *testing.T) {
 	h := newLeaseHarness(t)
 	s := h.store("node-a", 10*time.Second)
 	ctx := context.Background()
-	key := s.key("locks", "lost-answer")
+	key := s.lockKey(Run{ID: "lost-answer", Action: "deploy", TypeName: "orderReq"})
 
 	first, second := ulid.Make(), ulid.Make()
 	putLock(t, s, key, first)

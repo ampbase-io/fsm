@@ -200,7 +200,13 @@ func (s *objectStore) advanceLocked(token *acquisition, ev leaseEvent) bool {
 // whose manifest is no longer valid, of another storage generation say: its owner may not write over
 // it any more than a claim may, and gives the run up. No node takes it until an operator repairs it.
 // A finished run is not asked: nobody writes over one, and what it records of its end stands.
+//
+// An archived run's compact record has no owner to check, and no caller's write belongs on it: the
+// run finished, and that is the answer.
 func (s *objectStore) checkFence(m *fsmv1.RunManifest, token *acquisition) error {
+	if manifestArchived(m) {
+		return errRunSettled
+	}
 	if !manifestTerminal(m) {
 		if err := checkOwnership(token.version, m); err != nil {
 			return fmt.Errorf("%w: %w", ErrLeaseLost, err)
@@ -447,9 +453,9 @@ func (s *objectStore) reportOwnership(ctx context.Context, err error) {
 	}
 }
 
-// reportMisnamed reports a manifest that names no run, or another than the one it is stored under.
-func (s *objectStore) reportMisnamed(ctx context.Context, err error, where ...any) {
-	s.violation(ctx, violationOwnership, "manifest names no run or another, leaving it", append([]any{"error", err}, where...)...)
+// reportUnusableManifest reports what is stored under a run's version and is no record of it.
+func (s *objectStore) reportUnusableManifest(ctx context.Context, err error, where ...any) {
+	s.violation(ctx, violationOwnership, "manifest is not a usable record of its run, leaving it", append([]any{"error", err}, where...)...)
 }
 
 // errSlotTaken refuses a run this node already claims, holds or has yet to let go of.
