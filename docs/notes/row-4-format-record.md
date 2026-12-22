@@ -130,7 +130,7 @@ A to C begin `unsupported storage format: <b>/<p>`.
 - **A departs from the RFC's wording**, which has the message say "format 1" (line 198). The worker
   cannot know that, so it names the first key, which lets an operator tell, and what the objects may
   be. It names no migration tool: there is none until row 11.
-- **D is an ordinary error, by the lead's ruling, for JP to confirm.** It was permanent when JP decided
+- **D is an ordinary error. Decided by JP on 2026-12-22.** It was permanent when JP decided
   10. A body that is no format record says nothing about the prefix, just as an unusable listing does
   not: a gateway's error page would have stopped a worker for good. It is still never "no record" and
   never a record to start on. A body that parses with generation 0 is a record, and refused with C.
