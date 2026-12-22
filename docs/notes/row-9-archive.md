@@ -374,7 +374,7 @@ points meet:
 | 6 | Reconstruction, the flag, *history unavailable* | 2; edits the same code as 5 | +1 |
 
 Written so far, all drafts: 1 is PR 97, and PR 98 for v0.1.x; 3 is PR 103; 4 and 5 are together in PR
-111, at generation 1006. 2 waits for question 3, and 6 follows. PR 111 starts its sweeps at the oldest
+111, at generation 1006. 2 waits for question 3, and 6 is PR 116, stacked on 111, at 1007. PR 111 starts its sweeps at the oldest
 marker, as the reference says, until question 5 is ruled on.
 
 ## 11. Tests
