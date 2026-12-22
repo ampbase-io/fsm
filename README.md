@@ -294,7 +294,7 @@ On the object backend a `Start` that fails says whether it is safe to start agai
 | `fsm.ErrStartAborted` | `aborted` | does not exist and never will | yes |
 | `*fsm.AlreadyRunningError` | `already_exists`, with the version | another run has the id | once that one has finished |
 | `*fsm.StartUnknownError` | `unknown`, with the version | may exist: storage did not say | not before `Wait` on the version answers: `fsm.ErrStartAborted` means there is no run |
-| any other error | | does not exist and never will | yes, when the cause is one that passes |
+| any other error | | does not exist and never will | yes, when the cause is one that passes. If it says the resource may stay locked, a `Start` can meet `AlreadyRunningError` for this run until two lease timeouts have gone by |
 
 Storage that does not answer holds a `Start` for one lease timeout at most while it writes, and then
 for about 30 seconds while it settles what became of the writes.

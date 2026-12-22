@@ -3,6 +3,7 @@ package fsm
 import (
 	"context"
 	"errors"
+	"fmt"
 	"time"
 
 	fsmv1 "github.com/ampbase-io/fsm/gen/fsm/v1"
@@ -142,7 +143,9 @@ func (s *adminServer) waitError(ctx context.Context, version ulid.ULID, err erro
 	case errors.Is(err, ErrFsmNotFound):
 		return connect.NewError(connect.CodeNotFound, err)
 	case errors.Is(err, ErrStartAborted):
-		return connect.NewError(connect.CodeAborted, err)
+		// The record's reason may be what storage said, which is not for the caller.
+		s.m.logger.InfoContext(ctx, "waited on an aborted start", "error", err, versionAttr(version))
+		return connect.NewError(connect.CodeAborted, fmt.Errorf("run %s: %w", version, ErrStartAborted))
 	case errors.Is(err, errRecordMismatch):
 		return s.recordError(ctx, version, err)
 	}

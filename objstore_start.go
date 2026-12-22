@@ -3,6 +3,7 @@ package fsm
 import (
 	"context"
 	"errors"
+	"fmt"
 
 	fsmv1 "github.com/ampbase-io/fsm/gen/fsm/v1"
 
@@ -138,9 +139,10 @@ func (s *objectStore) occupyVersion(ctx context.Context, a *startAttempt, cause 
 		aborted.cause = cause
 		return s.abortedStart(ctx, a, aborted)
 	case a.committing:
-		return &StartUnknownError{Version: a.run.StartVersion, Err: errors.Join(cause, err)}
+		// The read's error is only text: one that found nothing there must not pass for an answer.
+		return &StartUnknownError{Version: a.run.StartVersion, Err: fmt.Errorf("%w; and reading it back: %v", cause, err)}
 	}
-	return cause
+	return fmt.Errorf("start failed, and its resource may stay locked for up to %s: %w", 2*s.cfg.leaseTimeout(), cause)
 }
 
 // bounded runs one step of settling a START.
@@ -195,13 +197,4 @@ func (s *objectStore) abortedStart(ctx context.Context, a *startAttempt, aborted
 		s.logger.ErrorContext(ctx, "failed to delete the lock of an aborted start", "error", err, "key", a.lockKey)
 	}
 	return aborted
-}
-
-// readTakenLock reads the lock this START could not create, in time of its own.
-func (s *objectStore) readTakenLock(ctx context.Context, lockKey string) (hold lockHold, err error) {
-	err = s.bounded(ctx, func(ctx context.Context) error {
-		hold, err = s.lockOwner(ctx, lockKey)
-		return err
-	})
-	return hold, err
 }

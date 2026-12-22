@@ -416,7 +416,10 @@ func (s *objectStore) takeLock(ctx context.Context, a *startAttempt, body []byte
 	}
 	refused := errors.Is(created, errPreconditionFailed)
 
-	hold, err := s.readTakenLock(ctx, lockKey)
+	// The create may have used up the START's time, and whose the resource is still has to be said.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), leaseReleaseTimeout)
+	defer cancel()
+	hold, err := s.lockOwner(ctx, lockKey)
 	if err == nil && hold.version == a.run.StartVersion {
 		return nil
 	}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"slices"
 	"strings"
@@ -132,6 +133,9 @@ func TestUnsettledStartIsUnknown(t *testing.T) {
 					t.Errorf("the START returned %T, want a StartUnknownError: %v", err, err)
 				case unknown.Version != run.StartVersion:
 					t.Errorf("the error names %s, want %s", unknown.Version, run.StartVersion)
+				}
+				if errors.Is(err, ErrFsmNotFound) || errors.Is(err, ErrStartAborted) {
+					t.Errorf("a run that may exist is also reported as none: %v", err)
 				}
 				if owns(h.self, run.StartVersion) {
 					t.Error("the starter holds a lease on a run it does not know exists")
@@ -416,6 +420,9 @@ func TestStartersAbortFails(t *testing.T) {
 		if _, unknown := errors.AsType[*StartUnknownError](err); err == nil || unknown || errors.Is(err, ErrStartAborted) {
 			t.Errorf("the START = %v, want storage's error alone", err)
 		}
+		if !strings.Contains(err.Error(), "may stay locked") {
+			t.Errorf("the START does not say its resource may stay locked: %v", err)
+		}
 		if !h.lockHeld(run) {
 			t.Error("the lock went with nothing at the version")
 		}
@@ -517,6 +524,24 @@ func TestLateLockBlocksNobody(t *testing.T) {
 	}
 }
 
+// TestHungLockNamesTheHolder never answers the create of a START's lock on a resource that is taken.
+// What comes after has time of its own, so the START still says whose the resource is.
+func TestHungLockNamesTheHolder(t *testing.T) {
+	t.Parallel()
+	h := newNodeHarness(t)
+	holder := startRun(t, h.peer, "held")
+	self := h.open(func(cfg *ObjectStorageConfig) { cfg.LeaseTimeout = 300 * time.Millisecond })
+	run := deployRun("held")
+	h.next("PUT "+self.lockKey(run), func(req *http.Request, _ sender) (*http.Response, error) {
+		<-req.Context().Done()
+		return nil, req.Context().Err()
+	})
+	err := startOutcome(self, &run, true)
+	if running, ok := errors.AsType[*AlreadyRunningError](err); !ok || running.Version != holder.StartVersion {
+		t.Errorf("the START = %v, want the holder %s named", err, holder.StartVersion)
+	}
+}
+
 // TestRefusedStartWritesNothingMore verifies a START told by storage that another run has the
 // resource leaves no record: nothing of it can be there.
 func TestRefusedStartWritesNothingMore(t *testing.T) {
@@ -582,6 +607,12 @@ func TestStartOutcomesOverRPC(t *testing.T) {
 	}
 	if !utf8.ValidString(connErr.Message()) {
 		t.Error("the message is not valid UTF-8, which does not marshal")
+	}
+
+	// The record keeps why for an operator. A client waiting gets no more than the outcome.
+	err = (&adminServer{m: &Manager{logger: slog.New(slog.DiscardHandler)}}).waitError(context.Background(), version, &startAborted{record: abortRecordOf(deployRun("aborted"))})
+	if connect.CodeOf(err) != connect.CodeAborted || strings.Contains(err.Error(), "gave up") {
+		t.Errorf("Wait on an aborted START = %v, want aborted and no detail", err)
 	}
 
 	err = startError(&startAborted{record: abortRecordOf(deployRun("aborted")), cause: behind})
