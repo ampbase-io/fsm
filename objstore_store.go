@@ -857,7 +857,7 @@ func (s *objectStore) cleanUpFinished(ctx context.Context, run Run, manifest *fs
 	// stale reclaim can also bring about, so this is not proof that the call removed anything;
 	// admission reads the roster and counts capacity itself, and needs none.
 	if releaseQueue := admissionQueue(manifest); releaseQueue != "" {
-		switch err := s.releaseQueued(ctx, releaseQueue, run.StartVersion); {
+		switch err := s.releaseQueued(ctx, releaseQueue, acquisitionFor(run)); {
 		case err != nil:
 			failed(cleanupQueueSlot, "failed to release queue slot", err, "queue", releaseQueue)
 		case busIsLive(s.bus):

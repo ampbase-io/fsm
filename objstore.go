@@ -175,6 +175,9 @@ type objectStore struct {
 	retired      error
 	lost         chan struct{}
 
+	// unadmitted is the queues this node last reported runs without an admission in, under leaseMu.
+	unadmitted map[string]struct{}
+
 	// operations counts the storage operations in flight that can write a run's state, under
 	// leaseMu; settled is signaled as each ends. Only Close reads them.
 	operations int

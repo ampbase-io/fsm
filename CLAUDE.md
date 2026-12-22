@@ -119,6 +119,13 @@ backend's distributed-execution design is the active work.
   Once a FINISH commits, nothing after it returns an error to the finisher, whose retry would run
   the finalizers again: a failed step of `cleanUpFinished` is logged, counted
   (`fsm.run.cleanup.failures`) and left to what repairs a crash there.
+- `objstore_queue.go` — queue rosters. **An entry belongs to one admission**, an identity recorded
+  on the acquisition before the write that adds it; `owner_node` there is for operators, and nothing
+  matches on it. Admit, release and heartbeat each go by identity, so a late one never touches a
+  successor's entry, the same node's included. A heartbeat adds nothing: a held run whose entry is
+  gone is counted and asks for a new admission (`readmit`), within capacity, and executes without one
+  meanwhile. `readmit` asks whether the lease is held on every attempt and again after its write,
+  because a FINISH that read the roster first found nothing to remove.
 - `objstore_node.go` — the node's registration: `register`, the renewal goroutine (`maintain`,
   apart from the coordination loop, which a claim pass can hold up), `fence`/`judge` for a peer's
   death, and `handOver` at Close. `registration` and `retired` live under `leaseMu` with the slots:

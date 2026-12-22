@@ -136,6 +136,11 @@ type acquisition struct {
 	registration *registration
 	leaseEpoch   int64
 	queue        string
+
+	// admission is the identity of the run's entry on its queue's roster, the last one recorded,
+	// or nil when it has none: never admitted, or found gone. leaseMu guards it, and it is
+	// recorded before the write that adds the entry.
+	admission []byte
 }
 
 func (a *acquisition) fence() FencingToken {
@@ -662,14 +667,15 @@ func (s *objectStore) claimQueued(ctx context.Context, key fsmKey, e lockEntry, 
 		return claimedRun{}, false
 	}
 
-	// Keep the slot reserved through compensation so a local successor cannot
-	// be admitted while the old roster release is in flight.
+	// Keep the slot reserved through compensation so a local successor does not
+	// ask for an admission the entry being released would refuse it.
 	defer s.advance(r, claimAbandoned)
-	switch admitted, err := s.admitQueued(ctx, queue, e.version); {
+	switch verdict, err := s.admitQueued(ctx, queue, r); {
 	case err != nil:
 		s.logger.ErrorContext(ctx, "failed to admit queued run", "error", err, versionAttr(e.version), "queue", queue)
+		s.leaveUnclaimed(queue, r)
 		return claimedRun{}, false
-	case !admitted:
+	case verdict != admissionGranted:
 		return claimedRun{}, false
 	}
 
@@ -679,21 +685,25 @@ func (s *objectStore) claimQueued(ctx context.Context, key fsmKey, e lockEntry, 
 		resource.token = r
 		return claimedRun{key: key, resource: resource}, true
 	}
-	if !s.reserved(r) {
-		return claimedRun{}, false
-	}
-	// Shutdown can cancel the claim, so release the slot on a fresh context.
-	releaseCtx, cancel := context.WithTimeout(context.Background(), leaseReleaseTimeout)
-	defer cancel()
-	s.releaseQueued(releaseCtx, queue, e.version)
+	s.leaveUnclaimed(queue, r)
 	if !errors.Is(err, errClaimLost) && !errors.Is(err, ErrFsmNotFound) {
 		s.logger.ErrorContext(ctx, "failed to claim queued run", "error", err, versionAttr(e.version))
 	}
 	return claimedRun{}, false
 }
 
-// Keep the local slot through both releases so a successor cannot reuse
-// a roster admission while this operation can still remove it.
+// leaveUnclaimed gives back the admission of a claim that did not take its run, or may have been
+// admitted without knowing it. It has a context of its own: a shutdown can be what ended the claim.
+func (s *objectStore) leaveUnclaimed(queue string, r *acquisition) {
+	ctx, cancel := context.WithTimeout(context.Background(), leaseReleaseTimeout)
+	defer cancel()
+	if err := s.releaseQueued(ctx, queue, r); err != nil {
+		s.logger.ErrorContext(ctx, "failed to release queue slot", "error", err, versionAttr(r.version), "queue", queue)
+	}
+}
+
+// Keep the local slot through both releases, so a successor does not ask for an admission the old
+// entry would refuse it.
 func (s *objectStore) beginRelease(token *acquisition) bool {
 	return s.advance(token, releaseBegun)
 }
@@ -753,11 +763,11 @@ func (s *objectStore) clearOwner(ctx context.Context, token *acquisition) releas
 }
 
 // endRelease ends a release that releaseManifest began: the captured queue admission is freed
-// before the slot, so a local retry cannot reuse it, and the slot is kept for retryAfter. A
+// before the slot, so it does not refuse a local retry, and the slot is kept for retryAfter. A
 // settled run is claimable by nobody, so there is no retry to pace.
 func (s *objectStore) endRelease(ctx context.Context, token *acquisition, rel release, retryAfter time.Duration) {
 	if token.queue != "" {
-		if err := s.releaseQueued(ctx, token.queue, token.version); err != nil {
+		if err := s.releaseQueued(ctx, token.queue, token); err != nil {
 			s.logger.ErrorContext(ctx, "failed to release queue slot", "error", err, versionAttr(token.version), "queue", token.queue)
 		}
 	}
@@ -814,7 +824,7 @@ func (s *objectStore) endSettled(ctx context.Context, token *acquisition) {
 	if !s.advance(token, leaseLost) || token.queue == "" {
 		return
 	}
-	if err := s.releaseQueued(ctx, token.queue, token.version); err != nil {
+	if err := s.releaseQueued(ctx, token.queue, token); err != nil {
 		s.logger.ErrorContext(ctx, "failed to release queue slot", "error", err, versionAttr(token.version), "queue", token.queue)
 	}
 }

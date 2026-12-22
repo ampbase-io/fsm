@@ -717,12 +717,9 @@ func TestFinishRetryInterval(t *testing.T) {
 	}
 }
 
-// TestRosterReleaseOutlivingItsCall pins a limit of today's roster format, not a rule. A slot is
-// kept through its own release call, so the node cannot admit the run again while that call
-// runs (TestReleaseLeaseFreesQueueSlot). A release request that outlives its call is not
-// covered: it lands after the node has claimed the run again, whose admission found the entry
-// present and wrote nothing, and removes the entry the new acquisition relies on. The lease is
-// still held, and the next queue heartbeat puts the entry back.
+// TestRosterReleaseOutlivingItsCall covers a release request that lands after its call has given up
+// and the node has claimed the run again. It removes the entry it was sent for: the claim made
+// while that entry stood was refused rather than let use it, and one made after has its own.
 func TestRosterReleaseOutlivingItsCall(t *testing.T) {
 	h := newLeaseHarness(t)
 	ctx := context.Background()
@@ -762,26 +759,22 @@ func TestRosterReleaseOutlivingItsCall(t *testing.T) {
 		t.Fatalf("slot is %v after the release call returned, want leaseFree", got)
 	}
 
-	if _, won := a.claimEntry(ctx, deployKey, entry, verdicts{}); !won {
-		t.Fatal("expected node-a to claim the run again after its release call returned")
+	if _, won := a.claimEntry(ctx, deployKey, entry, verdicts{}); won {
+		t.Fatal("node-a claimed the run on the admission being released")
 	}
 	held.Release()
 
+	var again claimedRun
 	eventually(t, 5*time.Second, func() bool {
-		q, _, err := a.getQueue(ctx, "deploys")
-		return err == nil && findJob(q, run.StartVersion) == nil
-	}, "the late roster release did not land")
-	if !owns(a, run.StartVersion) {
-		t.Fatal("the new acquisition lost its lease to the late roster release")
-	}
-
-	a.heartbeatQueues(ctx)
+		again, won = a.claimEntry(ctx, deployKey, entry, verdicts{})
+		return won
+	}, "the run was never claimed again after its late release landed")
 	q, _, err := a.getQueue(ctx, "deploys")
 	if err != nil {
 		t.Fatalf("getQueue: %v", err)
 	}
-	if findJob(q, run.StartVersion) == nil {
-		t.Error("the queue heartbeat did not restore the held run's roster entry")
+	if id := a.admissionOf(acquisitionOf(again.resource.token)); len(q.GetJobs()) != 1 || findAdmission(q, id) == nil {
+		t.Errorf("the roster is %v, want the new admission alone", q.GetJobs())
 	}
 }
 
