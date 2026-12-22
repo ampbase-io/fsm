@@ -65,10 +65,12 @@ func (s *objectStore) checkEntryFits(event *fsmv1.StateEvent, version ulid.ULID)
 	return fmt.Errorf("%w: its %d-byte key exceeds storage's limit of %d", ErrIDTooLong, len(key), maxKeyBytes)
 }
 
-// entryVersion is the run a resource entry's key names.
+// entryVersion is the run a resource entry's key names. The action after it may be empty, because
+// an FSM may be registered under an empty one: whatever runEntryKey writes has to be readable, or
+// one such run fails every query of its resource for good.
 func entryVersion(key, prefix string) (ulid.ULID, error) {
 	segment, action, ok := strings.Cut(strings.TrimPrefix(key, prefix), "/")
-	if !ok || action == "" || strings.Contains(action, "/") {
+	if !ok || strings.Contains(action, "/") {
 		return ulid.ULID{}, fmt.Errorf("malformed resource entry %s", key)
 	}
 	inverted, err := ulid.ParseStrict(segment)

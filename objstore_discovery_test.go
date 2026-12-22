@@ -604,6 +604,119 @@ func validKeyIn(t *testing.T, s *objectStore, runs history, prefix string) strin
 	return keys[i]
 }
 
+// TestRunsWithEmptyNames: a run whose action, id or type is empty is found while it is live and once
+// it has finished, and so is every other run of its resource.
+func TestRunsWithEmptyNames(t *testing.T) { runBackends(t, testRunsWithEmptyNames) }
+
+func testRunsWithEmptyNames(t *testing.T, b *backend) {
+	t.Run("action", func(t *testing.T) { runWithEmptyNames[orderReq](t, b, "empty-1") })
+	// A type with no name of its own is registered under an empty one.
+	t.Run("action and type", func(t *testing.T) { runWithEmptyNames[struct{ Name string }](t, b, "empty-2") })
+	if b.name == "bolt" {
+		return // It refuses an empty id at START.
+	}
+	t.Run("action and id", func(t *testing.T) { runWithEmptyNames[orderReq](t, b, "") })
+	t.Run("action, type and id", func(t *testing.T) { runWithEmptyNames[struct{ Name string }](t, b, "") })
+}
+
+// runWithEmptyNames runs an FSM of an empty action and one of a named action on the same id, and
+// asks each query for them. R names the type, and may leave it empty.
+func runWithEmptyNames[R any](t *testing.T, b *backend, id string) {
+	on := *b
+	on.t = t
+	m, _ := on.newManager(nil)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	entered, block := make(chan struct{}), make(chan struct{})
+	release := sync.OnceFunc(func() { close(block) })
+	defer release()
+	register := func(action string, body Transition[R, orderResp]) Start[R, orderResp] {
+		t.Helper()
+		start, _, err := m.Register[R, orderResp](action).Start("created", body).End("done").Build(ctx)
+		if err != nil {
+			t.Fatalf("failed to build the FSM of action %q: %v", action, err)
+		}
+		return start
+	}
+	named := register("named", func(context.Context, *Request[R, orderResp]) (*Response[orderResp], error) { return nil, nil })
+	empty := register("", func(context.Context, *Request[R, orderResp]) (*Response[orderResp], error) {
+		close(entered)
+		<-block
+		return nil, nil
+	})
+
+	var want []ulid.ULID
+	begin := func(start Start[R, orderResp]) ulid.ULID {
+		t.Helper()
+		version, err := start(ctx, id, NewRequest(new(R), &orderResp{}))
+		if err != nil {
+			t.Fatalf("START: %v", err)
+		}
+		want = append(want, version)
+		// Versions of one millisecond are in no order.
+		time.Sleep(2 * time.Millisecond)
+		return version
+	}
+	if err := m.Wait(ctx, begin(named)); err != nil {
+		t.Fatalf("the named action's run: %v", err)
+	}
+	run := begin(empty)
+	<-entered
+
+	if active, err := m.Active(ctx, id); err != nil || active[ActiveKey{Version: run}] != fsmv1.RunState_RUN_STATE_RUNNING {
+		t.Errorf("Active = %v, %v; want run %v of the empty action running", active, err, run)
+	}
+	if runs, err := m.Runs(ctx, id); err != nil || !slices.Equal(runs, want) {
+		t.Errorf("Runs while it is live = %v, %v; want %v", runs, err, want)
+	}
+
+	release()
+	if err := m.Wait(ctx, run); err != nil {
+		t.Fatalf("the empty action's run: %v", err)
+	}
+	// A run is active until its finish is cleaned up, a moment after its waiters are released.
+	eventually(t, 5*time.Second, func() bool {
+		active, err := m.Active(ctx, id)
+		return err == nil && len(active) == 0
+	}, "the finished run stayed active")
+	if runs, err := m.Runs(ctx, id); err != nil || !slices.Equal(runs, want) {
+		t.Errorf("Runs once it has finished = %v, %v; want %v", runs, err, want)
+	}
+	if latest, err := m.resolveRun(ctx, id); err != nil || latest != run {
+		t.Errorf("the id resolves to %v, %v; want its newest run %v", latest, err, run)
+	}
+	if err := m.WaitByID(ctx, id); err != nil {
+		t.Errorf("WaitByID = %v", err)
+	}
+}
+
+// TestEntryKeysReadBack: every key runEntryKey can build names its run to entryVersion, and is under
+// its own resource's prefix and no other's.
+func TestEntryKeysReadBack(t *testing.T) {
+	t.Parallel()
+	s := newLeaseHarness(t).store("node-a", 10*time.Second)
+	names := []string{"", ".", "..", "/", "a/", "/a", "a//b", "%2F", "#", " ", "é"}
+	version := ulid.Make()
+
+	seen := map[string]bool{}
+	for _, typeName := range names {
+		for _, id := range names {
+			prefix := s.runEntryPrefix(typeName, id)
+			if seen[prefix] {
+				t.Errorf("type %q and id %q share prefix %s with another resource", typeName, id, prefix)
+			}
+			seen[prefix] = true
+			for _, action := range names {
+				key := s.runEntryKey(typeName, id, action, version)
+				if got, err := entryVersion(key, prefix); !strings.HasPrefix(key, prefix) || err != nil || got != version {
+					t.Errorf("%s reads as %v, %v; want %v", key, got, err, version)
+				}
+			}
+		}
+	}
+}
+
 // TestQueriesRefuseRecordsThatContradict: a listed key that does not parse, or a lock or link that
 // names a run which is not its own, fails every query that lists it and no other. The claim scan
 // carries on past them, and still finds the live run.
@@ -626,7 +739,8 @@ func TestQueriesRefuseRecordsThatContradict(t *testing.T) {
 		{"a link that is no version", names.childPrefix(live.Parent) + badVersion, "", []string{"Children", "ActiveChildren"}},
 		{"a completion entry that is no version", names.completionPrefix(live.Parent) + badVersion, "", []string{"Children"}},
 		{"a resource entry that is no version", names.runEntryPrefix(live.TypeName, live.ID) + badVersion + "/deploy", "", []string{"Runs", "LatestRun"}},
-		{"a resource entry with no action", names.runEntryPrefix(live.TypeName, live.ID) + strings.Repeat("0", 26), "", []string{"Runs", "LatestRun"}},
+		{"a resource entry with a segment too many", names.runEntryKey(live.TypeName, live.ID, "deploy", ulid.Make()) + "/x", "", []string{"Runs", "LatestRun"}},
+		{"a resource entry with no action segment", names.runEntryPrefix(live.TypeName, live.ID) + strings.Repeat("0", 26), "", []string{"Runs", "LatestRun"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
