@@ -228,10 +228,9 @@ merged and row 4 is in review.
 | 11 | Migration tool, verification, runbook | |
 | 12 | Release: the format 2 generation becomes 2. Approved jointly | |
 
-**Two lines.** v0.1.0 was cut from `main` with rows 1 to 3 in it, except #84. `release/v0.1`
-carries fixes for format 1, and is what anyone with data on object storage runs until the
-migration tool exists.
-`main` is format 2 under construction.
+**Two lines.** v0.1.0 was cut from `main` with rows 1 to 3 in it, except #84. v0.1.0 is what
+anyone with data on object storage runs until the migration tool exists. `release/v0.1` is there
+for fixes to it; no further release is planned. `main` is format 2 under construction.
 
 **One store, changed in place.** From row 4 on, `main` refuses a format 1 bucket. Until the
 release its format record carries a development generation, counted from 1001 and raised by every
@@ -239,7 +238,7 @@ change to what is stored, so two builds with different layouts refuse each other
 reserved for the release. A development bucket is thrown away, never converted.
 
 **The two lines never share a prefix.** `main` refuses a v0.1.x store. v0.1.0 does not read the
-record, and v0.1.1 is to refuse a prefix that has one.
+record, and a check for it is deferred to the design of the cutover (#102, a parked draft).
 
 *Reference: Implementation Plan.*
 
@@ -265,8 +264,10 @@ arbitration; joint approval of activation.
 Decided on 2026-12-22: v0.1.0 is released first, and format 2 is then built in place on `main`; a
 development generation from 1001, with 2 reserved for the release; a second read of the format
 record after a listing that is not empty; a deadline on the start-up check; an exported
-`ErrStorageFormat`; v0.1.1 refuses a prefix that has a format record, and starts if it cannot read
-whether one exists.
+`ErrStorageFormat`.
+
+Deferred on 2026-12-22: a check in v0.1 for the format record. No v0.1.1 is planned; #102 is parked
+as a draft until the migration tool is designed.
 
 To confirm: a format record that is empty or does not parse is an error that may pass, not a
 permanent refusal.

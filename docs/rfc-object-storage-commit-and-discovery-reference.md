@@ -31,7 +31,7 @@ model, the layouts or the migration's conversion changes.
 | The start-up table reads the record a second time after a listing that is not empty. Followed literally, revision 7's table refused a correct store that a peer had just initialized | *The storage format record* |
 | The listing does not set `max-keys=1`, follows pages that hold no key, and must prove what it is | *The storage format record* |
 | Initialization is safe only when no format 1 process can write to the prefix, an empty one included | *The storage format record* |
-| v0.1.1 refuses a prefix that has a format record. Revision 7 had abandoned the idea | *Abandoned Ideas* |
+| A check that keeps v0.1 off a prefix with a format record is deferred to the cutover's design. Revision 7 had abandoned the idea | *Abandoned Ideas* |
 | Rows 1 to 3 are recorded as merged | *Implementation Plan* |
 | Cross-region LIST is no longer listed as unmeasured, which contradicted *What storage must provide* | *Open* |
 
@@ -256,8 +256,9 @@ this; the operator ensures that no format 1 process can write to the prefix.
 
 **v0.1.x and later versions never share a prefix**, at the same time or in turn, other than
 through the migration. A later version refuses a v0.1.x store that holds data. v0.1.0 does not read
-the record, and neither does v0.2.0-alpha.0, tagged on `main` before row 4. v0.1.1 is to refuse a
-prefix that holds one, and to start with a warning if it cannot be read (#102, in review).
+the record, and neither does v0.2.0-alpha.0, tagged on `main` before row 4. A check for v0.1
+is deferred (#102, a parked draft). Until there is one, only the operator's procedure and separate
+keys keep a v0.1 worker off a later version's prefix.
 
 The record identifies the protocol and an interrupted migration. It is not a coordination object,
 and it cannot stop a binary that predates it.
@@ -961,10 +962,10 @@ that plan on paper and touches neither the addendum nor the pull request.
   outlive it. It may return as an optimization if a measured window demands one. It is not
   designed here.
 - **A transitional release that runs format 1 and writes or follows the format record.** The fleet
-  is stopped by the operator, so nothing needs it. One part of the idea is taken back up: v0.1.1
-  refuses to start when a record exists. Two incompatible lines are now in use at once for as long as
-  format 2 takes to build, and a deployment rolled back by reflex is otherwise stopped by
-  credentials alone.
+  is stopped by the operator, so nothing needs it. One part of the idea is deferred
+  and not abandoned: a v0.1 release that refuses to start when a record exists (#102). Two
+  incompatible lines are in use at once for as long as format 2 takes to build, and a deployment
+  rolled back by reflex is otherwise stopped by credentials alone. The cutover's design decides.
 - **Building format 2 as a second `Store` implementation until activation** (revision 7). `main`
   would have stayed releasable for format 1, at the price of two object stores and a switch at the
   end. The v0.1 line does the same with one.
@@ -1449,7 +1450,7 @@ tool and the runbook. The liveness workstream proposes the lock message, the man
 reviewed together before row 6.
 
 **Two lines.** v0.1.0 is tagged at `8a8dac6`, after rows 1 to 3 apart from #84. `release/v0.1`
-starts there and carries the fixes for format 1. `main` is tagged v0.2.0-alpha.0 just after, so
+starts there, for fixes to format 1; no further v0.1 release is planned. `main` is tagged v0.2.0-alpha.0 just after, so
 that a module update does not move a user of `main` to v0.1.x, and from row 4 on it is format 2.
 
 **How development stays safe without a compatibility path.** Format 2 is built in the existing
@@ -1461,12 +1462,12 @@ from real data:
 | A build of `main` runs on a format 1 bucket | It finds objects and no record, and refuses |
 | A build of `main` runs on another build's layout | The generation differs, and it refuses. This holds only if every pull request that changes what is stored raises it |
 | A bucket from before the release passes as format 2 | Its generation is a development one, which the release refuses |
-| v0.1.x runs on a bucket of `main`'s | v0.1.0: nothing in code. The prefix must be one no older worker can write to. v0.1.1 is to refuse at start-up |
+| v0.1.x runs on a bucket of `main`'s | Nothing in code: the prefix must be one no older worker can write to. A check is deferred (#102) |
 
 What this costs, and is accepted:
 
 - **No release can be cut from `main` for a user with format 1 data** until the migration tool
-  exists. A fix such a user needs goes to `release/v0.1`, and usually to `main` as well.
+  exists. A fix such a user needs would mean taking `release/v0.1` up again.
 - **A pre-release of `main` cannot be upgraded from.** Its buckets are thrown away.
 
 No binary ever chooses a format at run time. Row 12 sets the generation to 2 and removes the
@@ -1546,7 +1547,7 @@ By JP, relayed by the lead, on the questions row 4's design note asked.
 | Deadline on the start-up check | The longer of the lease timeout and the lease-release timeout |
 | Development generation | From 1001, raised by every change to what is stored; 2 reserved for the release |
 | `ErrStorageFormat` | Exported |
-| v0.1.x and the record | v0.1.1 refuses to start if one exists. If the read fails it starts as before. Built in #102; #112 is a draft of the stricter alternative |
+| v0.1.x and the record | Deferred. No v0.1.1 is planned. #102, which refuses to start if a record exists and starts as before if the read fails, is parked as a draft for the design of the cutover (row 11) |
 | A pre-release tag on `main` after v0.1.0 | Yes: v0.2.0-alpha.0 |
 
 Left to row 11's runbook: the wording of the stopped-fleet requirement, the probe's approval of a
