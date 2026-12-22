@@ -89,7 +89,9 @@ backend's distributed-execution design is the active work.
   and FINISH both ask whether the run is still the one its ACTIVE entry names (`activeIn`), read
   under the index writer: `SetRunning` refuses any other run, and a FINISH from one writes nothing
   and drops only an incomplete row. A missing row is never the evidence — `ForgetRun` leaves one
-  for a run whose start is still to dispatch it. `Active` holds the index writer across its scan,
+  for a run whose start is still to dispatch it. An id may hold the key separator, so `Runs` asks
+  the event, not the key, whose run it is when the key has more parts than its form (`eventRun`).
+  `Active` holds the index writer across its scan,
   so it cannot seed a row for a run that finished meanwhile.
 - `objstore_store.go` / `objstore_lease.go` / `objstore_cancel.go` / `objstore.go` — the object
   backend: Append + queries + WaitRun; leases and `lease_epoch` fencing (a run that failed to
@@ -135,7 +137,9 @@ backend's distributed-execution design is the active work.
   storage error**: a listed key that does not parse, an object that contradicts the one that led to
   it, a page that is not a whole answer (`listPages`, `usablePage`). A lock or link with no manifest
   is a START that has not made its run, and not a run; `ActiveRuns` alone reports the lock, in
-  `RUN_STATE_UNSPECIFIED`. Queries read locks through `readLocks`. `scanLocks` is the claim pass's:
+  `RUN_STATE_UNSPECIFIED`. A limit on `Runs` (`WithNewest`) reads the newest entries off the
+  listing's order, so `newestEntries` refuses keys that are out of it; it reads every lock whatever
+  the limit, and an unfinished run older than the newest *n* is left out. Queries read locks through `readLocks`. `scanLocks` is the claim pass's:
   it skips a lock it cannot read and deletes terminal and stale ones, so never build a query on it.
 - `coordinate.go` — the lease-coordinated background loop (`leaseCoordinator`): heartbeat
   (extend leases, sweep for lost leases and cancels), jittered claim pass, event-driven wakeups.

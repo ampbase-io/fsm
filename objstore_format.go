@@ -45,7 +45,7 @@ func (s *objectStore) openFormat(ctx context.Context) error {
 
 	// The prefix ends in a slash, so a neighbour that merely starts with the same letters is not in
 	// it.
-	switch first, err := s.firstKey(ctx, s.key(""), nil); {
+	switch first, err := s.firstKey(ctx, s.key("")); {
 	case err != nil:
 		return s.formatUnknown(err)
 	case first != "":

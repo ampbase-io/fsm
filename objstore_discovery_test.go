@@ -107,7 +107,10 @@ func queries(s *objectStore, live Run) []query {
 			return versions, err
 		}},
 		{name: "Runs", lists: []string{locksOf, entries}, gets: both, call: func(ctx context.Context) ([]ulid.ULID, error) {
-			return s.Runs(ctx, live.TypeName, live.ID)
+			return s.Runs(ctx, live.TypeName, live.ID, 0)
+		}},
+		{name: "Runs newest", lists: []string{locksOf, entries + " max-keys=2"}, gets: both, call: func(ctx context.Context) ([]ulid.ULID, error) {
+			return s.Runs(ctx, live.TypeName, live.ID, 2)
 		}},
 		{name: "LatestRun", lists: []string{entries + " max-keys=1"}, call: func(ctx context.Context) ([]ulid.ULID, error) {
 			version, err := s.LatestRun(ctx, live.TypeName, live.ID)
@@ -242,7 +245,7 @@ func TestEntriesListNewestFirst(t *testing.T) {
 	if got, want := wire.since(sent), []string{"LIST " + prefix + " max-keys=1"}; !slices.Equal(got, want) {
 		t.Errorf("LatestRun sent %q, want %q", got, want)
 	}
-	if runs, err := s.Runs(ctx, "orderReq", "id/with slash"); err != nil || !slices.Equal(runs, versions) {
+	if runs, err := s.Runs(ctx, "orderReq", "id/with slash", 0); err != nil || !slices.Equal(runs, versions) {
 		t.Errorf("Runs = %v, %v; want %v", runs, err, versions)
 	}
 	if latest, err := s.LatestRun(ctx, "orderReq", "id"); err != nil || latest != (ulid.ULID{}) {
@@ -314,7 +317,7 @@ func TestFailedStartIsNotARun(t *testing.T) {
 // second is in the answer, whichever records the query meets.
 func TestRunFinishingBetweenListings(t *testing.T) {
 	t.Parallel()
-	for _, name := range []string{"Runs", "Children"} {
+	for _, name := range []string{"Runs", "Runs newest", "Children"} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			h := newLeaseHarness(t)
@@ -536,7 +539,8 @@ func TestQueriesReturnEveryStorageError(t *testing.T) {
 		if q.name == "LatestRun" {
 			return faults
 		}
-		key := validKeyIn(t, names, runs, strings.TrimPrefix(list, "LIST "))
+		prefix, _, _ := strings.Cut(strings.TrimPrefix(list, "LIST "), " ")
+		key := validKeyIn(t, names, runs, prefix)
 		return append(faults,
 			answer("more and not where", http.StatusOK, truncated(key, "")),
 			repeated("more where it was read", truncated(key, "again")),
@@ -613,7 +617,7 @@ func TestQueriesRefuseRecordsThatContradict(t *testing.T) {
 	names := newLeaseHarness(t).store("names", 10*time.Second)
 	live := runs.live
 	badVersion := strings.Repeat("!", 26)
-	lockReaders := []string{"ActiveRuns", "Active", "ListActive", "Runs"}
+	lockReaders := []string{"ActiveRuns", "Active", "ListActive", "Runs", "Runs newest"}
 
 	for _, tc := range []struct {
 		name  string
@@ -625,8 +629,8 @@ func TestQueriesRefuseRecordsThatContradict(t *testing.T) {
 		{"a lock on another action", names.lockResourcePrefix(live.TypeName, live.ID) + "other", live.StartVersion.String(), lockReaders},
 		{"a link that is no version", names.childPrefix(live.Parent) + badVersion, "", []string{"Children", "ActiveChildren"}},
 		{"a completion entry that is no version", names.completionPrefix(live.Parent) + badVersion, "", []string{"Children"}},
-		{"a resource entry that is no version", names.runEntryPrefix(live.TypeName, live.ID) + badVersion + "/deploy", "", []string{"Runs", "LatestRun"}},
-		{"a resource entry with no action", names.runEntryPrefix(live.TypeName, live.ID) + strings.Repeat("0", 26), "", []string{"Runs", "LatestRun"}},
+		{"a resource entry that is no version", names.runEntryPrefix(live.TypeName, live.ID) + badVersion + "/deploy", "", []string{"Runs", "Runs newest", "LatestRun"}},
+		{"a resource entry with no action", names.runEntryPrefix(live.TypeName, live.ID) + strings.Repeat("0", 26), "", []string{"Runs", "Runs newest", "LatestRun"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()

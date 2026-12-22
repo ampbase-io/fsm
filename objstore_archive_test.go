@@ -95,7 +95,7 @@ func TestArchiveReapsCompletedRun(t *testing.T) {
 	if _, err := s.History(ctx, run.StartVersion); err != nil {
 		t.Fatalf("history must survive archival, got %v", err)
 	}
-	runs, err := s.Runs(ctx, run.TypeName, run.ID)
+	runs, err := s.Runs(ctx, run.TypeName, run.ID, 0)
 	if err != nil {
 		t.Fatalf("Runs failed: %v", err)
 	}

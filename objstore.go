@@ -545,12 +545,11 @@ func (s *objectStore) listKeys(ctx context.Context, prefix string) ([]string, er
 // firstKey is the first key under prefix, or empty when there is none.
 //
 // A page with no key is not the end while it says there are more: a versioned prefix that was
-// emptied can answer with pages of nothing but delete markers. For the same reason pageSize is
-// best left nil, storage's own, where keys are ever deleted: a page of one could cost a round trip
-// for each marker.
-func (s *objectStore) firstKey(ctx context.Context, prefix string, pageSize *int32) (string, error) {
+// emptied can answer with pages of nothing but delete markers. For the same reason the page size is
+// storage's own: a page of one could cost a round trip for each marker.
+func (s *objectStore) firstKey(ctx context.Context, prefix string) (string, error) {
 	var first string
-	err := s.listPages(ctx, prefix, pageSize, func(page []s3types.Object) bool {
+	err := s.listPages(ctx, prefix, nil, func(page []s3types.Object) bool {
 		if len(page) == 0 {
 			return true
 		}

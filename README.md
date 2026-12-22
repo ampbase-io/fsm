@@ -288,7 +288,8 @@ bus := natsbus.New(nc, logger, natsbus.WithSubjectPrefix("org.acme"))
 - **"Start this child unless I already did" needs more than that error.** Transitions and
   finalizers run at least once, so a parent re-enters the code that starts its children.
   `AlreadyRunningError` covers only a child still running: a finished child's id can be started
-  again, and a plain queued start stacks. Check `Runs(id)` before starting.
+  again, and a plain queued start stacks. Check `Runs(id)` before starting, without a limit:
+  `WithNewest(n)` can leave out the run you are looking for.
 
 ## Queues and exclusivity
 
