@@ -126,7 +126,11 @@ backend's distributed-execution design is the active work.
   history before the events, the completion entry before the link, the compact record before the
   marker, which goes last and is what brings the next pass back. A marker is deleted only over a run
   that is archived or finished under another stamp; over anything else (`archiveResult`) it is kept
-  and counted. `completed_at` is never written: a format 1 archive loop must find nothing due.
+  and counted. **Nothing of a run is deleted until its history record is shown to be its own**: a
+  record or a FINISH event that names another run, end event or outcome than the manifest
+  (`checkHistory` in `readHistory`, `checkHistoryOf`, `checkFinishOf`) is `errRecordMismatch`, which
+  leaves the run whole and is never written over, nor served by `History` or `RunResult`. Read a
+  record only through these. `completed_at` is never written: a format 1 archive loop must find nothing due.
   **Archiving a run must not change what `RunResult` or `History` answers for it.** That
   rests on every FINISH carrying the run's last response: history keeps it, the compact record does not.
 - `objstore_format.go` — the storage format check, `openFormat`: `newObjectStore` calls it once,

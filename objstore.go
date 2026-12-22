@@ -680,16 +680,25 @@ func (s *objectStore) listRunEvents(ctx context.Context, resourceID, action stri
 // writeHistory writes a history record for a completed run.
 // Idempotent — duplicate writes are silently ignored.
 func (s *objectStore) writeHistory(ctx context.Context, runVersion ulid.ULID, history *fsmv1.HistoryEvent) error {
+	if err := s.createHistory(ctx, runVersion, history); err != nil && !errors.Is(err, errPreconditionFailed) {
+		return err
+	}
+	return nil
+}
+
+// createHistory writes the run's history record, or returns errPreconditionFailed when it has one.
+func (s *objectStore) createHistory(ctx context.Context, runVersion ulid.ULID, history *fsmv1.HistoryEvent) error {
 	body, err := proto.Marshal(history)
 	if err != nil {
 		return fmt.Errorf("marshal history: %w", err)
 	}
 
 	date := ulid.Time(runVersion.Time()).Format(time.DateOnly)
-	return s.putIdempotent(ctx, s.historyKey(date, runVersion), body)
+	return s.putIfAbsent(ctx, s.historyKey(date, runVersion), body)
 }
 
-// readHistory reads the history record for a completed run.
+// readHistory reads the history record for a completed run. A record of any other run is an error,
+// never an answer.
 func (s *objectStore) readHistory(ctx context.Context, runVersion ulid.ULID) (*fsmv1.HistoryEvent, error) {
 	date := ulid.Time(runVersion.Time()).Format(time.DateOnly)
 	key := s.historyKey(date, runVersion)
@@ -702,6 +711,9 @@ func (s *objectStore) readHistory(ctx context.Context, runVersion ulid.ULID) (*f
 	var history fsmv1.HistoryEvent
 	if err := proto.Unmarshal(body, &history); err != nil {
 		return nil, fmt.Errorf("unmarshal history: %w", err)
+	}
+	if err := checkHistory(runVersion, &history); err != nil {
+		return nil, err
 	}
 	return &history, nil
 }

@@ -240,7 +240,10 @@ func TestHistoryRoundTrip(t *testing.T) {
 
 	runVersion := testULID(t, 42)
 	history := &fsmv1.HistoryEvent{
-		LastEvent: &fsmv1.StateEvent{Type: fsmv1.EventType_EVENT_TYPE_FINISH, Id: "app-1"},
+		ActiveEvent: &fsmv1.ActiveEvent{StartVersion: []byte(runVersion.String()), ResourceId: "app-1"},
+		LastEvent: &fsmv1.StateEvent{
+			Type: fsmv1.EventType_EVENT_TYPE_FINISH, Id: "app-1", RunVersion: []byte(runVersion.String()),
+		},
 	}
 
 	if err := store.writeHistory(ctx, runVersion, history); err != nil {

@@ -316,40 +316,55 @@ func compactRecord(m *fsmv1.RunManifest) *fsmv1.RunManifest {
 	}
 }
 
-// ensureHistory verifies the run's durable history record exists, reconstructing it from the
-// manifest and the FINISH event it points at when a finish that crashed after the manifest flip
-// but before the history write left it missing (the RFC's history-verify step, which repairs that
-// window for free). It errors on a storage failure, on a record that is not one, and
-// when history is missing and cannot be rebuilt because the FINISH event is gone too, so the caller
-// leaves a run it cannot back up as it is.
+// ensureHistory makes sure the run has a durable history record, and that it is this run's: all that
+// is left to tell what the pass deletes next. One is written, from the manifest and the FINISH event
+// it names, when a finish that crashed after the manifest flip left it missing. An error leaves the
+// run whole for a later pass: storage failed, the FINISH event is gone too, or what is stored under
+// either key is not this run's, which is never written over.
 func (s *objectStore) ensureHistory(ctx context.Context, version ulid.ULID, manifest *fsmv1.RunManifest) error {
-	switch history, err := s.readHistory(ctx, version); {
-	case err == nil && history.GetLastEvent().GetType() != fsmv1.EventType_EVENT_TYPE_FINISH:
-		// An empty body parses, and is no reason to delete what the record could be rebuilt from.
-		return fmt.Errorf("history of %s holds no finish event", version)
-	case err == nil:
-		return nil // already durable
-	case !errors.Is(err, ErrFsmNotFound):
+	if _, err := s.readHistoryOf(ctx, version, manifest); !errors.Is(err, ErrFsmNotFound) {
 		return err
 	}
 
 	finishEvent, err := s.finishEventFromManifest(ctx, manifest)
 	if err != nil {
-		return fmt.Errorf("reconstruct history for %s: %w", version, err)
+		return fmt.Errorf("rebuild history of %s: %w", version, err)
 	}
-	return s.writeHistory(ctx, version, historyFromManifest(manifest, finishEvent))
+	err = s.createHistory(ctx, version, historyFromManifest(manifest, finishEvent))
+	if errors.Is(err, errPreconditionFailed) {
+		// The record that got there first is the one that stays.
+		_, err = s.readHistoryOf(ctx, version, manifest)
+	}
+	return err
+}
+
+// readHistoryOf reads the history record of the run whose terminal manifest, or compact record, is
+// given.
+func (s *objectStore) readHistoryOf(ctx context.Context, version ulid.ULID, manifest *fsmv1.RunManifest) (*fsmv1.HistoryEvent, error) {
+	history, err := s.readHistory(ctx, version)
+	if err != nil {
+		return nil, err
+	}
+	if err := checkHistoryOf(manifest, history); err != nil {
+		return nil, err
+	}
+	return history, nil
 }
 
 // finishEventFromManifest reads the FINISH event the terminal manifest points at, for history
 // reconstruction. A manifest with no end_event_key, or whose event object is already gone, cannot
 // be backed up.
 func (s *objectStore) finishEventFromManifest(ctx context.Context, manifest *fsmv1.RunManifest) (*fsmv1.StateEvent, error) {
-	endKey := manifest.GetEndEventKey()
-	if len(endKey) == 0 {
-		return nil, errors.New("manifest has no end event key")
+	endKey := string(manifest.GetEndEventKey())
+	version, err := ulid.ParseStrict(string(manifest.GetRunVersion()))
+	if err != nil {
+		return nil, fmt.Errorf("manifest's run version: %w", err)
+	}
+	if !strings.HasPrefix(endKey, s.eventPrefix(manifest.GetResourceId(), manifest.GetAction(), version)) {
+		return nil, fmt.Errorf("%w: end event key %q of %s", errRecordMismatch, endKey, version)
 	}
 
-	body, _, err := s.getObject(ctx, string(endKey))
+	body, _, err := s.getObject(ctx, endKey)
 	if err != nil {
 		return nil, fmt.Errorf("read finish event %s: %w", endKey, err)
 	}
@@ -358,8 +373,8 @@ func (s *objectStore) finishEventFromManifest(ctx context.Context, manifest *fsm
 	if err := proto.Unmarshal(body, &event); err != nil {
 		return nil, fmt.Errorf("unmarshal finish event %s: %w", endKey, err)
 	}
-	if event.GetType() != fsmv1.EventType_EVENT_TYPE_FINISH {
-		return nil, fmt.Errorf("finish event %s is of type %s", endKey, event.GetType())
+	if err := checkFinishOf(manifest, &event); err != nil {
+		return nil, err
 	}
 	return &event, nil
 }
