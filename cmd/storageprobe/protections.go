@@ -135,8 +135,8 @@ func accessOf(a answer) access {
 	switch a.Status {
 	case http.StatusForbidden, http.StatusUnauthorized:
 		return accessRefused
-	case http.StatusNotFound, http.StatusConflict, http.StatusPreconditionFailed:
-		return accessGranted
+	case http.StatusNotFound, http.StatusConflict, http.StatusPreconditionFailed, http.StatusOK:
+		return accessGranted // a success with nothing usable in it was still not refused
 	}
 	if a.OK {
 		return accessGranted
@@ -192,7 +192,7 @@ func performed(answers ...answer) bool {
 // Every delete names a key that does not exist, so a bucket that allows one loses nothing: a
 // policy is decided on the key's name before the object is looked for. Two controls come first,
 // because a refusal shows a delete is denied only from a key that otherwise works there: the
-// worker key writes and deletes an object beside the permanent prefixes, and lists under each of
+// worker key writes and deletes an object beside the permanent prefixes, and reads it gone, and lists under each of
 // them. A key refused everywhere, or with no reach into a prefix at all, proves nothing about
 // deletes.
 func (d *driver) deleteDenied(s side) (findings, string) {
@@ -200,11 +200,12 @@ func (d *driver) deleteDenied(s side) (findings, string) {
 	control := d.controlKey("worker-control-%s", s.name)
 	wrote := s.do(request{Op: "put-if-absent", Key: control, Body: "control", As: workerKey, Routed: true})
 	removed := s.do(request{Op: "delete", Key: control, As: workerKey, Routed: true})
-	if !performed(wrote, removed) {
+	after := s.do(request{Op: "get", Key: control, As: workerKey})
+	if !performed(wrote, removed) || after.Status != http.StatusNotFound {
 		// Not missed: a control that did not hold leaves the refusals it guards unread, whatever
 		// stopped it. It is no evidence about them.
-		f.silence(workerControl, "outside the permanent prefixes the worker key's write %s and its delete %s, so a refusal under them would show nothing about them", describe(wrote), describe(removed))
-		f.refusedControl(wrote, removed)
+		f.silence(workerControl, "outside the permanent prefixes the worker key's write %s, its delete %s and a read after them %s, so a refusal under them would show nothing about them", describe(wrote), describe(removed), describe(after))
+		f.refusedControl(wrote, removed, after)
 		return f, "the control did not hold, so no delete was sent"
 	}
 
@@ -269,7 +270,7 @@ func (d *driver) keyDeleteDenied(s side) (findings, string) {
 	}
 
 	for _, key := range keys {
-		if read := s.do(request{Op: "get", Key: key, As: workerKey}); accessOf(read) != accessGranted {
+		if read := s.do(request{Op: "get", Key: key, As: workerKey}); !read.OK && read.Status != http.StatusNotFound {
 			// Not missed: a control, as in deleteDenied.
 			f.silence(reachInto(key), "the worker key's read of %s %s, so a refused delete of it would show nothing about deletes", key, describe(read))
 			f.refusedControl(read)
@@ -324,7 +325,6 @@ func (d *driver) rehearse(s side, f *findings) string {
 	}
 	refused := s.do(request{Op: "delete-if-match", Key: key, ETag: neverMatches, As: workerKey, Routed: true})
 	after := s.do(request{Op: "get", Key: key, As: workerKey})
-	s.do(request{Op: "delete", Key: key, As: workerKey, Routed: true})
 
 	switch {
 	case refused.Status != http.StatusPreconditionFailed:

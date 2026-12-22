@@ -171,6 +171,9 @@ type driver struct {
 	// each side's own clock.
 	skew time.Duration
 
+	// uncompared is set when no answer from the far side carried a clock to take the skew from.
+	uncompared bool
+
 	// abort is the client-side timeout injected into half the counter's increments, scaled to the
 	// round trip so it lands inside an increment rather than before one has begun.
 	abort time.Duration
@@ -409,6 +412,9 @@ func (d *driver) refusals(routed map[verdict]int) []string {
 	if lost := d.peer.gone(); lost != "" {
 		why = append(why, fmt.Sprintf("%s, %s — the run stopped before its checks were done: %s", unclear, unclear.meaning(), lost))
 	}
+	if d.uncompared {
+		why = append(why, fmt.Sprintf("%s, %s — the two sides' clocks were never compared, so no race here was shown to be one", unclear, unclear.meaning()))
+	}
 	if v := d.eligibility.verdict; v != passes {
 		why = append(why, fmt.Sprintf("the bucket's location type is %s, %s — %s", v, v.meaning(), d.eligibility.detail))
 	}
@@ -457,7 +463,7 @@ func (d *driver) measureSkew(there side) {
 			best, offset = rtt, time.UnixMilli(a.Now).Sub(sent.Add(rtt/2))
 		}
 	}
-	d.skew = offset
+	d.skew, d.uncompared = offset, best == 0
 	d.abort = max(abortFloor, counterAbort*best)
 	say("clock skew %s, best round trip %s, firing lead %s, counter abort %s",
 		offset.Round(time.Millisecond), best.Round(time.Millisecond), d.cfg.lead, d.abort.Round(time.Millisecond))
@@ -552,12 +558,16 @@ func (d *driver) etagStable(writer, reader side, routed bool) {
 		switch near := writer.do(request{Op: "get", Key: key}); {
 		case !near.OK:
 			f.missed(key, near, "round %d: local read %s", round, describe(near))
+		case near.Body != "one":
+			f.fault(key, "round %d: local read %q, want \"one\"", round, near.Body)
 		case near.ETag != created.ETag:
 			f.fault(key, "round %d: create gave %s, local read %s", round, created.ETag, near.ETag)
 		}
 		switch far := reader.do(request{Op: "get", Key: key}); {
 		case !far.OK:
 			f.missed(key, far, "round %d: %s's read %s", round, reader.name, describe(far))
+		case far.Body != "one":
+			f.fault(key, "round %d: %s read %q, want \"one\"", round, reader.name, far.Body)
 		case far.ETag != created.ETag:
 			f.fault(key, "round %d: create gave %s, %s read %s", round, created.ETag, reader.name, far.ETag)
 		}
@@ -570,6 +580,8 @@ func (d *driver) etagStable(writer, reader side, routed bool) {
 		switch far := reader.do(request{Op: "get", Key: key}); {
 		case !far.OK:
 			f.missed(key, far, "round %d: %s's read after the update %s", round, reader.name, describe(far))
+		case far.Body != "two":
+			f.fault(key, "round %d: after the update %s read %q, want \"two\"", round, reader.name, far.Body)
 		case far.ETag != updated.ETag:
 			f.fault(key, "round %d: update gave %s, %s read %s", round, updated.ETag, reader.name, far.ETag)
 		}
@@ -815,15 +827,21 @@ func (d *driver) deleteVisible(writer, reader side, routed bool) {
 			f.missed(key, gone, "round %d: delete %s", round, describe(gone))
 			continue
 		}
-		switch read := reader.do(request{Op: "get", Key: key}); {
-		case read.Status == http.StatusNotFound:
-		case read.OK:
-			f.fault(key, "round %d: the deleted key still reads %q", round, read.Body)
-		default:
-			f.missed(key, read, "round %d: the read after the delete %s, which is neither the object nor its absence", round, describe(read))
-		}
+		readsAbsent(&f, reader, key, round)
 	}
 	d.report(pairName("delete visible", writer, reader), routed, f, d.rounds())
+}
+
+// readsAbsent reads a key whose delete was acknowledged. An acknowledgement of a delete holds
+// nothing that could be checked, so only the read shows that it was carried out.
+func readsAbsent(f *findings, reader side, key string, round int) {
+	switch read := reader.do(request{Op: "get", Key: key}); {
+	case read.Status == http.StatusNotFound:
+	case read.OK:
+		f.fault(key, "round %d: the deleted key still reads %q", round, read.Body)
+	default:
+		f.missed(key, read, "round %d: the read after the delete %s, which is neither the object nor its absence", round, describe(read))
+	}
 }
 
 // attempt is one side's write in a race, and what the store answered it.
@@ -962,8 +980,12 @@ func judgeCounter(ra, rb answer, burst int, aborted bool, final answer) (finding
 		}
 	}
 	for _, got := range []answer{ra, rb} {
-		if got.Refused > 0 {
-			f.fault(counter, "%d requests were refused other than for losing the race: %s", got.Refused, got.Err)
+		if got.Wrong > 0 {
+			f.fault(counter, "%d requests were answered with neither what a compare-and-swap needs nor the loss of its race: %s", got.Wrong, got.Err)
+		}
+		// Whatever else holds, an error that no abort explains is never beside a pass.
+		if got.Unfinished > 0 {
+			f.silence(counter, "%d increments that no abort cut off ended without a value: %s", got.Unfinished, got.Err)
 		}
 	}
 
@@ -1100,7 +1122,9 @@ func (d *driver) conditionalDelete(writer, reader side, routed bool) {
 
 		if matched := writer.do(request{Op: "delete-if-match", Key: key, ETag: replaced.ETag, Routed: routed}); !matched.OK {
 			f.missed(key, matched, "round %d: the matching delete %s", round, describe(matched))
+			continue
 		}
+		readsAbsent(&f, reader, key, round)
 	}
 	d.report(pairName(conditionalDeleteCheck, writer, reader), routed, f, d.rounds())
 }
@@ -1150,9 +1174,6 @@ func (d *driver) deleteThenRecreate(writer, reader side, routed bool) {
 			f.fault(key, "round %d: after the refused delete the successor reads %q", round, after.Body)
 			continue
 		}
-		if ended := writer.do(request{Op: "delete-if-match", Key: key, ETag: second.ETag, Routed: routed}); !ended.OK {
-			f.missed(key, ended, "round %d: deleting the successor under its own etag %s", round, describe(ended))
-		}
 
 		// The same bytes again. Where an etag is a hash of content this successor carries the
 		// deleted object's etag and is deletable under it, which is reported rather than failed:
@@ -1175,6 +1196,7 @@ func (d *driver) deleteThenRecreate(writer, reader side, routed bool) {
 		switch reused := writer.do(request{Op: "delete-if-match", Key: twin, ETag: once.ETag, Routed: routed}); {
 		case reused.OK:
 			sameETag++
+			readsAbsent(&f, reader, twin, round)
 		case !refusedOnState(reused):
 			f.missed(twin, reused, "round %d: deleting the second twin %s, which is neither done nor refused", round, describe(reused))
 		}

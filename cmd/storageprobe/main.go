@@ -280,10 +280,15 @@ type answer struct {
 	// Rules is the bucket's lifecycle configuration.
 	Rules []lifecycleRule `json:"rules"`
 
-	// Silent counts the requests inside a burst that were not answered, and Refused those storage
-	// answered with something no compare-and-swap expects.
-	Silent  int `json:"silent"`
-	Refused int `json:"refused"`
+	// Silent counts the requests inside a burst that were not answered, and Wrong those storage
+	// answered with something no compare-and-swap expects: a refusal other than for losing the
+	// race, or a success that holds no counter or no ETag. Both kinds are the storage's fault, so
+	// they are one count, and Err says which it was.
+	Silent int `json:"silent"`
+	Wrong  int `json:"wrong"`
+
+	// Unfinished counts the increments that ended without a value though nothing cut them off.
+	Unfinished int `json:"unfinished"`
 }
 
 // unanswered reports a request nobody said the outcome of: it never got an answer, or got one
@@ -301,6 +306,13 @@ func (a answer) unanswered() bool {
 	default:
 		return a.Status >= http.StatusInternalServerError
 	}
+}
+
+// unusable is a success that lacks what a success of its kind holds. It keeps the status, so it
+// counts as the answer it was, and a wrong one: the SDK reads a body that is not the document
+// asked for as an empty document, and an absent header as nothing, without an error for either.
+func unusable(format string, args ...any) answer {
+	return answer{Status: http.StatusOK, Err: "answered with a success and " + fmt.Sprintf(format, args...), Now: nowMs()}
 }
 
 // wentSilent reports a burst that was not answered, or that had a request inside it that was not.
@@ -436,6 +448,10 @@ func (s *store) run(ctx context.Context, r request) answer {
 	if !ok {
 		return answer{Err: fmt.Sprintf("no %s key is set on this side", r.As), Now: nowMs()}
 	}
+	if r.ETag == "" && (r.Op == "put-if-match" || r.Op == "delete-if-match") {
+		// Sent, it would be an empty condition, which storage may read as none.
+		return answer{Err: r.Op + " was given no ETag, so it was not sent", Now: nowMs()}
+	}
 	switch r.Op {
 	case "get":
 		return acting.get(ctx, r.Key)
@@ -476,6 +492,9 @@ func (s *store) get(ctx context.Context, key string) answer {
 	if err != nil {
 		return answer{Err: errText(err), Now: nowMs()}
 	}
+	if aws.ToString(out.ETag) == "" {
+		return unusable("no ETag")
+	}
 	return answer{OK: true, ETag: aws.ToString(out.ETag), Body: string(body), Now: nowMs()}
 }
 
@@ -485,6 +504,9 @@ func (s *store) put(ctx context.Context, r request, condition func(*s3.PutObject
 	out, err := s.client.PutObject(ctx, in, routing(r.Routed)...)
 	if err != nil {
 		return answer{Status: statusOf(err), Err: errText(err), Now: nowMs()}
+	}
+	if aws.ToString(out.ETag) == "" {
+		return unusable("no ETag")
 	}
 	return answer{OK: true, ETag: aws.ToString(out.ETag), Now: nowMs()}
 }
@@ -514,8 +536,13 @@ func (s *store) removeBatch(ctx context.Context, key string) answer {
 	if err != nil {
 		return answer{Status: statusOf(err), Err: errText(err), Now: nowMs()}
 	}
-	if len(out.Errors) == 0 {
+	switch {
+	case len(out.Errors) > 0:
+	case len(out.Deleted) > 0:
 		return answer{OK: true, Now: nowMs()}
+	default:
+		// What became of the key is in the body alone, so without it the status says nothing.
+		return answer{Err: "the multi-object delete's answer does not say what became of the key", Now: nowMs()}
 	}
 	refused := out.Errors[0]
 	return answer{
@@ -552,8 +579,14 @@ func (s *store) list(ctx context.Context, r request) answer {
 		return answer{Status: statusOf(err), Err: errText(err), Now: nowMs()}
 	}
 
+	if out.IsTruncated == nil {
+		return unusable("a listing that does not say whether it is the whole of it")
+	}
 	keys := make([]string, 0, len(out.Contents))
 	for _, object := range out.Contents {
+		if aws.ToString(object.Key) == "" {
+			return unusable("a listing with an object that has no key")
+		}
 		keys = append(keys, aws.ToString(object.Key))
 	}
 	return answer{
@@ -574,6 +607,10 @@ func (s *store) lifecycle(ctx context.Context) answer {
 		return answer{OK: true, Now: nowMs()}
 	case err != nil:
 		return answer{Status: statusOf(err), Err: errText(err), Now: nowMs()}
+	case len(out.Rules) == 0:
+		// A bucket with no rules says so with an error. A configuration holding none is what an
+		// answer nobody could read looks like, and must not read as a bucket that expires nothing.
+		return unusable("a lifecycle configuration that holds no rule")
 	default:
 		rules := make([]lifecycleRule, 0, len(out.Rules))
 		for _, rule := range out.Rules {
@@ -588,13 +625,14 @@ func noLifecycle(err error) bool {
 	return ok && apiErr.ErrorCode() == "NoSuchLifecycleConfiguration"
 }
 
-// reduce keeps what decides whether a rule can delete an object. Expiring old versions counts: on
+// reduce keeps what decides whether a rule can delete an object. A status that is neither of the
+// two there are is read as on. Expiring old versions counts: on
 // a versioned bucket that is how a record that was overwritten stops being recoverable.
 func reduce(rule types.LifecycleRule) lifecycleRule {
 	return lifecycleRule{
 		ID:      aws.ToString(rule.ID),
 		Prefix:  rulePrefix(rule),
-		Enabled: rule.Status == types.ExpirationStatusEnabled,
+		Enabled: rule.Status != types.ExpirationStatusDisabled,
 		Expires: rule.Expiration != nil || rule.NoncurrentVersionExpiration != nil,
 	}
 }
@@ -645,12 +683,15 @@ func (s *store) burst(ctx context.Context, r request) answer {
 			runCtx, stop := s.deadline(ctx, r, i)
 			defer stop()
 
-			value, silent, refused, err := s.increment(runCtx, r.Key, r.Routed)
+			value, silent, wrong, err := s.increment(runCtx, r.Key, r.Routed)
 			mu.Lock()
 			defer mu.Unlock()
 			got.Silent += silent
-			got.Refused += refused
+			got.Wrong += wrong
 			if err != nil {
+				if runCtx.Err() == nil {
+					got.Unfinished++
+				}
 				errs = append(errs, err.Error())
 				return
 			}
@@ -671,9 +712,9 @@ func (s *store) deadline(ctx context.Context, r request, i int) (context.Context
 
 // increment claims the next counter value, creating the object when absent. It also counts the
 // requests of its own that were not answered, since a write among them may have consumed a value
-// no increment will report, and those that were refused other than for losing the race, which end
-// it: a store that will not do a compare-and-swap is not one to ask again.
-func (s *store) increment(ctx context.Context, key string, routed bool) (value int64, silent, refused int, err error) {
+// no increment will report, and those that were answered wrongly (answer.Wrong), which end it: a
+// store that will not do a compare-and-swap is not one to ask again.
+func (s *store) increment(ctx context.Context, key string, routed bool) (value int64, silent, wrong int, err error) {
 	for attempt := range casAttempts {
 		if attempt > 0 {
 			time.Sleep(time.Duration(10+attempt*5) * time.Millisecond)
@@ -691,7 +732,7 @@ func (s *store) increment(ctx context.Context, key string, routed bool) (value i
 		if read.OK {
 			last, err := strconv.ParseInt(strings.TrimSpace(read.Body), 10, 64)
 			if err != nil {
-				return 0, silent, 0, fmt.Errorf("counter body %q: %w", read.Body, err)
+				return 0, silent, 1, fmt.Errorf("counter body %q: %w", read.Body, err)
 			}
 			next = last + 1
 			claim = request{Op: "put-if-match", Key: key, ETag: read.ETag, Body: strconv.FormatInt(next, 10), Routed: routed}

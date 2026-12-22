@@ -270,12 +270,16 @@ func (d *driver) listPagination(writer, reader side, routed bool) {
 	var (
 		f      findings
 		steady []string
+
+		// unsure are the keys a request was not carried out for, or was not known to be.
+		unsure []string
 	)
 	at := d.scope("page-%s-%t", writer.name, routed)
 	for i := range steadyKeys {
 		key := at.key("%03d", i)
 		if created := writer.do(request{Op: "put-if-absent", Key: key, Body: "steady", Routed: routed}); !created.OK {
 			f.missed(key, created, "create of steady key %d %s", i, describe(created))
+			unsure = append(unsure, key)
 			continue
 		}
 		steady = append(steady, key)
@@ -286,6 +290,7 @@ func (d *driver) listPagination(writer, reader side, routed bool) {
 		c := &churner{f: &f, at: at, writer: writer, routed: routed, trial: trial}
 		got := walk(&f, reader, at.prefix(), listPage, c.during)
 		c.settle()
+		unsure = append(unsure, c.unsure...)
 		if got.whole {
 			walked++
 		}
@@ -293,6 +298,13 @@ func (d *driver) listPagination(writer, reader side, routed bool) {
 			f.fault(fault.about, "trial %d: %s", trial, fault.text)
 		}
 	}
+
+	// No walk owed a churned key anything, so whether their deletes were carried out shows only now.
+	eachListing(&f, []side{reader}, at.prefix(), func(_ side, got listing) {
+		for _, left := range without(got.keys(), slices.Concat(steady, unsure)) {
+			f.fault(left, "%s is listed after every churned key was deleted", left)
+		}
+	})
 
 	detail := fmt.Sprintf("%d of %d walks completed, pages of %d over %d steady keys under concurrent creates and deletes", walked, d.cfg.rounds, listPage, len(steady))
 	d.report(pairName("list pagination under churn", writer, reader), routed, f, detail)
@@ -332,6 +344,9 @@ type churner struct {
 	routed bool
 	trial  int
 
+	// unsure are the churned keys a create or a delete did not succeed for.
+	unsure []string
+
 	// live is the pair created during the previous page, deleted during the next.
 	live []string
 }
@@ -356,6 +371,7 @@ func (c *churner) during(page int) func() {
 		for _, key := range created {
 			if got := c.writer.do(request{Op: "put-if-absent", Key: key, Body: "churn", Routed: c.routed}); !got.OK {
 				c.f.missed(key, got, "trial %d, page %d: churn create %s", c.trial, page, describe(got))
+				c.unsure = append(c.unsure, key)
 			}
 		}
 		c.delete(deleted)
@@ -372,6 +388,7 @@ func (c *churner) delete(keys []string) {
 	for _, key := range keys {
 		if got := c.writer.do(request{Op: "delete", Key: key, Routed: c.routed}); !got.OK {
 			c.f.missed(key, got, "trial %d: churn delete of %s %s", c.trial, key, describe(got))
+			c.unsure = append(c.unsure, key)
 		}
 	}
 }

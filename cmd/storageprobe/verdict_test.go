@@ -21,9 +21,12 @@ import (
 type wire struct {
 	next    http.RoundTripper
 	status  int
+	body    string
 	applied bool
+	real    bool // the answer keeps storage's own headers, so only its body is wrong
 	picked  func(n int64, req *http.Request) bool
 	asked   atomic.Int64
+	changed atomic.Bool // an answer was in fact replaced
 }
 
 func (w *wire) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -38,10 +41,22 @@ func (w *wire) RoundTrip(req *http.Request) (*http.Response, error) {
 		if err != nil {
 			return nil, err
 		}
+		if w.real && resp.StatusCode != w.status {
+			return resp, nil // a refusal is not a success, garbled or otherwise
+		}
 		io.Copy(io.Discard, resp.Body)
 		resp.Body.Close()
+		if w.real {
+			w.changed.Store(true)
+			resp.Body, resp.ContentLength = io.NopCloser(strings.NewReader(w.body)), int64(len(w.body))
+			resp.Header.Del("Content-Length")
+			return resp, nil
+		}
 	}
-	return answered(w.status, ""), nil
+	w.changed.Store(true)
+	got := answered(w.status, "")
+	got.Body = io.NopCloser(strings.NewReader(w.body))
+	return got, nil
 }
 
 func checkNames() []string {
@@ -89,7 +104,9 @@ func TestLostAcknowledgementIsNeverAFailure(t *testing.T) {
 					atLeast(t, n, 2)
 					return
 				}
-				if got.verdict != passes && got.verdict != unclear {
+				// A counter's own loop may ride over it and lose nothing. Nothing else sends twice.
+				rode := strings.HasPrefix(name, "counter") && got.verdict == passes
+				if got.verdict != unclear && !rode {
 					t.Errorf("request %d applied and answered 500 gives %s: %s %v", n, got.verdict, got.detail, got.notes)
 				}
 			}

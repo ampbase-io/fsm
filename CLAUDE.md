@@ -188,7 +188,11 @@ backend's distributed-execution design is the active work.
   provider does not do it), `NOT-CONFIGURED` (it can, and this bucket is not set up so),
   `INCONCLUSIVE` (the probe could not tell); keep them apart wherever a result surfaces (`findings`
   and `verdict.meaning`, checks.go). A request nobody answered (`answer.unanswered`) is silence,
-  never a fault; any other answer that is not what the check needed is one, so classify it with
+  never a fault. A success without what a success of its kind holds (no ETag, a listing that does
+  not say whether it is whole, a lifecycle configuration with no rule) is a wrong answer
+  (`unusable`, main.go): the SDK reads an unreadable body as an empty document and reports no
+  error, so a new operation must check for what it needs, and an acknowledged delete, which holds
+  nothing to check, is read back (`readsAbsent`). Any other answer that is not what the check needed is one, so classify it with
   `findings.missed` and not by hand. Silence never erases a fault already proven: judge what was
   answered before it (`judgeCounter`, `listing.owed`). Every S3 client is built by `newClient`,
   which never retries: the SDK's own retry of a conditional write is refused by its first attempt,
