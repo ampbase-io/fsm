@@ -103,12 +103,12 @@ func (s *adminServer) Wait(ctx context.Context, req *connect.Request[fsmv1.WaitR
 	if errors.Is(waitErr, ErrFsmNotFound) {
 		return nil, connect.NewError(connect.CodeNotFound, waitErr)
 	}
-	// A recorded run outcome is nil or a *haltError; any other error is a transient storage
-	// failure the wait's poll surfaced, not the run's result. Report it retryable and sanitized so
-	// a caller neither records the run as failed nor receives internal storage detail.
 	if errors.Is(waitErr, errRecordMismatch) {
 		return nil, s.recordError(ctx, version, waitErr)
 	}
+	// A recorded run outcome is nil or a *haltError; any other error is a transient storage
+	// failure the wait's poll surfaced, not the run's result. Report it retryable and sanitized so
+	// a caller neither records the run as failed nor receives internal storage detail.
 	if !isRunOutcome(waitErr) {
 		s.m.logger.WarnContext(ctx, "wait poll failed", "error", waitErr, versionAttr(version))
 		return nil, connect.NewError(connect.CodeUnavailable, errors.New("run status temporarily unavailable"))
@@ -117,7 +117,8 @@ func (s *adminServer) Wait(ctx context.Context, req *connect.Request[fsmv1.WaitR
 	// TODO(follow-up): RunResult re-reads the terminal manifest WaitRun's last poll already
 	// fetched; have WaitRun return the response bytes to drop this second GET.
 	result, err := s.m.RunResult(ctx, version)
-	if err != nil {
+	// A run can outlive its history, and its outcome is still the answer, without the result.
+	if err != nil && !errors.Is(err, ErrFsmNotFound) {
 		return nil, s.recordError(ctx, version, err)
 	}
 
