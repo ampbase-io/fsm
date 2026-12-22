@@ -1548,6 +1548,7 @@ By JP, relayed by the lead, on the questions row 4's design note asked.
 | Deadline on the start-up check | The longer of the lease timeout and the lease-release timeout |
 | Development generation | From 1001, raised by every change to what is stored; 2 reserved for the release |
 | `ErrStorageFormat` | Exported |
+| A format record that is empty or does not parse | An ordinary error, never "no record". Decided after the others; it was a permanent refusal before |
 | v0.1.x and the record | Deferred. No v0.1.1 is planned. #102, which refuses to start if a record exists and starts as before if the read fails, is parked as a draft for the design of the cutover (row 11) |
 | A pre-release tag on `main` after v0.1.0 | Yes: v0.2.0-alpha.0 |
 
@@ -1556,8 +1557,6 @@ fresh bucket, how a mistaken record is removed, and the order of the probe and t
 
 ### Open
 
-- **To confirm by JP.** The lead ruled that a format record that is empty or does not parse is an
-  ordinary error. It was a permanent refusal when the decisions above were made.
 - Whether a listing from Tigris carries `KeyCount` and `IsTruncated` on every page. The start-up
   check refuses one that does not, so a provider that omits either cannot start on a fresh prefix.
 - How storage pages over delete markers.

@@ -264,12 +264,10 @@ arbitration; joint approval of activation.
 Decided on 2026-12-22: v0.1.0 is released first, and format 2 is then built in place on `main`; a
 development generation from 1001, with 2 reserved for the release; a second read of the format
 record after a listing that is not empty; a deadline on the start-up check; an exported
-`ErrStorageFormat`.
+`ErrStorageFormat`; a format record that is empty or does not parse is an error that may pass, not
+a permanent refusal.
 
 Deferred on 2026-12-22: a check in v0.1 for the format record. No v0.1.1 is planned; #102 is parked
 as a draft until the migration tool is designed.
-
-To confirm: a format record that is empty or does not parse is an error that may pass, not a
-permanent refusal.
 
 Open: whether Tigris answers a listing with every field the start-up check requires.
