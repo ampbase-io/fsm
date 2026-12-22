@@ -316,13 +316,14 @@ func compactRecord(m *fsmv1.RunManifest) *fsmv1.RunManifest {
 	}
 }
 
-// ensureHistory makes sure the run has a durable history record, writing it when a finish that
-// crashed after the manifest flip left it missing. The record is built as that finish would have
-// built it, from the manifest and the FINISH event it names. Only when storage says that event does
-// not exist is it built from the manifest alone, and says so (reconstructed). An error leaves the
-// run to a later pass: storage failed, or holds something under either key that is not a record.
+// ensureHistory makes sure the run has a durable history record, and that it is this run's: all that
+// is left to tell what the pass deletes next. When a finish that crashed after the manifest flip left
+// it missing, one is written as that finish would have, from the manifest and the FINISH event it
+// names. Only when storage says that event does not exist is it built from the manifest alone, and
+// says so (reconstructed). An error leaves the run whole for a later pass: storage failed, or what is
+// stored under either key is not this run's, which is never written over.
 func (s *objectStore) ensureHistory(ctx context.Context, version ulid.ULID, manifest *fsmv1.RunManifest) error {
-	if err := s.checkHistory(ctx, version); !errors.Is(err, ErrFsmNotFound) {
+	if _, err := s.readHistoryOf(ctx, version, manifest); !errors.Is(err, ErrFsmNotFound) {
 		return err
 	}
 
@@ -333,20 +334,25 @@ func (s *objectStore) ensureHistory(ctx context.Context, version ulid.ULID, mani
 	case err != nil:
 		return fmt.Errorf("rebuild history of %s: %w", version, err)
 	}
-	return s.writeHistory(ctx, version, historyFromManifest(manifest, finishEvent))
+	err = s.createHistory(ctx, version, historyFromManifest(manifest, finishEvent))
+	if errors.Is(err, errPreconditionFailed) {
+		// The record that got there first is the one that stays.
+		_, err = s.readHistoryOf(ctx, version, manifest)
+	}
+	return err
 }
 
-// checkHistory reads the run's history record and refuses one with no FINISH in it: an empty body
-// parses, and is no reason to delete what the record could be rebuilt from.
-func (s *objectStore) checkHistory(ctx context.Context, version ulid.ULID) error {
+// readHistoryOf reads the history record of the run whose terminal manifest, or compact record, is
+// given.
+func (s *objectStore) readHistoryOf(ctx context.Context, version ulid.ULID, manifest *fsmv1.RunManifest) (*fsmv1.HistoryEvent, error) {
 	history, err := s.readHistory(ctx, version)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	if history.GetLastEvent().GetType() != fsmv1.EventType_EVENT_TYPE_FINISH {
-		return fmt.Errorf("history of %s holds no finish event", version)
+	if err := checkHistoryOf(manifest, history); err != nil {
+		return nil, err
 	}
-	return nil
+	return history, nil
 }
 
 // reconstructHistory writes the run's history record from its manifest alone. A record that appears
@@ -358,7 +364,8 @@ func (s *objectStore) reconstructHistory(ctx context.Context, version ulid.ULID,
 
 	switch err := s.createHistory(ctx, version, history); {
 	case errors.Is(err, errPreconditionFailed):
-		return s.checkHistory(ctx, version)
+		_, err := s.readHistoryOf(ctx, version, manifest)
+		return err
 	case err != nil:
 		return err
 	}
@@ -388,12 +395,16 @@ func reconstructedFinish(m *fsmv1.RunManifest) *fsmv1.StateEvent {
 // finishEventFromManifest reads the FINISH event the terminal manifest points at. The error is
 // errKeyAbsent only when storage says the event does not exist.
 func (s *objectStore) finishEventFromManifest(ctx context.Context, manifest *fsmv1.RunManifest) (*fsmv1.StateEvent, error) {
-	endKey := manifest.GetEndEventKey()
-	if len(endKey) == 0 {
-		return nil, errors.New("manifest has no end event key")
+	endKey := string(manifest.GetEndEventKey())
+	version, err := ulid.ParseStrict(string(manifest.GetRunVersion()))
+	if err != nil {
+		return nil, fmt.Errorf("manifest's run version: %w", err)
+	}
+	if !strings.HasPrefix(endKey, s.eventPrefix(manifest.GetResourceId(), manifest.GetAction(), version)) {
+		return nil, fmt.Errorf("%w: end event key %q of %s", errRecordMismatch, endKey, version)
 	}
 
-	body, _, err := s.getObject(ctx, string(endKey))
+	body, _, err := s.getObject(ctx, endKey)
 	if err != nil {
 		return nil, fmt.Errorf("read finish event %s: %w", endKey, err)
 	}
@@ -402,8 +413,8 @@ func (s *objectStore) finishEventFromManifest(ctx context.Context, manifest *fsm
 	if err := proto.Unmarshal(body, &event); err != nil {
 		return nil, fmt.Errorf("unmarshal finish event %s: %w", endKey, err)
 	}
-	if event.GetType() != fsmv1.EventType_EVENT_TYPE_FINISH {
-		return nil, fmt.Errorf("finish event %s is of type %s", endKey, event.GetType())
+	if err := checkFinishOf(manifest, &event); err != nil {
+		return nil, err
 	}
 	return &event, nil
 }

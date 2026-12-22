@@ -1,6 +1,7 @@
 package fsm
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -71,6 +72,10 @@ func (s *objectStore) lockResourcePrefix(resourceType, resourceID string) string
 
 // errManifestMismatch reports a manifest object that does not name the run it is stored under.
 var errManifestMismatch = errors.New("manifest does not name its run")
+
+// errRecordMismatch reports a history record or FINISH event that is not the one of the run it was
+// read for.
+var errRecordMismatch = errors.New("record is not of its run")
 
 // getManifest reads a run manifest with a consistent read, returning the manifest and the ETag
 // to CAS against.
@@ -882,6 +887,48 @@ func historyFromManifest(m *fsmv1.RunManifest, finishEvent *fsmv1.StateEvent) *f
 	}
 }
 
+// checkHistory refuses a history record that is not version's own: another run's, or one put together
+// from two. It is all that can be asked without the manifest, and every read of a record asks it.
+func checkHistory(version ulid.ULID, he *fsmv1.HistoryEvent) error {
+	start, finish := he.GetActiveEvent(), he.GetLastEvent()
+	switch {
+	case finish.GetType() != fsmv1.EventType_EVENT_TYPE_FINISH:
+		return fmt.Errorf("%w: history of %s holds no finish event", errRecordMismatch, version)
+	case string(start.GetStartVersion()) != version.String(), string(finish.GetRunVersion()) != version.String():
+		return fmt.Errorf("%w: history of %s is of %q and %q", errRecordMismatch, version, start.GetStartVersion(), finish.GetRunVersion())
+	case start.GetResourceId() != finish.GetId(), start.GetAction() != finish.GetAction():
+		return fmt.Errorf("%w: history of %s holds the finish of another resource or action", errRecordMismatch, version)
+	}
+	return nil
+}
+
+// checkHistoryOf refuses a history record that checkHistory passed and that does not tell what the
+// finished run's manifest, or its compact record, tells.
+func checkHistoryOf(m *fsmv1.RunManifest, he *fsmv1.HistoryEvent) error {
+	if !bytes.Equal(he.GetActiveEvent().GetEndEvent(), m.GetEndEventKey()) {
+		return fmt.Errorf("%w: history of %s is of the finish %q", errRecordMismatch, m.GetRunVersion(), he.GetActiveEvent().GetEndEvent())
+	}
+	return checkFinishOf(m, he.GetLastEvent())
+}
+
+// checkFinishOf refuses an event that is not the FINISH of the manifest's run, ending as it did.
+func checkFinishOf(m *fsmv1.RunManifest, event *fsmv1.StateEvent) error {
+	switch {
+	case event.GetType() != fsmv1.EventType_EVENT_TYPE_FINISH:
+		return fmt.Errorf("%w: event of %s is of type %s", errRecordMismatch, m.GetRunVersion(), event.GetType())
+	case !bytes.Equal(event.GetRunVersion(), m.GetRunVersion()),
+		event.GetResourceType() != m.GetResourceType(),
+		event.GetId() != m.GetResourceId(),
+		event.GetAction() != m.GetAction():
+		return fmt.Errorf("%w: finish event of %s names another run", errRecordMismatch, m.GetRunVersion())
+	case event.GetError() != m.GetError(),
+		event.GetHaltKind() != m.GetHaltKind(),
+		event.GetErrorState() != m.GetErrorState():
+		return fmt.Errorf("%w: finish event of %s records another outcome", errRecordMismatch, m.GetRunVersion())
+	}
+	return nil
+}
+
 // manifestTerminal reports whether the manifest records a run that will make no further
 // progress.
 func manifestTerminal(m *fsmv1.RunManifest) bool {
@@ -1375,7 +1422,7 @@ func (s *objectStore) RunResult(ctx context.Context, runVersion ulid.ULID) ([]by
 	case err != nil:
 		return nil, err
 	case manifestArchived(manifest):
-		return responseFromHistory(s.readHistory(ctx, runVersion))
+		return responseFromHistory(s.readHistoryOf(ctx, runVersion, manifest))
 	default:
 		return manifest.GetLatestResponse(), nil
 	}

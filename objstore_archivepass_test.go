@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"net/http"
 	"slices"
 	"strings"
@@ -14,9 +15,11 @@ import (
 	"github.com/ampbase-io/fsm/fsmtest/fake"
 	fsmv1 "github.com/ampbase-io/fsm/gen/fsm/v1"
 
+	"connectrpc.com/connect"
 	"github.com/oklog/ulid/v2"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
+	"google.golang.org/protobuf/proto"
 )
 
 // dueRun finishes a run of its own id, due for archival age seconds ago or more.
@@ -558,4 +561,295 @@ func TestArchiveMetrics(t *testing.T) {
 	if len(counts) != 2 || counts["compacted"] != 1 || counts["missing"] != 1 {
 		t.Errorf("counted %v, want one compacted and one missing", counts)
 	}
+}
+
+// TestArchiveKeepsARunWhoseRecordIsNotIts: before a pass deletes anything of a run, the record that is
+// to stand for it has to be that run's. One that names another run, or another outcome than the
+// manifest's, leaves the run whole and is not written over.
+func TestArchiveKeepsARunWhoseRecordIsNotIts(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	// put stores body under key, over whatever is there.
+	put := func(t *testing.T, s *objectStore, key string, record proto.Message) {
+		t.Helper()
+		body, err := proto.Marshal(record)
+		if err != nil {
+			t.Fatal(err)
+		}
+		switch _, etag, err := s.getObject(ctx, key); {
+		case errors.Is(err, ErrFsmNotFound):
+			err = s.putIfAbsent(ctx, key, body)
+			if err != nil {
+				t.Fatal(err)
+			}
+		case err != nil:
+			t.Fatal(err)
+		default:
+			if err := s.putIfMatch(ctx, key, body, etag); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	historyKey := func(s *objectStore, run Run) string {
+		return s.historyKey(ulid.Time(run.StartVersion.Time()).Format(time.DateOnly), run.StartVersion)
+	}
+	history := func(t *testing.T, s *objectStore, run Run) *fsmv1.HistoryEvent {
+		t.Helper()
+		manifest := mustManifest(t, s, run.StartVersion)
+		body, _, err := s.getObject(ctx, string(manifest.GetEndEventKey()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var event fsmv1.StateEvent
+		if err := proto.Unmarshal(body, &event); err != nil {
+			t.Fatal(err)
+		}
+		return historyFromManifest(manifest, &event)
+	}
+	// altered plants run's own record with one thing in it changed.
+	altered := func(change func(*fsmv1.HistoryEvent)) func(*testing.T, *objectStore, Run, Run) {
+		return func(t *testing.T, s *objectStore, run, _ Run) {
+			record := history(t, s, run)
+			change(record)
+			put(t, s, historyKey(s, run), record)
+		}
+	}
+	// alteredEvent loses run's record, and changes one thing in the event it would be rebuilt from.
+	alteredEvent := func(change func(*fsmv1.StateEvent)) func(*testing.T, *objectStore, Run, Run) {
+		return func(t *testing.T, s *objectStore, run, _ Run) {
+			event := history(t, s, run).GetLastEvent()
+			change(event)
+			deleteHistory(t, s, run.StartVersion)
+			put(t, s, string(mustManifest(t, s, run.StartVersion).GetEndEventKey()), event)
+		}
+	}
+	version := []byte(ulid.Make().String())
+
+	for name, plant := range map[string]func(t *testing.T, s *objectStore, run, other Run){
+		"another run's record": func(t *testing.T, s *objectStore, run, other Run) {
+			put(t, s, historyKey(s, run), history(t, s, other))
+		},
+		"another run's FINISH in the record": func(t *testing.T, s *objectStore, run, other Run) {
+			record := history(t, s, run)
+			record.LastEvent = history(t, s, other).GetLastEvent()
+			put(t, s, historyKey(s, run), record)
+		},
+		"a FINISH of another version": altered(func(he *fsmv1.HistoryEvent) { he.LastEvent.RunVersion = version }),
+		"a FINISH of another type":    altered(func(he *fsmv1.HistoryEvent) { he.LastEvent.ResourceType = "other" }),
+		"a FINISH of another id":      altered(func(he *fsmv1.HistoryEvent) { he.LastEvent.Id = "other" }),
+		"a FINISH of another action":  altered(func(he *fsmv1.HistoryEvent) { he.LastEvent.Action = "other" }),
+		"another id throughout": altered(func(he *fsmv1.HistoryEvent) {
+			he.LastEvent.Id, he.ActiveEvent.ResourceId = "other", "other"
+		}),
+		"another action throughout": altered(func(he *fsmv1.HistoryEvent) {
+			he.LastEvent.Action, he.ActiveEvent.Action = "other", "other"
+		}),
+		"an active event of another version": altered(func(he *fsmv1.HistoryEvent) { he.ActiveEvent.StartVersion = version }),
+		"an active event of another id":      altered(func(he *fsmv1.HistoryEvent) { he.ActiveEvent.ResourceId = "other" }),
+		"an active event of another action":  altered(func(he *fsmv1.HistoryEvent) { he.ActiveEvent.Action = "other" }),
+		"another end event":                  altered(func(he *fsmv1.HistoryEvent) { he.ActiveEvent.EndEvent = []byte("other") }),
+		"no active event":                    altered(func(he *fsmv1.HistoryEvent) { he.ActiveEvent = nil }),
+		"another error":                      altered(func(he *fsmv1.HistoryEvent) { he.LastEvent.Error = "other" }),
+		"another halt kind": altered(func(he *fsmv1.HistoryEvent) {
+			he.LastEvent.HaltKind = fsmv1.HaltKind_HALT_KIND_CANCELED
+		}),
+		"another halting state": altered(func(he *fsmv1.HistoryEvent) { he.LastEvent.ErrorState = "other" }),
+
+		"another event of its own":    alteredEvent(func(e *fsmv1.StateEvent) { e.Type = fsmv1.EventType_EVENT_TYPE_CANCEL }),
+		"an event of another version": alteredEvent(func(e *fsmv1.StateEvent) { e.RunVersion = version }),
+		"an event of another type":    alteredEvent(func(e *fsmv1.StateEvent) { e.ResourceType = "other" }),
+		"an event of another id":      alteredEvent(func(e *fsmv1.StateEvent) { e.Id = "other" }),
+		"an event of another action":  alteredEvent(func(e *fsmv1.StateEvent) { e.Action = "other" }),
+		"an event of another outcome": alteredEvent(func(e *fsmv1.StateEvent) { e.Error = "other" }),
+		"an end event key of another run": func(t *testing.T, s *objectStore, run, other Run) {
+			event := history(t, s, run).GetLastEvent()
+			deleteHistory(t, s, run.StartVersion)
+			key := s.eventKey(other.ID, other.Action, other.StartVersion, ulid.Make())
+			put(t, s, key, event)
+			setManifest(t, s, run.StartVersion, func(m *fsmv1.RunManifest) { m.EndEventKey = []byte(key) })
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			s, wire := newLeaseHarness(t).wiredStore("node-a")
+			run, other := startRun(t, s, "run-a"), startRun(t, s, "run-b")
+			for _, r := range []Run{run, other} {
+				if err := finishWith(s, r, Abort(errors.New("boom"))); err != nil {
+					t.Fatal(err)
+				}
+			}
+			ageRun(t, s, run.StartVersion, pastRetention)
+			plant(t, s, run, other)
+
+			stored := func() map[string]string {
+				objects := map[string]string{}
+				for _, key := range listed(t, s, s.key("")) {
+					body, _, err := s.getObject(ctx, key)
+					if err != nil {
+						t.Fatal(err)
+					}
+					objects[key] = string(body)
+				}
+				return objects
+			}
+			before, sent := stored(), len(wire.requests())
+			if got, err := visit(s, markerOf(t, s, run.StartVersion)); got != archiveFailed || !errors.Is(err, errRecordMismatch) {
+				t.Errorf("the pass made %q of the marker, %v; want %q, %v", got, err, archiveFailed, errRecordMismatch)
+			}
+			for _, request := range wire.requests()[sent:] {
+				if !strings.HasPrefix(request, "GET ") && !strings.HasPrefix(request, "LIST ") {
+					t.Errorf("the pass sent %s", request)
+				}
+			}
+			if after := stored(); !maps.Equal(after, before) {
+				t.Errorf("the pass left %q, want %q", slices.Sorted(maps.Keys(after)), slices.Sorted(maps.Keys(before)))
+			}
+		})
+	}
+}
+
+// TestArchiveChecksTheRecordThatWonTheRace: a record that appears while the pass is rebuilding a lost
+// one stays, so it is the one that has to be this run's.
+func TestArchiveChecksTheRecordThatWonTheRace(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	for name, own := range map[string]bool{"its own": true, "another run's": false} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			s, wire := newLeaseHarness(t).wiredStore("node-a")
+			run, other := dueRun(t, s, "run-a", 0), dueRun(t, s, "run-b", 0)
+			record, err := s.readHistory(ctx, other.StartVersion)
+			if own {
+				record, err = s.readHistory(ctx, run.StartVersion)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			deleteHistory(t, s, run.StartVersion)
+			endKey := string(mustManifest(t, s, run.StartVersion).GetEndEventKey())
+			wire.on("GET "+endKey, 1, after(func() {
+				if err := s.createHistory(ctx, run.StartVersion, record); err != nil {
+					t.Error(err)
+				}
+			}))
+
+			got, err := visit(s, markerOf(t, s, run.StartVersion))
+			if own {
+				if got != archiveCompacted || err != nil {
+					t.Fatalf("the pass made %q of the marker, %v; want %q", got, err, archiveCompacted)
+				}
+				return
+			}
+			if got != archiveFailed || !errors.Is(err, errRecordMismatch) {
+				t.Fatalf("the pass made %q of the marker, %v; want %q, %v", got, err, archiveFailed, errRecordMismatch)
+			}
+			if isArchived(t, s, run.StartVersion) || objectGone(t, s, endKey) {
+				t.Error("the run was not left whole")
+			}
+		})
+	}
+}
+
+// TestNoRunIsAnsweredWithAnothers: History and RunResult answer an error over a history record of
+// another run, not that run's outcome or response, and not that there is no such run.
+func TestNoRunIsAnsweredWithAnothers(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	s := newLeaseHarness(t).store("node-a", 10*time.Second)
+	run, other := dueRun(t, s, "run-a", 0), dueRun(t, s, "run-b", 0)
+	want, err := s.RunResult(ctx, run.StartVersion)
+	if err != nil {
+		t.Fatal(err)
+	}
+	swap := func(record *fsmv1.HistoryEvent) {
+		t.Helper()
+		deleteHistory(t, s, run.StartVersion)
+		if err := s.createHistory(ctx, run.StartVersion, record); err != nil {
+			t.Fatal(err)
+		}
+	}
+	own, err := s.readHistory(ctx, run.StartVersion)
+	if err != nil {
+		t.Fatal(err)
+	}
+	others, err := s.readHistory(ctx, other.StartVersion)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	swap(others)
+	if he, err := s.History(ctx, run.StartVersion); !errors.Is(err, errRecordMismatch) || errors.Is(err, ErrFsmNotFound) {
+		t.Errorf("before archival History = %v, %v; want %v", he, err, errRecordMismatch)
+	}
+	if got, err := s.RunResult(ctx, run.StartVersion); err != nil || !sameResponse(got, want) {
+		t.Errorf("before archival RunResult = %q, %v; want the manifest's %q", got, err, want)
+	}
+
+	unfinished := proto.Clone(own).(*fsmv1.HistoryEvent)
+	unfinished.LastEvent.Type = fsmv1.EventType_EVENT_TYPE_CANCEL
+	swap(unfinished)
+	if he, err := s.History(ctx, run.StartVersion); !errors.Is(err, errRecordMismatch) {
+		t.Errorf("over a record without a FINISH History = %v, %v; want %v", he, err, errRecordMismatch)
+	}
+
+	swap(own)
+	if got, err := visit(s, markerOf(t, s, run.StartVersion)); got != archiveCompacted || err != nil {
+		t.Fatalf("the pass made %q of the marker, %v", got, err)
+	}
+	swap(others)
+	if he, err := s.History(ctx, run.StartVersion); !errors.Is(err, errRecordMismatch) || errors.Is(err, ErrFsmNotFound) {
+		t.Errorf("after archival History = %v, %v; want %v", he, err, errRecordMismatch)
+	}
+	if got, err := s.RunResult(ctx, run.StartVersion); !errors.Is(err, errRecordMismatch) {
+		t.Errorf("after archival RunResult = %q, %v; want %v", got, err, errRecordMismatch)
+	}
+
+	// Only the compact record tells that this one is of another FINISH of the run.
+	forged := proto.Clone(own).(*fsmv1.HistoryEvent)
+	forged.ActiveEvent.EndEvent = []byte("other")
+	swap(forged)
+	if got, err := s.RunResult(ctx, run.StartVersion); !errors.Is(err, errRecordMismatch) {
+		t.Errorf("RunResult over a record of another finish = %q, %v; want %v", got, err, errRecordMismatch)
+	}
+}
+
+// TestRPCReportsARecordOfAnotherRun: a client is told that the record is damaged, not that storage
+// failed, which it would retry, nor another run's outcome.
+func TestRPCReportsARecordOfAnotherRun(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	b := newObjectBackendWith(t, quietLeases)
+	m, _ := b.newManager(nil)
+	s := m.store.(*objectStore)
+	admin := &adminServer{m: m}
+
+	run, other := dueRun(t, s, "run-a", 0), dueRun(t, s, "run-b", 0)
+	if got, err := visit(s, markerOf(t, s, run.StartVersion)); got != archiveCompacted || err != nil {
+		t.Fatalf("the pass made %q of the marker, %v", got, err)
+	}
+	record, err := s.readHistory(ctx, other.StartVersion)
+	if err != nil {
+		t.Fatal(err)
+	}
+	deleteHistory(t, s, run.StartVersion)
+	if err := s.createHistory(ctx, run.StartVersion, record); err != nil {
+		t.Fatal(err)
+	}
+
+	check := func(when string) {
+		t.Helper()
+		version := run.StartVersion.String()
+		if _, err := admin.Wait(ctx, connect.NewRequest(&fsmv1.WaitRequest{Version: version})); connect.CodeOf(err) != connect.CodeDataLoss {
+			t.Errorf("%s Wait answered %v, want CodeDataLoss", when, err)
+		}
+		if _, err := admin.History(ctx, connect.NewRequest(&fsmv1.HistoryRequest{RunVersion: version})); connect.CodeOf(err) != connect.CodeDataLoss {
+			t.Errorf("%s History answered %v, want CodeDataLoss", when, err)
+		}
+	}
+	check("with the compact record,")
+	if err := s.deleteObject(ctx, s.manifestKey(run.StartVersion)); err != nil {
+		t.Fatal(err)
+	}
+	check("without it,")
 }

@@ -254,6 +254,33 @@ func TestReconstructionYieldsToARecord(t *testing.T) {
 	}
 }
 
+// TestReconstructionYieldsToNoOtherRunsRecord: a record that appears while one is being rebuilt from
+// the manifest stays, so if it is another run's, this run's manifest and marker have to stay too.
+func TestReconstructionYieldsToNoOtherRunsRecord(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	s, wire := newLeaseHarness(t).wiredStore("node-a")
+	run, other := dueRun(t, s, "run-a", 0), dueRun(t, s, "run-b", 0)
+	record, err := s.readHistory(ctx, other.StartVersion)
+	if err != nil {
+		t.Fatal(err)
+	}
+	loseFinish(t, s, run)
+	marker := markerOf(t, s, run.StartVersion)
+	wire.on("GET "+string(mustManifest(t, s, run.StartVersion).GetEndEventKey()), 1, after(func() {
+		if err := s.createHistory(ctx, run.StartVersion, record); err != nil {
+			t.Error(err)
+		}
+	}))
+
+	if result, err := visit(s, marker); result != archiveFailed || !errors.Is(err, errRecordMismatch) {
+		t.Fatalf("the pass made %q of the marker, %v; want %q, %v", result, err, archiveFailed, errRecordMismatch)
+	}
+	if isArchived(t, s, run.StartVersion) || objectGone(t, s, marker) {
+		t.Error("the run was not left whole")
+	}
+}
+
 // TestCompactRecordDecidesEveryField: each field of a manifest is either copied to the compact record
 // or listed here as dropped, so that adding one to the message takes a decision.
 func TestCompactRecordDecidesEveryField(t *testing.T) {

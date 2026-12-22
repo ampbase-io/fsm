@@ -126,7 +126,11 @@ backend's distributed-execution design is the active work.
   history before the events, the completion entry before the link, the compact record before the
   marker, which goes last and is what brings the next pass back. A marker is deleted only over a run
   that is archived or finished under another stamp; over anything else (`archiveResult`) it is kept
-  and counted. A missing history record is written from the manifest and the FINISH event it names;
+  and counted. **Nothing of a run is deleted until its history record is shown to be its own**: a
+  record or a FINISH event that names another run, end event or outcome than the manifest
+  (`checkHistory` in `readHistory`, `checkHistoryOf`, `checkFinishOf`) is `errRecordMismatch`, which
+  leaves the run whole and is never written over, nor served by `History` or `RunResult`. Read a
+  record only through these. A missing record is written from the manifest and the FINISH event it names;
   only when storage answers `NoSuchKey` for that event (`errKeyAbsent`, which no other 404 is) is it
   built from the manifest alone, marked `reconstructed` (`reconstructHistory`), and it never replaces
   a record. Until the pass gets there `History` answers `ErrHistoryUnavailable`, never not-found. A
