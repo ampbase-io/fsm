@@ -15,7 +15,7 @@ tests could reach. JP has since directed, as relayed by the lead, that v0.1.0 is
 format 2 is then built in place. This note takes that to mean:
 
 - v0.1.0 is tagged from `main` once rows 1 to 3 are closed out. It is the format 1 release, and
-  `release/v0.1` carries its fixes.
+  `release/v0.1` is for its fixes. No further v0.1 release is planned (JP, 2026-12-22).
 - After the tag, `main` becomes format 2 in the existing object store, through `New`.
 - `main` then cannot run on a format 1 bucket until the migration tool exists. That is accepted.
 - The next release, v0.2.0 or later, is format 2. Migration stays offline and in place.
@@ -73,7 +73,7 @@ message StorageFormat {
 | `apply` | Creates `2 / MIGRATING`; replaces it with `2 / ACTIVE` under `If-Match`; reads it to resume | Row 11 |
 | `inspect`, `verify` | Read it | Row 11 |
 | `storageprobe` | Reads the key and sends one conditional delete that cannot match. Never parses the body | On `main` |
-| v0.1.x workers | Never write it. Whether they read it is decision 1 (§5) | `release/v0.1`, if accepted |
+| v0.1.x workers | Never write it, and v0.1.0 does not read it. A check is deferred (decision 1, §5) | #102, parked |
 
 **What `main` already assumes. [R]**
 
@@ -113,7 +113,7 @@ time or in turn, except through the migration.
 |---|---|
 | A later version on a format 1 prefix with data | The record check: refusal A |
 | A later version on a format 1 prefix with no data yet | **Nothing in code** (§3). The operator stops the fleet |
-| v0.1.x on a format 2 prefix | **Nothing in v0.1.x.** A store without the check started on an initialized prefix and ran a workflow there to completion **[T]**. The operator's procedure and separate keys enforce it, and decision 1 would add a check |
+| v0.1.x on a format 2 prefix | **Nothing in v0.1.x.** A store without the check started on an initialized prefix and ran a workflow there to completion **[T]**. The operator's procedure and separate keys are all that enforce it; the check of decision 1 is deferred |
 
 The prefix is listed only when the record is absent.
 
@@ -315,9 +315,12 @@ fails, log and start as today**. Then v0.1.x gains no new way to fail when stora
 belongs in v0.1.0 itself if that does not delay the tag, otherwise in v0.1.1. It does not replace
 revoking keys: it acts only at a start, and does nothing about binaries from before v0.1.0.
 
-#102 builds this. It reads again for up to five seconds before it logs and starts. The stricter
-alternative, where `New` fails instead, is a separate draft, #112. It would stop a fleet whose key is
-scoped to v0.1's own prefixes and may not read `format`.
+**Deferred by JP on 2026-12-22.** No v0.1.1 is planned. #102 builds the check and is parked as a
+draft, to be taken up again when the migration tool and the cutover (row 11) are designed. It reads
+again for up to five seconds before it logs and starts. Failing `New` instead was considered and
+dropped: it would stop a fleet whose key is scoped to v0.1's own prefixes and may not read `format`.
+Until then only the operator's procedure and separate keys keep a v0.1 worker off a later version's
+prefix.
 
 ## 6. Existing tests and benchmarks
 
@@ -410,7 +413,7 @@ Two more facts about the interval:
 | Condensed, line 212 | Rows 2 and 3 "in flight" |
 | Condensed, line 228 | Row 12 as "switch to format 2 and delete format 1" |
 | Condensed, lines 230 to 231 | "A separate store that only tests can reach, so `main` stays releasable" |
-| Condensed, lines 118 to 119; reference, line 543 | "The existing binary (unchanged)": now v0.1.x, and changed if decision 1 is accepted |
+| Condensed, lines 118 to 119; reference, line 543 | "The existing binary (unchanged)": now v0.1.x, and changed only if the deferred check is taken up |
 | Reference, lines 197 and 198 | The start-up table: the second GET, and the wording of refusal A |
 | Reference, lines 293 and 408 | True only with §3's precondition |
 | Reference, line 914 | The abandoned transitional release, if decision 1 is accepted. Line 1326 repeats it |
@@ -452,7 +455,7 @@ sequential, so the count is also the round trips.
 |---|---|---|---|---|
 | BoltDB | 0 | 0 | 0 | **0** |
 | v0.1.x as it stands | 0 | 0 | 0 | **0** |
-| v0.1.x with decision 1 | 1 | 0 | 0 | **1** |
+| v0.1.x with the deferred check (#102) | 1 | 0 | 0 | **1** |
 | `main`, `ACTIVE`: every start but the first | 1 | 0 | 0 | **1** |
 | `main`, record present and refused | 1 | 0 | 0 | **1** |
 | `main`, fresh prefix, the winner **[T]** | 1 | 1 | 1 | **3** |
@@ -511,7 +514,7 @@ Numbers 1 to 13 and 15 are as in the first revision. 14 is replaced.
 | 17 | A record with another development generation, and one with 2, are refused by a development build | Accept any generation from 1001 up |
 | 18 | `errors.Is(err, ErrStorageFormat)` holds for A to C and not for D or E | Wrap D or E as well |
 | 19 | Changing the caller's `Prefix` or `Bucket` after `New` moves nothing: the store keeps a copy of the config it checked | Keep the caller's pointer |
-| v1 | On `release/v0.1`, if decision 1 is accepted: any object at `format` refuses; none starts; a failed read is tried again for five seconds, then starts and logs (#102) | Skip the check; treat a failed read as a refusal |
+| v1 | Deferred, in #102: any object at `format` refuses; none starts; a failed read is tried again for five seconds, then starts and logs | Skip the check; treat a failed read as a refusal |
 
 - **Test 12's first control proves the fake's guard, not test 3.** The fake answers an
   unconditional PUT at `format` with 400 and fails the test itself (`s3.go:294`). That is the RFC's
@@ -532,7 +535,7 @@ runbook wording and wait for row 11; until then the code follows the recommendat
 
 | # | Question | Recommendation | Ruling |
 |---|---|---|---|
-| 1 | **Changed.** Does v0.1.x do anything about the record? (§5) | **Yes: refuse to start if it exists; start as today if it cannot be read.** In v0.1.0 if that does not delay it. I recommended "nothing" before | **Decided: yes, in v0.1.1** on `release/v0.1`, not in row 4's pull request |
+| 1 | **Changed.** Does v0.1.x do anything about the record? (§5) | **Yes: refuse to start if it exists; start as today if it cannot be read.** In v0.1.0 if that does not delay it. I recommended "nothing" before | **Deferred.** First decided as yes, in v0.1.1. JP then stopped v0.1 work: no v0.1.1 is planned, and #102 is parked for row 11 |
 | 2 | Accept the second GET after a non-empty LIST, and amend the RFC's table? (§3) | **Yes.** Without it a fresh fleet's first deploy can refuse at random | **Decided: yes** |
 | 3 | Accept that initialization is safe only with no format 1 process able to write, and state it in the RFC and the release runbook, for empty prefixes too? (§3) | **Yes.** No check can replace it | Row 11 |
 | 4 | Bound the start-up check, and by how much? (§4) | **Yes**, by `max(leaseReleaseTimeout, leaseTimeout)`: 30 s at the defaults | **Decided: yes**, by that amount |
@@ -548,7 +551,7 @@ runbook wording and wait for row 11; until then the code follows the recommendat
 The direction reached this note through the lead. These follow from it and were not said:
 
 - From row 4 until the format 2 release, **no release can be cut from `main` for a format 1 user**.
-  Any feature or fix one needs goes to `release/v0.1`, and usually to `main` as well.
+  Any feature or fix one needs would mean taking `release/v0.1` up again.
 - "Or more if needed" cannot mean a release from `main` partway through. The layout would not be
   final, and a bucket made by it could not be carried forward.
 - Row 4 starts before the RFC is formally approved (reference, line 1291). **Decided: yes**, before
