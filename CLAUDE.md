@@ -100,6 +100,11 @@ backend's distributed-execution design is the active work.
   Once a FINISH commits, nothing after it returns an error to the finisher, whose retry would run
   the finalizers again: a failed step of `cleanUpFinished` is logged, counted
   (`fsm.run.cleanup.failures`) and left to what repairs a crash there.
+  An archived run's compact record (`manifestArchived`, status `ARCHIVED`) is a manifest with only
+  the run's identity, `queue` and `exclusive` (they decide its lock key), outcome, end event key and
+  completion time. Nothing writes one yet, and every reader accepts it: it is terminal, never
+  reaped, `checkFence` answers it `errRunSettled` before looking for an owner, it is nobody's win to
+  confirm (`reconcileFinish`), and what it leaves out is in history or nowhere.
 - `coordinate.go` — the lease-coordinated background loop (`leaseCoordinator`): heartbeat
   (extend leases, sweep for lost leases and cancels), jittered claim pass, event-driven wakeups.
   The sweep (`cancelUnleased`) stops a run whose own FINISH ended its lease too, being unable to
