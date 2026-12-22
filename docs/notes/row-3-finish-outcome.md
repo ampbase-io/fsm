@@ -49,8 +49,10 @@ Three details the table relies on:
 
 - `errRunStarted` (a settle refused because the run started) is **not** unconfirmed. The slot
   belongs to the executing goroutine; `objstore_cancel.go:cancelOwnedRun` keeps returning nil.
-- `ErrFsmNotFound` at FINISH keeps returning nil but drops the slot at once. Today the slot waits
-  for the next `extendLeases`.
+- `ErrFsmNotFound` at FINISH drops the slot at once and returns `errRunSettled` (#89). Only a
+  finished run's manifest is ever deleted, so this FINISH is a loser whose winner was archived
+  first. *An earlier revision kept it returning nil. That was wrong: the run loop reads a nil as
+  this execution's own outcome (§3), and observed one.*
 - #71 stopped the two writes to a terminal manifest that `442b76a` still made
   (`TestTerminalLeaseMetadata`): `extendLeases` returns `errRunSettled` and raises `leaseLost`,
   `releaseLease` returns `errManifestNoChange`. `releaseLease` returns nothing, so its caller
@@ -286,6 +288,15 @@ predates #81, #83 and #85. #89, open as this is written, has `execute` disregard
 finisher has returned without error, and logs a lost lease where the heartbeat finds it, so a
 finished run is no longer logged as one.
 
+That rests on one invariant: **a nil from the finisher means this execution's FINISH is the run's
+outcome.** The stores keep it, not the run loop: `objstore_store.go:appendFinish` returns nil only
+when the manifest names this event's key, and `store.go:record` only when its transaction archived
+the run under this event. The owner's review of #89 found the object backend breaking it when the
+manifest is missing, and BoltDB broke it for a stale FINISH; both return `errRunSettled` in #89.
+Its cost is the same direction as the rest of the table: a winner that cannot learn it won, because
+its manifest was archived before it could look, or because a bolt commit reported a failure and
+took effect, is observed by nobody.
+
 **The response across a resume (second review, P1).** Reproduced on `5fad496`, with an ordinary
 takeover between the last COMPLETE and the FINISH: `RunResult` returns `{"Status":"ok"}` (from
 the manifest's `latest_response`) and History's FINISH carries an empty response.
@@ -457,7 +468,7 @@ returns only for a terminal run, which row 3 keeps.
 | 6 | Defect 8 | Closed by #66 as far as reading shows (§1). Test 3 pins it |
 | 7 | Baseline `4a0a445`; "none is started" | Revision 7 now credits #71 and #75 with row 2. Row 3's part already on `main` (#66, #67) is still uncredited. Table below |
 | 8 | Invariant A: "every mutation refuses a terminal manifest (#66)" | `extendLeases` and `releaseLease` did not at `442b76a`. #71 closed both (§1) |
-| 9 | (silent) the run metric | "Observed once, by the node that finishes it" (`fsm.go:run`) is false today for a loser and for an unconfirmed finisher. Row 3 makes it at most once. No node observes a give-up whose FINISH had committed, or a run whose node crashes between the flip and the metric. A run stopped behind its own FINISH, by a heartbeat sweep or a shutdown, went unobserved as well until #89 (§3) |
+| 9 | (silent) the run metric | "Observed once, by the node that finishes it" (`fsm.go:run`) is false today for a loser and for an unconfirmed finisher. Row 3 makes it at most once. No node observes a give-up whose FINISH had committed, a winner that cannot tell it won (§3), or a run whose node crashes between the flip and the metric. Until #89 a loser whose winner had been archived was observed as an outcome. A run stopped behind its own FINISH, by a heartbeat sweep or a shutdown, went unobserved as well until #89 (§3) |
 | 10 | (silent) a start that cannot be recorded | Known gap, left alone by rows 2 and 3: when `SetRunning`'s write fails it releases the run with no retry-after hold, so once the goroutine returns this node may claim it again on its next pass with no back-off. `main` behaves the same |
 | 11 | (silent) the retry interceptor around the finisher | The reference's unconfirmed row says the run is relinquished. `main` retries the finisher in place instead (§1). Row 3 follows the reference: every FINISH error the finisher returns is `ErrLeaseLost` or `errRunSettled`, both permanent to `retry`, so the in-place retry of a FINISH ends. A finalizer that panics is still retried in place, as today |
 
@@ -490,6 +501,7 @@ What `main` at `5fad496` has of the reference's rows 2 and 3 (item 7):
 | Owner's code review: History during archival | #86. The fallback to the terminal manifest (§1) can find nothing because the archive loop has just written the record and reaped the run, so `History` then reads the record once more. An unknown run costs three reads, not two | By test, in #86 | |
 | Owner's code review: a reconciled winner held its waiters for a roster write | #83. §3, waiters before the roster: the release is split, and the winner's roster entry is `cleanUpFinished`'s | By test, in #83: `TestReconciledFinishCompletesBeforeRoster`, with the roster PUT parked | A real bucket |
 | Mine, from checking its siblings: a loser held its waiters the same way | #83. A loser settles its local verdict before it frees its slot, as do a run given back and one with no manifest | By test, in #83: `TestDecidedFinishFreesRoster`. The loser told by its CAS had the delay on `main` | A real bucket. For a run given back, only that the attempt stayed in flight was shown, not a waiter held |
+| Owner's code review of #89: a FINISH with no manifest reported an outcome | #89, open. §1, the details under the table, and §3, the invariant. BoltDB's stale FINISH had the same fault, found from the review | By test, in #89: `TestArchivedWinnerLeavesNoOutcome`, `TestFinishedElsewhereLeavesNoOutcome` on both backends. Without a sweep both fail on `main` too | A real bucket |
 | Mine: a stop behind the FINISH loses the run metric | #89, open. §3, the run metric behind a stop | By test, in #89: `TestSweepBehindFinishKeepsOutcome`, and `TestShutdownBehindFinishKeepsOutcome` on both backends. Before the fix, on `8751cd1` and `009be7e` (the sweep) | A real bucket |
 
 The reproductions were throwaway tests, run with `-race` and deleted, except where a row names the
