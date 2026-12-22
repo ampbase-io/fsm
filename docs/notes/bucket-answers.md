@@ -8,9 +8,9 @@ only by our own choice. These are the answers of a real bucket, measured on 2026
 | **Bucket** | Single-region, by the owner's statement. Two APIs agree. S3's `GetBucketLocation` answers the one region `iad`, as measured here. Tigris's management API lists the bucket with regions `["iad"]`, type Regular, private, as read by the lead through the owner's Tigris connector on 2026-12-22, not by this test |
 | **Endpoint** | `https://t3.storage.dev`, path-style, from one machine outside the bucket's region and through its HTTPS proxy |
 | **How** | `TestBucketAnswers` (`objstore_answers_test.go`), which records the response before the SDK interprets it. Retries are off |
-| **Runs** | Two, the same day. For the first the key could not read the lifecycle configuration; the owner then gave it the Admin role on the bucket. Every other answer was the same in both |
+| **Runs** | Three, the same day. The key could read the lifecycle configuration only in the second, which followed the owner giving it the Admin role on the bucket. Every other question asked more than once was answered the same each time. The ETag and missing-bucket questions were asked only in the third |
 | **Volume** | In each run: each question 3 times with the leader-routing header and 3 times without; each read-back 50 times with and 50 without |
-| **Left behind** | Nothing: 236 objects a run under a prefix of its own, deleted, and a listing of it is empty. The bucket was empty before, and is not versioned |
+| **Left behind** | Nothing: 236 objects in each of the first two runs and 242 in the third, each run under a prefix of its own, deleted, and a listing of it is empty. The bucket was empty before, and is not versioned |
 
 **Result.** Every answer is one that #92, #104, #110, #111 and #116 expect. There is one mismatch, on
 `main` and on the branches without #104: a PUT with `If-Match` to a key that is gone answers 404, and
@@ -30,6 +30,9 @@ Each was the same every time, with the header and without.
 | PUT `If-None-Match: *`, key exists | 412 `PreconditionFailed` |
 | PUT `If-None-Match: *`, key never written | 200 |
 | GET, key never written or deleted | 404 `NoSuchKey` |
+| GET and LIST, a bucket that does not exist | **404 `NoSuchBucket`** |
+| The ETag of a PUT, 600 to 4,097 bytes, 400 writes | **The MD5 of the body** |
+| The same bytes written again: over themselves, after other bytes, and after a delete | **The first ETag again** |
 | HEAD, key never written or deleted | 404 with no body, so no code. The backend sends no HEAD |
 | DELETE `If-Match`, key never written or deleted | 404 `NoSuchKey` |
 | DELETE `If-Match`, key exists with another ETag | 412 `PreconditionFailed` |
@@ -37,7 +40,7 @@ Each was the same every time, with the header and without.
 | DELETE, key never written or deleted | 204 |
 | GET after a create and after an overwrite, 600 and 4,096 bytes, 400 reads a run | 200 with the body and ETag just written, every time. No empty body and no older one |
 | `GetBucketLifecycleConfiguration`, no rule set, a key with the Admin role | **404 `NoSuchLifecycleConfiguration`** |
-| The same, before the key had that role | 403 `AccessDenied` |
+| The same, a key without that role | 403 `AccessDenied` |
 | `GetBucketLocation` | 200, `iad` |
 | `HeadBucket` | 200. No header names a region or location type |
 
@@ -48,11 +51,11 @@ Each was the same every time, with the header and without.
 | **#92** A listing page without `KeyCount` or `IsTruncated` is refused, so a provider that omits one could never start on a fresh prefix | **Holds.** Both were on every page, the empty prefix included |
 | **#92** A page names a token exactly when there is more, and a repeated token is a fault | **Holds** |
 | **#92** An empty page can say there is more | **Not seen.** Nothing here makes a bucket answer that way, and the handling costs nothing if it never does |
-| **#92, #104, #110** A 200 with an empty body is a failure of storage, never "no record" | **Consistent.** None in 800 reads, so refusing one refuses no ordinary answer |
+| **#92, #104, #110** A 200 with an empty body is a failure of storage, never "no record" | **Consistent.** None in 1,200 reads, so refusing one refuses no ordinary answer |
 | **#104** A write under an ETag whose object is gone answers 404 or 412, and either is a refusal | **Holds.** It is 404 |
 | **#110** A missing roster is a 404 on GET, and a roster that goes between the read and the write is read again | **Holds**, through #104's `isUpdateRefused` |
 | **#111** `StartAfter` resumes a listing, together with continuation tokens. It had only been tried on the fake | **Holds**, whether or not the key it names exists |
-| **#116** A missing event is `NoSuchKey`, not a bare 404 | **Holds.** What a missing *bucket* answers was not asked |
+| **#116** A missing event is `NoSuchKey`, not a bare 404 | **Holds.** A missing *bucket* is `NoSuchBucket`, so the code tells the two apart and the status does not |
 
 **The mismatch: `putIfMatch` without #104.** It maps only a 412 to `errEtagMismatch`, which makes
 `casManifest` and `casQueue` read the object again. On this bucket the object having gone is a 404, so
@@ -71,6 +74,15 @@ nothing here seems worth a change of its own.
 missing key, and a bare 404 to a GET. #104 adds the 404 for the PUT as an option
 (`MissingNotFound`), and #116 adds the `NoSuchKey`. Once both are in, 404 `NoSuchKey` should be the
 default for all three, since it is what the provider does.
+
+**Two more things the fake does not show.** Both are by reading the fake.
+
+- **Its ETags never repeat.** They count writes to the key, where Tigris's are the MD5 of the body. So a
+  test on the fake cannot catch a conditional write or delete that an old ETag lets through because the
+  same bytes came back. `If-Match` proves what an object holds, not that nobody wrote it since. This is
+  the rule for `deleteUnchanged` in CLAUDE.md, and it applies to a conditional PUT too. The MD5 was
+  measured only for single PUTs; a multipart upload was not asked, and the backend makes none.
+- **It has no missing bucket.** It takes a request for another bucket as one for a key it does not hold.
 
 ## The lifecycle question
 
