@@ -312,7 +312,7 @@ func (s *objectStore) newestEntries(ctx context.Context, resourceType, resourceI
 		for _, object := range page {
 			key := aws.ToString(object.Key)
 			if key <= last {
-				unusable = fmt.Errorf("list objects with prefix %s: unusable answer: key %q comes after %q", prefix, key, last)
+				unusable = fmt.Errorf("list objects with prefix %s: unusable answer: key %q does not sort after %q, the one before it", prefix, key, last)
 				return false
 			}
 			last = key

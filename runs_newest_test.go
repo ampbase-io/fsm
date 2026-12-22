@@ -19,7 +19,8 @@ import (
 )
 
 // TestRunsNewest: a limit takes the newest runs of an id over every type and action, unfinished
-// runs among them by when they started, each once and oldest first.
+// runs among them by when they started, each once and oldest first. Finished runs enough to fill the
+// limit do not hide an unfinished one that is newer.
 func TestRunsNewest(t *testing.T) { runBackends(t, testRunsNewest) }
 
 func testRunsNewest(t *testing.T, b *backend) {
@@ -27,10 +28,11 @@ func testRunsNewest(t *testing.T, b *backend) {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 
-	entered, block := make(chan struct{}, 2), make(chan struct{})
+	entered, block := make(chan struct{}, 3), make(chan struct{})
 	defer close(block)
 	holdFirst := blockingFSM(t, m, "hold-first", entered, block)
 	holdLater := blockingFSM(t, m, "hold-later", entered, block)
+	holdLast := blockingFSM(t, m, "hold-last", entered, block)
 	order, _, err := m.Register[orderReq, orderResp]("order").
 		Start("created", func(context.Context, *Request[orderReq, orderResp]) (*Response[orderResp], error) { return nil, nil }).
 		End("done").
@@ -64,13 +66,30 @@ func testRunsNewest(t *testing.T, b *backend) {
 		}
 	}
 	const id = "newest-1"
-	started(holdFirst(ctx, id, NewRequest(&orderReq{}, &orderResp{})))
+	first := started(holdFirst(ctx, id, NewRequest(&orderReq{}, &orderResp{})))
 	finished(order(ctx, id, NewRequest(&orderReq{}, &orderResp{})))
 	finished(gadget(ctx, id, NewRequest(&gadgetReq{}, &gadgetResp{})))
-	started(holdLater(ctx, id, NewRequest(&orderReq{}, &orderResp{})))
+	finished(order(ctx, id, NewRequest(&orderReq{}, &orderResp{})))
+	later := started(holdLater(ctx, id, NewRequest(&orderReq{}, &orderResp{})))
 	finished(gadget(ctx, id, NewRequest(&gadgetReq{}, &gadgetResp{})))
+	last := started(holdLast(ctx, id, NewRequest(&orderReq{}, &orderResp{})))
 	finished(order(ctx, "newest-2", NewRequest(&orderReq{}, &orderResp{})))
-	want = want[:5]
+	want = want[:7]
+
+	// What the limits below are about: the finished runs of the order type fill a limit of one or
+	// two, and unfinished runs of that type are newer.
+	eventually(t, 5*time.Second, func() bool {
+		active, err := m.Active(ctx, id)
+		if err != nil || len(active) != 3 {
+			return false
+		}
+		for key := range active {
+			if key.Version != first && key.Version != later && key.Version != last {
+				return false
+			}
+		}
+		return true
+	}, "want exactly the three held runs unfinished")
 
 	admin := &adminServer{m: m}
 	overRPC := func(newest uint32) []ulid.ULID {
@@ -104,6 +123,24 @@ func testRunsNewest(t *testing.T, b *backend) {
 	for _, n := range []int{0, -1} {
 		if got, err := m.Runs(ctx, id, WithNewest(n)); err == nil {
 			t.Errorf("the newest %d = %v and no error", n, got)
+		}
+	}
+}
+
+// TestNewestRunIsUnfinished: the object store's own answer has the unfinished run in it when the
+// entries alone fill the limit, and drops the oldest finished run for it.
+func TestNewestRunIsUnfinished(t *testing.T) {
+	t.Parallel()
+	h := newLeaseHarness(t)
+	s := h.store("node-a", 10*time.Second)
+	entries := storedEntries(t, h.s3, s, "live-1", 3)
+	run := startRun(t, s, "live-1")
+
+	all := append(entries, run.StartVersion)
+	for n := 1; n <= len(all); n++ {
+		want := all[len(all)-n:]
+		if got, err := s.Runs(context.Background(), run.TypeName, run.ID, n); err != nil || !slices.Equal(got, want) {
+			t.Errorf("the newest %d = %v, %v; want %v", n, got, err, want)
 		}
 	}
 }

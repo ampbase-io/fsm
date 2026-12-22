@@ -519,7 +519,8 @@ type runsOptions struct {
 }
 
 // WithNewest limits Runs to the n newest runs, by when they were started, still oldest first. An n
-// below one is an error.
+// below one is an error, zero included: leave the option out for every run. In the RPC's request
+// zero does mean every run.
 //
 // An unfinished run counts like any other, so one older than the n newest is left out: Active lists
 // those. Fewer than n versions are all there are; to learn whether n are, ask for one more. The
