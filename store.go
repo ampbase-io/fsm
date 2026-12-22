@@ -1204,36 +1204,41 @@ func (s *boltStore) History(ctx context.Context, runVersion ulid.ULID) (*fsmv1.H
 // RunResult returns the run's marshaled response from the FINISH record, written into the
 // archive at completion so it is available as soon as WaitRun returns.
 func (s *boltStore) RunResult(ctx context.Context, runVersion ulid.ULID) ([]byte, error) {
-	// Asked before the record is read, so that a run without one was unfinished when asked. A row is
-	// not enough to go by: a finished run's stays.
-	unfinished, err := s.unfinished(runVersion)
-	if err != nil {
-		return nil, err
+	result, err := responseFromHistory(s.History(ctx, runVersion))
+	if !errors.Is(err, ErrFsmNotFound) {
+		return result, err
 	}
 
-	result, err := responseFromHistory(s.History(ctx, runVersion))
-	if unfinished && errors.Is(err, ErrFsmNotFound) {
-		// Still going, or canceled before it began with its FINISH, which carries no response, on its
-		// way: cancelPending releases the run's waiters first.
+	// A run without a record may be unfinished: still going, waiting to be resumed, or canceled before
+	// it began, when cancelPending releases its waiters ahead of its FINISH.
+	switch unfinished, err := s.unfinished(runVersion); {
+	case err != nil:
+		return nil, err
+	case unfinished:
 		return nil, nil
 	}
-	return result, err
+
+	// It may have finished since the first read. FINISH writes the record as it drops the run's ACTIVE
+	// entry, which makes this read conclusive.
+	return responseFromHistory(s.History(ctx, runVersion))
 }
 
-// unfinished reports whether the run is one this process knows of whose FINISH is not recorded.
+// unfinished reports whether an ACTIVE entry names the run. It reads them all, their keys being by
+// resource, and asks the database because a run waiting to be resumed is not in the index.
 func (s *boltStore) unfinished(version ulid.ULID) (bool, error) {
-	txn := s.memDB.Txn(false)
-	defer txn.Abort()
-
-	item, err := txn.First(fsmTable, idIndex, version.String())
-	if err != nil || item == nil {
-		return false, err
-	}
-	rs, ok := item.(runSnapshot)
-	if !ok {
-		return false, fmt.Errorf("unexpected type %T", item)
-	}
-	return s.active(rs.Run)
+	found := false
+	err := s.db.View(func(tx *bbolt.Tx) error {
+		cursor := tx.Bucket(activeBucket).Cursor()
+		for k, v := cursor.First(); k != nil && !found; k, v = cursor.Next() {
+			var active fsmv1.ActiveEvent
+			if err := proto.Unmarshal(v, &active); err != nil {
+				return fmt.Errorf("unmarshal active event %s: %w", k, err)
+			}
+			found = string(active.GetStartVersion()) == version.String()
+		}
+		return nil
+	})
+	return found, err
 }
 
 // responseFromHistory extracts a run's marshaled response from its history record. It takes

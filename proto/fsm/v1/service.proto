@@ -79,7 +79,8 @@ message WaitResponse {
   // halt_kind classifies error, as recorded: what a client switches on instead of the text.
   HaltKind halt_kind = 3;
 
-  // error_state is the transition the run halted in; empty on success.
+  // error_state is the transition the run halted in; empty on success, and when nothing that
+  // records it is left.
   string error_state = 4;
 }
 

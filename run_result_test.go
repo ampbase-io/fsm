@@ -285,6 +285,10 @@ type forgetful struct{ Store }
 
 func (forgetful) RunResult(context.Context, ulid.ULID) ([]byte, error) { return nil, ErrFsmNotFound }
 
+func (forgetful) History(context.Context, ulid.ULID) (*fsmv1.HistoryEvent, error) {
+	return nil, ErrFsmNotFound
+}
+
 // TestRPCWaitOutlivesTheResult verifies the RPC Wait still answers how a run ended when its result can
 // no longer be told.
 func TestRPCWaitOutlivesTheResult(t *testing.T) { runBackends(t, testRPCWaitOutlivesTheResult) }
@@ -317,14 +321,14 @@ func testRPCWaitOutlivesTheResult(t *testing.T, b *backend) {
 	if err != nil {
 		t.Fatalf("the RPC Wait: %v", err)
 	}
-	if resp.Msg.GetError() != "boom" || resp.Msg.GetErrorState() != "one" || resp.Msg.GetResult() != nil {
+	if resp.Msg.GetError() != "boom" || resp.Msg.GetHaltKind() != fsmv1.HaltKind_HALT_KIND_ABORT || resp.Msg.GetResult() != nil {
 		t.Errorf("the RPC Wait answered %v, want the halt and no result", resp.Msg)
 	}
 }
 
-// TestRunResultWhileACancelIsRecorded verifies a BoltDB run canceled before it began, whose waiters are
-// released before its FINISH is written, is not reported unknown in between.
-func TestRunResultWhileACancelIsRecorded(t *testing.T) {
+// TestRunResultBeforeTheFinish verifies a BoltDB run whose FINISH is still to be written is not reported
+// unknown, neither canceled before it began, when its waiters are released first, nor with no row.
+func TestRunResultBeforeTheFinish(t *testing.T) {
 	ctx := context.Background()
 	m := newTestManager(t)
 	s := m.store.(*boltStore)
@@ -344,5 +348,13 @@ func TestRunResultWhileACancelIsRecorded(t *testing.T) {
 	}
 	if result, err := s.RunResult(ctx, run.StartVersion); err != nil || result != nil {
 		t.Errorf("RunResult = %q, %v; want none and no error", result, err)
+	}
+
+	// Nor is one a restart, or a resume that failed, left out of the index.
+	if err := s.ForgetRun(run); err != nil {
+		t.Fatal(err)
+	}
+	if result, err := s.RunResult(ctx, run.StartVersion); err != nil || result != nil {
+		t.Errorf("with no row RunResult = %q, %v; want none and no error", result, err)
 	}
 }
