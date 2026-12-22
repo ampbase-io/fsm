@@ -91,17 +91,21 @@ func (s *objectStore) checkKeysFit(run Run) error {
 	return fmt.Errorf("%w: the run needs a %d-byte key and storage's limit is %d", ErrIDTooLong, len(longest), maxKeyBytes)
 }
 
+// errEntryUnusable reports a resource entry whose key names no run, or a run another entry already
+// names. The library writes neither, and reading it again finds the same.
+var errEntryUnusable = errors.New("unusable resource entry")
+
 // entryVersion is the run a resource entry's key names. The action after it may be empty, because
 // an FSM may be registered under an empty one: whatever runEntryKey writes has to be readable, or
 // one such run fails every query of its resource for good.
 func entryVersion(key, prefix string) (ulid.ULID, error) {
 	segment, action, ok := strings.Cut(strings.TrimPrefix(key, prefix), "/")
 	if !ok || strings.Contains(action, "/") {
-		return ulid.ULID{}, fmt.Errorf("malformed resource entry %s", key)
+		return ulid.ULID{}, fmt.Errorf("%w: malformed key %s", errEntryUnusable, key)
 	}
 	inverted, err := ulid.ParseStrict(segment)
 	if err != nil {
-		return ulid.ULID{}, fmt.Errorf("malformed resource entry %s: %w", key, err)
+		return ulid.ULID{}, fmt.Errorf("%w: malformed key %s: %w", errEntryUnusable, key, err)
 	}
 	return invertVersion(inverted), nil
 }
@@ -317,12 +321,13 @@ func (s *objectStore) LatestRun(ctx context.Context, resourceType, resourceID st
 // maxPageKeys is the most keys S3 puts on one page of a listing.
 const maxPageKeys = 1000
 
-// newestEntries is the resource's finished runs, newest first: the first so many when newest is
-// above zero, for no more pages than those take, or all of them. Entries are never deleted, so a
+// newestEntries is the resource's finished runs, newest first: at least the first so many when newest
+// is above zero, for no more pages than those take, or all of them. Entries are never deleted, so a
 // small page has no delete markers to step over.
 //
-// Which runs are the newest is read off the listing's order, so keys out of order are an error: a
-// wrong answer would look like a right one.
+// Which runs are the newest is read off the listing's order, so keys out of order are an error, and so
+// are two entries of one run, which would each take a place in the limit: a wrong answer would look
+// like a right one. Every page read is checked to its end, whatever the limit takes of it.
 func (s *objectStore) newestEntries(ctx context.Context, resourceType, resourceID string, newest int) ([]ulid.ULID, error) {
 	var pageSize *int32
 	if newest > 0 {
@@ -345,20 +350,24 @@ func (s *objectStore) newestEntries(ctx context.Context, resourceType, resourceI
 				unusable = fmt.Errorf("list objects with prefix %s: unusable answer: key %q does not sort after %q, the one before it", prefix, key, last)
 				return false
 			}
-			last = key
-
 			version, err := entryVersion(key, prefix)
 			if err != nil {
 				unusable = err
 				return false
 			}
-			entries = append(entries, version)
-			if len(entries) == newest {
+			if n := len(entries); n > 0 && version.Compare(entries[n-1]) >= 0 {
+				unusable = fmt.Errorf("%w: %s does not name an older run than %s, the one before it", errEntryUnusable, key, last)
 				return false
 			}
+			last = key
+			entries = append(entries, version)
 		}
-		return true
+		return newest == 0 || len(entries) < newest
 	})
+	if errors.Is(unusable, errEntryUnusable) {
+		s.instruments.violation(ctx, violationEntry)
+		s.logger.ErrorContext(ctx, "resource entry is unusable, leaving it", "error", unusable)
+	}
 	if err := cmp.Or(err, unusable); err != nil {
 		return nil, err
 	}

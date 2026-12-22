@@ -103,7 +103,8 @@ backend's distributed-execution design is the active work.
   under the index writer: `SetRunning` refuses any other run, and a FINISH from one writes nothing
   and drops only an incomplete row. A missing row is never the evidence — `ForgetRun` leaves one
   for a run whose start is still to dispatch it. An id may hold the key separator, so `Runs` asks
-  the event, not the key, whose run it is when the key has more parts than its form (`eventRun`).
+  the event, not the key, whose run it is when the key has more parts than its form (`eventRun`), and
+  holds either answer to `isEventUnder`, the one rule for what a run's event key is.
   `Active` holds the index writer across its scan,
   so it cannot seed a row for a run that finished meanwhile.
   A slice bbolt hands out is valid only inside its transaction: `bytes.Clone` one that leaves it. The
@@ -197,7 +198,8 @@ backend's distributed-execution design is the active work.
   it, a page that is not a whole answer (`listPages`, `usablePage`). A lock or link with no manifest
   is a START that has not made its run, and not a run; `ActiveRuns` alone reports the lock, in
   `RUN_STATE_UNSPECIFIED`. A limit on `Runs` (`WithNewest`) reads the newest entries off the
-  listing's order, so `newestEntries` refuses keys that are out of it; it reads every lock whatever
+  listing's order, so `newestEntries` refuses keys that are out of it and two entries of one run
+  (`errEntryUnusable`, reported as a violation), over the whole of each page it reads; it reads every lock whatever
   the limit, and an unfinished run older than the newest *n* is left out. Queries read locks through `readLocks`. `scanLocks` is the claim pass's:
   it skips a lock it cannot read and deletes terminal and stale ones, so never build a query on it.
   **`lockHolder` alone decides whether a lock is that of the run it names**: go from a lock to a
