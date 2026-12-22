@@ -3,7 +3,7 @@
 |              |                                                                                  |
 |--------------|----------------------------------------------------------------------------------|
 | **For**      | Row 9 of the [commit and discovery RFC](../rfc-object-storage-commit-and-discovery.md)'s implementation plan: stamped markers, compaction in place, history reconstruction, progress |
-| **Status**   | Design. Only the BoltDB fix is written (§8, a). §12 lists what is JP's to decide |
+| **Status**   | Written, as draft pull requests (§10). §12 lists what JP has decided and what is still open |
 | **Read at**  | `main` at `6435a1a`. Read-only: PR 92 (row 4) at `3b23a02`, the row 7 note (PR 93) at `37f855f`, PR 64 at `a6a4cb5` |
 
 "Reference" is `docs/rfc-object-storage-commit-and-discovery-reference.md`. **[R]** is a claim
@@ -15,8 +15,8 @@ bucket.
 
 1. **The BoltDB archive loop is worse than the known defect, and v0.1.0 has it.** It loses a run
    when a history write fails, as reported. Under load it also loses runs with no fault at all, and
-   crashes the process with SIGSEGV. It has nothing to do with format 2 and should be fixed first
-   (§8, defect a).
+   crashes the process with SIGSEGV. It has nothing to do with format 2. PR 97 fixes it on `main`;
+   v0.1.x is deferred (§8, defect a).
 2. The pass becomes: read the marker's run once, make its history and child records durable, delete
    its events, replace its manifest with a compact record, delete the marker. Every crash point is
    repaired by the marker still being there (§4).
@@ -151,13 +151,22 @@ The other things a key may hold:
 | absent | there | Writes the full record from both | Answered from both, as today | The manifest's |
 | absent | absent (a 404 for the key) | Writes a `reconstructed` record | ***history unavailable***, a new error | The manifest's |
 | absent | read fails, or does not parse | Leaves the marker | That error | The manifest's |
+| there, but not this run's | any | Leaves the run whole and the marker, logs an error and counts it | An error | The manifest's before archival, an error after |
+| absent | there, but not this run's | The same | An error | The manifest's |
 | read fails, or does not parse | any | Leaves the marker | That error | The manifest's |
 
 Today the third row leaves the run in `runs/` for good and `History` answers not-found **[T]**. An
 unreadable record is never rebuilt over.
 
+**Whose record it is has to be shown before anything is deleted.** The review of PR 111 put one run's
+record under another's key, and the pass deleted the only true account of the first. A record, and the
+FINISH event one is rebuilt from, must now agree with the manifest on the run's version, type, id and
+action, the end event, the outcome and the response, and in PR 116 on the final state. A compact record
+holds neither of the last two, so after archival they cannot be compared. `History` does not read the
+manifest, so it refuses another run's record but not one of this run with another outcome.
+
 After compaction, a missing history record means the operator's lifecycle rule removed it.
-`History` answers not-found. Today's read order stays: record, `runs/`, record again.
+`History` and `RunResult` answer not-found. Today's read order stays: record, `runs/`, record again.
 
 ## 6. Readers of a compact record
 
@@ -233,7 +242,8 @@ empty, unknown, failed by step) and gauges for the oldest due marker and the swe
   archived as a success **[R]**.
 
 **Placement: not row 9's design. Its own pull request, first, with no change to what is stored.**
-It is written: PR 97, and PR 98 for v0.1.x. Copy each key inside its transaction. Delete a run's records only after the history transaction that
+It is written: PR 97. PR 98 has it for v0.1.x and stays an untouched draft, since JP has stopped work
+on that line. Copy each key inside its transaction. Delete a run's records only after the history transaction that
 holds it has committed. Check every error. Leave a run whose end event is missing. `store.go` is
 identical on `release/v0.1`, so the fix applies there as it is.
 
@@ -247,7 +257,7 @@ is refused until a claim scan reaps the lock. That scan needs a node that regist
 terminal record and reaps the lock itself. This was tested with a hand-written record **[T]**. The
 pass does not need to touch the lock.
 
-For v0.1.x, and only if JP agrees (§12, 2), `reapRun` can call `releaseLock` before it deletes the manifest: one GET and one
+Deferred with the rest of v0.1.x: `reapRun` could call `releaseLock` before it deletes the manifest: one GET and one
 conditional DELETE per run.
 
 ### c. A halted run's `RunResult` changes when it is archived
@@ -312,7 +322,7 @@ table changed, and the root test suite passed **[T]**.
   recorded**, by any version:
   the CANCEL event carries none (the third row). The rule keeps that. A transition that means to
   explain a refusal has to do it in an earlier transition's response, or in the error.
-- v0.1.x can take both changes as they are.
+- v0.1.x could take both changes as they are. Deferred.
 
 **Placement: PR 117, against `main`**, since the review of PR 111 asked for the final response to be
 persisted at FINISH. PR 111 needs it, and no longer keeps halted runs unarchived. PR 117 also clears
@@ -366,16 +376,26 @@ points meet:
 
 | # | Pull request | Needs | Generation |
 |---|---|---|---|
-| 1 | BoltDB archive: loss and crash (defect a). Candidate for v0.1.x | — | — |
+| 1 | BoltDB archive: loss and crash (defect a) | — | — |
 | 2 | Every FINISH carries the last recorded response, and its CAS puts it on the manifest (defect c) | row 4 | +1: what a manifest holds changes |
-| 3 | Every reader accepts a compact record. `RunResult`'s not-found waits for question 4. Nothing writes one yet | — | — |
+| 3 | Every reader accepts a compact record. Nothing writes one yet | — | — |
 | 4 | The stamp, its field and the marker at FINISH. The present pass reads the new field and deletes the marker it names | 7 | +1 |
 | 5 | The marker-driven pass: compaction, the child step, progress, metrics (defect b) | 3, 4 | +1 |
 | 6 | Reconstruction, the flag, *history unavailable* | 2; edits the same code as 5 | +1 |
+| 7 | `RunResult` answers not-found for a run nothing is recorded of (question 4) | 2 | — |
 
-Written so far, all drafts: 1 is PR 97, and PR 98 for v0.1.x; 3 is PR 103; 4 and 5 are together in PR
-111, at generation 1006; 2 is PR 117; 6 is PR 116, stacked on 111, at 1007. PR 111 starts its sweeps at the oldest
-marker, as the reference says, until question 5 is ruled on.
+All are written, as drafts: 1 is PR 97, 2 is PR 117, 3 is PR 103, 4 and 5 are together in PR 111, 6 is
+PR 116 and 7 is PR 120. PR 111 starts its sweeps at the oldest marker, as the reference says, until
+question 5 is ruled on.
+
+**Order and generations (JP).** One line: 92, 96, 105, 104, 110, 111, 116. Generations follow it, and one
+given to a layout is never used for another, on an unmerged branch either: 111 takes 1010 and 116 takes
+1011. Until PR 110 is merged into them they still say 1006 and 1007.
+
+**From the schema review (PR 115), agreed:** the compact record keeps `generation`, `queue` and
+`exclusive`; `HistoryEvent.reconstructed` is 3; `RunManifest.final_state` is 36, as 35 is row 6's;
+`completed_at` is retired by reserving both its number, 27, and its name, with a way left to decode it
+from a format 1 manifest for the migration.
 
 ## 11. Tests
 
@@ -414,23 +434,26 @@ Today's tests that assert a missing manifest after archival, and
 
 ## 12. Decisions, and what was not checked
 
-| # | Question for JP | Recommendation |
+| # | Question for JP | Decision, or recommendation while it is open |
 |---|---|---|
-| 1 | Release the BoltDB fix (defect a) as v0.1.1, before any of row 9? | **Yes.** v0.1.0 can crash the process and lose runs |
-| 2 | Backport the small lock fix (defect b) to v0.1.x? | **Yes.** Two requests per archived run |
-| 3 | A halted run's `RunResult` is the last response it recorded, on both backends, before and after archival (§8, c)? | **Yes**, on `main` and on v0.1.x. ampbase decides from it whether a deploy was refused, and archival loses it today. **Ruled for `main`: PR 117.** v0.1.x is held |
-| 3a | A successful FINISH puts its response on the manifest, on `main` and on v0.1.x? | **Yes**, both. All of ampbase's calls can read the wrong response today. **Ruled for `main`: PR 117.** v0.1.x is held |
-| 4 | `RunResult` answers not-found, not nil, for an archived run whose history has expired or a run that never existed? | **Yes**, on `main`. By the lead's reading, ampbase returns it as a failed read and never asks about old runs |
+| 1 | Release the BoltDB fix (defect a) as v0.1.1, before any of row 9? | **Deferred.** JP has stopped v0.1.x, and no v0.1.1 is planned |
+| 2 | Backport the small lock fix (defect b) to v0.1.x? | **Deferred**, with v0.1.x |
+| 3 | A halted run's `RunResult` is the last response it recorded, on both backends, before and after archival (§8, c)? | **Decided: yes**, on `main`. PR 117. v0.1.x is deferred |
+| 3a | A successful FINISH puts its response on the manifest? | **Decided: yes**, on `main`. PR 117. v0.1.x is deferred |
+| 4 | `RunResult` answers not-found, not nil, for an archived run whose history has expired or a run that never existed? | **Decided: yes.** PR 120, both backends. The RPC `Wait` still answers the outcome |
 | 5 | Sweeps start at a random marker, where the reference says the oldest? | **Yes.** Otherwise more workers mostly repeat each other |
 | 6 | Keep `ArchiveDisabled`, documented as needing at least one node without it? | **Yes** |
 | 7 | An archived run answers a late finisher `errRunSettled`, ahead of the fence check? | **Yes.** It is what `main` answers now |
 | 8 | Leave the abort branch to whichever of rows 6 and 9 lands second? | **Yes** |
 | 9 | Correct the reference for §9 in a docs change of its own? | **Yes**, once these are ruled on |
 
+Questions 5 to 9 are open.
+
 **Not checked:**
 
-- A real bucket, for anything here. The design's request counts are arithmetic, and its latency and
-  capacity are unknown.
+- A real bucket, by this row. Row 1's run on Tigris (PR 118) measured two answers it relies on: a GET
+  of a missing key is 404 `NoSuchKey`, and `StartAfter` works. The design's request counts are
+  arithmetic, and its latency and capacity are unknown.
 - §6 was tested with hand-written records. PR 111 has since built §4 and §7, on the fake only.
 - How often the BoltDB crash happens at the loop's normal pace. The fix (PR 97) ended it under the
   stress test: 60 failures in 60 runs before, none in 60 after.
