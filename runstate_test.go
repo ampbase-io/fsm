@@ -37,12 +37,20 @@ func completingStart(t *testing.T, m *Manager, action string) (Start[orderReq, o
 	return start, resume
 }
 
-// crossManagerTimings expires leases quickly while suppressing heartbeats and the periodic
-// claim pass, so a second manager's explicit Resume is the deterministic takeover path.
-func crossManagerTimings(cfg *ObjectStorageConfig) {
-	cfg.LeaseTimeout = 250 * time.Millisecond
-	cfg.HeartbeatPeriod = time.Hour
-	cfg.ClaimInterval = time.Hour
+// crossManagerTimings lets the first manager's lease run out and suppresses the periodic claim pass,
+// so a second manager's explicit Resume is the deterministic takeover path. Later managers renew
+// theirs, or a slow one would stop the run it took over.
+func crossManagerTimings() func(*ObjectStorageConfig) {
+	nodes := 0
+	return func(cfg *ObjectStorageConfig) {
+		nodes++
+		cfg.LeaseTimeout = 250 * time.Millisecond
+		cfg.ClaimInterval = time.Hour
+		cfg.HeartbeatPeriod = 50 * time.Millisecond
+		if nodes == 1 {
+			cfg.HeartbeatPeriod = time.Hour
+		}
+	}
 }
 
 // takeOver starts a blocking run on a first manager, lets its lease expire, and completes the
@@ -87,7 +95,7 @@ func takeOver(t *testing.T, b *backend, action, id string) (m1 *Manager, version
 // the first manager's Wait must observe the completion instead of parking on local state that
 // will never change.
 func TestObjectWaitCrossManager(t *testing.T) {
-	b := newObjectBackendWith(t, crossManagerTimings)
+	b := newObjectBackendWith(t, crossManagerTimings())
 
 	m1, version, release := takeOver(t, b, "xwait", "cross-1")
 	defer release()
@@ -102,7 +110,7 @@ func TestObjectWaitCrossManager(t *testing.T) {
 // TestObjectWaitByIDCrossManager covers id resolution once the resource lock is gone: the
 // completed run must be found through its resource entry and report its outcome.
 func TestObjectWaitByIDCrossManager(t *testing.T) {
-	b := newObjectBackendWith(t, crossManagerTimings)
+	b := newObjectBackendWith(t, crossManagerTimings())
 
 	m1, _, release := takeOver(t, b, "xwaitid", "cross-2")
 	defer release()

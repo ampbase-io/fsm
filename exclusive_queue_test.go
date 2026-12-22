@@ -128,7 +128,7 @@ func TestExclusiveQueueAdmitsOneIDAtATime(t *testing.T) {
 // TestExclusiveQueueHeldAcrossTakeover verifies the lock outlives its owner: when a peer takes the
 // run over, a start on the id is still refused, and succeeds once the run finishes.
 func TestExclusiveQueueHeldAcrossTakeover(t *testing.T) {
-	b := newObjectBackendWith(t, crossManagerTimings)
+	b := newObjectBackendWith(t, crossManagerTimings())
 	ctx := context.Background()
 
 	entered := make(chan struct{}, 2)

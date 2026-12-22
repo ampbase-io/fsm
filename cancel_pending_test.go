@@ -241,6 +241,10 @@ func TestCancelLeavesExpiredStartedRunToTakeover(t *testing.T) {
 		// The owner, whose lease lapses, and the node the cancel lands on: neither extends nor claims.
 		cfg.HeartbeatPeriod = time.Hour
 		cfg.ClaimInterval = time.Hour
+		if nodes == 2 {
+			// It judges the owner after that lapse, so its own registration must outlast it.
+			cfg.LeaseTimeout = 2 * time.Hour
+		}
 	})
 
 	owner, _ := b.newManager(nil)
