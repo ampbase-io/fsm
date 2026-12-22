@@ -246,6 +246,10 @@ A consumer that already operates an S3 client — with its own credentials, retr
 middleware — passes it as `ObjectStorageConfig.Client` and the library uses it as is; `Endpoint`
 and `Region` are then the client's. The client must address the bucket path-style.
 
+v0.1.x cannot run on a prefix a later version uses. From v0.1.1 `New` returns an error when the
+prefix holds the later version's `format` object; if that object cannot be read, it logs a warning
+and starts. v0.1.0 does not look.
+
 A run whose persisted request no longer decodes with the registered definition cannot be
 resumed. The node that fails it releases the run and leaves it for ten lease timeouts (five
 minutes at the default) before trying again, while peers try on their own schedules; a restart

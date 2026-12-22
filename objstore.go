@@ -184,6 +184,11 @@ type objectStore struct {
 }
 
 func newObjectStore(ctx context.Context, logger *slog.Logger, instruments *instruments, cfg *ObjectStorageConfig, nodeID string, bus EventBus, queues map[string]int) (*objectStore, error) {
+	// The store reads its own copy: the format check below is of one bucket and prefix, and a caller
+	// that changed its config later would otherwise move the store to one nobody checked.
+	own := *cfg
+	cfg = &own
+
 	if cfg.Bucket == "" {
 		return nil, errors.New("object storage bucket is required")
 	}
@@ -207,6 +212,11 @@ func newObjectStore(ctx context.Context, logger *slog.Logger, instruments *instr
 		queues:      queues,
 		leases:      map[ulid.ULID]lease{},
 		finishes:    map[ulid.ULID]*runFinish{},
+	}
+
+	// Before the first goroutine and the first write: a refused store leaves nothing behind.
+	if err := s.refuseNewerFormat(ctx); err != nil {
+		return nil, err
 	}
 
 	// The archive loop reclaims completed runs past retention. It is store-scoped (it only
