@@ -586,18 +586,26 @@ func (s *objectStore) beginRelease(token *acquisition) bool {
 	return s.advance(token, releaseBegun)
 }
 
-// releaseLease gives token's lease back: the manifest's owner cleared under the fence, then the
-// queue admission, then the slot, which stays taken for retryAfter so this node does not claim
-// the run again at once. It reports whether the release was this call's to make, and hands back
-// the manifest when the run turned out to be finished: nothing is written to it then, and no
-// retry is paced, since a finished run is claimable by nobody.
-func (s *objectStore) releaseLease(ctx context.Context, token *acquisition, retryAfter time.Duration) (settled *fsmv1.RunManifest, began bool) {
+// releaseLease gives token's lease back: the manifest first, then the queue admission, then the
+// slot, which stays taken for retryAfter so this node does not claim the run again at once.
+func (s *objectStore) releaseLease(ctx context.Context, token *acquisition, retryAfter time.Duration) {
+	settled, began := s.releaseManifest(ctx, token)
+	if !began {
+		return
+	}
+	s.endRelease(ctx, token, settled, retryAfter)
+}
+
+// releaseManifest begins token's release and clears the manifest's owner under the fence. It
+// reports whether the release was this call's to begin, and hands back the manifest when the run
+// turned out to be finished: nothing is written to it then. The caller of a release that began
+// ends it, with endRelease unless the queue admission is someone else's to free.
+func (s *objectStore) releaseManifest(ctx context.Context, token *acquisition) (settled *fsmv1.RunManifest, began bool) {
 	if !s.beginRelease(token) {
 		return nil, false
 	}
-	version := token.version
 
-	manifest, err := s.casManifest(ctx, version, func(m *fsmv1.RunManifest) error {
+	manifest, err := s.casManifest(ctx, token.version, func(m *fsmv1.RunManifest) error {
 		if manifestTerminal(m) {
 			return errManifestNoChange
 		}
@@ -609,26 +617,28 @@ func (s *objectStore) releaseLease(ctx context.Context, token *acquisition, retr
 		return nil
 	})
 	if err != nil && !errors.Is(err, ErrLeaseLost) && !errors.Is(err, ErrFsmNotFound) {
-		s.logger.ErrorContext(ctx, "failed to release lease", "error", err, versionAttr(version))
+		s.logger.ErrorContext(ctx, "failed to release lease", "error", err, versionAttr(token.version))
 	}
-
-	// Free the captured admission before allowing a local retry.
-	if token.queue != "" {
-		err = s.releaseQueued(ctx, token.queue, version)
-		if err != nil {
-			s.logger.ErrorContext(ctx, "failed to release queue slot", "error", err, versionAttr(version), "queue", token.queue)
-		}
-	}
-	if manifestTerminal(manifest) {
-		s.advance(token, releaseEnded)
-		return manifest, true
-	}
-	if retryAfter > 0 {
-		time.AfterFunc(retryAfter, func() { s.advance(token, releaseEnded) })
+	if !manifestTerminal(manifest) {
 		return nil, true
 	}
+	return manifest, true
+}
+
+// endRelease ends a release that releaseManifest began: the captured queue admission is freed
+// before the slot, so a local retry cannot reuse it, and the slot is kept for retryAfter. A
+// settled run is claimable by nobody, so there is no retry to pace.
+func (s *objectStore) endRelease(ctx context.Context, token *acquisition, settled *fsmv1.RunManifest, retryAfter time.Duration) {
+	if token.queue != "" {
+		if err := s.releaseQueued(ctx, token.queue, token.version); err != nil {
+			s.logger.ErrorContext(ctx, "failed to release queue slot", "error", err, versionAttr(token.version), "queue", token.queue)
+		}
+	}
+	if settled == nil && retryAfter > 0 {
+		time.AfterFunc(retryAfter, func() { s.advance(token, releaseEnded) })
+		return
+	}
 	s.advance(token, releaseEnded)
-	return nil, true
 }
 
 // finishRetryInterval is how long a node leaves a run whose FINISH it could not confirm before

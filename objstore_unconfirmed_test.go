@@ -232,6 +232,98 @@ func TestUnconfirmedFinishFindsItCommitted(t *testing.T) {
 	}
 }
 
+// executingQueuedRun is executingRun for a run admitted to queue.
+func executingQueuedRun(t *testing.T, s *objectStore, id, queue string) Run {
+	t.Helper()
+	run := startQueuedRun(t, s, id, queue)
+	claimed, won := s.claimEntry(context.Background(), deployKey, scanOne(t, s))
+	if !won {
+		t.Fatal("expected the queued run claimed")
+	}
+	run.token = claimed.resource.token
+	if err := s.SetRunning(context.Background(), run); err != nil {
+		t.Fatalf("SetRunning: %v", err)
+	}
+	if !s.beginExecution(run.token) {
+		t.Fatal("failed to take the slot for the execution")
+	}
+	return run
+}
+
+// parkRosterPuts parks every PUT of queue's roster until the hold is released, and counts them.
+func parkRosterPuts(h *leaseHarness, s *objectStore, queue string) (held *fake.Held, puts *atomic.Int32) {
+	puts = &atomic.Int32{}
+	held = h.s3.Hold(func(r *http.Request) bool {
+		if r.Method != http.MethodPut || !strings.HasSuffix(r.URL.Path, s.queueKey(queue)) {
+			return false
+		}
+		puts.Add(1)
+		return true
+	})
+	return held, puts
+}
+
+// checkRosterFreed asserts version's entry left queue's roster, in one write.
+func checkRosterFreed(t *testing.T, s *objectStore, queue string, version ulid.ULID, puts *atomic.Int32) {
+	t.Helper()
+	q, _, err := s.getQueue(context.Background(), queue)
+	if err != nil {
+		t.Fatalf("getQueue: %v", err)
+	}
+	if findJob(q, version) != nil {
+		t.Errorf("the run kept its roster entry: %+v", q.GetJobs())
+	}
+	if got := puts.Load(); got != 1 {
+		t.Errorf("the roster was written %d times, want once", got)
+	}
+}
+
+// TestReconciledFinishCompletesBeforeRoster verifies a FINISH that learns it won from the
+// reconciling read releases its waiters before it frees its queue slot, as one confirmed by its
+// CAS does. The roster write is the cleanup's, after the lock and the history record, and the
+// only one: the release that did the reading leaves the roster alone.
+func TestReconciledFinishCompletesBeforeRoster(t *testing.T) {
+	h := newLeaseHarness(t)
+	ctx := context.Background()
+	bus := fake.NewBus()
+	reads := &manifestReads{}
+	s := h.faultyStore("worker", bus, map[string]int{"deploys": 1}, reads)
+	run := executingQueuedRun(t, s, "reconciled-queued-1", "deploys")
+
+	type result struct{ cause, err error }
+	finished := make(chan result, 1)
+	held, puts := parkRosterPuts(h, s, "deploys")
+	go func() {
+		cause, err := committedFinish(h, s, reads, run, func(n int) bool { return n == 1 })
+		finished <- result{cause, err}
+	}()
+	within(t, held.Arrived(), 5*time.Second, "the roster write")
+
+	if !published(bus, doneSubject(run.StartVersion)) {
+		t.Error("done was not published before the roster write")
+	}
+	// Shorter than leaseReleaseTimeout, which would let a release that blocks the waiter end.
+	waitCtx, cancel := context.WithTimeout(ctx, leaseReleaseTimeout/5)
+	defer cancel()
+	waited := s.WaitRun(waitCtx, run.StartVersion)
+	if _, err := s.readHistory(ctx, run.StartVersion); err != nil {
+		t.Errorf("the roster write came before the cleanup wrote history: %v", err)
+	}
+
+	held.Release()
+	got := within(t, finished, 5*time.Second, "the FINISH")
+	if got.err != nil {
+		t.Fatalf("the committed FINISH returned %v", got.err)
+	}
+	if !errors.Is(waited, got.cause) {
+		t.Errorf("a waiter got %v with the roster write in flight, want the original error by identity", waited)
+	}
+	checkRosterFreed(t, s, "deploys", run.StartVersion, puts)
+	if got := slot(s, run.StartVersion); got != leaseUnwinding {
+		t.Errorf("slot is %v, want leaseUnwinding", got)
+	}
+}
+
 // TestReconciledFinishSurvivesFailedHistory verifies a FINISH that learns it won from the
 // reconciling read is finished for its finisher as one confirmed by its CAS is: a history record
 // it then cannot write is not an error for the finisher's retry to run the finalizers on.

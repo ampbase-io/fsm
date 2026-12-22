@@ -691,10 +691,24 @@ func unconfirmed(err error) bool {
 // never the slot: a heartbeat may already have ended the lease of a run it found finished.
 // Otherwise the run is not finished, or nothing could be read: the run's own goroutine has
 // given its lease back and reports it lost, and a settle reports why it failed.
+//
+// Only a release this call began is its to end. A winner's leaves the queue admission to
+// cleanUpFinished, which frees it once the waiters are released, as for any winner.
 func (s *objectStore) reconcileFinish(ctx context.Context, run Run, token *acquisition, eventKey string, cause error) (*fsmv1.RunManifest, error) {
-	settled := s.settledAfter(ctx, run, token)
+	ctx, cancel := context.WithTimeout(ctx, leaseReleaseTimeout)
+	defer cancel()
+
+	settled, began := s.settledAfter(ctx, run, token)
+	won := settled != nil && string(settled.GetEndEventKey()) == eventKey
 	switch {
-	case settled != nil && string(settled.GetEndEventKey()) == eventKey:
+	case began && won:
+		s.advance(token, releaseEnded)
+	case began:
+		s.endRelease(ctx, token, settled, s.finishRetryInterval())
+	}
+
+	switch {
+	case won:
 		return settled, nil
 	case settled != nil:
 		return nil, errRunSettled
@@ -706,27 +720,25 @@ func (s *objectStore) reconcileFinish(ctx context.Context, run Run, token *acqui
 
 // settledAfter returns the terminal manifest of a run whose FINISH could not be confirmed, or
 // nil when the run is not finished or its manifest cannot be read. Only the run's own goroutine
-// gives the lease back on the way, so a peer can finish the run, and the release is then the
-// read. A settle only reads: its run never started, and the lease it holds may by now belong
-// to an execution that began under it, which a failure of the settle must not end.
-func (s *objectStore) settledAfter(ctx context.Context, run Run, token *acquisition) *fsmv1.RunManifest {
-	ctx, cancel := context.WithTimeout(ctx, leaseReleaseTimeout)
-	defer cancel()
-
+// gives the lease back on the way, so a peer can finish the run: the release is then the read,
+// and began reports one the caller has to end. A settle only reads: its run never started, and
+// the lease it holds may by now belong to an execution that began under it, which a failure of
+// the settle must not end.
+func (s *objectStore) settledAfter(ctx context.Context, run Run, token *acquisition) (settled *fsmv1.RunManifest, began bool) {
 	if !run.unstarted {
-		if settled, began := s.releaseLease(ctx, token, s.finishRetryInterval()); began {
-			return settled
+		if settled, began := s.releaseManifest(ctx, token); began {
+			return settled, true
 		}
 	}
 	manifest, _, err := s.getManifest(ctx, run.StartVersion)
 	if err != nil {
 		s.logger.WarnContext(ctx, "failed to read the manifest after an unconfirmed finish", "error", err, versionAttr(run.StartVersion))
-		return nil
+		return nil, false
 	}
 	if !manifestTerminal(manifest) {
-		return nil
+		return nil, false
 	}
-	return manifest
+	return manifest, false
 }
 
 // cleanUpFinished removes what a finished run no longer needs and writes its history record. It
