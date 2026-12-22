@@ -3,31 +3,37 @@
 | | |
 |---|---|
 | **For** | The owner's request for verification that runs on every pull request and continuously against `main`, with a model of the protocol outside the code |
-| **Status** | Design only, for review. No product code |
-| **Designed against** | `claude/liveness-row-6b` at `9af3a75`, the newest protocol code (storage generation 1012). `main` was at `077ff5d` |
+| **Status** | Design only. The architecture and the correction of the fake are approved; this revision answers the review of the guarantees |
+| **Designed against** | `claude/row-7-claim-scan-order-stacked` at `2d881f2`, the newest protocol code (storage generation 1016). The measurements were made at `9af3a75`, generation 1012 |
 | **Measured** | 2026-12-22, on a 4-core Linux container with go1.27.5, with throwaway code that is not in this pull request |
 | **Not run** | RustFS, MinIO and TLC. The session's permission checks refused to fetch them; see *Not checked* |
 
 ## Summary
 
 **Should RustFS replace the in-memory S3? No. But the worry behind the question is right, and the
-fake needs fixing now.** At `9af3a75` it differs from Tigris in ways that matter, and in one it is
+fake needed fixing first.** At `9af3a75` it differs from Tigris in ways that matter, and in one it is
 *stricter* than the real store, which is the direction that hides bugs. RustFS would not have shown
 that `DELETE` differs: by published reports it gives the fake's answer there, not Tigris's.
 
 The recommendation is:
 
 1. Hold the fake to **recorded Tigris answers** on every pull request, and ask Tigris again nightly.
-2. Add RustFS as a second real server, for the conformance questions first.
-3. Keep the fake for simulation, because only an in-process store works with virtual time.
+2. Measure it against real defects: the regression corpus, 24 bugs of this repository put back.
+3. Add RustFS as a second real server later, if it proves useful. It blocks nothing.
+4. Keep the fake for simulation, because only an in-process store works with virtual time.
 
 | Layer | Catches | Cannot catch | Order |
 |---|---|---|---|
-| 0. Conformance of the fake | A store model that lies | Anything about fsm itself | First |
-| 1. Bucket checker | Records that contradict each other, above all one that belongs to another run | Two executions of one run, a token that went backwards, lost progress | Second |
-| 2. Seeded simulation | Bad interleavings of the real code: crashes, lost answers, late writes | What the fake gets wrong; behaviour outside the scenarios written | Third |
+| 0. Conformance of the fake | A store model that lies | Anything about fsm itself | First: #129 |
+| Regression corpus | A layer that would not have found our own bugs | A kind of bug we have not had | Second |
+| 1. Bucket checker | Records that contradict each other, above all one that belongs to another run | Two executions of one run, a run that is stuck, a false answer to a caller | Third |
+| 2. Seeded simulation, with progress assertions and an operation record | Bad interleavings of the real code: crashes, lost answers, late writes, stranded runs, false answers | What the fake gets wrong; behaviour outside the scenarios written | Highest priority after those |
 | 3. TLA+ model | A protocol that is wrong however it is coded | Code that does not follow the protocol | Alongside 2 |
-| 4. Real bucket | What the provider really does, and what it costs | Rare interleavings | Nightly part after 0; the rest last |
+| 4. Real bucket | What the provider really does, and what it costs | Rare interleavings | Nightly part early; the weekly part last |
+
+**Approved as it stands: the fake.** The review approved correcting the fake against Tigris immediately. That
+is #129: MD5 ETags, 404 for a conditional delete of a missing key, `NoSuchBucket`, and the questions as
+a test over recorded answers. Nothing in this revision changes it, and it need not wait for this note.
 
 A prototype of layers 1 and 2 already works. It ran three whole `Manager`s in one process, in virtual
 time, with faults, and checked the bucket after every request. With an old bug put back (the
@@ -36,7 +42,9 @@ unconditional lock delete that `deleteUnchanged` replaced) it reported a live ru
 
 ## JP's question: RustFS or the in-memory S3
 
-### Where the fake is wrong today
+### Where the fake was wrong
+
+This is `9af3a75`, before #129.
 
 `TestBucketAnswers` (#118) and some further questions were asked of the fake at `9af3a75` and of the
 Tigris bucket. The other answers agreed.
@@ -69,9 +77,8 @@ bug: an audit found one.
 - **#128 audits every `If-Match` request for ETags that come back.** One object is exposed, the queue
   roster. An admission given up on can land after the queue has drained, and put a finished run back on
   it. On a queue of one, the next run then waits up to one lease timeout. Capacity is never exceeded.
-- **The fix belongs to #110**: a counter in the roster that every write raises. It was not in #110's
-  head, `e677b56`, when this was written.
-- **#128 adds `fake.S3.ContentETags`**, off by default, which gives the fake MD5 ETags.
+- **#110 has the fix, at `a10059d`**: `QueueFile.revision`, which every write raises.
+- **#129 corrects the fake** in the rows marked as mattering, and is stacked on #128.
 
 ### What RustFS would answer
 
@@ -129,20 +136,17 @@ between two requests, a held request or virtual time, and the fake can.
 
 **Design.** One list of questions, each a function of a client and a prefix that returns an answer
 (status, code, and facts such as "same ETag"). The answers are compared with
-`fsmtest/fake/testdata/answers-tigris.json`, a committed recording.
+`testdata/answers-tigris.json`, a committed recording.
 
 | Target | When | A difference |
 |---|---|---|
 | Fake | Every pull request | Fails, unless listed as deliberate with a reason |
-| RustFS, pinned by digest | Every pull request, in a job of its own | Fails, unless listed as a known RustFS difference |
+| RustFS, pinned by digest | Optional. Nightly at first, in a job that blocks nothing | Is reported. It may block once it has found something the other two did not |
 | Tigris | Nightly | Fails: the provider changed, or the recording is wrong |
 
 Questions to add to #118's: the first five rows of the table above, 16 concurrent creates, swaps and
 swaps against deletes, and key order over unusual characters. On both Tigris and the fake those races
 had exactly one winner in 30 of 30 rounds, and the listing was in byte order.
-
-**#118 will not compile once #111 lands.** Both declare the name `listed` in package `fsm`. One has
-to be renamed.
 
 ### Should the both-backends suite run on RustFS?
 
@@ -185,10 +189,38 @@ the rule's name. It goes in `internal/fsck`, with a small command, `cmd/fsmcheck
   bucket with a read-only key.
 - **It never skips a key it does not know.** An unknown prefix or an undecodable body is a violation.
 
-### Two kinds of rule
+### First, what the prefix is
 
-- **Always**: true after every single write, so any moment may be checked.
-- **Settled**: true once every node has stopped and repairs have run. Until then it is only reported.
+The checker reads `format` before anything else, because three legitimate states are not a format 2
+bucket in use. For each it says so and stops, and none is a violation:
+
+| It finds | It answers |
+|---|---|
+| no key at all | Empty. A worker's first write is the record (`openFormat`), so there is nothing to check |
+| no record, and other keys | Not checkable: a format 1 prefix, or a format 2 one that lost its record. A bucket cannot tell the two apart, so this fails only when the caller says the prefix is format 2, as every test does |
+| `MIGRATING` | An offline migration is under way. The rules do not hold until its verification has passed (Ref, *Invariants*) |
+| `ACTIVE`, of a generation this checker does not know | Not checkable |
+| `ACTIVE`, of its own generation | It applies the rules below |
+
+### When a rule applies
+
+"Always" was too strong for many rules. Each now has a condition, taken from the order of writes in the
+code at `2d881f2`:
+
+- **Always**: whenever the object itself exists.
+- **Once *X***: only when the named write is visible. Before it, the state is legal and the rule is silent.
+- **Settled**: after the recovery phase of layer 2, with every node that is still up idle.
+
+| Operation | Order of its writes, at `2d881f2` | In |
+|---|---|---|
+| First start on a prefix | the format record, before anything else | `openFormat` |
+| Register | `nodes-epoch`, then the node's record | `issueEpoch` |
+| START | lock; then event and parent link together; then `runs/<v>`, **the commit** | `writeStart` |
+| Abort | record in `runs/<v>`, **the commit**; then due marker; then lock delete. The starter's own abort deletes event and link between the last two | `abortStart`, `abortedStart` |
+| FINISH | event, resource entry and due marker together; then the flip, **the commit**; then lock delete, cancel sentinel, history, completion entry, link delete, queue slot | `commitFinish`, `cleanUpFinished` |
+| Archive | history; completion entry, link delete; signals, cancel, events; then the compact record, **the commit**; then marker delete | `compactRun` |
+| Archive of an abort | events and link; then marker delete. The record stays | `archiveAbort` |
+| Signal, cancel | read that the run is live; then the write. A signal reads again after it | `recordSignal`, `requestCancel` |
 
 A listing of a live bucket is not a snapshot. On one, the checker reads the records of each suspected
 violation again, and reports it only if the same bytes are there after a wait. In simulation nothing
@@ -196,78 +228,173 @@ moves while it reads, so it needs no second look.
 
 ### The invariants
 
+**Every rule needs two fixtures**: a bucket that breaks only that rule, and a legal bucket caught in the
+middle of an operation, on which the checker must report nothing. The names are `<rule>/broken` and
+`<rule>/midway`; the tables say what each holds. `<v>` is a run version. "Run" means `runs/<v>` holds a
+manifest or a compact record; "abort" means that it holds an abort record.
+
 "Ref" is `rfc-object-storage-commit-and-discovery-reference.md`, "Live" is
-`rfc-addendum-node-liveness.md`. Functions are at `9af3a75`.
+`rfc-addendum-node-liveness.md`.
 
 **Identity.** Each is checked in both directions, key against body and body against key. This is the
 class behind the reviewers' findings.
 
-| # | Rule | Kind | From |
-|---|---|---|---|
-| I1 | `runs/<v>` decodes, names `v`, and is in a known state | Always | `getManifest`, `checkStatus` |
-| I2 | A lock's body names a run; if its key names a version, it is the same one | Always | `lockOwner` |
-| I3 | The manifest under a lock's version builds that very lock key | Always | `lockHolder` |
-| I4 | An abort record under a lock names the lock's type, id and action | Always | `checkAbortOf` |
-| I5 | `start_event_key`, `latest_event_key` and `end_event_key` lie under the run's own event prefix | Always | `finishEventFromManifest` |
-| I6 | An event's type, id, action and run version match its key | Always | `checkFinishOf` |
-| I7 | The FINISH event a manifest names records the same outcome, state and response | Always | `checkFinishOf` |
-| I8 | A history record names its key's run, and the manifest's end event and outcome | Always | `checkHistory`, `checkHistoryOf` |
-| I9 | A resource entry's type, id and action are those of the run it names | Always | Ref, invariant S |
-| I10 | A link or completion entry under parent `p` names a run whose own parent is `p` | Always | `linkedChildren` |
-| I11 | A signal's or cancel's key names a run with a manifest | Settled | `recordSignal`, `requestCancel` |
+| # | Rule | Applies | `broken` | `midway`, legal | From |
+|---|---|---|---|---|---|
+| I1 | `runs/<v>` decodes, names `v`, and is pending, running, complete, archived or aborted | Always | A manifest that names another version | A prefix with a lock and an event, and no `runs/<v>` yet | `getManifest`, `checkStatus` |
+| I2 | A lock's body names a version; if its key names one, it is the same | Always | A stacked lock whose key and body differ | A lock over nothing: a START before its commit | `lockOwner` |
+| I3 | The run under a lock's version builds that very lock key | Once `runs/<v>` holds a **run**. An abort record does not keep `queue` and `exclusive`, so its key cannot be rebuilt: I4 applies instead | A lock over another resource's run | A stacked lock over the abort of a queued START | `lockHolder` |
+| I4 | The abort under a lock has the type, id and action in the lock's key | Once `runs/<v>` holds an **abort** | A lock over another resource's abort | The abort is written, its marker is not, and the lock stands | `checkAbortOf` |
+| I5 | Each event key that `runs/<v>` holds lies under the run's own event prefix | Always, for the fields that are set: a compact record keeps only `end_event_key`, an abort none | A `latest_event_key` under another run | A compact record whose events are gone | `finishEventFromManifest` |
+| I6 | An event's id, action and run version match its key | Always | An event filed under another run | A START event with no `runs/<v>` | `eventKey` |
+| I6t | An event's type matches its run's. **The key does not hold the type** | Once `runs/<v>` exists | A FINISH event of another type | As I6 | `checkFinishOf` |
+| I7 | The FINISH event that the manifest names has its outcome, final state and response | Once the run is `COMPLETE` and that event exists. Of a compact record, the outcome only | A manifest that says success over a FINISH that halted | A FINISH event under a run not yet flipped; or a losing FINISH beside the winner | `checkFinishOf` |
+| I8 | A history record names its key's run, and that run is finished with the same end event and outcome | Always. History is written only after the flip | History of a run that is still running | A finished run with no history yet | `checkHistory`, `checkHistoryOf` |
+| I9 | A resource entry's type, id and action are its run's | Always | An entry for a run of another action | An entry for a run whose flip has not landed | Ref, S; `commitFinish` |
+| I10a | A link under parent `p` names a child that records parent `p` | Once `runs/<v>` exists, as run **or** abort. Before that the child is a START in progress | A link to a child of another parent | **A link whose child has no `runs/<v>` yet** | `linkedChildren`, `writeStart` |
+| I10b | The same for a completion entry | Always. It is written after the child's flip | A completion entry under another parent | Link and completion entry both there | `completeChild` |
+| I11 | A signal's or cancel's key names a run | Always. Both senders read the run before they write, and `runs/<v>` is never deleted | A signal for a version with no `runs/<v>` | A signal of a run that has finished | `recordSignal`, `requestCancel` |
 
 **Existence**
 
-| # | Rule | Kind | From |
-|---|---|---|---|
-| E1 | A committed, unfinished run has its lock, and the lock names it | Always | Ref, K |
-| E2 | A finished or archived run has its resource entry | Always | Ref, T; `commitFinish` |
-| E3 | A finished run has the due marker its `completion_stamp` names | Always | Ref, G; `commitFinish` |
-| E4 | A finished run has its FINISH event or its history. An archived one has its history, unless that is past the operator's lifecycle rule | Always | Ref, R; `compactRun` |
-| E5 | A marker names a version with something under it | Always | Ref, *Archive*; `archiveRun` |
-| E6 | A resource entry names a manifest or compact record, never an abort or nothing | Always | Ref, S |
-| E7 | A run with a parent has its link or its completion entry | Always | Ref, D′; `completeChild` |
-| E8 | A completion entry names a finished child | Always | Ref, S |
-| E9 | An abort record is complete, and has its marker, or its lock, or was collected | Settled | `checkAbort`, `finishAbort` |
+| # | Rule | Applies | `broken` | `midway`, legal | From |
+|---|---|---|---|---|---|
+| E1 | An unfinished run's lock exists and names it | Once `runs/<v>` holds an unfinished run | A running run with no lock | A finished run whose lock still stands | Ref, K |
+| E2 | A run has its resource entry | Once it is `COMPLETE` or `ARCHIVED` | A complete run with no entry | An unfinished run, its FINISH event written and its entry not | Ref, T; `commitFinish` |
+| E3 | A run has the due marker its `completion_stamp` names | While it is `COMPLETE`. The marker goes after the compact record is written | A complete run whose only marker has another stamp | Two markers, one from a FINISH attempt that lost; or a compact record with its marker still there | Ref, G; `compactRun` |
+| E4 | A run has its FINISH event or its history | While it is `COMPLETE` | A complete run with neither | A complete run with history, its events already deleted: an archive stopped before the compact record | Ref, R; `compactRun` |
+| E4a | A run has its history | Once it is `ARCHIVED`, unless the operator's lifecycle rule has reached it | An archived run, younger than that rule, with no history | An archived run older than that rule | Ref, R |
+| E5 | A marker names a version that has a `runs/<v>` | Always. FINISH needs a manifest to begin, and an abort writes its record first | A marker over nothing | A marker over a run that is still live | Ref, *Archive*; `archiveRun` |
+| E6 | A resource entry names a run: not an abort, and not nothing | Always | An entry over an abort | An entry over a live run | Ref, S |
+| E7 | A run that records a parent has its link or its completion entry | Once `runs/<v>` holds a **run**. An abort keeps its parent field after its link is collected | A running child with neither | **A collected abort: parent recorded, no link** | Ref, D′; `archiveAbort` |
+| E8 | A completion entry names a finished child | Always | A completion entry for a running child | A finished child with a link and no entry yet | `completeChild` |
+| E9 | An abort is complete: it has a cause, a stamp and a well-formed parent | Always | An abort with no stamp | An abort whose marker is not written yet | `checkAbort` |
+| E9a | An abort whose event or link is still there has its marker, or its lock, to have them collected | Reported on a real bucket; settled in simulation, which knows of every late write. **From a bucket alone it looks the same as an accepted orphan** | An abort with an event, and neither marker nor lock | An abort under its lock, with event and link, and no marker | `finishAbort`, `abortedStart` |
 
 **Ownership, queues and generations**
 
-| # | Rule | Kind | From |
-|---|---|---|---|
-| O1 | `owner_node` and `owner_epoch` are both set or both zero, and `lease_epoch` is in range | Always | `invalidOwnership` |
-| O2 | An unfinished run's owner has a node record at that epoch or later | Always | Live, *Ownership*; `fence` |
-| O3 | No node record's epoch is above `nodes-epoch` | Always | Live, *Epochs*; `issueEpoch` |
-| O4 | Each roster has one entry per run and per admission | Always | Ref, *Queues*; `admit` |
-| O5 | A roster has no more entries than its capacity | Reported | `reclaimStaleJobs`: capacity is a soft limit |
-| O6 | A roster entry names an unfinished run | Settled | `cleanUpFinished` |
-| G1 | `format` exists, is active, and names one generation | Always | `openFormat` |
-| G2 | Every manifest, compact record and abort record is of that generation | Always | `checkOwnership`, `checkAbort`, `archiveRun` |
+| # | Rule | Applies | `broken` | `midway`, legal | From |
+|---|---|---|---|---|---|
+| O1 | `owner_node` and `owner_epoch` are both set or both empty, and `lease_epoch` is from 0 to one below the largest `int64` | While `runs/<v>` is unfinished. A compact record has none of the three | An unfinished run at the largest epoch | No owner and `lease_epoch` 3: released | `invalidOwnership`, `clearOwner` |
+| O2 | The owner has a node record at that epoch or later | While the run is unfinished and has an owner | An owner with no node record | An owner whose record is fenced, or at a later epoch: not taken over yet | Live, *Ownership*; `fence` |
+| O3 | No node record's epoch is above `nodes-epoch` | Once a node record exists | A record above the counter | A counter above every record: an epoch issued and not used | Live, *Epochs*; `issueEpoch` |
+| O4 | A roster has one entry per run and per admission | Once the roster exists | One run on it twice | A queued run that is on no roster | Ref, *Queues*; `admit` |
+| O5 | A roster has no more entries than its capacity | Reported. An operator may lower the capacity | Three entries, capacity two | Capacity two, two entries, and a third run executing without one | Ref, *Queues* |
+| O6 | A roster entry names an unfinished run | Settled, **and once a run has since been admitted through that queue**: stale entries are removed only by a node that uses the queue (`reclaimStaleJobs`) | An entry of a run long finished, on a queue in use | A finished run's entry before its cleanup; or a stale entry on an idle queue | `cleanUpFinished` |
+| G1 | `format` is there, active, and of one generation | Once any other key exists, and outside a migration: see the first table | A record of state `UNSPECIFIED` over a used prefix | **An empty prefix; and one in state `MIGRATING`** | `openFormat` |
+| G2 | Every manifest, compact record and abort is of that generation | While `format` is `ACTIVE` | One run of another generation | A prefix part way through a migration | `checkOwnership`, `checkAbort`, `archiveRun` |
 
-**Orphans, settled only.** A lock over nothing, over an abort or over a finished run. Events, signals or
-a cancel left for an archived run. A link to a finished child. The accepted orphans (Ref, *Accepted
-orphans*) are counted and never failed: a late event or link of an aborted START, a late FINISH event.
+**Orphans, settled only.** A lock over nothing, an abort or a finished run, if some node that is up scans
+its type. Events, signals or a cancel left for an archived run. A link to a finished child. The accepted
+orphans (Ref, *Accepted orphans*) are counted and never failed: a late event or link of an aborted START,
+a late FINISH event. **That list looks incomplete.** A cancel or a signal whose write lands after its run
+was archived is left for good too, and the reference does not name either. This is read from
+`requestCancel` and `recordSignal`, not reproduced.
 
-**What it cannot catch:** two executions of one run; a `lease_epoch` or node epoch that went backwards
-between two looks; a finished run whose work was wrong; a run that is consistent and stuck. The
-simulation compares consecutive states and covers the second.
+### Between two states
+
+Some rules need the record before a write and the record after it. The simulation applies them to every
+write it lets through. A single look at a bucket cannot.
+
+| # | Rule | Until |
+|---|---|---|
+| C1 | `lease_epoch` never falls | **The run is archived.** The compact record drops the field, so it then reads as 0 |
+| C2 | A finished run stays finished with the same outcome, end event and stamp. `COMPLETE` may become `ARCHIVED`, once | For good |
+| C3 | An abort never changes, and `runs/<v>` is never deleted | For good |
+| C4 | A node record's epoch never falls, and `fenced` is not cleared within one epoch | For good |
+| C5 | A roster's `revision` rises with every write (#110) | For good |
+| C6 | An archive entry, resource entry, completion entry or history record is never replaced | Its deletion, where that is allowed |
+
+**What the checker cannot catch:** two executions of one run; a finished run whose work was wrong; a run
+that is consistent and stuck; an answer to a caller that was false. The next section covers those.
 
 **Cost.** One LIST per thousand keys, and one GET per object that has a body. That is linear in the
 bucket, which is fine for a test prefix. Against a deployed bucket it takes a limit by time or resource.
-Expect about 600 lines and as many of tests: each rule needs one bucket built to break only it.
+Expect about 700 lines, and more than that of tests for the two fixtures of each rule.
 
 ## Layer 2: seeded simulation
 
 **Several `Manager`s in one `synctest` bubble, over one fake, with every request parked until a seeded
-driver releases it.** The driver:
+driver releases it.** A run has four phases.
+
+**1. Faults.** The driver:
 
 1. waits until every goroutine is blocked (`synctest.Wait`);
-2. runs the checker's *always* rules;
+2. runs the checker's rules, by their conditions, and the rules between two states;
 3. picks a parked request by the seed and gives it a fate: answer, lose the answer, drop, hold and land
    later, or cut its node off for good;
 4. if nothing is parked, or by chance, lets virtual time pass.
 
-At the end it stops the nodes, runs the repairs and checks the *settled* rules. Scenarios are small:
-starts that contend, a queue, a child, a cancel, a signal, an archive pass.
+**2. Recovery, with no faults and no shutdown.** Every held write lands or is dropped, and from then on
+storage answers. A node that was cut off stays off, as a crashed one does. **The others stay up**, and
+virtual time runs for a fixed bound. Then the progress assertions below are checked, and the settled
+rules.
+
+**3. Shutdown.** The surviving nodes shut down one at a time, and the progress assertions hold again for
+those that remain. A shutdown first would hide the bugs this is for: it fences the node's registration,
+and so frees what the node had stranded.
+
+**4. A new node** starts on what is left, finishes it, and the settled rules are checked once more.
+
+Scenarios are small: starts that contend, a queue, a child, a cancel, a signal, an archive pass. Three
+more are needed by the corpus below: **a node that cancels runs of an FSM it has not registered**, one that
+starts from each `broken` fixture, and one whose storage expires history.
+
+### Progress assertions
+
+A run is **eligible** if a surviving node has registered its FSM and its queue, its delay has passed, the
+run it waits for has finished, and its handlers return.
+
+| # | At the end of recovery | Finds |
+|---|---|---|
+| P1 | Every eligible run has finished | A lost wakeup, a claim refused for good |
+| P2 | Every run whose `Cancel` was accepted has finished, if it is eligible | A sentinel nobody applies |
+| P3 | **An unfinished run that names a live owner is held by it.** The node's lease table has the run at the manifest's `lease_epoch` | The stranded cancel of #104 |
+| P4 | No unfinished eligible run names a dead owner. If no survivor registers its FSM, a second `Cancel`, sent through any survivor, settles it when it has not started | A dead owner that was never judged |
+| P5 | For every resource whose type a survivor scans, a new START succeeds once the earlier run is over | A lock over nothing |
+| P6 | One new run through each queue is admitted and finishes | A slot nobody gives back |
+| P7 | Runs past retention are compact, aborts are collected, and no marker is older than retention plus one pass | An archive pass that stops at one bad record |
+| P8 | Every acknowledged signal is recorded as consumed or discarded, once its run has finished | A marker lost at a takeover |
+
+**P3 is the one that matters most, and it is not enough by itself.** I put today's #104 case to the code at
+`2d881f2`. A cancel's claim is adopted at lease epoch 1, and its second write then lands at epoch 2:
+
+- the manifest names a live owner that holds nothing, and **every bucket rule passes**;
+- a peer's claim pass does not take the run, and a peer's cancel returns nil and settles nothing;
+- a claim pass on the owner itself takes it back, **if that node registers the FSM**.
+
+So a simulation in which every node registers every FSM heals this and finds nothing. That is why the
+scenario with a node that only cancels is required.
+
+**The bound** is a sum of the configuration: twice the lease timeout (when a START may be aborted), once more
+for a dead owner, two claim intervals with their jitter, the time the handlers take, and all of that
+once for each run ahead in a queue. A bound this long hides delays shorter than it. The corpus table
+says which defects that lets through.
+
+### The operation record
+
+**A correct bucket does not mean that callers were told the truth.** The simulation wraps the public API
+and the handlers, and keeps its own record. It never reads the store. Each entry holds an operation
+id, the node, the arguments, the virtual times of call and return, and the answer or error. Handlers
+record when each transition was entered and left, with the run and its lease epoch.
+
+| # | Checked against the record | |
+|---|---|---|
+| A1 | **START outcomes** | *Success*: `runs/<v>` held this run. *`ErrStartAborted`*: it never did, and no handler ran. *`AlreadyRunningError`*: the run it names held that resource at some moment during the call. *`StartUnknownError`*: either. **Any other error: the version never became a run** |
+| A2 | **Exclusive admission** | Two runs of one lock key never overlap, from commit to flip. In a queue, more runs than its capacity execute only where the reference allows it: an entry was reclaimed after its heartbeat went stale, and its run went on. The record has to show that |
+| A3 | **Cancellation** | After an accepted `Cancel` the run ends canceled with a cause somebody gave, or with an outcome of its own that it reached first. A run settled as never started has no handler entry. Once `Shutdown` has returned, `Cancel`, `SendSignal` and `Start` on that `Manager` are refused and write nothing |
+| A4 | **Discovery is complete** | A run that finished before the call began is in `Runs`; one that was active throughout is in `ActiveRuns`; children likewise. The order is right, `WithNewest(n)` gives the newest `n`, and nothing is listed twice. **An error is always allowed; a short answer never is** |
+| A5 | **Results survive** | `Wait`, `RunResult` and `History` of a run give one answer from the flip on: on every node, over RPC, before and after archival. It is the outcome and response that the handlers returned. After history has expired `Wait` still gives the outcome |
+| A6 | **The right work is done** | A handler gets only runs of its own FSM, with the id they were started with. A transition recorded as complete was entered and returned. No transition begins after the run finished |
+
+A1 to A6 are checked for each run by its version, which is unique, so no general linearizability checker
+is needed. A2 and A4 compare intervals of virtual time.
+
+**A1 to A6 also run on BoltDB**, with no faults but with restarts, over ids and actions that hold `#`, `/`
+and nothing. BoltDB has neither the checker nor the simulation, and four of the defects below were
+there.
+
+### Rules for a node that is cut off
 
 **A crash is a node cut off from storage.** For the bucket that is exactly a crash. Its goroutines do go
 on, as they would in a partition, and a handler may still be running after another node has taken its
@@ -279,12 +406,21 @@ run. Ref, invariant E item 5, allows that. So the driver asserts only this:
 | Once a node's own deadline has passed unrenewed, nothing more is dispatched under that registration | Always. The deadline is on the node's monotonic clock | Ref, E item 1; Live, *Unrenewed registrations*; #121 |
 | By that deadline, the contexts of the runs held under it have ended | Always, in virtual time. In real time the timer can be late | Live, *Unrenewed registrations*; #121 |
 | Those contexts ended before a peer fenced the registration | Only while the peer's clock is ahead by less than the allowance, a tenth of `LeaseTimeout` | Live, *Unrenewed registrations* |
-| A handler has returned | **Never asserted.** A body may ignore its context, for any length of time | Ref, E item 5 |
+| A handler that returns within the allowance, a tenth of `LeaseTimeout` after its context ended, never overlaps the next execution of its run | While the nodes' clocks agree | Live, *Unrenewed registrations*; #121 |
+| Every handler has returned | **Never asserted.** A body may ignore its context, for any length of time | Ref, E item 5 |
 
 **A fence alone refuses no manifest write.** A fenced owner that has not noticed may still record a
 transition on a run nobody has taken, and that is correct (Live, *Death*). `checkFence` reads the
 manifest, not the node record. An assertion that every write under a fenced epoch is refused would fail
 on correct code.
+
+### A rule for late writes
+
+**No conditional write of a claim, a release or an admission is accepted after its sender has decided what
+became of it.** The driver holds the write, so it knows. Each such decision in the code (`resolveClaim`,
+`clearOwner`, `leaveQueue`) is meant to leave behind an ETag that the late write no longer matches. The rule
+finds a guard that is missing at the moment the write lands, whether or not harm follows. It does not
+cover renewals or a run's own events, where a late write that lands is correct.
 
 ### What the prototype showed
 
@@ -325,18 +461,51 @@ Five seeds were run four times each, so 15 comparisons, with no faults.
 | `select` with several ready cases | Random in the runtime | No switch for it |
 
 The last two are the likely cause of the 4 to 11% that still differ under faults. **The cause was not
-isolated.** Until it is, a failing seed is not certain to fail again, so three things are required:
+isolated.** Until it is, a failing seed is not certain to fail again. So a run is recorded, and a failure
+is replayed from the record and not from the seed. A test also runs 20 seeds twice and reports the share
+that match, so that it can only improve.
 
-- the driver writes its decisions and the trace to a file, which a failure uploads;
-- replay follows that file by request name, not by drawing from the seed again;
-- a test runs 20 seeds twice and reports the share that match, so that it can only improve.
+### Replay
+
+A request's name is not enough to replay by: retries and two nodes send the same request at once. The driver
+writes one line for each decision, and a failure uploads the file. A line holds:
+
+| Field | Why |
+|---|---|
+| Sequence number, virtual time | The order, and which timers had fired |
+| Node, and the epoch it was registered under | Two registrations of one node id are two senders |
+| Operation: the API call's id in the operation record, or the background loop and its pass | Two calls can write one key |
+| Step in the operation, and the compare-and-swap round | One claim can write a manifest twice, as in #104 |
+| Attempt number | The SDK sends a request again by itself. It numbers the attempts in a header, `Amz-Sdk-Request` |
+| Method, key, query, `If-Match` or `If-None-Match` | What was asked, and on what condition |
+| Fingerprint: a hash of the row above and the body | The same place in the code can send another body |
+| Fate: answered, answer lost, dropped, cut off, or held; for a held one, the line at which it landed | What the driver chose |
+| Status and ETag that the fake gave | Whether storage was in the same state |
+
+A line for passing time holds the new time. The file begins with the commit, the scenario, the
+configuration, the seed and the toolchain.
+
+**Replay looks up each line's request by node, epoch, operation, step and attempt**, among those parked. It
+then compares the fingerprint and, after the answer, status and ETag. **It never takes the nearest match.**
+It ends in one of three ways, each with its own exit status:
+
+| Result | Meaning |
+|---|---|
+| Reproduced | Every line matched, and the same rule failed |
+| **Diverged at line *n*** | The request was not there, or differed. It prints the line, what was parked, and the state of the bucket. This says nothing about the bug |
+| Not reproduced | Every line matched and no rule failed. The driver or a check is itself not deterministic |
+
+The operation is carried in the request's context, which the injected `HTTPClient` can read. The
+11 places in the object backend and the coordinator that start from `context.Background()` have to
+pass it on, which is part of the seams. That each request can be matched this way is a design, not something
+the prototype did.
 
 The seams are unexported fields that default to today's behaviour. Nothing in the public API changes.
 
 **What it cannot catch:** what the fake gets wrong, which is why layer 0 comes first; data races, since
 one processor hides them, so the ordinary `-race` suite stays; anything no scenario does.
 
-**Cost.** Seams about 100 lines, driver and scenarios about 600.
+**Cost.** Seams about 150 lines; driver, progress assertions, operation record and scenarios about 1,400.
 
 ## Layer 3: a TLA+ model
 
@@ -379,15 +548,32 @@ Queues, children and signals are left out. Each multiplies the states; a queue m
 | K | An unfinished run holds its lock. So one resource never has two |
 | A, O | Finished is final, and the outcome never changes |
 | T, G, R | A finished run has its entry; its marker until archived; its FINISH event or history |
-| Fencing | After a takeover, no write by the old owner changes the manifest. `lease_epoch` never falls |
+| Fencing | After a takeover, no write by the old owner changes the manifest. `lease_epoch` never falls **while the run is not archived**: the compact record drops the field |
+| Late claims | A claim's write that lands after its sender decided what became of it changes nothing |
 | Epochs | A node id never registers twice at one epoch. `fenced` is never cleared within one |
 | Format | No write to a prefix of another generation |
 
-| Liveness, if some node stays up and storage answers in the end | |
+**Liveness needs more than a node that stays up and a store that answers.** With only those two, a run can
+wait for ever and the protocol be right. The assumptions, each a named formula in the spec:
+
+| # | Assumption | In TLA+ | Without it |
+|---|---|---|---|
+| L1 | From some moment on, storage answers every request, and no late write is left | Weak fairness on "answer"; faults are finite | A request parked for ever |
+| L2 | **An eligible worker**: some node that has registered the run's FSM and its queue stays up from some moment on | A constant: which node registers what | Nobody may take the run |
+| L3 | **Stable ownership**: that node keeps one registration from some moment on, renewed before its deadline | "Eventually always registered", and weak fairness on renewal | It loses its registration between every claim and FINISH |
+| L4 | The node keeps scanning, and reaches every lock | Weak fairness on its claim pass, for each lock | One lock is passed over for ever |
+| L5 | A claim or a FINISH that is possible again and again succeeds in the end | **Strong fairness** on those compare-and-swaps. Others writing in between turn them off and on, so weak fairness does not hold them | It loses every race |
+| L6 | **The handler returns** | Weak fairness on "handler step" | A run that works for ever |
+
+| Liveness | Assumes |
 |---|---|
-| Progress | A committed run finishes |
-| Release | A resource whose START stopped becomes free |
-| Collection | A finished run is archived, and an aborted START collected |
+| Progress: a committed run finishes | L1 to L6 |
+| Release: a resource whose START stopped becomes free | L1, L3, L4, and a survivor that scans the type |
+| Recovery: a run that no process holds becomes claimable by any eligible node | L1, L3, and that dead nodes' records expire |
+| Collection: a finished run is archived, and an aborted START collected | L1, and weak fairness on the archive pass |
+
+**Each assumption gets a configuration without it, which must fail.** One that can be dropped with no
+failure is either not needed or not modelled.
 
 ### Bounds
 
@@ -411,6 +597,11 @@ versions. It needs three**, and 9 steps. So one configuration is not enough. A p
 - 2 nodes, 2 versions, 2 epochs, 1 late write;
 - 2 nodes, 3 versions, 1 epoch, no late write.
 
+**"Holds" above did not cover the late claim of #104 (R9, R10).** In the abridged model a claim sends one
+write. In the code a claim that is refused by its own earlier write sends a second. A model written
+from the design, and not from the code, will miss the same thing, so the spec's claim has both writes, and
+R9 is one of its configurations that must fail.
+
 The job is limited to 5 minutes. Nightly runs three versions with late writes, and liveness, which TLC
 checks more slowly and without symmetry.
 
@@ -429,7 +620,7 @@ local steps free, and TLC says whether any behaviour fits. It is the only link b
 that people do not maintain by hand. It needs the model and the simulation first, and a mapping from
 records to model values, which is most of the work.
 
-**Cost.** About 400 lines of TLA+ and a CI job with Java and a TLC jar pinned by checksum.
+**Cost.** About 750 lines of TLA+ and a CI job with Java and a TLC jar pinned by checksum.
 
 ## Layer 4: a real bucket
 
@@ -451,6 +642,66 @@ records to model values, which is most of the work.
 
 It catches a provider that changed, and cost regressions. It cannot reproduce a rare interleaving.
 
+## The regression corpus
+
+**Real defects of this repository, put back on purpose, are how this system is measured.** Seeds passed
+and states explored say how much was tried. They do not say what would have been found. The corpus is
+built straight after the fake, before the checker and the simulation, and each later layer has to catch
+its rows.
+
+- Each row is a small patch, kept in the repository and applied to a copy of the tree by a nightly job.
+- **A row passes when the layer named catches it.** A patch that no longer applies fails the job.
+- On the first day each row's witness is the test named in the table, where there is one. A row's layer is
+  a claim until the pull request that builds the layer shows it.
+
+"Layer" uses the rule numbers above. "Damaged start" means a scenario that begins from a checker's
+`broken` fixture.
+
+| # | From | Defect | Smallest edit that puts it back | Layer that must catch it | Test today |
+|---|---|---|---|---|---|
+| R1 | #57, review 6413702342 | A finisher deletes its successor's lock | Drop `IfMatch` in `deleteUnchanged` | E1. **Shown: 28 of 200 seeds.** Model, with three versions | `TestFinishLeavesSuccessorsLock` |
+| R2 | #57, comment 7846031500; closed by #124 | A START that stalled commits after its lock was reaped, beside another run | Skip `createAbort` in `abortStart` | E1, A2. **Model: shown in 5 steps** | `TestStalledStartCannotCommit` |
+| R3 | #57, review 6413702342 | A START that cannot read the holder's manifest says `AlreadyRunning` | In `takeLock`, answer `AlreadyRunningError` on any read error | A1, when the holder had finished | `TestTakeLockPropagatesAnUnreadableManifest` |
+| R4 | #57, review 6413702342 | A 409 on the lock's delete fails the START | Do not try again after a 409 | **None.** A START may fail, by A1 | `TestStartRetriesALockDeleteRefusedByAConflict` |
+| R5 | #57, review 6413702342 | A failed history write keeps the queue slot | Return from `cleanUpFinished` when `writeHistory` fails | **None.** The slot goes stale within the recovery bound | `TestFinishFreesTheQueueSlotWhenHistoryFails` |
+| R6 | #96, body | A lock over another resource's run is acted on: the run goes to the wrong FSM, or a START takes the lock | Drop the key comparison in `lockHolder` | A6 and A1, damaged start (I3) | `TestContradictoryLockRunsNoOtherFSM`, `TestContradictoryLockRefusesStart` |
+| R7 | #96, body | One manifest that does not decode stops the claims of every other run | Return its error from the scan | P1 for the other runs, damaged start (I1) | `TestClaimScanPassesAnUnusableManifest` |
+| R8 | #96, body | A run whose longest key is over 1,024 bytes starts and can never finish | Skip `checkKeysFit` | P1, with a long id in the scenario. **On the fake only**: Tigris took a 1,025-byte key | `TestStartRefusesAnIDItCannotFinish` |
+| R9 | #104 | A claim's second write lands after its first was adopted, through the claim pass. The owner is fenced by itself | **Not fixed at `2d881f2`** | The late-write rule. Model, if a claim there may write twice. P3 does not see it: the next claim pass heals it | None. Reproduced |
+| R10 | #104 | The same through a cancel's claim: a live node owns a run it does not hold, and no peer may take it | **Not fixed at `2d881f2`** | P3, **only with a node that cancels and has not registered the FSM**. The late-write rule | None. Reproduced |
+| R11 | #104; fixed by #125 | A START that committed reports failure, because another node had taken the run by then | In `occupyVersion`, return the cause unless the manifest names this START's owner | A1. The bucket is right | `TestCommittedStartStaysCommitted` |
+| R12 | #104 | `Cancel` and `SendSignal` are accepted after `Shutdown` | **Not fixed at `2d881f2`** | A3 | None. Reproduced on the store |
+| R13 | #104 | A claim writes the largest `lease_epoch`, which every later read refuses | **Not fixed at `2d881f2`** | O1, **only from a start one below it**. No run gets there by itself | None. Reproduced |
+| R14 | #110, comment 5020689381 | A run that loses its registration during a re-admission gives its slot away while it still executes | In `readmit`, drop the `executing` check | A2 | `TestReadmissionMeetsLostLease` |
+| R15 | #110, #128 | An admission given up on lands on a roster that has returned to the same bytes | Do not raise `revision` in `casQueue` | The late-write rule; C5. P6 does not see it: the entry goes stale | `TestLateAdmissionCannotLand` (#110), `TestLateAdmissionMeetsADrainedQueue` (#128) |
+| R16 | #97, second reviewer | BoltDB: archiving a run deletes the events of one whose id holds the separator | In `runEvents`, yield every key with the prefix, without `isEventUnder` | A5 on BoltDB, with a restart | `TestBoltArchive_LeavesRunsNamedAfterAnother` |
+| R17 | #97, second reviewer | BoltDB: a resumed run takes over another run's progress, and skips work | The same edit as R16: one function serves both | A6 on BoltDB, with a restart | `TestBoltResume_FoldsItsOwnEventsAlone` |
+| R18 | #97, first reviewer | BoltDB: a run with no FINISH event takes another's history record, and its archive deletes that run's events | In `archivedRun`, take the record found without comparing it, and skip `checkHistory` | **None.** It needs a damaged database, and BoltDB has no checker | `TestBoltArchive_KeepsARunWhoseRecordIsNotIts` |
+| R19 | #105 | `WithNewest` gives an older run when a page is out of order past the limit | Stop checking a page at the limit | A4, **only if the fake is given a fault that reorders a page**. No store asked so far does that | `TestRunsNewestUnusableAnswers` |
+| R20 | #105 | Two entries of one run each take a place in the limit | Drop the version comparison in `newestEntries` | A4, damaged start. I9 finds the second entry itself | `TestRunsRefusesAnEntryNoRunWrites` |
+| R21 | #105 | BoltDB: a malformed event key is logged and skipped, and the answer is short | In `Runs`, pass over a key it cannot read | **None**, as R18 | `TestBoltRunsReturnsAKeyItCannotRead` |
+| R22 | #120 | The RPC `Wait` of a halted run answers `Internal` once its history has expired | Return `RunResult`'s not-found as an error | A5, with history that expires | `TestRPCWaitAfterHistoryExpires` |
+| R23 | #124, comment 5022363216; fixed by #125 | A stalled START writes again after its abort was collected, and nothing collects what it left | In `abortedStart`, skip `markAbort` and the deletes when a reader wrote the record | E9a, in the simulation | `TestStartResumedAfterItsArchive` |
+| R24 | #121, comment 5020953983 | A node registers again at once, and a peer takes a run whose handler is still inside its time to stop | Drop `errRunsReturning` in the registration | The overlap rule for a handler that returns in time | `TestRegistrationWaitsForTheRunsItStopped` |
+
+The four #104 findings came from the reviewer through the lead. They are in no review or comment on that
+pull request, so there is no link to give. "Reproduced" means by a throwaway test against `2d881f2`, not
+in this pull request. An unfixed row gets its patch with its fix: the patch is that fix taken out.
+
+**Four rows are caught by no proposed layer: R4, R5, R18 and R21.** The tests in the last column are what
+holds them today. What else would:
+
+| Row | What would catch it |
+|---|---|
+| R4 | Seeds whose only fault is the 409 that storage asks callers to retry. There every START must succeed, which is stronger than A1 |
+| R5 | A time limit on that one step: the slot is free within one heartbeat of the FINISH. Worth adding for R5 alone |
+| R18, R21 | A checker for BoltDB files. **Not proposed**: BoltDB is one process with transactions, and both need a damaged file. The unit tests are enough |
+
+**Many of the others need something particular in a scenario**, and without it the row is missed with no
+sign: a long id (R8), a node that only cancels (R10), a damaged start (R6, R7, R20), a run one below the
+largest epoch (R13), a page out of order (R19), history that expires (R22), ids that hold the separator, with a
+restart (R16, R17). The corpus job is what keeps those scenarios in place.
+
 ## When it runs
 
 **Today.** The CI job `go` takes 2 min 22 s to 3 min 13 s, of which `go test -race ./...` is 1 min 52 s
@@ -461,15 +712,14 @@ to 2 min 27 s. Here the same command took 2 min 27 s, with 99 s in the root pack
 | Job | Content | Time |
 |---|---|---|
 | `go` | As today, plus the fake against the recorded answers, and the checker at the end of every object-backend test | Some seconds more; to be measured |
-| `simulate` | 500 fixed seeds checked, in 4 processes; 20 seeds twice for determinism | About 1 minute, from the figures above, plus the build |
+| `simulate` | 500 fixed seeds checked, in 4 processes; 20 seeds twice for determinism | About 1 minute from the figures above, plus the build. **The prototype had no recovery phase and no operation record**, so this is to be measured again |
 | `spec` | TLC, two configurations | Limited to 5 minutes |
-| `rustfs` | Conformance questions | Not measured. Not required to merge until it has been stable for two weeks |
 
 The seeds are fixed, so a pull request does not fail on another's bug.
 
-**Nightly on `main`.** New seeds for an hour, which is about 30,000 at 0.48 s in 4 processes; 1,000
-seeds under `-race`; the large TLC configurations; the both-backends suite on RustFS; conformance and
-soak on Tigris. A seed that ever failed joins the pull request's list.
+**Nightly on `main`.** The regression corpus, every row; new seeds for an hour, which is about 30,000
+at 0.48 s in 4 processes; 1,000 seeds under `-race`; the large TLC configurations; conformance and soak on
+Tigris. A seed that ever failed joins the pull request's list.
 
 **Results.** Issues are disabled on this repository, so a nightly failure cannot open one. The workflow
 writes a summary, uploads its files (trace, bucket dump, report) and fails. GitHub's mail for a failed
@@ -479,35 +729,37 @@ schedule reaches one person only. A message to a channel, or enabling issues, is
 
 | Layer | Command |
 |---|---|
-| Conformance | `go test -run TestAnswers ./fsmtest/fake`, or with the bucket's variable set |
+| Conformance | `go test -run 'TestFakeAnswersLikeTigris\|TestBucketAnswers' .` (#129), the second with the bucket's variable set |
 | Checker | `go run ./cmd/fsmcheck -bucket B -prefix P`, or `-dump file` for an uploaded bucket |
 | Simulation | `go test -run TestSimulation -sim.seed=N .`, or `-sim.replay=file` |
+| Corpus | One command that takes a row's number, applies its patch to a copy of the tree and runs its layer |
 | Model | `docs/spec/check.sh <configuration>`, which prints the steps |
 
 ## Build plan
 
-Each is one pull request, and each new check comes with the bug it catches put back.
+Each is one pull request. **From #3 on, each says which corpus rows it now catches, and shows it.**
 
 | # | Pull request | Size | Needs |
 |---|---|---|---|
-| **1** | **Make the fake answer as Tigris does**: turn `ContentETags` on by default and correct `TestDeleteHonoursIfMatch`, which pins the old answer; 404 on a conditional DELETE of a missing key; `NoSuchBucket`. The questions of this note as a test over a recorded answer file | About 300 lines, almost all tests | #118, #128, #110's roster counter, and one `listed` renamed |
-| 2 | `internal/fsck`: the identity and existence rules, with a broken bucket for each | 600 | Row 6b's records on `main` |
-| 3 | The checker at the end of every object-backend test | 50, plus what it finds | 2 |
-| 4 | Ownership, queue and orphan rules; `cmd/fsmcheck` | 300 | 2 |
-| 5 | The random, ULID and backoff seams | 100 | |
-| 6 | The simulation driver, two scenarios, the `simulate` job | 500 | 1, 3, 5 |
-| 7 | `docs/spec`: START, abort, claim, fencing, FINISH; the `spec` job; the generation test | 400 | |
-| 8 | Nightly workflow: simulation, large TLC, conformance and soak on Tigris | 200 | 1, 4, 6, 7, a bucket and key |
-| 9 | The `rustfs` job, then the both-backends suite there nightly | 150 | 1 |
-| 10 | The clock seam and skew; cancel, signal, child and archive scenarios | 300 | 6 |
-| 11 | Archive, generations and liveness in the model | 200 | 7 |
-| 12 | Weekly benchmarks and probe on machines in region | 200 | 8, a machines token |
-| 13 | Simulation traces checked against the model | 400 | 6, 11 |
+| **1** | **Make the fake answer as Tigris does.** Done: #129. Approved, and not held by this revision | About 1,100 lines, almost all tests and records | #118, #128 |
+| **2** | **The regression corpus**: a patch for each fixed row, and the job that applies each to a copy of the tree and expects its test to fail. The unfixed #104 rows join with their fixes | 300 | 1, and the stack to #126 on `main`: most rows patch it |
+| 3 | `internal/fsck`: what the prefix is, then the identity and existence rules, **each with its `broken` and `midway` fixture** | 800 | Row 6b's records on `main` |
+| 4 | The checker at the end of every object-backend test | 50, plus what it finds | 3 |
+| 5 | The random, ULID and backoff seams, and the operation in each request's context | 150 | |
+| **6** | **The simulation**: the four phases, P1 to P3 and P5, the operation record with A1 to A3, the late-write rule, record and replay, the `simulate` job. Two scenarios, and the node that only cancels | 900 | 1, 2, 3, 5 |
+| 7 | `docs/spec`: START, abort, claim **with a second write**, fencing, FINISH; the `spec` job; the generation test | 450 | Nothing. **Begins alongside 5 and 6** |
+| 8 | Ownership, queue, orphan and between-states rules; `cmd/fsmcheck` | 350 | 3 |
+| 9 | The other scenarios: queue, child, signal, archive, damaged start, expired history. P4 and P6 to P8, A4 to A6 | 500 | 6, 8 |
+| 10 | The operation record on BoltDB, with restarts, over ids that hold separators | 200 | 9 |
+| 11 | Nightly workflow: corpus, simulation, large TLC, conformance and soak on Tigris | 200 | 1, 6, 7, 8, a bucket and key |
+| 12 | Liveness with its assumptions, archive and generations in the model | 300 | 7 |
+| 13 | The clock seam and skew | 150 | 6 |
+| 14 | Weekly benchmarks and probe on machines in region | 200 | 11, a machines token |
+| 15 | Simulation traces checked against the model. Deferred, as before | 400 | 6, 12 |
+| Optional | RustFS: the conformance questions, then the both-backends suite, nightly. **Blocks nothing until it has been shown useful** | 150 | 1 |
 
-**#1 can land this week if #118, #128 and #110 do.** The root suite already passes over a fake with MD5
-ETags and the 404. 5, 7 and 9 do not depend on the checker and can go in parallel. The order differs from
-the four layers as proposed in one way: the fake is corrected first, because the checker's tests and the
-simulation both stand on it.
+After the fake and the corpus, the simulation comes first: #3 and #5 are there because it needs them, and
+#4 costs little on the way. 5 and 7 can start at once.
 
 ## Antithesis
 
@@ -521,7 +773,7 @@ carry over as its properties, so none of this work would be wasted.
 
 - **RustFS and MinIO were not run.** The Docker registry answered from this container; it was the
   session's permission checks that refused fetching and running the images. Whether RustFS passes the
-  questions, `storageprobe` or the suite is unknown, and #9 above begins by finding out.
+  questions, `storageprobe` or the suite is unknown. The optional pull request begins by finding out.
 - **TLC was not run**, for the same reason. The state counts are from an abridged model and say nothing
   about TLC's time.
 - **`storageprobe` was not run.** It needs two processes, and two regions to mean anything. The lead's
@@ -530,5 +782,13 @@ carry over as its properties, so none of this work would be wasted.
   prefixes of their own and deleted them; a listing of each came back empty. No setting was changed.
 - The roster exposure on a real bucket. #128 shows it on the fake, and did not send the late write to
   Tigris either.
+- **The new parts of this revision are designs.** The recovery phase, the progress assertions, the operation
+  record and replay by operation were not prototyped. The `broken` and `midway` fixtures were derived by
+  reading the code at `2d881f2`; none was built.
+- **Of the corpus, only R1 and R2 were shown to be caught by the layer named**, R1 by the prototype and R2
+  by the abridged model. R9, R10, R12 and R13 were reproduced, but not through a layer. The other rows'
+  layers are reasoning.
+- Whether the #104 findings are being fixed elsewhere. All but R11, which #125 fixed, are present at
+  `2d881f2`.
 - Clock skew and held writes in the simulation, and what causes the remaining nondeterminism.
 - The size estimates in the plan are judgment, not measurement.
