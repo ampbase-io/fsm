@@ -181,8 +181,9 @@ backend's distributed-execution design is the active work.
   START the lock is in the way of: past two lease timeouts with nothing under the version it aborts,
   **record, then marker, then the lock**, and whoever meets a lock over a record does the last two
   again. The marker is at the record's `completion_stamp`, never at the clock, so there is one.
-  It hands on a manifest only under the run's own lock (`checkLockOf`), since the scan takes the FSM
-  from the key: any other is a violation. Age is why an abort is tried and never the verdict: a refused create goes by what is stored.
+  `lockHolder` tells it whose lock it is, over an abort record by the resource the record names. A
+  record this version cannot go by (`checkAbort`: another generation, no marker, a parent that is
+  none) is `errManifestUnusable` to every reader. Age is why an abort is tried and never the verdict: a refused create goes by what is stored.
   An abort that fails is logged by the scan and returned to the START. The archive pass deletes the
   START's events and link (`archiveAbort`); the record stays. `claimable` names the states a claim
   takes a run in (`runnable`): never write that as the states it does not.
@@ -235,8 +236,10 @@ backend's distributed-execution design is the active work.
   beside the event and awaits both before the flip (a failure is an unconfirmed FINISH), and
   `completeChild` writes the completion entry after the flip and only then deletes the link, in
   `cleanUpFinished` and again in the archive pass, before the marker goes.
-  A link belongs to the child: archiving a parent leaves it. START writes no entry, and refuses an id
-  whose entry key storage would not take (`checkEntryFits`), which only its FINISH would meet.
+  A link belongs to the child: archiving a parent leaves it. START writes no entry, and refuses a
+  run with any key storage would not take (`checkKeysFit`), most of which only its FINISH or its
+  cleanup would meet: **`runKeys` is every key a run writes over its life, so a change that adds one
+  adds it there** (a test holds the list to a run's own writes).
   **A query lists locks or links first and entries second, sends no write, and returns every
   storage error**: a listed key that does not parse, an object that contradicts the one that led to
   it, a page that is not a whole answer (`listPages`, `usablePage`). A lock or link with no manifest
@@ -246,6 +249,12 @@ backend's distributed-execution design is the active work.
   listing's order, so `newestEntries` refuses keys that are out of it; it reads every lock whatever
   the limit, and an unfinished run older than the newest *n* is left out. Queries read locks through `readLocks`. `scanLocks` is the claim pass's:
   it skips a lock it cannot read and deletes terminal and stale ones, so never build a query on it.
+  **`lockHolder` alone decides whether a lock is that of the run it names**: go from a lock to a
+  manifest through nothing else. A lock or manifest unusable for good (`unusableRecord`: undecodable,
+  malformed, or of another run) is an error to a query and to a START, and costs a claim scan that
+  lock alone; it is reported (`fsm.object_storage.violations`) and never deleted. A manifest is unusable in
+  one way, `errManifestUnusable`, for the scan and for its owner alike. A manifest storage
+  failed to read is none of these, and fails the scan.
 - `coordinate.go` — the lease-coordinated background loop (`leaseCoordinator`): heartbeat
   (refresh queue rosters, sweep for lost leases and cancels), jittered claim pass, event-driven wakeups.
   The sweep (`cancelUnleased`) stops a run whose own FINISH ended its lease too, being unable to

@@ -31,8 +31,16 @@ type startAttempt struct {
 	committing bool
 }
 
+// hold is the START's lock as a reader of it would have it.
+func (a *startAttempt) hold() lockHold {
+	return lockHold{
+		key: a.lockKey, typeName: a.run.TypeName, id: a.run.ID, action: a.run.Action,
+		version: a.run.StartVersion, parent: a.run.Parent,
+	}
+}
+
 func (s *objectStore) appendStart(ctx context.Context, run Run, event *fsmv1.StateEvent, start *startRecord, eventKey string, eventBytes []byte) error {
-	if err := s.checkEntryFits(event, run.StartVersion); err != nil {
+	if err := s.checkKeysFit(run); err != nil {
 		return err
 	}
 	a := &startAttempt{run: run, lockKey: s.lockKey(run), eventKey: eventKey}
@@ -114,10 +122,7 @@ func (s *objectStore) settleStart(ctx context.Context, a *startAttempt, cause er
 // Each request here has time of its own, since the one that failed may have used up the START's.
 func (s *objectStore) occupyVersion(ctx context.Context, a *startAttempt, cause error) error {
 	if !errors.Is(cause, errPreconditionFailed) {
-		record := abortRecord(lockHold{
-			typeName: a.run.TypeName, id: a.run.ID, action: a.run.Action,
-			version: a.run.StartVersion, parent: a.run.Parent,
-		}, fsmv1.StartAbortCause_START_ABORT_CAUSE_STARTER, errorText(cause))
+		record := abortRecord(a.hold(), fsmv1.StartAbortCause_START_ABORT_CAUSE_STARTER, errorText(cause))
 		err := s.bounded(ctx, func(ctx context.Context) error { return s.createAbort(ctx, a.run.StartVersion, record) })
 		if err == nil {
 			return s.abortedStart(ctx, a, &startAborted{record: record, cause: cause})
@@ -127,9 +132,12 @@ func (s *objectStore) occupyVersion(ctx context.Context, a *startAttempt, cause 
 
 	var manifest *fsmv1.RunManifest
 	err := s.bounded(ctx, func(ctx context.Context) (err error) {
-		manifest, _, err = s.getManifest(ctx, a.run.StartVersion)
+		manifest, err = s.lockHolder(ctx, a.hold())
 		return err
 	})
+	if unusableRecord(err) {
+		s.reportUnusableLock(ctx, a.lockKey, err)
+	}
 	aborted, isAborted := errors.AsType[*startAborted](err)
 	switch {
 	case err == nil:
@@ -138,6 +146,11 @@ func (s *objectStore) occupyVersion(ctx context.Context, a *startAttempt, cause 
 	case isAborted:
 		aborted.cause = cause
 		return s.abortedStart(ctx, a, aborted)
+	case errors.Is(err, errLockMismatch):
+		// The version is another resource's, for good: this START can never commit. Versions are minted
+		// here and used once, so something is broken, and what the START wrote is left for an operator:
+		// its link may be the other run's as well.
+		return fmt.Errorf("%w: %w", err, cause)
 	case a.committing:
 		// The read's error is only text: one that found nothing there must not pass for an answer.
 		return &StartUnknownError{Version: a.run.StartVersion, Err: fmt.Errorf("%w; and reading it back: %v", cause, err)}

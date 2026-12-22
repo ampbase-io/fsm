@@ -48,9 +48,9 @@ var (
 	ErrStartAborted = errors.New("start aborted")
 
 	// ErrIDTooLong reports that a Start was refused because the object storage backend could never
-	// finish the run: the key that records it finished, built from its type, id and action, would be
-	// longer than storage allows. Nothing was written, and trying again with the same id is refused
-	// again.
+	// finish the run: a key it would come to write, built from the bucket prefix and the run's type,
+	// id, action or queue, would be longer than storage allows. Nothing was written, and trying again
+	// with the same id is refused again.
 	ErrIDTooLong = errors.New("resource id is too long")
 
 	// errFSMNotRegistered reports that no FSM matches the (type, action) an opaque Start named.

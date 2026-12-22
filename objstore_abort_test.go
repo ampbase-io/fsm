@@ -1,10 +1,12 @@
 package fsm
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"net/http"
 	"slices"
 	"strings"
@@ -137,8 +139,8 @@ func TestClaimTakesOnlyRunnableStates(t *testing.T) {
 					t.Errorf("holds a lease on the run: %t", owns(h.self, run.StartVersion))
 				}
 				_, named := fsmv1.RunState_name[int32(state)]
-				if unknown := !named || state == fsmv1.RunState_RUN_STATE_UNSPECIFIED; met == "scan" && (h.violations(violationOwnership) == 1) != unknown {
-					t.Errorf("%d violations reported", h.violations(violationOwnership))
+				if unknown := !named || state == fsmv1.RunState_RUN_STATE_UNSPECIFIED; met == "scan" && (h.violations(violationLock) == 1) != unknown {
+					t.Errorf("%d violations reported", h.violations(violationLock))
 				}
 			})
 		}
@@ -490,26 +492,26 @@ func TestContradictoryLockAbortsNothing(t *testing.T) {
 	}
 	for _, tc := range []struct {
 		name string
-		kind string
 		set  func(h *nodeHarness, run Run) string
 	}{
-		{"the key names another version", violationLock, func(h *nodeHarness, run Run) string {
+		{"the key names another version", func(h *nodeHarness, run Run) string {
 			key := h.peer.lockKey(stacked(Run{ID: run.ID, StartVersion: ulid.Make(), Action: run.Action, TypeName: run.TypeName}))
 			putLock(h.t, h.peer, key, run.StartVersion)
 			return key
 		}},
-		{"the key names no version", violationLock, func(h *nodeHarness, run Run) string {
+		{"the key names no version", func(h *nodeHarness, run Run) string {
 			key := h.peer.lockKey(run) + "/not-a-version"
 			putLock(h.t, h.peer, key, run.StartVersion)
 			return key
 		}},
-		{"a record of another id", violationLock, record(func(m *fsmv1.RunManifest) { m.ResourceId = "other" })},
-		{"a record of another type", violationLock, record(func(m *fsmv1.RunManifest) { m.ResourceType = "other" })},
-		{"a record of another action", violationLock, record(func(m *fsmv1.RunManifest) { m.Action = "other" })},
-		{"a record of another generation", violationLock, record(func(m *fsmv1.RunManifest) { m.Generation-- })},
-		{"a record without a cause", violationOwnership, record(func(m *fsmv1.RunManifest) { m.AbortCause = 0 })},
-		{"a record of an unknown cause", violationOwnership, record(func(m *fsmv1.RunManifest) { m.AbortCause = 3 })},
-		{"a record that names no marker", violationOwnership, record(func(m *fsmv1.RunManifest) { m.CompletionStamp = 0 })},
+		{"a record of another id", record(func(m *fsmv1.RunManifest) { m.ResourceId = "other" })},
+		{"a record of another type", record(func(m *fsmv1.RunManifest) { m.ResourceType = "other" })},
+		{"a record of another action", record(func(m *fsmv1.RunManifest) { m.Action = "other" })},
+		{"a record of another generation", record(func(m *fsmv1.RunManifest) { m.Generation-- })},
+		{"a record without a cause", record(func(m *fsmv1.RunManifest) { m.AbortCause = 0 })},
+		{"a record of an unknown cause", record(func(m *fsmv1.RunManifest) { m.AbortCause = 3 })},
+		{"a record of a parent that is none", record(func(m *fsmv1.RunManifest) { m.Parent = []byte("x") })},
+		{"a record that names no marker", record(func(m *fsmv1.RunManifest) { m.CompletionStamp = 0 })},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -529,8 +531,8 @@ func TestContradictoryLockAbortsNothing(t *testing.T) {
 			}) {
 				t.Errorf("the scan wrote: %q", sent)
 			}
-			if h.violations(tc.kind) != 1 {
-				t.Errorf("%d violations of kind %s, want 1", h.violations(tc.kind), tc.kind)
+			if n := h.violations(violationLock); n != 1 {
+				t.Errorf("%d violations counted, want 1", n)
 			}
 			if _, err := h.self.ActiveRuns(ctx, run.TypeName, run.ID); err == nil {
 				t.Error("ActiveRuns answered over it")
@@ -724,60 +726,6 @@ func TestAbortedStartOverRPC(t *testing.T) {
 	}
 }
 
-// TestLockOfAnotherResource covers a lock that names a run of another resource, action or queueing.
-// It is not that run's lock: a scan that went by it would run the FSM the key names over the other's
-// request, or free a resource because some other run has finished. It is reported and left, and costs
-// the scan no other run.
-func TestLockOfAnotherResource(t *testing.T) {
-	t.Parallel()
-	for name, change := range map[string]func(*Run){
-		"id":       func(r *Run) { r.ID = "victim" },
-		"action":   func(r *Run) { r.Action = "destroy" },
-		"queueing": func(r *Run) { r.Queue = "deploys" },
-	} {
-		for _, finished := range []bool{false, true} {
-			t.Run(fmt.Sprintf("%s/finished=%t", name, finished), func(t *testing.T) {
-				t.Parallel()
-				h := newNodeHarness(t)
-				ctx := context.Background()
-				run := startRun(t, h.peer, "named")
-				if finished {
-					finishRun(t, h.peer, run)
-				}
-				other := run
-				change(&other)
-				key := h.peer.lockKey(other)
-				putLock(t, h.peer, key, run.StartVersion)
-				h.rewriteNode("peer", func(l *fsmv1.NodeLiveness) { l.Fenced = true })
-				if !finished { // so that nothing leads to the run but the wrong lock
-					if err := h.peer.deleteObject(ctx, h.peer.lockKey(run)); err != nil {
-						t.Fatal(err)
-					}
-				}
-				h.unowned("bystander")
-
-				claimed, err := h.self.claimRuns(ctx, []fsmKey{deployKey, {typeName: deployKey.typeName, action: "destroy"}})
-				if err != nil || len(claimed) != 1 || claimed[0].resource.active.GetResourceId() != "bystander" {
-					t.Errorf("claimed %v (%v), want the bystander alone", claimed, err)
-				}
-				if h.violations(violationLock) != 1 {
-					t.Errorf("%d violations reported, want 1", h.violations(violationLock))
-				}
-				if other.Queue == "" { // a queued START has a lock of its own
-					next := Run{ID: other.ID, StartVersion: ulid.Make(), Action: other.Action, TypeName: other.TypeName}
-					err := appendStartedWith(h.self, &next, unownedStart())
-					if _, running := errors.AsType[*AlreadyRunningError](err); err == nil || running || errors.Is(err, ErrStartAborted) {
-						t.Errorf("a START over it = %v, want an error that names no run", err)
-					}
-				}
-				if objectGone(t, h.peer, key) {
-					t.Error("the lock was deleted")
-				}
-			})
-		}
-	}
-}
-
 // TestUndecodableRecordCostsOnlyItsRuns puts bytes that do not parse in each record a claim pass
 // reads. The runs that depend on it are left, and every other is claimed.
 func TestUndecodableRecordCostsOnlyItsRuns(t *testing.T) {
@@ -823,5 +771,69 @@ func TestUndecodableRecordCostsOnlyItsRuns(t *testing.T) {
 				t.Error("the record was written over")
 			}
 		})
+	}
+}
+
+// TestArchivePassLeavesAnUnusableAbort meets a due marker over an abort record it cannot go by. The
+// marker, the record and what the START left all stay, and it is counted for an operator.
+func TestArchivePassLeavesAnUnusableAbort(t *testing.T) {
+	t.Parallel()
+	for name, change := range map[string]func(*fsmv1.RunManifest){
+		"another generation":   func(m *fsmv1.RunManifest) { m.Generation++ },
+		"a parent that is not": func(m *fsmv1.RunManifest) { m.Parent = []byte("x") },
+		"an unknown cause":     func(m *fsmv1.RunManifest) { m.AbortCause = 99 },
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			h := newNodeHarness(t)
+			run := oldRun(t, "unusable")
+			h.abandon(run)
+			record := abortRecordOf(run)
+			change(record)
+			h.storeRecord(run, record)
+			marker := h.peer.archiveDueKey(record.GetCompletionStamp(), run.StartVersion)
+			seed(t, h.s3, marker, nil)
+			before := objects(t, h.s3)
+
+			if got, err := visit(h.self, marker); got != archiveUnknown || err == nil {
+				t.Errorf("the pass made %q of it (%v), want unknown and an error", got, err)
+			}
+			if n := h.violations(violationOwnership); n != 1 {
+				t.Errorf("%d violations counted, want 1", n)
+			}
+			if after := objects(t, h.s3); !maps.EqualFunc(before, after, bytes.Equal) {
+				t.Errorf("the pass left %d objects of %d", len(after), len(before))
+			}
+		})
+	}
+}
+
+// TestAbortWritesOnlyCheckedKeys holds what an abort writes to the keys a START checks the length of.
+func TestAbortWritesOnlyCheckedKeys(t *testing.T) {
+	t.Parallel()
+	h := newNodeHarness(t)
+	run := oldRun(t, "abandoned")
+	run.Parent = ulid.Make()
+	h.abandon(run)
+	longest := map[string]int{}
+	prefix := func(key string) string { return strings.SplitN(key, "/", 3)[1] }
+	for _, key := range h.self.runKeys(run) {
+		longest[prefix(key)] = max(longest[prefix(key)], len(key))
+	}
+	sent := len(h.wire.all())
+	h.claim()
+	puts := 0
+	for _, request := range h.wire.all()[sent:] {
+		key, put := strings.CutPrefix(request, "PUT ")
+		if !put || !strings.Contains(key, run.StartVersion.String()) {
+			continue
+		}
+		puts++
+		if len(key) > longest[prefix(key)] {
+			t.Errorf("the abort wrote %s, longer than any key START checks under its prefix", key)
+		}
+	}
+	if puts != 2 {
+		t.Errorf("the abort wrote %d objects, want its record and its marker", puts)
 	}
 }

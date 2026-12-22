@@ -210,7 +210,7 @@ func TestMisnamedManifestIsAViolation(t *testing.T) {
 			if !taken {
 				t.Error("the pass did not claim the other run")
 			}
-			if counted := h.violations(violationOwnership); counted != 1 {
+			if counted := h.violations(violationLock); counted != 1 {
 				t.Errorf("%d violations counted, want 1", counted)
 			}
 			if got := objects(t, h.s3)[key]; string(got) != string(want) {
@@ -220,41 +220,46 @@ func TestMisnamedManifestIsAViolation(t *testing.T) {
 	}
 }
 
-// TestMisnamedManifestStopsItsRun verifies a run whose manifest is found empty stops, rather than run
+// TestMisnamedManifestStopsItsRun verifies a run whose manifest is found empty, or not to decode, stops, rather than run
 // its transition again for each append that fails, and gives its queue slot back. Once the object is
 // repaired the run is any node's.
 func TestMisnamedManifestStopsItsRun(t *testing.T) {
 	t.Parallel()
-	h := newNodeHarness(t)
-	h.self.cfg.HeartbeatPeriod = 20 * time.Millisecond
-	run := startQueuedRun(t, h.peer, "emptied", "deploys")
-	claimed := h.claim()
-	if len(claimed) != 1 {
-		t.Fatalf("claimed %v, want the run", claimed)
-	}
-	run.token = claimed[0].resource.token
-	key := "fsm/runs/" + run.StartVersion.String()
-	good := objects(t, h.s3)[key]
-	h.replace(key, nil)
+	for name, bad := range map[string]string{"empty": "", "undecodable": "\xff"} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			h := newNodeHarness(t)
+			h.self.cfg.HeartbeatPeriod = 20 * time.Millisecond
+			run := startQueuedRun(t, h.peer, "emptied", "deploys")
+			claimed := h.claim()
+			if len(claimed) != 1 {
+				t.Fatalf("claimed %v, want the run", claimed)
+			}
+			run.token = claimed[0].resource.token
+			key := "fsm/runs/" + run.StartVersion.String()
+			good := objects(t, h.s3)[key]
+			h.replace(key, []byte(bad))
 
-	if err := appendComplete(h.self, run); !errors.Is(err, ErrLeaseLost) {
-		t.Errorf("the append returned %v, want a lost lease", err)
-	}
-	if counted := h.violations(violationOwnership); counted != 1 {
-		t.Errorf("%d violations counted, want 1", counted)
-	}
-	q, _, err := h.peer.getQueue(context.Background(), "deploys")
-	if err != nil || len(q.GetJobs()) != 0 {
-		t.Errorf("the roster keeps %v (err=%v)", q.GetJobs(), err)
-	}
-	if body := objects(t, h.s3)[key]; len(body) != 0 {
-		t.Errorf("the manifest was written over with %q", body)
-	}
+			if err := appendComplete(h.self, run); !errors.Is(err, ErrLeaseLost) {
+				t.Errorf("the append returned %v, want a lost lease", err)
+			}
+			if counted := h.violations(violationOwnership); counted != 1 {
+				t.Errorf("%d violations counted, want 1", counted)
+			}
+			q, _, err := h.peer.getQueue(context.Background(), "deploys")
+			if err != nil || len(q.GetJobs()) != 0 {
+				t.Errorf("the roster keeps %v (err=%v)", q.GetJobs(), err)
+			}
+			if body := objects(t, h.s3)[key]; string(body) != bad {
+				t.Errorf("the manifest was written over with %q", body)
+			}
 
-	h.replace(key, good)
-	eventually(t, 10*time.Second, func() bool {
-		return ownerOf(mustManifest(t, h.peer, run.StartVersion)) == owner{}
-	}, "the repaired run still names the node that gave it up")
+			h.replace(key, good)
+			eventually(t, 10*time.Second, func() bool {
+				return ownerOf(mustManifest(t, h.peer, run.StartVersion)) == owner{}
+			}, "the repaired run still names the node that gave it up")
+		})
+	}
 }
 
 // TestOneBadReadCostsNothing verifies an append outlasts one unusable answer to its read of the

@@ -58,8 +58,15 @@ func checkStatus(m *fsmv1.RunManifest) error {
 	}
 }
 
+// checkAbort asks everything of an abort record that whoever goes by one relies on: the archive pass
+// deletes by it.
 func checkAbort(m *fsmv1.RunManifest) error {
+	_, badParent := manifestParent(m)
 	switch cause := m.GetAbortCause(); {
+	case m.GetGeneration() != storageGeneration:
+		return fmt.Errorf("%w: %s is aborted in storage generation %d", errManifestUnusable, m.GetRunVersion(), m.GetGeneration())
+	case badParent != nil:
+		return fmt.Errorf("%w: %w", errManifestUnusable, badParent)
 	case cause != fsmv1.StartAbortCause_START_ABORT_CAUSE_STARTER && cause != fsmv1.StartAbortCause_START_ABORT_CAUSE_READER:
 		return fmt.Errorf("%w: %s is aborted by cause %s", errManifestUnusable, m.GetRunVersion(), cause)
 	case m.GetCompletionStamp() <= 0:
@@ -80,21 +87,14 @@ func (s *objectStore) startOverdue(version ulid.ULID) bool {
 // free. ErrFsmNotFound is a START that may still commit. A lock that is not the run's own resolves
 // nothing, whatever became of the run.
 func (s *objectStore) settleHolder(ctx context.Context, hold lockHold) (*fsmv1.RunManifest, error) {
-	manifest, _, err := s.getManifest(ctx, hold.version)
+	manifest, err := s.lockHolder(ctx, hold)
 	if errors.Is(err, ErrFsmNotFound) && s.startOverdue(hold.version) {
 		manifest, err = s.abortStart(ctx, hold)
 	}
 	if aborted, ok := errors.AsType[*startAborted](err); ok {
 		return nil, s.finishAbort(ctx, hold, aborted.record)
 	}
-	if err != nil {
-		return nil, err
-	}
-	if err := s.checkLockOf(hold, manifest); err != nil {
-		s.violation(ctx, violationLock, "resource lock is another run's, leaving it", "error", err, "key", hold.key)
-		return nil, err
-	}
-	return manifest, nil
+	return manifest, err
 }
 
 // abortStart aborts the version of an overdue START nothing is stored under. It returns what the key
@@ -103,8 +103,7 @@ func (s *objectStore) abortStart(ctx context.Context, hold lockHold) (*fsmv1.Run
 	record := abortRecord(hold, fsmv1.StartAbortCause_START_ABORT_CAUSE_READER, "the start did not commit in time")
 	switch err := s.createAbort(ctx, hold.version, record); {
 	case errors.Is(err, errPreconditionFailed):
-		manifest, _, err := s.getManifest(ctx, hold.version)
-		return manifest, err
+		return s.lockHolder(ctx, hold)
 	case err != nil:
 		return nil, fmt.Errorf("%w: %w", errAbortUnfinished, err)
 	}
@@ -142,12 +141,9 @@ func (s *objectStore) markAbort(ctx context.Context, version ulid.ULID, record *
 	return s.putIdempotent(ctx, s.archiveDueKey(record.GetCompletionStamp(), version), nil)
 }
 
-// finishAbort does what the lock of an aborted version stands for.
+// finishAbort does what the lock of an aborted version stands for. The lock is known to be that of
+// the START the record aborted (lockHolder).
 func (s *objectStore) finishAbort(ctx context.Context, hold lockHold, record *fsmv1.RunManifest) error {
-	if err := checkAbortOf(hold, record); err != nil {
-		s.violation(ctx, violationLock, "resource lock is not that of the start it names, leaving it", "error", err, "key", hold.key)
-		return fmt.Errorf("%w: %w", errAbortUnfinished, err)
-	}
 	if err := s.markAbort(ctx, hold.version, record); err != nil {
 		return fmt.Errorf("%w: %w", errAbortUnfinished, err)
 	}
@@ -160,13 +156,10 @@ func (s *objectStore) finishAbort(ctx context.Context, hold lockHold, record *fs
 // checkAbortOf refuses an abort record of another resource than the lock that led to it. The key of a
 // run's lock is compared whole, but it depends on the run's queue options, which no abort knows.
 func checkAbortOf(hold lockHold, record *fsmv1.RunManifest) error {
-	if record.GetGeneration() != storageGeneration {
-		return fmt.Errorf("abort record of %s is of storage generation %d", hold.version, record.GetGeneration())
-	}
 	if record.GetResourceType() == hold.typeName && record.GetResourceId() == hold.id && record.GetAction() == hold.action {
 		return nil
 	}
-	return fmt.Errorf("resource lock %s names run %s, aborted as a start of %s/%s/%s", hold.key, hold.version,
+	return fmt.Errorf("%w: %s names run %s, aborted as a start of %s/%s/%s", errLockMismatch, hold.key, hold.version,
 		record.GetResourceType(), record.GetResourceId(), record.GetAction())
 }
 
