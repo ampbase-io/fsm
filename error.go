@@ -245,3 +245,18 @@ func outcomeError(kind fsmv1.HaltKind, msg string) error {
 		return halt(errors.New(msg))
 	}
 }
+
+// StartUnknownError reports a START whose run may or may not exist: the write that creates it was
+// sent, and storage would not say what became of it. Wait on Version tells, once storage answers;
+// starting again before that may do the work twice.
+type StartUnknownError struct {
+	Version ulid.ULID
+
+	Err error
+}
+
+func (e *StartUnknownError) Error() string {
+	return fmt.Sprintf("FSM may have started, version = %s: %v", e.Version, e.Err)
+}
+
+func (e *StartUnknownError) Unwrap() error { return e.Err }
