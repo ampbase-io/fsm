@@ -111,7 +111,8 @@ can repeat (CLAUDE.md). The probe called `usa` "a single location"; #119 correct
 the verdict stands.
 
 **Benchmark, the "before" for rows 5, 7 and 9.** `main` at 6435a1a, `-benchtime 50x`, from a
-shared-cpu-2x machine in `iad` against the `iad` bucket.
+shared-cpu-2x machine in `iad` against the `iad` bucket. Built with go1.27rc1, as the probe was; the
+lead will build the "after" with the same toolchain.
 
 | Operation | p50, ms | p90, ms | Reads | Writes |
 |---|---|---|---|---|
