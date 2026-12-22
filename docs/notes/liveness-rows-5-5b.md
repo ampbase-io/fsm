@@ -335,6 +335,7 @@ The acquisition gains `admission`, guarded by `leaseMu`: the identity last sent 
 | Admit | Reclaim stale entries. An entry with **this** identity: admitted (a lost answer). Any other entry for the run: refused. Room: add |
 | Compensate, release | Remove the entry with this identity, else write nothing |
 | Heartbeat | Renew the entries carrying the identities held; reclaim stale others; report the ones gone. Adds nothing |
+| Any reclaim | Spares the entries of runs this node holds, however late |
 | Re-admit | Below |
 
 The identity is recorded before the CAS that adds it is sent, so an admission whose answer is lost
@@ -343,10 +344,15 @@ can still be compensated. Today that path frees nothing until the entry goes sta
 **Re-admission**, for each acquisition whose entry is gone, on the heartbeat tick:
 
 1. GET the manifest: not terminal, and our tuple and `lease_epoch`.
-2. Mint an identity and record it, under `leaseMu`, only while the lease is held.
+2. Mint an identity and record it, under `leaseMu`. Step 3 is what refuses a lease that ended.
 3. CAS the roster: on every attempt the lease is still held, no entry exists for the run, and there
    is room. Full: counted; the run goes on unadmitted, and the next tick tries again.
-4. **Ask once more whether the lease is held. If not, remove the entry just added.**
+4. **Ask once more whether the lease is held. If not, remove the entry just added**, by the identity
+   sent: a FINISH that found no entry has already forgotten it.
+
+Every queue is renewed before any run is admitted again, so one queue's re-admissions cannot leave
+another's entries to go stale. A queue that refuses one run is not asked about the others that tick,
+and no re-admission starts after a heartbeat period of them.
 
 Step 4 is not in the reference. It says a re-admission racing a FINISH is refused inside its CAS or
 lands first and is removed by FINISH's release. There is a third order: the attempt checks the
@@ -366,7 +372,9 @@ counter of re-admissions refused for capacity.
 
 **Slower than today.** A node that restarts under the same id after a crash finds its old entry and
 is not admitted over it. The run waits until the entry is stale, one lease timeout at most, as a
-peer's takeover already does. A graceful stop removes its entries.
+peer's takeover already does. A graceful stop removes its entries, and a lease lost in a process that
+goes on has its entry removed once the run's goroutine returns. A process whose id another has taken
+removes none.
 
 ## 9. Requests
 
