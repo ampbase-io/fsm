@@ -637,3 +637,31 @@ func TestStartOutcomesOverRPC(t *testing.T) {
 		t.Errorf("an aborted START = %v, want aborted", err)
 	}
 }
+
+// TestStartResumedAfterItsArchive stalls a START before its event while its version is aborted and
+// the archive pass collects the abort, marker and all. What the START writes when it goes on is led
+// to by nothing, so it has to clean up itself.
+func TestStartResumedAfterItsArchive(t *testing.T) {
+	t.Parallel()
+	h := newNodeHarness(t)
+	run := oldRun(t, "resumed")
+	run.Parent = ulid.Make()
+	self := h.faulted(startWrites(h.peer, run)["event"], nil, after(func() {
+		if _, err := h.peer.claimRuns(context.Background(), []fsmKey{deployKey}); err != nil {
+			t.Errorf("the scan: %v", err)
+		}
+		marker := h.peer.archiveDueKey(h.abortOf(run).GetCompletionStamp(), run.StartVersion)
+		if got, err := visit(h.peer, marker); got != archiveAborted || err != nil {
+			t.Errorf("the pass made %q of the marker (%v)", got, err)
+		}
+	}))
+	if err := startOutcome(self, &run, false); !errors.Is(err, ErrStartAborted) {
+		t.Errorf("the START = %v, want ErrStartAborted", err)
+	}
+	if left := h.leftOf(run); len(left) != 0 {
+		t.Errorf("the START left %q", left)
+	}
+	if got, want := h.markers(), []string{h.peer.archiveDueKey(h.abortOf(run).GetCompletionStamp(), run.StartVersion)}; !slices.Equal(got, want) {
+		t.Errorf("the markers are %q, want %q for what may land yet", got, want)
+	}
+}
