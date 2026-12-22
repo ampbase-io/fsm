@@ -232,6 +232,15 @@ func (s *objectStore) holds(f fenceable) bool {
 	return token != nil && s.leases[token.version].holds(token)
 }
 
+// executing reports whether the goroutine running token's run has yet to return, whether or not the
+// lease is still held.
+func (s *objectStore) executing(token *acquisition) bool {
+	s.leaseMu.Lock()
+	defer s.leaseMu.Unlock()
+	l := s.leases[token.version]
+	return l.token == token && l.state.running()
+}
+
 func acquisitionFor(run Run) *acquisition {
 	token := acquisitionOf(run.token)
 	if token == nil || token.version != run.StartVersion {
