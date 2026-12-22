@@ -75,9 +75,14 @@ func (s *objectStore) readFormat(ctx context.Context) error {
 		return s.formatUnknown(err)
 	}
 
+	// A body that is no record says nothing about the prefix, neither that it has none nor what it
+	// is on. An empty one would parse, as generation 0.
+	if len(body) == 0 {
+		return s.formatUnknown(errors.New("the format record is empty"))
+	}
 	var record fsmv1.StorageFormat
 	if err := proto.Unmarshal(body, &record); err != nil {
-		return s.refuseFormat("has a format record that cannot be parsed: %w", err)
+		return s.formatUnknown(fmt.Errorf("the format record cannot be parsed: %w", err))
 	}
 	switch generation, state := record.GetGeneration(), record.GetState(); {
 	case generation != storageGeneration:
@@ -122,17 +127,14 @@ func (s *objectStore) createFormat(ctx context.Context) error {
 //
 // A page with no key is not the end while it says there are more: a versioned prefix that was
 // emptied can answer with pages of nothing but delete markers. The page size is left at storage's
-// own for the same reason: a page of one could cost a round trip for each marker.
+// own for the same reason: a page of one could cost a round trip for each marker. The pages are
+// walked here and not by the SDK's paginator, which asks for a repeated page for ever.
 func (s *objectStore) firstKey(ctx context.Context) (string, error) {
 	prefix := s.key("")
-	paginator := s3.NewListObjectsV2Paginator(s.client, &s3.ListObjectsV2Input{
-		Bucket: &s.cfg.Bucket,
-		Prefix: &prefix,
-	})
-
-	for paginator.HasMorePages() {
+	in := &s3.ListObjectsV2Input{Bucket: &s.cfg.Bucket, Prefix: &prefix}
+	for {
 		start := time.Now()
-		page, err := paginator.NextPage(ctx, leaderRouted)
+		page, err := s.client.ListObjectsV2(ctx, in, leaderRouted)
 		s.instruments.observeStorage(ctx, "list", start, err)
 		if err != nil {
 			return "", fmt.Errorf("list objects with prefix %s: %w", prefix, err)
@@ -143,8 +145,14 @@ func (s *objectStore) firstKey(ctx context.Context) (string, error) {
 		if len(page.Contents) > 0 {
 			return aws.ToString(page.Contents[0].Key), nil
 		}
+		if !aws.ToBool(page.IsTruncated) {
+			return "", nil
+		}
+		if aws.ToString(page.NextContinuationToken) == aws.ToString(in.ContinuationToken) {
+			return "", fmt.Errorf("list objects with prefix %s: unusable answer: it says there are more where it started", prefix)
+		}
+		in.ContinuationToken = page.NextContinuationToken
 	}
-	return "", nil
 }
 
 // usablePage says why an answer cannot be taken as a page of this prefix's listing. The client
@@ -194,7 +202,8 @@ func (s *objectStore) refuseUnrecorded(first string) error {
 		first, s.key("fsm-probe", ""), s.key(""))
 }
 
-// formatUnknown is a check storage did not let finish, which says nothing about the prefix.
+// formatUnknown is a check that got no usable answer from storage, which says nothing about the
+// prefix.
 func (s *objectStore) formatUnknown(cause error) error {
 	return fmt.Errorf("cannot establish the storage format of %s/%s: %w", s.cfg.Bucket, s.key(""), cause)
 }
