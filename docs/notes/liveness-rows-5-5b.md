@@ -155,6 +155,7 @@ message QueueJob {
   §1.3 without remembering past attempts. A gravestone has none, and none is required.
 - **Row 6 needs from this**: the lock's `parent`, for an abort; and the owner tuple, to recognize
   its own START after a failed create.
+- **Manifest field numbers.** Row 5 ends at 33. Row 9's completion stamp (PR 94) can take 34.
 - **Generations.** PR 93 takes 1002 on another branch over the same base. Two open branches must not
   use one number for two layouts, so **row 5 takes 1003 and row 5b 1004**. Whichever merges after a
   higher number takes the next free one.
@@ -319,8 +320,9 @@ and its runs open to anybody. A stop after the manifest is as START step 3.
 A delayed or run-after run waits in a held slot with no execution begun, so it does not block the
 fence. If its wait ends during shutdown, its slot is gone and it is not started. Step 1 is one
 section for that reason: asking first and dropping later would let a timer start a run in between,
-and the fence would hand it to a peer mid-transition. Roster entries go in step 5 because the node writes nothing after step 6, and a queued run
-whose old entry stayed would wait out the roster timeout.
+and the fence would hand it to a peer mid-transition. Roster entries go in step 5 because the node
+writes nothing after step 6, and a queued run whose old entry stayed would wait out the roster
+timeout.
 
 ## 8. Row 5b: admission identity
 
