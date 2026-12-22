@@ -121,8 +121,10 @@ It still returns every type's runs, registered or not, because its keys do not c
 | "Did I already start this child?" (README) | Must not use a small limit: the run it looks for may be older |
 | A consumer's interface over `Manager` | Must add the variadic parameter |
 
-I have not seen ampbase's call sites. What to look for is the last two rows, and any code that
-counts what `Runs` returns.
+**ampbase, as checked by the lead.** Production calls `Runs` only over the RPC, with an id and
+nothing else, so it sees no change. Every call of `Manager.Runs` is in a test, passes `(ctx, id)` and
+still compiles. No interface, mock or function variable spells out the method's type, nothing in
+production takes the last element, and no check of an id depends on `#`. I have not read that code.
 
 ## 7. Tests
 
@@ -131,6 +133,7 @@ Each reverts its fix to be seen failing.
 | Test | Backends |
 |---|---|
 | Newest *n* across two types with active runs, no repeats, oldest first, for every *n* from 1 past the total | Both |
+| Finished runs enough to fill *n*, and an unfinished one newer than them: it is in the answer and the oldest finished one is not. From the store, through `Manager.Runs` and over the RPC | Both |
 | An *n* below 1 is refused | Both |
 | The RPC passes the limit; 0 is all | Both |
 | An id with `#` in it stays out of another id's runs | Both |
@@ -139,7 +142,7 @@ Each reverts its fix to be seen failing.
 | A run finishing between the two listings is in the newest *n* | Object |
 | Keys out of order; a failure on the second page | Object |
 
-**Not checked:** a real bucket, latency included; ampbase's callers.
+**Not checked:** a real bucket, latency included.
 
 ## 8. Questions for JP
 
