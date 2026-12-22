@@ -390,7 +390,7 @@ question 5 is ruled on.
 
 **Order and generations (JP).** One line: 92, 96, 105, 104, 110, 111, 116. Generations follow it, and one
 given to a layout is never used for another, on an unmerged branch either: 111 takes 1010 and 116 takes
-1011. Until PR 110 is merged into them they still say 1006 and 1007.
+1011. PR 110 is merged into both, and they say so.
 
 **From the schema review (PR 115), agreed:** the compact record keeps `generation`, `queue` and
 `exclusive`; `HistoryEvent.reconstructed` is 3; `RunManifest.final_state` is 36, as 35 is row 6's;
