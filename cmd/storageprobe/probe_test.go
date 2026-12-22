@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"net/http/httptrace"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -676,6 +677,55 @@ func TestConditionalDeleteChecksCatchAStaleDelete(t *testing.T) {
 
 			if got := d.last(t); got.verdict != fails {
 				t.Fatalf("verdict %s when a stale etag deleted the successor, want %s (detail: %s)", got.verdict, fails, got.detail)
+			}
+		})
+	}
+}
+
+// TestSuccessorIsDeletedUnderItsOwnETag: the delete a lock's release makes is of a key an earlier
+// run used. One that is acknowledged and not done, and one that is refused, each fail the check,
+// and the object it leaves is still gone once the run has cleaned up.
+func TestSuccessorIsDeletedUnderItsOwnETag(t *testing.T) {
+	t.Parallel()
+
+	for _, status := range []int{0, http.StatusNoContent, http.StatusPreconditionFailed} {
+		t.Run(fmt.Sprintf("answered %d without being done", status), func(t *testing.T) {
+			t.Parallel()
+
+			var deletes atomic.Int64
+			s3 := fake.NewS3(t)
+			s := storeOn(s3, &rewrite{next: network(t), intercept: func(req *http.Request) *http.Response {
+				// The first removes the first object, the second is the stale one, the third is the
+				// successor's own.
+				successors := req.Method == http.MethodDelete && strings.Contains(req.URL.Path, "/recreate-") && deletes.Add(1) == 3
+				if status == 0 || !successors {
+					return nil
+				}
+				return answered(status, "")
+			}})
+			d, here, there := probeOver(t, s)
+			d.cfg.rounds = 1
+			d.deleteThenRecreate(here, there, true)
+
+			// The other key the check uses is left to the cleanup where storage refuses its last delete.
+			got, left := d.last(t), 0
+			for key := range wholeBucket(t, s3) {
+				if strings.Contains(key, "/recreate-") {
+					left++
+				}
+			}
+			if status == 0 {
+				if got.verdict != passes || left != 0 {
+					t.Errorf("%s with %d objects left, want a pass and none: %v", got.verdict, left, got.notes)
+				}
+				return
+			}
+			if got.verdict != fails || left == 0 {
+				t.Errorf("%s with %d objects left, want a failure and the successor: %v", got.verdict, left, got.notes)
+			}
+			d.cleanUp(here)
+			if after := wholeBucket(t, s3); len(after) != 0 {
+				t.Errorf("after cleanup the bucket holds %v", after)
 			}
 		})
 	}

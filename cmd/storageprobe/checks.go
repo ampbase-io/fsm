@@ -1347,6 +1347,14 @@ func (d *driver) deleteThenRecreate(writer, reader side, routed bool) {
 			continue
 		}
 
+		// The successor's own etag does remove it. A resource's lock is one key, taken by run after
+		// run, so this is the delete every release of a lock makes.
+		if ended := writer.do(request{Op: "delete-if-match", Key: key, ETag: second.ETag, Routed: routed}); !ended.OK {
+			f.missed(key, ended, "round %d: deleting the successor under its own etag %s", round, describe(ended))
+			continue
+		}
+		readsAbsent(&f, reader, key, round)
+
 		// The same bytes again. Where an etag is a hash of content this successor carries the
 		// deleted object's etag and is deletable under it, which is reported rather than failed:
 		// the backend writes a run's own version into its lock, so two runs never hold the same
