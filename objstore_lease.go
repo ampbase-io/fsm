@@ -199,7 +199,7 @@ func (s *objectStore) advanceLocked(token *acquisition, ev leaseEvent) bool {
 // over fails this check on every manifest CAS, no matter what its local clock believes. So does one
 // whose manifest is no longer valid, of another storage generation say: its owner may not write over
 // it any more than a claim may, and gives the run up. No node takes it until an operator repairs it.
-// A finished run is not asked: nobody writes over one, and what it records of its end stands.
+// A finished run is not asked: no owner writes over one, and what it records of its end stands.
 //
 // An archived run's compact record has no owner to check, and no caller's write belongs on it: the
 // run finished, and that is the answer.
