@@ -220,13 +220,13 @@ func TestRequireApprovesNothingUnproven(t *testing.T) {
 				bucket = protect
 			}
 			bucket(s3)
-			near := storeOn(s3, &rewrite{next: http.DefaultTransport, bend: tc.bend, intercept: func(req *http.Request) *http.Response {
+			near := storeOn(s3, &rewrite{next: network(t), bend: tc.bend, intercept: func(req *http.Request) *http.Response {
 				if tc.alter != nil {
 					tc.alter(req)
 				}
 				return nil
 			}})
-			far := storeOn(s3, http.DefaultTransport)
+			far := storeOn(s3, network(t))
 			if tc.near != nil {
 				tc.near(near)
 			}

@@ -77,9 +77,26 @@ func TestTerminalDispatch(t *testing.T) {
 	if !proto.Equal(before, mustManifest(t, s, r.StartVersion)) {
 		t.Error("terminal manifest changed")
 	}
+	// A waiter that meets the terminal manifest while the winner is still confirming its commit
+	// waits for the winner's verdict: it gets the original cause, not one rebuilt from the
+	// manifest.
+	early := make(chan error, 1)
+	go func() {
+		waitCtx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		early <- s.WaitRun(waitCtx, r.StartVersion)
+	}()
+	select {
+	case err := <-early:
+		t.Errorf("a waiter was answered while the winner was in flight: %v", err)
+	case <-time.After(100 * time.Millisecond):
+	}
 	release()
 	if err := <-settled; err != nil {
 		t.Fatal(err)
+	}
+	if err := within(t, early, 5*time.Second, "the early waiter"); !errors.Is(err, cause) {
+		t.Errorf("the early waiter got %v, want the winner's original cancellation", err)
 	}
 
 	// A late attempt has lost the lease and must leave the exact local cause intact.

@@ -220,7 +220,7 @@ func newDriver(ctx context.Context, s *store, cfg settings) *driver {
 	d := &driver{
 		ctx:      ctx,
 		store:    s,
-		peer:     &peer{addr: cfg.peer, client: &http.Client{Timeout: 90 * time.Second}},
+		peer:     &peer{addr: cfg.peer, client: newPeerClient()},
 		cfg:      cfg,
 		id:       id,
 		prefix:   "fsm-probe/" + id + "/",

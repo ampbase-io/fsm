@@ -170,7 +170,7 @@ func TestEachSideIdentifiesItself(t *testing.T) {
 			t.Parallel()
 
 			s3 := fake.NewS3(t)
-			near, far := storeOn(s3, http.DefaultTransport), storeOn(s3, http.DefaultTransport)
+			near, far := storeOn(s3, network(t)), storeOn(s3, network(t))
 			near.self, far.self = builtIn("one"), builtIn("two")
 			if tc.far != nil {
 				tc.far(far)
@@ -199,7 +199,7 @@ func TestEachSideIdentifiesItself(t *testing.T) {
 func TestLocatedSidesApprove(t *testing.T) {
 	t.Parallel()
 
-	located := &rewrite{next: http.DefaultTransport, intercept: func(req *http.Request) *http.Response {
+	located := &rewrite{next: network(t), intercept: func(req *http.Request) *http.Response {
 		if !req.URL.Query().Has("location") {
 			return nil
 		}
@@ -456,7 +456,7 @@ func TestNoCredentialReachesTheReport(t *testing.T) {
 	}
 
 	// What a side answers its peer is cleaned before it leaves.
-	failing := &rewrite{next: http.DefaultTransport, intercept: func(*http.Request) *http.Response {
+	failing := &rewrite{next: network(t), intercept: func(*http.Request) *http.Response {
 		return &http.Response{StatusCode: http.StatusForbidden, Header: http.Header{}, Body: http.NoBody, Status: ownSecret}
 	}}
 	s := storeOn(fake.NewS3(t), refusing{failing, errors.New("dial with " + ownSecret)})
@@ -514,7 +514,7 @@ func TestReportOfARunAgainstTheFake(t *testing.T) {
 
 	s3 := fake.NewS3(t)
 	protect(s3)
-	d, here, there := probeOver(t, storeOn(s3, http.DefaultTransport))
+	d, here, there := probeOver(t, storeOn(s3, network(t)))
 	d.cfg.label = "against the fake"
 	d.eligibility = outcome{check: "bucket location type", routed: true, verdict: passes, detail: "single"}
 	d.counter(here, there, true, true)
@@ -617,7 +617,7 @@ func TestReportRecordsAControlThatDidNotHold(t *testing.T) {
 	s3 := fake.NewS3(t)
 	protect(s3)
 	s3.Revoke(fakeWorker)
-	d, here, _ := probeOver(t, storeOn(s3, http.DefaultTransport))
+	d, here, _ := probeOver(t, storeOn(s3, network(t)))
 	d.protect(prefixDeletes(), here)
 
 	check := reported(d.last(t), d.last(t).kind())
@@ -684,7 +684,7 @@ func TestDriveWritesTheReport(t *testing.T) {
 	t.Parallel()
 
 	s3 := fake.NewS3(t)
-	near, far := storeOn(s3, http.DefaultTransport), storeOn(s3, http.DefaultTransport)
+	near, far := storeOn(s3, network(t)), storeOn(s3, network(t))
 	near.self, far.self = builtIn("one"), builtIn("two")
 	server := httptest.NewServer(handler(far))
 	t.Cleanup(server.Close)
@@ -895,7 +895,7 @@ func TestRunThatStopsLeavesAReport(t *testing.T) {
 				server.Close()
 			}
 
-			near := storeOn(fake.NewS3(t), http.DefaultTransport)
+			near := storeOn(fake.NewS3(t), network(t))
 			near.self = builtIn("one")
 			d := newDriver(t.Context(), near, settings{
 				region: "one", peerRegion: "two", peer: strings.TrimPrefix(server.URL, "http://"),

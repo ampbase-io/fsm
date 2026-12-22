@@ -85,6 +85,18 @@ backend's distributed-execution design is the active work.
   resume keeps a `leaseReleasing` slot, which `reserveClaim` refuses until a timer clears it —
   no second map); cancel sentinels, and `cancelPending`, which claims a never-started run's lease
   without queue admission so it can settle it; the S3 client, key helpers, and conditional writes.
+  A FINISH has four ends, all decided in `appendFinish`: fenced, winner, loser, and unconfirmed
+  (storage failed, so the manifest may or may not have been flipped). **The winner is known only
+  by the manifest naming its event key, never by the slot** — a heartbeat may already have ended
+  the lease of a run it found finished. An unconfirmed FINISH is reconciled against the manifest
+  (`reconcileFinish`) and re-enters as winner or loser; otherwise **only the run's own goroutine
+  gives the lease back** (`releaseManifest`, which hands back a terminal manifest it meets, then
+  `endRelease`, held for `finishRetryInterval`) and reports `ErrLeaseLost` so `retry` does not
+  re-run the finalizers in place. A reconciled winner skips `endRelease`: its queue slot is
+  `cleanUpFinished`'s to free, after its waiters are released. **No roster write comes between a
+  FINISH's verdict and its waiters**: any other attempt calls `decided` before it frees its slot. A settle (`run.unstarted`) only reads: the lease it holds may by then belong to an
+  execution that began under it. A FINISH that does not serialize is given back on the
+  failed-resume interval (`unrecordable`).
   Once a FINISH commits, nothing after it returns an error to the finisher, whose retry would run
   the finalizers again: a failed step of `cleanUpFinished` is logged, counted
   (`fsm.run.cleanup.failures`) and left to what repairs a crash there.

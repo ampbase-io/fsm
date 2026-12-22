@@ -200,7 +200,7 @@ func TestReplacedPeerIsRefused(t *testing.T) {
 			t.Parallel()
 
 			s3 := fake.NewS3(t)
-			near, first, second := storeOn(s3, http.DefaultTransport), storeOn(s3, http.DefaultTransport), storeOn(s3, http.DefaultTransport)
+			near, first, second := storeOn(s3, network(t)), storeOn(s3, network(t)), storeOn(s3, network(t))
 			near.self, first.self, second.self = builtIn("one"), builtIn("two"), builtIn("two")
 			first.self.Instance, second.self.Instance = "first", "second"
 			second.self.Revision = strings.Repeat("f", 40)
@@ -311,7 +311,7 @@ func TestInstanceIsOnEveryAnswer(t *testing.T) {
 	t.Parallel()
 
 	s3 := fake.NewS3(t)
-	stores := []*store{storeOn(s3, http.DefaultTransport), storeOn(s3, http.DefaultTransport)}
+	stores := []*store{storeOn(s3, network(t)), storeOn(s3, network(t))}
 	for _, s := range stores {
 		s.introduce(t.Context(), settingsFrom(credentialed), "endpoint", build{revision: testRevision})
 	}
@@ -351,6 +351,7 @@ func (r *rotating) Retrieve(context.Context) (aws.Credentials, error) {
 
 // signatures is a transport that notes which key and session token each request was signed with.
 type signatures struct {
+	next http.RoundTripper
 	mu   sync.Mutex
 	seen map[string]int
 }
@@ -361,7 +362,7 @@ func (s *signatures) RoundTrip(req *http.Request) (*http.Response, error) {
 	s.mu.Lock()
 	s.seen[id+" "+req.Header.Get("X-Amz-Security-Token")]++
 	s.mu.Unlock()
-	return http.DefaultTransport.RoundTrip(req)
+	return s.next.RoundTrip(req)
 }
 
 // TestReportedKeySignsEveryRequest: a run that approves storage format 2 was signed throughout,
@@ -372,7 +373,7 @@ func TestReportedKeySignsEveryRequest(t *testing.T) {
 
 	s3 := fake.NewS3(t)
 	protect(s3)
-	signed := [2]*signatures{{seen: map[string]int{}}, {seen: map[string]int{}}}
+	signed := [2]*signatures{{next: network(t), seen: map[string]int{}}, {next: network(t), seen: map[string]int{}}}
 	var stores [2]*store
 	for i, region := range []string{"one", "two"} {
 		cfg := settingsFrom(func(name string) string { return map[string]string{"FSM_PROBE_REGION": region}[name] })

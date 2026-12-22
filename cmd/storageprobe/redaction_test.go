@@ -112,7 +112,7 @@ func TestPeerOnlyCredentialNeverLeaves(t *testing.T) {
 			signing := aws.Config{
 				Region:       "auto",
 				BaseEndpoint: s3.Client().Options().BaseEndpoint,
-				HTTPClient:   &http.Client{Transport: eligible(http.DefaultTransport)},
+				HTTPClient:   &http.Client{Transport: eligible(network(t))},
 				Credentials:  credentials.NewStaticCredentialsProvider(ownID, ownSecret, ""),
 			}
 			near, far := storeFrom(t.Context(), signing, s3.Bucket(), nil), storeFrom(t.Context(), signing, s3.Bucket(), nil)
@@ -157,7 +157,7 @@ func TestDriversCredentialFromThePeerWithholdsApproval(t *testing.T) {
 	t.Parallel()
 
 	s3 := fake.NewS3(t)
-	near, far := storeOn(s3, http.DefaultTransport), storeOn(s3, http.DefaultTransport)
+	near, far := storeOn(s3, network(t)), storeOn(s3, network(t))
 	near.self, far.self = builtIn("one"), builtIn("two")
 	near.secrets = redactor(nil).with(workerSecret)
 	far.self.Endpoint = "https://" + workerSecret
