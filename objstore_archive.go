@@ -56,6 +56,8 @@ type archiveResult string
 const (
 	// The run was archived, and its marker deleted.
 	archiveCompacted archiveResult = "compacted"
+	// What an aborted START left was deleted, and its marker.
+	archiveAborted archiveResult = "aborted"
 	// The run was archived already, or finished under another marker: this one was deleted.
 	archiveRedundant archiveResult = "redundant"
 	// The marker of a FINISH that did not end its run, which is still live. Kept: the FINISH may
@@ -218,10 +220,13 @@ func (s *objectStore) archiveRun(ctx context.Context, m archiveMarker) (archiveR
 	}
 
 	manifest, etag, err := s.getManifest(ctx, m.version)
+	if aborted, ok := errors.AsType[*startAborted](err); ok {
+		return s.archiveAbort(ctx, m, aborted.record)
+	}
 	switch {
 	case errors.Is(err, ErrFsmNotFound):
 		return archiveMissing, fmt.Errorf("run %s has a marker and no manifest", m.version)
-	case errors.Is(err, errManifestMismatch):
+	case errors.Is(err, errManifestUnusable):
 		return archiveUnknown, err
 	case err != nil:
 		return archiveFailed, err
@@ -246,7 +251,7 @@ func (s *objectStore) archiveRun(ctx context.Context, m archiveMarker) (archiveR
 		default:
 			return s.dropMarker(ctx, m, archiveRedundant)
 		}
-	default:
+	default: // getManifest returns no other
 		return archiveUnknown, fmt.Errorf("run %s is in state %s", m.version, status)
 	}
 }

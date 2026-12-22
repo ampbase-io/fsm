@@ -160,6 +160,20 @@ backend's distributed-execution design is the active work.
   archive loop must find nothing due.
   **Archiving a run must not change what `RunResult` or `History` answers for it.** That
   rests on every FINISH carrying the run's last response: history keeps it, the compact record does not.
+- `objstore_abort.go` — a START that never commits. **A version is used once**: its manifest or an
+  abort record (`RUN_STATE_ABORTED`) is created at `runs/<version>`, both conditionally, so one of
+  them holds the key for good. `getManifest` is where a record is told from a manifest: it answers
+  one as `*startAborted` (`ErrStartAborted`), and a state or an abort cause it does not know as
+  `errManifestUnusable`, so no caller takes either for a run. `getRun` is `getManifest` for whoever
+  asks after a run, and answers `ErrFsmNotFound`; only `Start` and `Wait` report the abort itself.
+  `settleHolder` resolves the run under a lock for its two readers that write, the claim scan and a
+  START the lock is in the way of: past two lease timeouts with nothing under the version it aborts,
+  **record, then marker, then the lock**, and whoever meets a lock over a record does the last two
+  again. The marker is at the record's `completion_stamp`, never at the clock, so there is one.
+  Age is why an abort is tried and never the verdict: a refused create goes by what is stored.
+  An abort that fails is logged by the scan and returned to the START. The archive pass deletes the
+  START's events and link (`archiveAbort`); the record stays. `claimable` names the states a claim
+  takes a run in (`runnable`): never write that as the states it does not.
 - `objstore_queue.go` — queue rosters. **An entry belongs to one admission**, an identity recorded
   on the acquisition before the write that adds it; `owner_node` there is for operators, and nothing
   matches on it. Admit, release and heartbeat each go by identity, so a late one never touches a
@@ -211,7 +225,8 @@ backend's distributed-execution design is the active work.
   storage error**: a listed key that does not parse, an object that contradicts the one that led to
   it, a page that is not a whole answer (`listPages`, `usablePage`). A lock or link with no manifest
   is a START that has not made its run, and not a run; `ActiveRuns` alone reports the lock, in
-  `RUN_STATE_UNSPECIFIED`. A limit on `Runs` (`WithNewest`) reads the newest entries off the
+  `RUN_STATE_UNSPECIFIED`. One over an abort record is nothing at all. `lockOwner` reads a lock whole:
+  the holder is the one its body names, and a key that names another is a violation. A limit on `Runs` (`WithNewest`) reads the newest entries off the
   listing's order, so `newestEntries` refuses keys that are out of it; it reads every lock whatever
   the limit, and an unfinished run older than the newest *n* is left out. Queries read locks through `readLocks`. `scanLocks` is the claim pass's:
   it skips a lock it cannot read and deletes terminal and stale ones, so never build a query on it.

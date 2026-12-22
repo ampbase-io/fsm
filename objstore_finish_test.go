@@ -120,13 +120,13 @@ func TestStartReapsFinishedRunsLock(t *testing.T) {
 	h.s3.SetFailDelete(lockKey)
 	finishRun(t, s, first)
 	h.s3.SetFailDelete("")
-	if owner, _, err := s.lockOwner(context.Background(), lockKey); err != nil || owner != first.StartVersion {
-		t.Fatalf("expected the finished run's lock left behind, got owner %s, err %v", owner, err)
+	if hold, err := s.lockOwner(context.Background(), lockKey); err != nil || hold.version != first.StartVersion {
+		t.Fatalf("expected the finished run's lock left behind, got owner %s, err %v", hold.version, err)
 	}
 
 	second := startRun(t, s, "restart")
-	if owner, _, err := s.lockOwner(context.Background(), lockKey); err != nil || owner != second.StartVersion {
-		t.Fatalf("expected the lock taken by the new run, got owner %s, err %v", owner, err)
+	if hold, err := s.lockOwner(context.Background(), lockKey); err != nil || hold.version != second.StartVersion {
+		t.Fatalf("expected the lock taken by the new run, got owner %s, err %v", hold.version, err)
 	}
 }
 
@@ -162,12 +162,12 @@ func TestFinishLeavesSuccessorsLock(t *testing.T) {
 	lockKey := runLockKey(a, first)
 	finishRun(t, a, first)
 
-	owner, _, err := a.lockOwner(ctx, lockKey)
+	hold, err := a.lockOwner(ctx, lockKey)
 	if err != nil {
 		t.Fatalf("expected the successor's lock to survive the first run's cleanup, got %v", err)
 	}
-	if owner != second.StartVersion {
-		t.Fatalf("expected the lock held by the successor %s, got %s", second.StartVersion, owner)
+	if hold.version != second.StartVersion {
+		t.Fatalf("expected the lock held by the successor %s, got %s", second.StartVersion, hold.version)
 	}
 }
 
@@ -249,8 +249,8 @@ func TestStartRetriesLockFreedUnderIt(t *testing.T) {
 	if err := appendStarted(starter, &run); err != nil {
 		t.Fatalf("expected the start to take the freed lock, got %v", err)
 	}
-	if owner, _, err := starter.lockOwner(ctx, lockKey); err != nil || owner != run.StartVersion {
-		t.Fatalf("expected the lock held by the new run, got owner %s, err %v", owner, err)
+	if hold, err := starter.lockOwner(ctx, lockKey); err != nil || hold.version != run.StartVersion {
+		t.Fatalf("expected the lock held by the new run, got owner %s, err %v", hold.version, err)
 	}
 }
 

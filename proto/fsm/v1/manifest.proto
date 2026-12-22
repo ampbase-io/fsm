@@ -5,6 +5,18 @@ package fsm.v1;
 import "fsm/v1/event.proto";
 import "fsm/v1/fsm.proto";
 
+// StartAbortCause is who aborted a version. A reader refuses a cause it does not know.
+enum StartAbortCause {
+  START_ABORT_CAUSE_UNSPECIFIED = 0;
+  // START_ABORT_CAUSE_STARTER is a START that failed and settled its own version.
+  START_ABORT_CAUSE_STARTER = 1;
+  // START_ABORT_CAUSE_READER is a reader of the lock of a START that stopped before it committed.
+  START_ABORT_CAUSE_READER = 2;
+
+  // 3 is kept for a version excluded when its bucket is migrated, whose run may have executed.
+  reserved 3;
+}
+
 // RunManifest is the per-run coordination object for the object storage backend. It is the
 // linearization point for all run state: every state transition is sequenced through a
 // conditional write (If-Match CAS) to this object, and it materializes everything recovery
@@ -113,6 +125,12 @@ message RunManifest {
   // began. It names the run's marker, archive-due/<completion_stamp>/<run_version>, which is what
   // the archive loop finds the run by. Set once, by the CAS that makes the manifest terminal.
   int64 completion_stamp = 34;
+
+  // abort_cause is set on an abort record and on nothing else: a version no START will ever commit,
+  // status RUN_STATE_ABORTED. Such a record holds that, the identity and the parent its lock gave,
+  // error, generation, and completion_stamp, by the clock of whoever aborted it. It is created once
+  // and never written again.
+  StartAbortCause abort_cause = 35;
 
   // final_state is the state the run's FINISH recorded, for a history record rebuilt without that
   // event. It cannot be worked out: a run canceled before it began ends in a state of the library's

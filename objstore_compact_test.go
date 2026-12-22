@@ -153,8 +153,8 @@ func TestCompactRecord_FreesALeftoverLock(t *testing.T) {
 
 	putLock(t, s, runLockKey(s, run), run.StartVersion)
 	next := startRun(t, s, run.ID)
-	if owner, _, err := s.lockOwner(ctx, runLockKey(s, next)); err != nil || owner != next.StartVersion {
-		t.Fatalf("lock is held by %s, %v, want the new run %s", owner, err, next.StartVersion)
+	if hold, err := s.lockOwner(ctx, runLockKey(s, next)); err != nil || hold.version != next.StartVersion {
+		t.Fatalf("lock is held by %s, %v, want the new run %s", hold.version, err, next.StartVersion)
 	}
 
 	queued := Run{ID: "queued", StartVersion: ulid.Make(), Action: "deploy", TypeName: "orderReq", Queue: "jobs"}

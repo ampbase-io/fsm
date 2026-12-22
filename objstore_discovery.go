@@ -135,14 +135,10 @@ func (s *objectStore) readLocks(ctx context.Context, prefix string) ([]heldLock,
 	return present(locks), nil
 }
 
-// readLock resolves one listed lock, or returns nil when it is gone: its run has finished, or a
-// failed START's lock was reaped.
+// readLock resolves one listed lock, or returns nil when it is gone, its run having finished or its
+// START been aborted, or is only waiting to go after such an abort.
 func (s *objectStore) readLock(ctx context.Context, lockKey string) (*heldLock, error) {
-	action, err := s.lockAction(lockKey)
-	if err != nil {
-		return nil, err
-	}
-	version, _, err := s.lockOwner(ctx, lockKey)
+	hold, err := s.lockOwner(ctx, lockKey)
 	switch {
 	case errors.Is(err, ErrFsmNotFound):
 		return nil, nil
@@ -150,30 +146,54 @@ func (s *objectStore) readLock(ctx context.Context, lockKey string) (*heldLock, 
 		return nil, err
 	}
 
-	manifest, _, err := s.getManifest(ctx, version)
+	manifest, _, err := s.getManifest(ctx, hold.version)
+	if aborted, ok := errors.AsType[*startAborted](err); ok {
+		return nil, checkAbortOf(hold, aborted.record)
+	}
 	switch {
 	case errors.Is(err, ErrFsmNotFound):
-		return &heldLock{action: action, version: version}, nil
+		return &heldLock{action: hold.action, version: hold.version}, nil
 	case err != nil:
 		return nil, err
 	}
-	if want := s.lockKey(lockedRun(version, manifest)); want != lockKey {
-		return nil, fmt.Errorf("resource lock %s names run %s, whose lock is %s", lockKey, version, want)
+	if want := s.lockKey(lockedRun(hold.version, manifest)); want != lockKey {
+		return nil, fmt.Errorf("resource lock %s names run %s, whose lock is %s", lockKey, hold.version, want)
 	}
-	return &heldLock{action: action, version: version, manifest: manifest}, nil
+	return &heldLock{action: hold.action, version: hold.version, manifest: manifest}, nil
 }
 
-// lockAction is the action a lock key names: locks/<type>/<id>/<action>[/<run_version>].
-func (s *objectStore) lockAction(lockKey string) (string, error) {
+// lockHold is a resource lock as it was read: what its key says is locked, and the START its body
+// says took it.
+type lockHold struct {
+	key string
+
+	typeName, id, action string
+
+	// suffix is the run version in the key of a stacked run's lock, and empty for any other.
+	suffix string
+
+	version, parent ulid.ULID
+
+	etag string
+}
+
+// parseLockKey takes a lock's key apart: locks/<type>/<id>/<action>[/<run_version>].
+func (s *objectStore) parseLockKey(lockKey string) (lockHold, error) {
 	segments := strings.Split(strings.TrimPrefix(lockKey, s.locksPrefix()), "/")
 	if len(segments) < 3 || len(segments) > 4 {
-		return "", fmt.Errorf("malformed lock key %s", lockKey)
+		return lockHold{}, fmt.Errorf("malformed lock key %s", lockKey)
 	}
-	action, err := unescapeSegment(segments[2])
-	if err != nil {
-		return "", fmt.Errorf("malformed lock key %s: %w", lockKey, err)
+	hold := lockHold{key: lockKey}
+	for i, part := range []*string{&hold.typeName, &hold.id, &hold.action} {
+		var err error
+		if *part, err = unescapeSegment(segments[i]); err != nil {
+			return lockHold{}, fmt.Errorf("malformed lock key %s: %w", lockKey, err)
+		}
 	}
-	return action, nil
+	if len(segments) == 4 {
+		hold.suffix = segments[3]
+	}
+	return hold, nil
 }
 
 // readActive is the locks under prefix whose runs exist and are not finished.
@@ -194,15 +214,15 @@ type linkedChild struct {
 	manifest *fsmv1.RunManifest
 }
 
-// linkedChildren resolves every link left under parent, oldest child first. A link with no manifest
-// is a START that did not finish, not a child.
+// linkedChildren resolves every link left under parent, oldest child first. A link with no manifest,
+// or over an abort record, is a START that did not commit, not a child.
 func (s *objectStore) linkedChildren(ctx context.Context, parent ulid.ULID) ([]linkedChild, error) {
 	links, err := s.listChildren(ctx, parent)
 	if err != nil {
 		return nil, err
 	}
 	children, err := fanOut(links, func(child ulid.ULID) (*linkedChild, error) {
-		manifest, _, err := s.getManifest(ctx, child)
+		manifest, err := s.getRun(ctx, child)
 		switch {
 		case errors.Is(err, ErrFsmNotFound):
 			return nil, nil

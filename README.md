@@ -273,10 +273,18 @@ cancel is not applied, and a run that holds its id goes on holding it.
 An id's finished runs, and a parent's finished children, are listed from the objects under
 `runs-by-resource/` and `runs-by-parent/`. The library never deletes them, and no S3 lifecycle rule
 may expire them. The same goes for `runs/`, where an archived run leaves a compact record of how it
-ended, and for `archive-due/` and `events/`, which the archive pass empties itself: at least one node
+ended and an aborted start a record that it was, and for `archive-due/` and `events/`, which the archive pass empties itself: at least one node
 must run it (`ArchiveDisabled` unset). A rule on `history/` must keep objects for longer than
 `ArchiveRetention`. An id whose key under `runs-by-resource/` would exceed S3's 1,024 bytes is refused by `Start` with
 `fsm.ErrIDTooLong`; trying again with the same id is refused again.
+
+A process that stops in the middle of a `Start` can leave its resource locked by a run that was never
+made. Once such a start is two lease timeouts old, the next claim pass, or the next `Start` of that
+resource, aborts it: it records under `runs/` that the version has no run and never will, and frees
+the resource. If the first `Start` was only slow and goes on, it returns `fsm.ErrStartAborted`
+(`aborted` over the RPC); starting again is safe, and makes a run with a version of its own. `Wait`
+returns the same error for that version, no query lists it, and `Cancel`, `SendSignal`, `History` and
+`RunResult` answer `fsm.ErrFsmNotFound`.
 
 A run whose persisted request no longer decodes with the registered definition cannot be
 resumed. The node that fails it releases the run and leaves it for ten lease timeouts (five
@@ -405,7 +413,7 @@ come from the global tracer provider.
 | `fsm.lease.renewals` | counter | `fsm.lease.result` (`extended`, `lost`: the node's registration; `claimed`, `claim_lost`: a run) |
 | `fsm.queue.depth` | gauge | `fsm.queue` |
 | `fsm.queue.commits` | counter | `fsm.queue` |
-| `fsm.archive.markers` | counter | `fsm.archive.result` (`compacted`, `redundant`, `live`, `contended`, `missing`, `unknown`, `failed`) |
+| `fsm.archive.markers` | counter | `fsm.archive.result` (`compacted`, `aborted`, `redundant`, `live`, `contended`, `missing`, `unknown`, `failed`) |
 | `fsm.archive.oldest_due` (s) | gauge | |
 | `fsm.archive.reconstructed` | counter | |
 | `fsm.queue.unadmitted` | gauge | `fsm.queue` |
@@ -422,9 +430,9 @@ lock and cancel sentinel, writing its history record, freeing its queue slot —
 run: a step that fails is logged, counted in `fsm.run.cleanup.failures`, and repaired later by the
 same passes that repair a crash at that point.
 
-The object backend's archive pass counts every marker of a finished run that is past
-`ArchiveRetention` by what it made of it. `compacted` is a run archived; `redundant` a marker that
-was no longer needed. The rest stay and are visited again: `live` and `contended` settle by
+The object backend's archive pass counts every marker of a finished run or an aborted start that is
+past `ArchiveRetention` by what it made of it. `compacted` is a run archived; `aborted` a start whose
+leftovers were deleted; `redundant` a marker that was no longer needed. The rest stay and are visited again: `live` and `contended` settle by
 themselves, and `missing`, `unknown` and `failed` are logged as errors. `fsm.archive.oldest_due` is how long the
 oldest marker has been due; one that keeps growing means the pass is behind, or cannot process it.
 

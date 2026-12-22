@@ -42,6 +42,11 @@ var (
 	// registering again. A later Start can succeed.
 	ErrNodeUnregistered = errors.New("node is not registered")
 
+	// ErrStartAborted reports a run version that has no run and never will: its Start stopped before
+	// it made the run, and the version was given up. From a Start it means that trying again is safe;
+	// a new Start has a version of its own. From Wait it means there is nothing to wait for.
+	ErrStartAborted = errors.New("start aborted")
+
 	// ErrIDTooLong reports that a Start was refused because the object storage backend could never
 	// finish the run: the key that records it finished, built from its type, id and action, would be
 	// longer than storage allows. Nothing was written, and trying again with the same id is refused
