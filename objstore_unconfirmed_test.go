@@ -1,8 +1,10 @@
 package fsm
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"io"
 	"log/slog"
 	"net/http"
 	"strings"
@@ -45,13 +47,18 @@ func (r *manifestReads) do(req *http.Request) (*http.Response, error) {
 	if !refuse {
 		return http.DefaultClient.Do(req)
 	}
+	return forbidden(req), nil
+}
+
+// forbidden answers req with a 403 in the client: storage never sees it.
+func forbidden(req *http.Request) *http.Response {
 	return &http.Response{
 		Status:     "403 Forbidden",
 		StatusCode: http.StatusForbidden,
 		Header:     http.Header{},
 		Body:       http.NoBody,
 		Request:    req,
-	}, nil
+	}
 }
 
 // faultyStore is a store whose manifest reads go through reads.
@@ -727,14 +734,29 @@ func TestRosterReleaseOutlivingItsCall(t *testing.T) {
 		t.Fatal("expected node-a to claim the queued run")
 	}
 
-	// The roster PUT of the release is parked in storage past its caller's deadline.
+	// The roster PUT of the release is parked in storage past its caller's patience. Its body has
+	// arrived whole before it parks: storage refuses a write whose caller left halfway through.
 	held := h.s3.Hold(func(r *http.Request) bool {
-		return r.Method == http.MethodPut && strings.HasSuffix(r.URL.Path, a.queueKey("deploys"))
+		if r.Method != http.MethodPut || !strings.HasSuffix(r.URL.Path, a.queueKey("deploys")) {
+			return false
+		}
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Errorf("reading the roster release: %v", err)
+		}
+		r.Body = io.NopCloser(bytes.NewReader(body))
+		return true
 	})
-	releaseCtx, cancel := context.WithTimeout(ctx, 200*time.Millisecond)
+	releaseCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	a.releaseLease(releaseCtx, acquisitionOf(claimed.resource.token), 0)
+	returned := make(chan struct{})
+	go func() {
+		defer close(returned)
+		a.releaseLease(releaseCtx, acquisitionOf(claimed.resource.token), 0)
+	}()
 	within(t, held.Arrived(), 5*time.Second, "the roster release to reach storage")
+	cancel()
+	within(t, returned, 5*time.Second, "the release call to return")
 	if got := slot(a, run.StartVersion); got != leaseFree {
 		t.Fatalf("slot is %v after the release call returned, want leaseFree", got)
 	}

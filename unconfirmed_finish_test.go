@@ -1,14 +1,21 @@
 package fsm
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"io"
+	"net/http"
+	"path"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	fsmv1 "github.com/ampbase-io/fsm/gen/fsm/v1"
+	"github.com/aws/aws-sdk-go-v2/service/s3"
+	smithyhttp "github.com/aws/smithy-go/transport/http"
+	"google.golang.org/protobuf/proto"
 )
 
 // manager is a Manager over the harness' bucket under the given node name.
@@ -60,9 +67,47 @@ func (c *nodeCounts) of(node string) int {
 	return c.n[node]
 }
 
-// failNextManifestPut refuses the next PUT to a run manifest and no other.
-func failNextManifestPut(h *leaseHarness) {
-	failManifestPut(h.s3, 1)
+// manifestFault refuses one node's first write of a run manifest that match picks, from arm on,
+// and lets every other request through. A run's manifest is written by its transitions, its
+// node's heartbeat and its release alike, so the write is known by what it says and never by
+// being the next one. It is answered 403 in the node's client, where the choice and the refusal
+// are one step: a client error, which the SDK's retryer does not send again.
+type manifestFault struct {
+	match atomic.Pointer[func(*fsmv1.RunManifest) bool]
+}
+
+func (f *manifestFault) arm(match func(*fsmv1.RunManifest) bool) { f.match.Store(&match) }
+
+// client is the harness' client with the fault in it.
+func (f *manifestFault) client(h *leaseHarness) *s3.Client {
+	return s3.New(h.s3.Client().Options(), func(o *s3.Options) {
+		o.HTTPClient = smithyhttp.ClientDoFunc(f.do)
+	})
+}
+
+func (f *manifestFault) do(req *http.Request) (*http.Response, error) {
+	match := f.match.Load()
+	if match == nil || req.Method != http.MethodPut || path.Base(path.Dir(req.URL.Path)) != "runs" {
+		return http.DefaultClient.Do(req)
+	}
+	body, err := io.ReadAll(req.Body)
+	if err != nil {
+		return nil, err
+	}
+	req.Body = io.NopCloser(bytes.NewReader(body))
+	var manifest fsmv1.RunManifest
+	if err := proto.Unmarshal(body, &manifest); err != nil {
+		return nil, err
+	}
+	if !(*match)(&manifest) || !f.match.CompareAndSwap(match, nil) {
+		return http.DefaultClient.Do(req)
+	}
+	return forbidden(req), nil
+}
+
+// recordsHalt matches the manifest write that records a halted transition's CANCEL.
+func recordsHalt(m *fsmv1.RunManifest) bool {
+	return !manifestTerminal(m) && m.GetHaltKind() != fsmv1.HaltKind_HALT_KIND_UNSPECIFIED
 }
 
 // TestUnconfirmedFinishIsFinishedByPeer verifies a run whose FINISH its node could not write is
@@ -72,7 +117,11 @@ func failNextManifestPut(h *leaseHarness) {
 func TestUnconfirmedFinishIsFinishedByPeer(t *testing.T) {
 	h := newLeaseHarness(t)
 	ctx := context.Background()
-	m1 := h.manager("node-1", quietLeases)
+	fault := &manifestFault{}
+	m1 := h.manager("node-1", func(cfg *ObjectStorageConfig) {
+		quietLeases(cfg)
+		cfg.Client = fault.client(h)
+	})
 	m2 := h.manager("node-2", claimsFast)
 
 	var created, finalized nodeCounts
@@ -84,7 +133,7 @@ func TestUnconfirmedFinishIsFinishedByPeer(t *testing.T) {
 			}).
 			End("done", WithFinalizers(func(ctx context.Context, req *Request[orderReq, orderResp], _ RunErr) {
 				if finalized.add(node) == 1 && node == "node-1" {
-					failNextManifestPut(h)
+					fault.arm(manifestTerminal)
 				}
 			})).
 			Build(ctx)
@@ -144,7 +193,9 @@ func TestUnconfirmedFinishIsFinishedByPeer(t *testing.T) {
 func TestUnconfirmedFinishRetriedHere(t *testing.T) {
 	h := newLeaseHarness(t)
 	ctx := context.Background()
+	fault := &manifestFault{}
 	m := h.manager("node-1", func(cfg *ObjectStorageConfig) {
+		cfg.Client = fault.client(h)
 		cfg.LeaseTimeout = time.Minute
 		cfg.HeartbeatPeriod = 40 * time.Millisecond
 		cfg.ClaimInterval = 20 * time.Millisecond
@@ -160,9 +211,12 @@ func TestUnconfirmedFinishRetriedHere(t *testing.T) {
 			return nil, nil
 		}).
 		End("done", WithFinalizers(func(ctx context.Context, req *Request[orderReq, orderResp], _ RunErr) {
-			if finalized.Add(1) == 1 {
-				failNextManifestPut(h)
+			if finalized.Add(1) != 1 {
+				return
 			}
+			fault.arm(manifestTerminal)
+			// A heartbeat writes the manifest between the arming and the FINISH.
+			m.store.(*objectStore).extendLeases(ctx)
 		})).
 		Build(ctx)
 	if err != nil {
@@ -205,7 +259,11 @@ func TestWhatRepeatsAfterRelinquish(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			h := newLeaseHarness(t)
 			ctx := context.Background()
-			m1 := h.manager("node-1", quietLeases)
+			fault := &manifestFault{}
+			m1 := h.manager("node-1", func(cfg *ObjectStorageConfig) {
+				quietLeases(cfg)
+				cfg.Client = fault.client(h)
+			})
 			m2 := h.manager("node-2", claimsFast)
 
 			var completing, halting, finalized nodeCounts
@@ -218,13 +276,13 @@ func TestWhatRepeatsAfterRelinquish(t *testing.T) {
 					To("halting", func(ctx context.Context, req *Request[orderReq, orderResp]) (*Response[orderResp], error) {
 						halting.add(node)
 						if node == "node-1" && !tc.haltRecorded {
-							failNextManifestPut(h)
+							fault.arm(recordsHalt)
 						}
 						return nil, Abort(errors.New("halted"))
 					}).
 					End("done", WithFinalizers(func(ctx context.Context, req *Request[orderReq, orderResp], _ RunErr) {
 						if finalized.add(node) == 1 && node == "node-1" {
-							failNextManifestPut(h)
+							fault.arm(manifestTerminal)
 						}
 					})).
 					Build(ctx)
