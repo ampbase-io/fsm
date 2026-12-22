@@ -76,9 +76,14 @@ func (s *objectStore) readFormat(ctx context.Context) error {
 		return s.formatUnknown(err)
 	}
 
+	// A body that is no record says nothing about the prefix, neither that it has none nor what it
+	// is on. An empty one would parse, as generation 0.
+	if len(body) == 0 {
+		return s.formatUnknown(errors.New("the format record is empty"))
+	}
 	var record fsmv1.StorageFormat
 	if err := proto.Unmarshal(body, &record); err != nil {
-		return s.refuseFormat("has a format record that cannot be parsed: %w", err)
+		return s.formatUnknown(fmt.Errorf("the format record cannot be parsed: %w", err))
 	}
 	switch generation, state := record.GetGeneration(), record.GetState(); {
 	case generation != storageGeneration:
@@ -165,7 +170,8 @@ func (s *objectStore) refuseUnrecorded(first string) error {
 		first, s.key("fsm-probe", ""), s.key(""))
 }
 
-// formatUnknown is a check storage did not let finish, which says nothing about the prefix.
+// formatUnknown is a check that got no usable answer from storage, which says nothing about the
+// prefix.
 func (s *objectStore) formatUnknown(cause error) error {
 	return fmt.Errorf("cannot establish the storage format of %s/%s: %w", s.cfg.Bucket, s.key(""), cause)
 }
