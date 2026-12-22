@@ -57,7 +57,7 @@ func TestDeleteUnchangedRefusesAnEmptyEtag(t *testing.T) {
 	if sent := h.s3.Deletes() - before; sent != 0 {
 		t.Fatalf("expected no DELETE for an empty etag, got %d", sent)
 	}
-	if _, _, err := s.lockOwner(context.Background(), key); err != nil {
+	if _, err := s.lockOwner(context.Background(), key); err != nil {
 		t.Fatalf("the lock was deleted without a condition: %v", err)
 	}
 }
@@ -154,12 +154,12 @@ func TestStaleReleaseLeavesTheSuccessorsLock(t *testing.T) {
 	})
 	finishRun(t, a, first)
 
-	owner, _, err := c.lockOwner(ctx, lockKey)
+	hold, err := c.lockOwner(ctx, lockKey)
 	switch {
 	case err != nil:
 		t.Fatalf("expected the successor's lock to survive the stale release, got %v", err)
-	case owner != second.StartVersion:
-		t.Fatalf("expected the lock held by the successor %s, got %s", second.StartVersion, owner)
+	case hold.version != second.StartVersion:
+		t.Fatalf("expected the lock held by the successor %s, got %s", second.StartVersion, hold.version)
 	}
 
 	third := Run{ID: "handoff", StartVersion: ulid.Make(), Action: "deploy", TypeName: "orderReq"}
@@ -179,7 +179,7 @@ func TestStaleEtagCannotRemoveTheSuccessorsLock(t *testing.T) {
 	h := newLeaseHarness(t)
 	s := h.store("node-a", 10*time.Second)
 	ctx := context.Background()
-	key := s.key("locks", "lost-answer")
+	key := s.key("locks", "orderReq/lost-answer/deploy")
 
 	first, second := ulid.Make(), ulid.Make()
 	putLock(t, s, key, first)
@@ -200,8 +200,8 @@ func TestStaleEtagCannotRemoveTheSuccessorsLock(t *testing.T) {
 	if err := s.deleteUnchanged(ctx, key, stale); err != nil {
 		t.Fatalf("expected the replayed delete to be tolerated, got %v", err)
 	}
-	if owner, _, err := s.lockOwner(ctx, key); err != nil || owner != second {
-		t.Fatalf("expected the successor's lock intact, got owner %s, err %v", owner, err)
+	if hold, err := s.lockOwner(ctx, key); err != nil || hold.version != second {
+		t.Fatalf("expected the successor's lock intact, got owner %s, err %v", hold.version, err)
 	}
 }
 
@@ -224,8 +224,8 @@ func TestStartRetriesALockDeleteRefusedByAConflict(t *testing.T) {
 	if err := appendStarted(b, &second); err != nil {
 		t.Fatalf("expected the start to take the lock after a refused reap, got %v", err)
 	}
-	if owner, _, err := b.lockOwner(ctx, lockKey); err != nil || owner != second.StartVersion {
-		t.Fatalf("expected the lock held by the new run, got owner %s, err %v", owner, err)
+	if hold, err := b.lockOwner(ctx, lockKey); err != nil || hold.version != second.StartVersion {
+		t.Fatalf("expected the lock held by the new run, got owner %s, err %v", hold.version, err)
 	}
 }
 

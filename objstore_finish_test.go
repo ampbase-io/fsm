@@ -120,13 +120,13 @@ func TestStartReapsFinishedRunsLock(t *testing.T) {
 	h.s3.SetFailDelete(lockKey)
 	finishRun(t, s, first)
 	h.s3.SetFailDelete("")
-	if owner, _, err := s.lockOwner(context.Background(), lockKey); err != nil || owner != first.StartVersion {
-		t.Fatalf("expected the finished run's lock left behind, got owner %s, err %v", owner, err)
+	if hold, err := s.lockOwner(context.Background(), lockKey); err != nil || hold.version != first.StartVersion {
+		t.Fatalf("expected the finished run's lock left behind, got owner %s, err %v", hold.version, err)
 	}
 
 	second := startRun(t, s, "restart")
-	if owner, _, err := s.lockOwner(context.Background(), lockKey); err != nil || owner != second.StartVersion {
-		t.Fatalf("expected the lock taken by the new run, got owner %s, err %v", owner, err)
+	if hold, err := s.lockOwner(context.Background(), lockKey); err != nil || hold.version != second.StartVersion {
+		t.Fatalf("expected the lock taken by the new run, got owner %s, err %v", hold.version, err)
 	}
 }
 
@@ -162,12 +162,12 @@ func TestFinishLeavesSuccessorsLock(t *testing.T) {
 	lockKey := runLockKey(a, first)
 	finishRun(t, a, first)
 
-	owner, _, err := a.lockOwner(ctx, lockKey)
+	hold, err := a.lockOwner(ctx, lockKey)
 	if err != nil {
 		t.Fatalf("expected the successor's lock to survive the first run's cleanup, got %v", err)
 	}
-	if owner != second.StartVersion {
-		t.Fatalf("expected the lock held by the successor %s, got %s", second.StartVersion, owner)
+	if hold.version != second.StartVersion {
+		t.Fatalf("expected the lock held by the successor %s, got %s", second.StartVersion, hold.version)
 	}
 }
 
@@ -249,8 +249,8 @@ func TestStartRetriesLockFreedUnderIt(t *testing.T) {
 	if err := appendStarted(starter, &run); err != nil {
 		t.Fatalf("expected the start to take the freed lock, got %v", err)
 	}
-	if owner, _, err := starter.lockOwner(ctx, lockKey); err != nil || owner != run.StartVersion {
-		t.Fatalf("expected the lock held by the new run, got owner %s, err %v", owner, err)
+	if hold, err := starter.lockOwner(ctx, lockKey); err != nil || hold.version != run.StartVersion {
+		t.Fatalf("expected the lock held by the new run, got owner %s, err %v", hold.version, err)
 	}
 }
 
@@ -289,5 +289,59 @@ func TestFinishCleanupAfterEviction(t *testing.T) {
 	s.settleFinish(version, replacement)
 	if _, state := s.localFinish(version); state != finishUnknown {
 		t.Fatal("replacement cleanup left a finish registered")
+	}
+}
+
+// TestFinishRecordsAResponseItsCompleteLost verifies a run whose last COMPLETE never reached the
+// manifest, which the run goes on past, still answers with that transition's response: the FINISH
+// puts it there.
+func TestFinishRecordsAResponseItsCompleteLost(t *testing.T) {
+	ctx := context.Background()
+	for name, last := range map[string]error{"succeeded": nil, "halted": Abort(errors.New("boom"))} {
+		t.Run(name, func(t *testing.T) {
+			s3 := fake.NewS3(t)
+			cfg := &ObjectStorageConfig{Bucket: s3.Bucket(), Client: s3.Client(), WaitPollInterval: time.Millisecond, WaitPollMaxInterval: 10 * time.Millisecond}
+			quietLeases(cfg)
+			m, err := New(Config{ObjectStorage: cfg, NodeID: "node-1", Logger: slog.New(slog.DiscardHandler)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { m.Shutdown(5 * time.Second) })
+			s := m.store.(*objectStore)
+
+			const want = `{"Status":"second"}`
+			start, _, err := m.Register[orderReq, orderResp]("lost-complete").
+				Start("one", func(context.Context, *Request[orderReq, orderResp]) (*Response[orderResp], error) {
+					return NewResponse(&orderResp{Status: "first"}), nil
+				}).
+				To("two", func(_ context.Context, req *Request[orderReq, orderResp]) (*Response[orderResp], error) {
+					s3.SetFailPut(s.manifestKey(req.Run().StartVersion))
+					return NewResponse(&orderResp{Status: "second"}), nil
+				}).
+				To("three", func(_ context.Context, req *Request[orderReq, orderResp]) (*Response[orderResp], error) {
+					if got := mustManifest(t, s, req.Run().StartVersion).GetLatestResponse(); string(got) != `{"Status":"first"}` {
+						t.Errorf("the manifest's response = %q, want the COMPLETE to have failed", got)
+					}
+					s3.SetFailPut("")
+					return nil, last
+				}).
+				End("done").
+				Build(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			version, err := start(ctx, "lost-1", NewRequest(&orderReq{}, &orderResp{}))
+			if err != nil {
+				t.Fatal(err)
+			}
+			waitCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			defer cancel()
+			if err := m.Wait(waitCtx, version); !errors.Is(err, last) {
+				t.Fatalf("Wait = %v, want %v", err, last)
+			}
+			if result, err := m.RunResult(ctx, version); err != nil || string(result) != want {
+				t.Errorf("RunResult = %q, %v; want %q", result, err, want)
+			}
+		})
 	}
 }

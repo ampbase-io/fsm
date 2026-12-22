@@ -106,6 +106,14 @@ backend's distributed-execution design is the active work.
   the event, not the key, whose run it is when the key has more parts than its form (`eventRun`).
   `Active` holds the index writer across its scan,
   so it cannot seed a row for a run that finished meanwhile.
+  A slice bbolt hands out is valid only inside its transaction: `bytes.Clone` one that leaves it. The
+  archive loop spans two databases, so it deletes a run's records only after the history transaction
+  that holds the run has committed (`runArchive`); a run it could not write stays whole. So does one
+  whose ARCHIVE entry, FINISH event or record is another run's (`archivedRun`, `checkHistory`,
+  `errRecordMismatch`): what is deleted is what the run's own entry names, no record is written over,
+  and `History` and `RunResult` answer the error. Read a record only through `recordedHistory`.
+  An id or action may hold the key separator, so another run's events can sort among a run's own and share its
+  prefix: walk a run's events only through `runEvents`, which yields the prefix and one event version, nothing longer.
 - `objstore_store.go` / `objstore_lease.go` / `objstore_cancel.go` / `objstore.go` — the object
   backend: Append + queries + WaitRun; leases and `lease_epoch` fencing (a run that failed to
   resume keeps a `leaseReleasing` slot, which `reserveClaim` refuses until a timer clears it —
@@ -127,17 +135,61 @@ backend's distributed-execution design is the active work.
   Once a FINISH commits, nothing after it returns an error to the finisher, whose retry would run
   the finalizers again: a failed step of `cleanUpFinished` is logged, counted
   (`fsm.run.cleanup.failures`) and left to what repairs a crash there.
+  An archived run's compact record (`manifestArchived`, status `ARCHIVED`) is a manifest with only
+  the run's identity, `queue` and `exclusive` (they decide its lock key), outcome, end event key,
+  completion stamp and `generation`. The archive pass writes it (`compactRecord`), and it is kept for good: it is
+  terminal, `checkFence` answers it `errRunSettled` before looking for an owner, it is nobody's win to
+  confirm (`reconcileFinish`), and what it leaves out is in history or nowhere.
+- `objstore_archive.go` — the archive pass. It never lists `runs/`: FINISH writes an empty marker,
+  `archive-due/<stamp>/<version>`, beside its event and before the flip, and the CAS records the
+  same `completion_stamp`, so a finished run names its marker. The stamp is taken once per FINISH,
+  outside the CAS's retries. **What replaces a thing is durable before the thing is deleted**:
+  history before the events, the completion entry before the link, the compact record before the
+  marker, which goes last and is what brings the next pass back. A marker is deleted only over a run
+  that is archived or finished under another stamp; over anything else (`archiveResult`), a run of
+  another storage generation included, it is kept and counted. **Nothing of a run is deleted until its history record is shown to be its own**: a
+  record or a FINISH event that names another run, end event, outcome or response than the manifest
+  (`checkHistory` in `readHistory`, `checkHistoryOf`, `checkFinishOf`) is `errRecordMismatch`, which
+  leaves the run whole and is never written over, nor served by `History` or `RunResult`. Read a
+  record only through these. A missing record is written from the manifest and the FINISH event it names;
+  only when storage answers `NoSuchKey` for that event (`errKeyAbsent`, which no other 404 is) is it
+  built from the manifest alone, marked `reconstructed` (`reconstructHistory`), and it never replaces
+  a record. Until the pass gets there `History` answers `ErrHistoryUnavailable`, never not-found. A
+  manifest field is either copied by `compactRecord` or listed as dropped in its test: a new one
+  takes a decision. Field 27, format 1's `completed_at`, is reserved: a format 1
+  archive loop must find nothing due.
+  **Archiving a run must not change what `RunResult` or `History` answers for it.** That
+  rests on every FINISH carrying the run's last response: history keeps it, the compact record does not.
+- `objstore_abort.go` — a START that never commits. **A version is used once**: its manifest or an
+  abort record (`RUN_STATE_ABORTED`) is created at `runs/<version>`, both conditionally, so one of
+  them holds the key for good. `getManifest` is where a record is told from a manifest: it answers
+  one as `*startAborted` (`ErrStartAborted`), and a state or an abort cause it does not know as
+  `errManifestUnusable`, so no caller takes either for a run. `getRun` is `getManifest` for whoever
+  asks after a run, and answers `ErrFsmNotFound`; only `Start` and `Wait` report the abort itself.
+  `settleHolder` resolves the run under a lock for its two readers that write, the claim scan and a
+  START the lock is in the way of: past two lease timeouts with nothing under the version it aborts,
+  **record, then marker, then the lock**, and whoever meets a lock over a record does the last two
+  again. The marker is at the record's `completion_stamp`, never at the clock, so there is one.
+  Age is why an abort is tried and never the verdict: a refused create goes by what is stored.
+  An abort that fails is logged by the scan and returned to the START. The archive pass deletes the
+  START's events and link (`archiveAbort`); the record stays. `claimable` names the states a claim
+  takes a run in (`runnable`): never write that as the states it does not.
 - `objstore_queue.go` — queue rosters. **An entry belongs to one admission**, an identity recorded
   on the acquisition before the write that adds it; `owner_node` there is for operators, and nothing
   matches on it. Admit, release and heartbeat each go by identity, so a late one never touches a
   successor's entry, the same node's included. A heartbeat adds nothing: a held run whose entry is
   gone is counted and asks for a new admission (`readmit`), within capacity, and executes without one
   meanwhile. `readmit` asks whether the lease is held on every attempt and again after its write,
-  because a FINISH that read the roster first found nothing to remove. Every queue is renewed
-  before any run is admitted again. A lost lease keeps its entry until the run's goroutine returns
-  (`leaveLost`). A reclaim spares the entries of runs this node holds. The entries of a crashed
+  because a FINISH that read the roster first found nothing to remove; a lease gone by then leaves
+  the entry to the run's goroutine if that has yet to return. So a release forgets only an identity
+  it took off the roster. Every queue is renewed before any run is admitted again. A lost lease
+  keeps its entry until the run's goroutine returns (`leaveLost`). A reclaim spares the entries of runs this node holds. The entries of a crashed
   process stand until they are stale, for the same node id's next process too.
-- `objstore_node.go` — the node's registration: `register`, the renewal goroutine (`maintain`,
+- `objstore_node.go` — the node's registration: `register`, the timer that ends one gone unrenewed
+  (`lapse`: at `registration.until`, a tenth of the lease before peers may fence it, on the monotonic
+  clock from the sending of the last acknowledged renewal; the next registration then waits, tick by
+  tick, while a run is still returning and the record still keeps peers off, `errRunsReturning`: a
+  later epoch is a death, so peers would take the run at once), the renewal goroutine (`maintain`,
   apart from the coordination loop, which a claim pass can hold up), `fence`/`judge` for a peer's
   death, and `handOver` at Close. `registration` and `retired` live under `leaseMu` with the slots:
   `reserve` pins the current registration on the acquisition, and `loseRegistration` ends it and
@@ -170,14 +222,15 @@ backend's distributed-execution design is the active work.
   before the lock or link it takes over from goes.** So `commitFinish` writes the resource entry
   beside the event and awaits both before the flip (a failure is an unconfirmed FINISH), and
   `completeChild` writes the completion entry after the flip and only then deletes the link, in
-  `cleanUpFinished` and again in the archive pass, before the manifest that names the parent goes.
-  A link belongs to the child: reaping a parent leaves it. START writes no entry, and refuses an id
+  `cleanUpFinished` and again in the archive pass, before the marker goes.
+  A link belongs to the child: archiving a parent leaves it. START writes no entry, and refuses an id
   whose entry key storage would not take (`checkEntryFits`), which only its FINISH would meet.
   **A query lists locks or links first and entries second, sends no write, and returns every
   storage error**: a listed key that does not parse, an object that contradicts the one that led to
   it, a page that is not a whole answer (`listPages`, `usablePage`). A lock or link with no manifest
   is a START that has not made its run, and not a run; `ActiveRuns` alone reports the lock, in
-  `RUN_STATE_UNSPECIFIED`. A limit on `Runs` (`WithNewest`) reads the newest entries off the
+  `RUN_STATE_UNSPECIFIED`. One over an abort record is nothing at all. `lockOwner` reads a lock whole:
+  the holder is the one its body names, and a key that names another is a violation. A limit on `Runs` (`WithNewest`) reads the newest entries off the
   listing's order, so `newestEntries` refuses keys that are out of it; it reads every lock whatever
   the limit, and an unfinished run older than the newest *n* is left out. Queries read locks through `readLocks`. `scanLocks` is the claim pass's:
   it skips a lock it cannot read and deletes terminal and stale ones, so never build a query on it.
@@ -206,7 +259,9 @@ backend's distributed-execution design is the active work.
   A run's response is the last one a transition supplied: the COMPLETE event's `response` carries
   presence (`optional bytes`), as does the manifest's `latest_response`, so a response that
   marshals to no bytes replaces an earlier one and a transition that supplies none leaves it
-  standing. Nil means none supplied: `marshalResponse` is the one place a response is encoded and
+  standing. The finisher puts it on every FINISH, a halted run's included, and the FINISH CAS copies
+  it to the manifest, so `RunResult` and `History` answer the same before and after archival; a
+  response returned together with the halting error is not recorded. Nil means none supplied: `marshalResponse` is the one place a response is encoded and
   never returns nil. Test a response for nil, never for length, and in a test never with
   `bytes.Equal` alone (`sameResponse`).
   An append that finds the run finished under another event (`errRunSettled`) stops the run like a

@@ -199,8 +199,12 @@ func (s *objectStore) advanceLocked(token *acquisition, ev leaseEvent) bool {
 // over fails this check on every manifest CAS, no matter what its local clock believes. So does one
 // whose manifest is no longer valid, of another storage generation say: its owner may not write over
 // it any more than a claim may, and gives the run up. No node takes it until an operator repairs it.
-// A finished run is not asked: nobody writes over one, and what it records of its end stands.
+// A finished run is not asked: nobody writes over one, and what it records of its end stands. An
+// archived run's compact record has no owner to compare either, and that the run finished is the answer.
 func (s *objectStore) checkFence(m *fsmv1.RunManifest, token *acquisition) error {
+	if manifestArchived(m) {
+		return errRunSettled
+	}
 	if !manifestTerminal(m) {
 		if err := checkOwnership(token.version, m); err != nil {
 			return fmt.Errorf("%w: %w", ErrLeaseLost, err)
@@ -230,6 +234,15 @@ func (s *objectStore) holds(f fenceable) bool {
 	s.leaseMu.Lock()
 	defer s.leaseMu.Unlock()
 	return token != nil && s.leases[token.version].holds(token)
+}
+
+// executing reports whether the goroutine running token's run has yet to return, whether or not the
+// lease is still held.
+func (s *objectStore) executing(token *acquisition) bool {
+	s.leaseMu.Lock()
+	defer s.leaseMu.Unlock()
+	l := s.leases[token.version]
+	return l.token == token && l.state.running()
 }
 
 func acquisitionFor(run Run) *acquisition {
@@ -389,7 +402,7 @@ func checkOwnership(version ulid.ULID, m *fsmv1.RunManifest) error {
 // at a death — no grace period; the epochs fence the stale owner (see the RFC's no-grace-period
 // trade-off note).
 func (s *objectStore) claimable(version ulid.ULID, m *fsmv1.RunManifest, reg *registration, seen verdicts) error {
-	if manifestTerminal(m) {
+	if !runnable(m) {
 		return errClaimLost
 	}
 	if err := checkOwnership(version, m); err != nil {
@@ -438,9 +451,9 @@ func (s *objectStore) reportOwnership(ctx context.Context, err error) {
 	}
 }
 
-// reportMisnamed reports a manifest that names no run, or another than the one it is stored under.
-func (s *objectStore) reportMisnamed(ctx context.Context, err error, where ...any) {
-	s.violation(ctx, violationOwnership, "manifest names no run or another, leaving it", append([]any{"error", err}, where...)...)
+// reportUnusableManifest reports what is stored under a run's version and is no record of it.
+func (s *objectStore) reportUnusableManifest(ctx context.Context, err error, where ...any) {
+	s.violation(ctx, violationOwnership, "manifest is not a usable record of its run, leaving it", append([]any{"error", err}, where...)...)
 }
 
 // errSlotTaken refuses a run this node already claims, holds or has yet to let go of.
@@ -529,6 +542,12 @@ func (s *objectStore) claimPending(ctx context.Context, version ulid.ULID) (*acq
 // unstarted reports whether the manifest records a run no node has started.
 func unstarted(m *fsmv1.RunManifest) bool {
 	return m.GetStatus() == fsmv1.RunState_RUN_STATE_PENDING
+}
+
+// runnable is the states a claim may take a run in. Any other is refused, one this version does not
+// know included.
+func runnable(m *fsmv1.RunManifest) bool {
+	return m.GetStatus() == fsmv1.RunState_RUN_STATE_PENDING || m.GetStatus() == fsmv1.RunState_RUN_STATE_RUNNING
 }
 
 func anyStatus(*fsmv1.RunManifest) bool { return true }
@@ -832,7 +851,7 @@ func (s *objectStore) clearOwner(ctx context.Context, token *acquisition) releas
 	})
 	rel := release{began: true}
 	switch {
-	case errors.Is(err, ErrLeaseLost), errors.Is(err, ErrFsmNotFound):
+	case errors.Is(err, ErrLeaseLost), errors.Is(err, ErrFsmNotFound), errors.Is(err, ErrStartAborted):
 	case err != nil:
 		s.logger.ErrorContext(ctx, "failed to release lease, trying again later", "error", err, versionAttr(token.version))
 		rel.unconfirmed = true

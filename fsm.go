@@ -757,6 +757,8 @@ func (m *Manager) start[R, W any](f *fsm) func(ctx context.Context, id string, r
 			return ulid.ULID{}, err
 		}
 		request.run = startedRun
+		// A caller may start another run with the same request, which holds the last one's response.
+		request.setResponse(nil)
 
 		run(ctx, request, m, r, &runInstance{initializers: f.initializers, transitions: transitions, signals: f.signals})
 

@@ -308,9 +308,9 @@ func TestQueueSlotReclaimedAfterNodeDeath(t *testing.T) {
 		nodes++
 		cfg.LeaseTimeout = 150 * time.Millisecond
 		cfg.ClaimInterval = time.Hour // only the pending wakeup claims, for determinism
-		cfg.HeartbeatPeriod = 75 * time.Millisecond
+		cfg.HeartbeatPeriod = 50 * time.Millisecond
 		if nodes == 1 {
-			cfg.HeartbeatPeriod = time.Hour // node-1's lease and queue slot lapse undefended
+			cfg.LeaseTimeout, cfg.HeartbeatPeriod = 2*time.Hour, time.Hour
 		}
 	})
 	ctx := context.Background()
@@ -327,7 +327,8 @@ func TestQueueSlotReclaimedAfterNodeDeath(t *testing.T) {
 	}
 	<-entered // node-1 admitted, claimed, and is running the sole slot
 
-	time.Sleep(300 * time.Millisecond) // let node-1's undefended lease and queue slot lapse
+	expireRecord(t, m1.store.(*objectStore))
+	time.Sleep(200 * time.Millisecond) // node-2 finds the queue slot stale after its own lease timeout
 
 	m2, _ := b.newManager(map[string]int{"deploys": 1})
 	completingFSM(t, m2, "reclaimq")

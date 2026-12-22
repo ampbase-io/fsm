@@ -59,27 +59,22 @@ func startPaths() []startPath {
 func TestStartNeedsARegistration(t *testing.T) {
 	t.Parallel()
 	for _, state := range []struct {
-		name string
-		// heartbeat is an hour where the test alone decides when the node registers again.
-		heartbeat time.Duration
-		enter     func(t *testing.T, m *Manager, cfg Config, stop func())
-		want      error
+		name  string
+		enter func(t *testing.T, m *Manager, cfg Config, stop func())
+		want  error
 	}{
-		{name: "unregistered", heartbeat: time.Hour, want: ErrNodeUnregistered, enter: func(_ *testing.T, m *Manager, _ Config, _ func()) {
+		{name: "unregistered", want: ErrNodeUnregistered, enter: func(_ *testing.T, m *Manager, _ Config, _ func()) {
 			m.store.(*objectStore).loseRegistration()
 		}},
-		{name: "superseded", heartbeat: 20 * time.Millisecond, want: ErrNodeSuperseded, enter: func(t *testing.T, m *Manager, cfg Config, _ func()) {
-			successor := *cfg.ObjectStorage
-			successor.HeartbeatPeriod = time.Hour
-			cfg.ObjectStorage = &successor
+		{name: "superseded", want: ErrNodeSuperseded, enter: func(t *testing.T, m *Manager, cfg Config, _ func()) {
 			other, err := New(cfg)
 			if err != nil {
 				t.Fatalf("failed to start the successor: %v", err)
 			}
 			t.Cleanup(func() { other.Shutdown(5 * time.Second) })
-			eventually(t, 5*time.Second, func() bool { return m.store.(*objectStore).refusal() != nil }, "the node never stood down")
+			m.store.(*objectStore).maintain(context.Background())
 		}},
-		{name: "shut down", heartbeat: time.Hour, want: ErrShutdown, enter: func(_ *testing.T, _ *Manager, _ Config, stop func()) {
+		{name: "shut down", want: ErrShutdown, enter: func(_ *testing.T, _ *Manager, _ Config, stop func()) {
 			stop()
 		}},
 	} {
@@ -92,7 +87,8 @@ func TestStartNeedsARegistration(t *testing.T) {
 					Queues: map[string]int{"deploys": 1},
 					ObjectStorage: &ObjectStorageConfig{
 						Bucket: s3.Bucket(), Client: s3.Client(),
-						LeaseTimeout: 2 * time.Hour, HeartbeatPeriod: state.heartbeat, ClaimInterval: time.Hour,
+						// The test alone decides when a node renews.
+						LeaseTimeout: 2 * time.Hour, HeartbeatPeriod: time.Hour, ClaimInterval: time.Hour,
 					},
 				}
 				m, err := New(cfg)

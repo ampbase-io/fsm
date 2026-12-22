@@ -268,7 +268,7 @@ func TestCancelOwnedRunLeavesStartedRun(t *testing.T) {
 // cancel takes no lease on a run it will not settle.
 func TestCancelPendingLeavesStartedRunToTakeover(t *testing.T) {
 	h := newLeaseHarness(t)
-	owner := h.store("node-a", 50*time.Millisecond)
+	owner := h.store("node-a", 10*time.Second)
 	peer := h.store("node-b", 10*time.Second)
 	ctx := context.Background()
 
@@ -276,9 +276,7 @@ func TestCancelPendingLeavesStartedRunToTakeover(t *testing.T) {
 	if err := owner.SetRunning(ctx, run); err != nil {
 		t.Fatalf("SetRunning: %v", err)
 	}
-	eventually(t, 5*time.Second, func() bool {
-		return peer.mayTake(ctx, run.StartVersion, mustManifest(t, peer, run.StartVersion), verdicts{})
-	}, "the owner's lease to expire")
+	expireRecord(t, owner)
 
 	if err := peer.cancelPending(ctx, run.StartVersion, &CancelError{Reason: "too late"}); err != nil {
 		t.Fatalf("cancelPending: %v", err)

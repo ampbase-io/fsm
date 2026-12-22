@@ -40,8 +40,12 @@ type ObjectStorageConfig struct {
 	// default credential chain and retryer.
 	Client *s3.Client
 
+	// LeaseTimeout is how long a node's registration stands without a renewal, after which a peer
+	// may take its runs. The node stops them itself a tenth earlier. HeartbeatPeriod is how often it
+	// renews: at most a third of LeaseTimeout, so that one renewal may fail. From nine tenths up, no
+	// renewal is in time and the node stops its runs again and again; New warns of that.
 	LeaseTimeout    time.Duration // Default 30s
-	HeartbeatPeriod time.Duration // Default 10s
+	HeartbeatPeriod time.Duration // Default 10s, or a third of LeaseTimeout if that is less
 
 	// ClaimInterval is how often the claim loop scans for runs this node can take over.
 	ClaimInterval time.Duration // Default LeaseTimeout / 2
@@ -51,15 +55,19 @@ type ObjectStorageConfig struct {
 	WaitPollInterval    time.Duration // Default 100ms
 	WaitPollMaxInterval time.Duration // Default 2s
 
-	// ArchiveRetention is how long a completed run's transient objects (manifest, events,
-	// link under its parent, cancel sentinel) are kept before the archive loop reclaims them; its
-	// durable record in history/, runs-by-resource/ and runs-by-parent/ is untouched. Default-on
+	// ArchiveRetention is how long a completed run's transient objects (events, link under its
+	// parent, signals, cancel sentinel) are kept before the archive loop reclaims them and reduces
+	// its manifest to a compact record, kept for good; its durable record in history/,
+	// runs-by-resource/ and runs-by-parent/ is untouched. A lifecycle rule on history/ must keep
+	// objects for longer than this, or the loop writes the expired record again. Default-on
 	// at one week — leaving it unset enables deletion, it does not disable it.
 	ArchiveRetention time.Duration // Default 7 days
 
-	// ArchiveDisabled opts out of the archive loop entirely: no goroutine is started and nothing
-	// is reclaimed, for operators who bound growth with S3 lifecycle rules alone. No rule may
-	// expire the format record, at format under Prefix: New refuses a prefix that has lost it.
+	// ArchiveDisabled opts this node out of the archive loop: no goroutine is started. At least one
+	// node of a fleet must run the loop: it alone reclaims a finished run and repairs what a
+	// crashed finish left out, and no S3 lifecycle rule may take its place on events/, archive-due/,
+	// runs/ or the permanent prefixes. Nor may a rule expire the format record, at format under
+	// Prefix: New refuses a prefix that has lost it.
 	ArchiveDisabled bool
 
 	// ArchiveInterval is how often the archive pass runs, jittered per node. Default 10m.
@@ -104,8 +112,14 @@ func (c *ObjectStorageConfig) leaseTimeout() time.Duration {
 	return orDefault(c.LeaseTimeout, 30*time.Second)
 }
 
+// skewAllowance is how much of its lease a node leaves unused: how far a peer's clock may run ahead
+// of its own, and the stopping of its runs lag, before a peer has a run it is still executing.
+func (c *ObjectStorageConfig) skewAllowance() time.Duration {
+	return c.leaseTimeout() / 10
+}
+
 func (c *ObjectStorageConfig) heartbeatPeriod() time.Duration {
-	return orDefault(c.HeartbeatPeriod, 10*time.Second)
+	return orDefault(c.HeartbeatPeriod, min(10*time.Second, c.leaseTimeout()/3))
 }
 
 func (c *ObjectStorageConfig) claimInterval() time.Duration {
@@ -208,6 +222,10 @@ type objectStore struct {
 	archiveCancel context.CancelFunc
 	archiveDone   chan struct{}
 	archiveCh     chan struct{}
+
+	// archivedThrough is the last marker the archive pass handled when it stopped early, where the
+	// next one goes on; empty starts at the oldest. In memory only, and only the pass touches it.
+	archivedThrough string
 }
 
 func newObjectStore(ctx context.Context, logger *slog.Logger, instruments *instruments, cfg *ObjectStorageConfig, nodeID string, bus EventBus, queues map[string]int) (*objectStore, error) {
@@ -249,6 +267,7 @@ func newObjectStore(ctx context.Context, logger *slog.Logger, instruments *instr
 		return nil, err
 	}
 	s.warnUnreleasedFormat(ctx)
+	s.warnLateHeartbeat(ctx)
 
 	// Before any run is started or claimed: each names the registration it was taken under.
 	registering, cancel := context.WithTimeout(ctx, s.nodeTimeout())
@@ -549,6 +568,10 @@ func (s *objectStore) deletePrefix(ctx context.Context, prefix string) error {
 	return nil
 }
 
+// errKeyAbsent is an ErrFsmNotFound that storage gave as its answer about the one key. Any other 404
+// is of something else, such as a missing bucket, and proves nothing about the object.
+var errKeyAbsent = fmt.Errorf("no such object: %w", ErrFsmNotFound)
+
 // getObject reads an object and returns its body and ETag.
 func (s *objectStore) getObject(ctx context.Context, key string) ([]byte, string, error) {
 	start := time.Now()
@@ -559,6 +582,9 @@ func (s *objectStore) getObject(ctx context.Context, key string) ([]byte, string
 	// Observe the raw error before the 404 wrap so not_found classifies correctly.
 	s.instruments.observeStorage(ctx, "get", start, err)
 	if err != nil {
+		if _, absent := errors.AsType[*s3types.NoSuchKey](err); absent {
+			return nil, "", errKeyAbsent
+		}
 		if isNotFound(err) {
 			return nil, "", ErrFsmNotFound
 		}
@@ -578,7 +604,7 @@ func (s *objectStore) getObject(ctx context.Context, key string) ([]byte, string
 // listKeys returns all object keys under the given prefix in lexicographic order.
 func (s *objectStore) listKeys(ctx context.Context, prefix string) ([]string, error) {
 	var keys []string
-	err := s.listPages(ctx, prefix, nil, func(page []s3types.Object) bool {
+	err := s.listPages(ctx, prefix, "", nil, func(page []s3types.Object) bool {
 		for _, obj := range page {
 			keys = append(keys, aws.ToString(obj.Key))
 		}
@@ -597,7 +623,7 @@ func (s *objectStore) listKeys(ctx context.Context, prefix string) ([]string, er
 // storage's own: a page of one could cost a round trip for each marker.
 func (s *objectStore) firstKey(ctx context.Context, prefix string) (string, error) {
 	var first string
-	err := s.listPages(ctx, prefix, nil, func(page []s3types.Object) bool {
+	err := s.listPages(ctx, prefix, "", nil, func(page []s3types.Object) bool {
 		if len(page) == 0 {
 			return true
 		}
@@ -612,8 +638,11 @@ func (s *objectStore) firstKey(ctx context.Context, prefix string) (string, erro
 // the listing back to where that page started. The SDK's paginator checks neither: it ends the
 // listing without an error at a page that does not say where the rest is, which passes a partial
 // listing off as a whole one, and asks for a repeated page for ever.
-func (s *objectStore) listPages(ctx context.Context, prefix string, pageSize *int32, visit func([]s3types.Object) bool) error {
+func (s *objectStore) listPages(ctx context.Context, prefix, after string, pageSize *int32, visit func([]s3types.Object) bool) error {
 	in := &s3.ListObjectsV2Input{Bucket: &s.cfg.Bucket, Prefix: &prefix, MaxKeys: pageSize}
+	if after != "" {
+		in.StartAfter = &after
+	}
 	for {
 		start := time.Now()
 		page, err := s.client.ListObjectsV2(ctx, in, leaderRouted)
@@ -716,16 +745,25 @@ func (s *objectStore) listRunEvents(ctx context.Context, resourceID, action stri
 // writeHistory writes a history record for a completed run.
 // Idempotent — duplicate writes are silently ignored.
 func (s *objectStore) writeHistory(ctx context.Context, runVersion ulid.ULID, history *fsmv1.HistoryEvent) error {
+	if err := s.createHistory(ctx, runVersion, history); err != nil && !errors.Is(err, errPreconditionFailed) {
+		return err
+	}
+	return nil
+}
+
+// createHistory writes the run's history record, or returns errPreconditionFailed when it has one.
+func (s *objectStore) createHistory(ctx context.Context, runVersion ulid.ULID, history *fsmv1.HistoryEvent) error {
 	body, err := proto.Marshal(history)
 	if err != nil {
 		return fmt.Errorf("marshal history: %w", err)
 	}
 
 	date := ulid.Time(runVersion.Time()).Format(time.DateOnly)
-	return s.putIdempotent(ctx, s.historyKey(date, runVersion), body)
+	return s.putIfAbsent(ctx, s.historyKey(date, runVersion), body)
 }
 
-// readHistory reads the history record for a completed run.
+// readHistory reads the history record for a completed run. A record of any other run is an error,
+// never an answer.
 func (s *objectStore) readHistory(ctx context.Context, runVersion ulid.ULID) (*fsmv1.HistoryEvent, error) {
 	date := ulid.Time(runVersion.Time()).Format(time.DateOnly)
 	key := s.historyKey(date, runVersion)
@@ -738,6 +776,9 @@ func (s *objectStore) readHistory(ctx context.Context, runVersion ulid.ULID) (*f
 	var history fsmv1.HistoryEvent
 	if err := proto.Unmarshal(body, &history); err != nil {
 		return nil, fmt.Errorf("unmarshal history: %w", err)
+	}
+	if err := checkHistory(runVersion, &history); err != nil {
+		return nil, err
 	}
 	return &history, nil
 }

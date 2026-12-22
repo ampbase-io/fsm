@@ -428,11 +428,14 @@ type WaitResponse struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Wait returns only once the run is terminal, so terminality is implicit; the outcome is the
 	// error and its kind (unspecified on success), the state the run halted in, and the result.
-	Error  string `protobuf:"bytes,1,opt,name=error,proto3" json:"error,omitempty"`   // run error, empty on success
-	Result []byte `protobuf:"bytes,2,opt,name=result,proto3" json:"result,omitempty"` // marshaled W response; opaque, decoded by the client
+	Error string `protobuf:"bytes,1,opt,name=error,proto3" json:"error,omitempty"` // run error, empty on success
+	// result is the last marshaled W response, of a halted run too; opaque, decoded by the client. It
+	// is empty when the run recorded none, and when the history that held it has expired.
+	Result []byte `protobuf:"bytes,2,opt,name=result,proto3" json:"result,omitempty"`
 	// halt_kind classifies error, as recorded: what a client switches on instead of the text.
 	HaltKind HaltKind `protobuf:"varint,3,opt,name=halt_kind,json=haltKind,proto3,enum=fsm.v1.HaltKind" json:"halt_kind,omitempty"`
-	// error_state is the transition the run halted in; empty on success.
+	// error_state is the transition the run halted in; empty on success, and if the run was forgotten
+	// while the reply was made.
 	ErrorState    string `protobuf:"bytes,4,opt,name=error_state,json=errorState,proto3" json:"error_state,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache

@@ -1,0 +1,354 @@
+package fsm
+
+import (
+	"context"
+	"errors"
+	"net/http"
+	"slices"
+	"testing"
+	"time"
+
+	fsmv1 "github.com/ampbase-io/fsm/gen/fsm/v1"
+
+	"connectrpc.com/connect"
+	"github.com/oklog/ulid/v2"
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/reflect/protoreflect"
+)
+
+// loseFinish deletes a finished run's history record and its events, the FINISH included.
+func loseFinish(t *testing.T, s *objectStore, run Run) {
+	t.Helper()
+	deleteHistory(t, s, run.StartVersion)
+	if err := s.deletePrefix(context.Background(), s.eventPrefix(run.ID, run.Action, run.StartVersion)); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestReconstructedHistoryIsTheRecordLost: rebuilt from the manifest alone, a run's history is the
+// record its FINISH wrote, but for being marked and for the signals the run left unread.
+func TestReconstructedHistoryIsTheRecordLost(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	respond := func(response string) func(*Request[orderReq, orderResp]) (*Response[orderResp], error) {
+		return func(*Request[orderReq, orderResp]) (*Response[orderResp], error) {
+			return NewResponse(&orderResp{Status: response}), nil
+		}
+	}
+	halts := func(err error) func(*Request[orderReq, orderResp]) (*Response[orderResp], error) {
+		return func(*Request[orderReq, orderResp]) (*Response[orderResp], error) { return nil, err }
+	}
+
+	check := func(t *testing.T, s *objectStore, run Run) {
+		t.Helper()
+		want, err := s.readHistory(ctx, run.StartVersion)
+		if err != nil {
+			t.Fatal(err)
+		}
+		loseFinish(t, s, run)
+		ageRun(t, s, run.StartVersion, pastRetention)
+		if result, err := visit(s, markerOf(t, s, run.StartVersion)); result != archiveCompacted || err != nil {
+			t.Fatalf("the pass made %q of the marker, %v; want %q", result, err, archiveCompacted)
+		}
+
+		got, err := s.History(ctx, run.StartVersion)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want.Reconstructed = true
+		want.LastEvent.DiscardedSignals = nil
+		if !proto.Equal(got, want) {
+			t.Errorf("rebuilt\n%v\nwant\n%v", got, want)
+		}
+	}
+
+	for name, last := range map[string]func(*Request[orderReq, orderResp]) (*Response[orderResp], error){
+		"succeeded":     respond("last"),
+		"aborted":       halts(Abort(errors.New("boom"))),
+		"unrecoverable": halts(NewUnrecoverableUserError(errors.New("boom"))),
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			b := newObjectBackendWith(t, quietLeases)
+			m, _ := b.newManager(nil)
+			start, _, err := m.Register[orderReq, orderResp]("deploy").
+				Start("created", func(_ context.Context, req *Request[orderReq, orderResp]) (*Response[orderResp], error) {
+					return last(req)
+				}).
+				End("done").
+				Build(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			version, err := start(ctx, "lost", NewRequest(&orderReq{}, &orderResp{}))
+			if err != nil {
+				t.Fatal(err)
+			}
+			_ = m.Wait(ctx, version)
+			s := m.store.(*objectStore)
+			eventually(t, 5*time.Second, func() bool {
+				_, err := s.readHistory(ctx, version)
+				return err == nil && !executing(m, version)
+			}, "the run was not recorded")
+			check(t, s, lockedRun(version, mustManifest(t, s, version)))
+		})
+	}
+
+	// Nothing keeps an FSM from naming a transition what a run canceled before it began is settled
+	// under, so the names cannot tell which of the two a run was.
+	for name, transitions := range map[string][]string{
+		"canceled before it began":                                      {"created", "done"},
+		"canceled before it began, with a transition of that name":      {"created", cancelBeforeExecState, "done"},
+		"canceled before it began, with a last transition of that name": {"created", cancelBeforeExecState},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			s := newLeaseHarness(t).store("node-a", 10*time.Second)
+			run := Run{ID: "lost", StartVersion: ulid.Make(), Action: "deploy", TypeName: "orderReq"}
+			if err := appendStartedWith(s, &run, &startRecord{Resource: []byte("{}"), Transitions: transitions}); err != nil {
+				t.Fatal(err)
+			}
+			recordTestSignal(t, s, run, "pause")
+			if err := s.cancelOwnedRun(ctx, run.token, &CancelError{Reason: "operator"}); err != nil {
+				t.Fatal(err)
+			}
+			check(t, s, run)
+		})
+	}
+}
+
+// TestReconstructionKeepsAHaltedRunsResponse: the manifest is where a halted run's last response is,
+// so a run rebuilt from it is archived without losing it.
+func TestReconstructionKeepsAHaltedRunsResponse(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	s := newLeaseHarness(t).store("node-a", 10*time.Second)
+	run := startRun(t, s, "halted")
+	if _, err := s.Append(ctx, run, &fsmv1.StateEvent{
+		Type: fsmv1.EventType_EVENT_TYPE_COMPLETE, Id: run.ID, ResourceType: run.TypeName,
+		Action: run.Action, State: "created", Response: []byte("w"),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := finishWith(s, run, Abort(errors.New("boom"))); err != nil {
+		t.Fatal(err)
+	}
+	loseFinish(t, s, run)
+	ageRun(t, s, run.StartVersion, pastRetention)
+
+	if result, err := visit(s, markerOf(t, s, run.StartVersion)); result != archiveCompacted || err != nil {
+		t.Fatalf("the pass made %q of the marker, %v; want %q", result, err, archiveCompacted)
+	}
+	if got, err := s.RunResult(ctx, run.StartVersion); err != nil || string(got) != "w" {
+		t.Errorf("RunResult = %q, %v; want the response the run recorded", got, err)
+	}
+}
+
+// TestHistoryUnavailable: between losing its FINISH event and the pass that rebuilds its history, a
+// finished run is not called unknown, and its outcome and result are answered as ever.
+func TestHistoryUnavailable(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	b := newObjectBackendWith(t, quietLeases)
+	m, _ := b.newManager(nil)
+	s := m.store.(*objectStore)
+	admin := &adminServer{m: m}
+
+	run := startRun(t, s, "unavailable")
+	finishRun(t, s, run)
+	loseFinish(t, s, run)
+	request := connect.NewRequest(&fsmv1.HistoryRequest{RunVersion: run.StartVersion.String()})
+
+	if _, err := s.History(ctx, run.StartVersion); !errors.Is(err, ErrHistoryUnavailable) || errors.Is(err, ErrFsmNotFound) {
+		t.Errorf("History = %v, want ErrHistoryUnavailable and not ErrFsmNotFound", err)
+	}
+	if _, err := admin.History(ctx, request); connect.CodeOf(err) != connect.CodeFailedPrecondition {
+		t.Errorf("the RPC answered %v, want CodeFailedPrecondition", err)
+	}
+	if err := s.WaitRun(ctx, run.StartVersion); err != nil {
+		t.Errorf("WaitRun = %v, want the recorded success", err)
+	}
+	if _, err := s.RunResult(ctx, run.StartVersion); err != nil {
+		t.Errorf("RunResult: %v", err)
+	}
+
+	ageRun(t, s, run.StartVersion, pastRetention)
+	s.runArchive(ctx)
+	if resp, err := admin.History(ctx, request); err != nil || !resp.Msg.GetReconstructed() {
+		t.Errorf("after the pass the RPC answered %v, %v; want a record marked reconstructed", resp, err)
+	}
+
+	// The compact record outlives the history rule, and then there is no record to wait for.
+	deleteHistory(t, s, run.StartVersion)
+	if _, err := s.History(ctx, run.StartVersion); !errors.Is(err, ErrFsmNotFound) {
+		t.Errorf("with the record expired History = %v, want ErrFsmNotFound", err)
+	}
+}
+
+// TestReconstructsOnlyWhatIsAbsent: only storage's word that the event does not exist has a history
+// rebuilt without it. After any other answer nothing is written, and the marker stays.
+func TestReconstructsOnlyWhatIsAbsent(t *testing.T) {
+	t.Parallel()
+	for name, tc := range map[string]struct {
+		status int
+		body   string
+	}{
+		"refused":          {http.StatusForbidden, ""},
+		"no such bucket":   {http.StatusNotFound, "<Error><Code>NoSuchBucket</Code></Error>"},
+		"a 404 of its own": {http.StatusNotFound, ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			s, wire := newLeaseHarness(t).wiredStore("node-a")
+			run := startRun(t, s, "present")
+			finishRun(t, s, run)
+			deleteHistory(t, s, run.StartVersion)
+			ageRun(t, s, run.StartVersion, pastRetention)
+			marker, endKey := markerOf(t, s, run.StartVersion), string(mustManifest(t, s, run.StartVersion).GetEndEventKey())
+			wire.on("GET "+endKey, 1, answers(tc.status, tc.body))
+
+			if result, err := visit(s, marker); result != archiveFailed || err == nil {
+				t.Fatalf("the pass made %q of the marker, %v; want %q", result, err, archiveFailed)
+			}
+			if _, err := s.readHistory(context.Background(), run.StartVersion); !errors.Is(err, ErrFsmNotFound) {
+				t.Errorf("history: %v, want none written", err)
+			}
+			if objectGone(t, s, marker) || isArchived(t, s, run.StartVersion) {
+				t.Error("the run was not left for the next pass")
+			}
+
+			if result, err := visit(s, marker); result != archiveCompacted || err != nil {
+				t.Fatalf("the next pass made %q of the marker, %v; want %q", result, err, archiveCompacted)
+			}
+			if he, err := s.readHistory(context.Background(), run.StartVersion); err != nil || he.GetReconstructed() {
+				t.Errorf("history = %v, %v; want the whole record", he, err)
+			}
+		})
+	}
+}
+
+// TestReconstructionYieldsToARecord: a peer's pass that writes the record from the event, and then
+// deletes the event, between this pass's reads of the two, has its record kept.
+func TestReconstructionYieldsToARecord(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	h := newLeaseHarness(t)
+	s, wire := h.wiredStore("node-a")
+	peer := h.store("node-b", 10*time.Second)
+	run := startRun(t, s, "raced")
+	finishRun(t, s, run)
+	deleteHistory(t, s, run.StartVersion)
+	ageRun(t, s, run.StartVersion, pastRetention)
+	marker := markerOf(t, s, run.StartVersion)
+
+	wire.on("GET "+string(mustManifest(t, s, run.StartVersion).GetEndEventKey()), 1, after(func() {
+		if result, err := visit(peer, marker); result != archiveCompacted || err != nil {
+			t.Errorf("the peer's pass made %q of the marker, %v", result, err)
+		}
+	}))
+	if result, err := visit(s, marker); result != archiveContended || err != nil {
+		t.Fatalf("the pass made %q of the marker, %v; want %q", result, err, archiveContended)
+	}
+	if he, err := s.readHistory(ctx, run.StartVersion); err != nil || he.GetReconstructed() {
+		t.Errorf("history = %v, %v; want the peer's record", he, err)
+	}
+}
+
+// TestReconstructionYieldsToNoOtherRunsRecord: a record that appears while one is being rebuilt from
+// the manifest stays, so if it is another run's, this run's manifest and marker have to stay too.
+func TestReconstructionYieldsToNoOtherRunsRecord(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	s, wire := newLeaseHarness(t).wiredStore("node-a")
+	run, other := dueRun(t, s, "run-a", 0), dueRun(t, s, "run-b", 0)
+	record, err := s.readHistory(ctx, other.StartVersion)
+	if err != nil {
+		t.Fatal(err)
+	}
+	loseFinish(t, s, run)
+	marker := markerOf(t, s, run.StartVersion)
+	wire.on("GET "+string(mustManifest(t, s, run.StartVersion).GetEndEventKey()), 1, after(func() {
+		if err := s.createHistory(ctx, run.StartVersion, record); err != nil {
+			t.Error(err)
+		}
+	}))
+
+	if result, err := visit(s, marker); result != archiveFailed || !errors.Is(err, errRecordMismatch) {
+		t.Fatalf("the pass made %q of the marker, %v; want %q, %v", result, err, archiveFailed, errRecordMismatch)
+	}
+	if isArchived(t, s, run.StartVersion) || objectGone(t, s, marker) {
+		t.Error("the run was not left whole")
+	}
+}
+
+// TestCompactRecordDecidesEveryField: each field of a manifest is either copied to the compact record
+// or listed here as dropped, so that adding one to the message takes a decision.
+func TestCompactRecordDecidesEveryField(t *testing.T) {
+	dropped := []protoreflect.Name{
+		// In the history record.
+		"resource", "transitions", "latest_response", "final_state", "start_event_key", "delay_until", "run_after", "trace_context",
+		// Of a run in progress.
+		"completed_states", "retry_count", "latest_event_key", "event_count", "iterations", "consumed_signals", "updated_at",
+		// Of the run's owner: an archived run has none.
+		"owner_node", "owner_epoch", "lease_epoch",
+		// The run version tells it.
+		"created_at",
+		// Of a version that never had a run, which is not archived.
+		"abort_cause",
+	}
+
+	manifest := &fsmv1.RunManifest{}
+	fields := manifest.ProtoReflect().Descriptor().Fields()
+	for i := range fields.Len() {
+		setAny(manifest, fields.Get(i))
+	}
+	record := compactRecord(manifest).ProtoReflect()
+	for i := range fields.Len() {
+		field := fields.Get(i)
+		if kept, listed := record.Has(field), slices.Contains(dropped, field.Name()); kept == listed {
+			t.Errorf("%s: kept %t, listed as dropped %t", field.Name(), kept, listed)
+		}
+	}
+	if len(dropped) != fields.Len()-populated(record) {
+		t.Errorf("the list names a field the manifest does not have: %v", dropped)
+	}
+}
+
+// setAny gives a field some value other than its default.
+func setAny(m *fsmv1.RunManifest, field protoreflect.FieldDescriptor) {
+	r := m.ProtoReflect()
+	switch {
+	case field.IsMap():
+		value := protoreflect.ValueOfString("x")
+		if field.MapValue().Kind() == protoreflect.Uint32Kind {
+			value = protoreflect.ValueOfUint32(1)
+		}
+		r.Mutable(field).Map().Set(protoreflect.ValueOfString("x").MapKey(), value)
+	case field.IsList():
+		r.Mutable(field).List().Append(protoreflect.ValueOfString("x"))
+	case field.Kind() == protoreflect.StringKind:
+		r.Set(field, protoreflect.ValueOfString("x"))
+	case field.Kind() == protoreflect.BytesKind:
+		r.Set(field, protoreflect.ValueOfBytes([]byte("x")))
+	case field.Kind() == protoreflect.BoolKind:
+		r.Set(field, protoreflect.ValueOfBool(true))
+	case field.Kind() == protoreflect.EnumKind:
+		r.Set(field, protoreflect.ValueOfEnum(1))
+	case field.Kind() == protoreflect.Int32Kind:
+		r.Set(field, protoreflect.ValueOfInt32(1))
+	case field.Kind() == protoreflect.Uint32Kind:
+		r.Set(field, protoreflect.ValueOfUint32(1))
+	case field.Kind() == protoreflect.Uint64Kind:
+		r.Set(field, protoreflect.ValueOfUint64(1))
+	case field.Kind() == protoreflect.Int64Kind:
+		r.Set(field, protoreflect.ValueOfInt64(1))
+	}
+}
+
+func populated(m protoreflect.Message) (n int) {
+	m.Range(func(protoreflect.FieldDescriptor, protoreflect.Value) bool {
+		n++
+		return true
+	})
+	return n
+}
