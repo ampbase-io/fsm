@@ -68,6 +68,9 @@ func TestTerminalLeaseMetadata(t *testing.T) {
 			if !proto.Equal(before, mustManifest(t, s, run.StartVersion)) {
 				t.Error("terminal manifest changed")
 			}
+			if got := slot(s, run.StartVersion); got != leaseFree {
+				t.Errorf("slot is %v after the %s met the terminal manifest, want leaseFree", got, op)
+			}
 		})
 	}
 }

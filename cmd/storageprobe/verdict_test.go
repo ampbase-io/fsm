@@ -19,6 +19,7 @@ import (
 // wire answers the requests picked, counted from zero over every client of a store, with status.
 // When applied is set storage carries each one out first, so only the acknowledgement is wrong.
 type wire struct {
+	next    http.RoundTripper
 	status  int
 	applied bool
 	picked  func(n int64, req *http.Request) bool
@@ -30,10 +31,10 @@ func (w *wire) RoundTrip(req *http.Request) (*http.Response, error) {
 		time.Sleep(200 * time.Millisecond) // the write after it is given half as long to answer
 	}
 	if !w.picked(w.asked.Add(1)-1, req) {
-		return http.DefaultTransport.RoundTrip(req)
+		return w.next.RoundTrip(req)
 	}
 	if w.applied {
-		resp, err := http.DefaultTransport.RoundTrip(req)
+		resp, err := w.next.RoundTrip(req)
 		if err != nil {
 			return nil, err
 		}
@@ -82,7 +83,7 @@ func TestLostAcknowledgementIsNeverAFailure(t *testing.T) {
 			t.Parallel()
 
 			for n := int64(0); ; n++ {
-				w := &wire{status: http.StatusInternalServerError, applied: true, picked: func(i int64, _ *http.Request) bool { return i == n }}
+				w := &wire{next: network(t), status: http.StatusInternalServerError, applied: true, picked: func(i int64, _ *http.Request) bool { return i == n }}
 				got := checkOver(t, storeWith(t, w), name, abortFloor)
 				if w.asked.Load() <= n {
 					atLeast(t, n, 2)
@@ -107,7 +108,7 @@ func TestRefusedRequestIsAlwaysAFailure(t *testing.T) {
 			t.Parallel()
 
 			for n := int64(0); ; n++ {
-				w := &wire{status: http.StatusNotImplemented, picked: func(i int64, _ *http.Request) bool { return i == n }}
+				w := &wire{next: network(t), status: http.StatusNotImplemented, picked: func(i int64, _ *http.Request) bool { return i == n }}
 				got := checkOver(t, storeWith(t, w), name, time.Minute) // or an abort could beat the 501
 				if w.asked.Load() <= n {
 					atLeast(t, n, 2)
@@ -159,7 +160,7 @@ func TestCounterThatNothingReachedIsJudged(t *testing.T) {
 
 	for _, aborted := range []bool{false, true} {
 		for status, want := range map[int]verdict{http.StatusNotImplemented: fails, http.StatusInternalServerError: unclear} {
-			s := storeWith(t, &wire{status: status, picked: func(_ int64, req *http.Request) bool { return req.Method == http.MethodPut }})
+			s := storeWith(t, &wire{next: network(t), status: status, picked: func(_ int64, req *http.Request) bool { return req.Method == http.MethodPut }})
 			d, here, there := probeOver(t, s)
 			d.cfg.lead = time.Millisecond
 			d.counter(here, there, true, aborted)
@@ -197,7 +198,7 @@ func TestSilentPageDoesNotHideAFault(t *testing.T) {
 			t.Parallel()
 
 			s := storeWith(t, &rewrite{
-				next: http.DefaultTransport,
+				next: network(t),
 				intercept: func(req *http.Request) *http.Response {
 					query := req.URL.Query()
 					if !isList(req, tc.keys) {
@@ -236,7 +237,7 @@ func TestEmptyPageBeforeASilentOneIsAFault(t *testing.T) {
 
 	single := func(req *http.Request) bool { return isList(req, "order-") && req.URL.Query().Get("max-keys") == "1" }
 	s := storeWith(t, &rewrite{
-		next: http.DefaultTransport,
+		next: network(t),
 		intercept: func(req *http.Request) *http.Response {
 			if single(req) && req.URL.Query().Get("continuation-token") != "" {
 				return answered(http.StatusServiceUnavailable, "")
@@ -265,7 +266,7 @@ func TestRefusedRequestsAreCountedForWhatTheyAre(t *testing.T) {
 		{check: "exclusive update", method: http.MethodPut, says: "0 exclusive, 1 not, 0 inconclusive"},
 		{check: "visible", method: http.MethodGet, says: "0 first reads missed the write"},
 	} {
-		w := &wire{status: http.StatusNotImplemented, picked: func(_ int64, req *http.Request) bool { return req.Method == tc.method }}
+		w := &wire{next: network(t), status: http.StatusNotImplemented, picked: func(_ int64, req *http.Request) bool { return req.Method == tc.method }}
 		if got := checkOver(t, storeWith(t, w), tc.check, abortFloor); got.verdict != fails || !strings.Contains(got.detail, tc.says) {
 			t.Errorf("%s: %s, %q, want %s and %q", tc.check, got.verdict, got.detail, fails, tc.says)
 		}
@@ -280,7 +281,7 @@ func TestLocationReadFromOneSide(t *testing.T) {
 	for location, want := range map[string]verdict{"global": misconfigured, "iad,fra": misconfigured, "iad": unclear, "": unclear} {
 		read := answer{OK: true, Location: location}
 		for _, sides := range [][2]answer{{read, lost}, {lost, read}} {
-			d, _, _ := probeOver(t, storeWith(t, http.DefaultTransport))
+			d, _, _ := probeOver(t, storeWith(t, network(t)))
 			says := func(name string, a answer) side {
 				return side{name: name, do: func(request) answer { return a }}
 			}
@@ -297,7 +298,7 @@ func TestLocationReadFromOneSide(t *testing.T) {
 func TestEveryClientSendsARequestOnce(t *testing.T) {
 	t.Parallel()
 
-	w := &wire{status: http.StatusInternalServerError, picked: func(int64, *http.Request) bool { return true }}
+	w := &wire{next: network(t), status: http.StatusInternalServerError, picked: func(int64, *http.Request) bool { return true }}
 	s3 := fake.NewS3(t)
 	s := storeFrom(aws.Config{
 		Region:           "auto",

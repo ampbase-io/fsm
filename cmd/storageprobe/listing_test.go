@@ -138,8 +138,8 @@ func bentFor(t *testing.T, bentHere bool, bend func(*http.Request, *http.Respons
 	t.Helper()
 
 	s3 := fake.NewS3(t)
-	bent := storeOn(s3, &rewrite{next: http.DefaultTransport, bend: bend})
-	plain := storeOn(s3, http.DefaultTransport)
+	bent := storeOn(s3, &rewrite{next: network(t), bend: bend})
+	plain := storeOn(s3, network(t))
 	if bentHere {
 		return bent, plain
 	}
@@ -200,7 +200,7 @@ func TestListAfterDeleteFails(t *testing.T) {
 		t.Parallel()
 
 		s := storeWith(t, &rewrite{
-			next: http.DefaultTransport,
+			next: network(t),
 			intercept: func(req *http.Request) *http.Response {
 				if req.Method == http.MethodDelete && strings.Contains(req.URL.Path, "lad-") {
 					return answered(http.StatusNoContent, "")
@@ -329,7 +329,7 @@ func TestListOrderFails(t *testing.T) {
 			t.Parallel()
 
 			transport := tc.transport(t)
-			transport.next = http.DefaultTransport
+			transport.next = network(t)
 			d, here, there := probeOver(t, storeWith(t, transport))
 			d.listOrder(here, there, true)
 
@@ -423,7 +423,7 @@ func TestPaginationFailsWhenAWalkNeverEnds(t *testing.T) {
 	t.Parallel()
 
 	s := storeWith(t, &rewrite{
-		next: http.DefaultTransport,
+		next: network(t),
 		intercept: func(req *http.Request) *http.Response {
 			if isList(req, "page-") {
 				query := req.URL.Query()
@@ -453,7 +453,7 @@ func TestPaginationChurnsWhileAPageIsInFlight(t *testing.T) {
 		return req.Method == http.MethodPut && strings.Contains(req.URL.Path, "-behind")
 	})
 
-	d, here, there := probeOver(t, storeOn(s3, http.DefaultTransport))
+	d, here, there := probeOver(t, storeOn(s3, network(t)))
 	done := make(chan struct{})
 	go func() {
 		defer close(done)

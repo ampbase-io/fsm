@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httptrace"
 	"strings"
 	"testing"
 	"time"
@@ -48,6 +49,34 @@ func (w *rewrite) RoundTrip(req *http.Request) (*http.Response, error) {
 	return w.bend(req, resp), nil
 }
 
+// network is a connection to storage that is this test's alone. http.DefaultTransport is not:
+// every httptest.Server that closes, in any parallel test, closes its idle connections, and a
+// request that has just been written to one loses its answer though storage carried it out.
+func network(t *testing.T) http.RoundTripper {
+	t.Helper()
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	t.Cleanup(transport.CloseIdleConnections)
+	return transport
+}
+
+// TestNetworkOutlivesAnotherTestsServer pins what network is for: another server closing leaves a
+// test's idle connection open to be used again.
+func TestNetworkOutlivesAnotherTestsServer(t *testing.T) {
+	t.Parallel()
+
+	s := storeWith(t, network(t))
+	var reused bool
+	ctx := httptrace.WithClientTrace(t.Context(), &httptrace.ClientTrace{
+		GotConn: func(info httptrace.GotConnInfo) { reused = info.Reused },
+	})
+	s.do(ctx, request{Op: "get", Key: "k"})
+	httptest.NewServer(http.NotFoundHandler()).Close()
+	s.do(ctx, request{Op: "get", Key: "k"})
+	if !reused {
+		t.Fatal("another server closing closed this test's connection")
+	}
+}
+
 func answered(status int, etag string) *http.Response {
 	header := http.Header{}
 	if etag != "" {
@@ -63,7 +92,7 @@ func answered(status int, etag string) *http.Response {
 
 func bentStore(t *testing.T, bend func(*http.Request, *http.Response) *http.Response) *store {
 	t.Helper()
-	return storeWith(t, &rewrite{next: http.DefaultTransport, bend: bend})
+	return storeWith(t, &rewrite{next: network(t), bend: bend})
 }
 
 func storeWith(t *testing.T, transport http.RoundTripper) *store {
@@ -164,7 +193,7 @@ func (d *driver) last(t *testing.T) outcome {
 func TestProbeAgainstFake(t *testing.T) {
 	s3 := fake.NewS3(t)
 	protect(s3)
-	s := storeOn(s3, http.DefaultTransport)
+	s := storeOn(s3, network(t))
 
 	d, here, there := probeOver(t, s)
 	d.allChecks(here, there, true)
@@ -301,7 +330,7 @@ func isAmbiguousCreate(req *http.Request) bool {
 func TestAmbiguousWriteNeedsAnInterruption(t *testing.T) {
 	t.Run("a cut-off write counts as interrupted", func(t *testing.T) {
 		s := storeWith(t, &rewrite{
-			next: http.DefaultTransport,
+			next: network(t),
 			delay: func(req *http.Request) time.Duration {
 				if isAmbiguousWrite(req) {
 					return 2 * time.Second
@@ -329,7 +358,7 @@ func TestAmbiguousWriteNeedsAnInterruption(t *testing.T) {
 			// The check scales its abort to the create that precedes it, so slowing the create is
 			// how a test gives the write under it room to answer rather than be cut off.
 			s := storeWith(t, &rewrite{
-				next: http.DefaultTransport,
+				next: network(t),
 				delay: func(req *http.Request) time.Duration {
 					if isAmbiguousCreate(req) {
 						return 200 * time.Millisecond

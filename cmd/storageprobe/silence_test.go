@@ -84,7 +84,7 @@ func TestSilenceIsNeverAFailure(t *testing.T) {
 					t.Parallel()
 
 					// ask runs the check with those requests silenced, and says how many were made.
-					s := storeWith(t, http.DefaultTransport)
+					s := storeWith(t, network(t))
 					ask := func(picked func(n int64) bool) (outcome, int64) {
 						d, here, there := probeOver(t, s)
 						d.cfg.lead = time.Millisecond
@@ -163,7 +163,7 @@ func TestARefusalIsStillAFailure(t *testing.T) {
 		{name: "not found", answer: answer{Status: http.StatusNotFound}},
 		{name: "not implemented", answer: answer{Status: http.StatusNotImplemented}},
 	} {
-		d, here, there := probeOver(t, storeWith(t, http.DefaultTransport))
+		d, here, there := probeOver(t, storeWith(t, network(t)))
 		reads := 0
 		bent := side{name: there.name, do: func(r request) answer {
 			reads++
@@ -188,7 +188,7 @@ func TestVisibilityStopsWaitingOnSilence(t *testing.T) {
 		"silent from the start": {Err: "connection refused"},
 		"stale, then silent":    {Status: http.StatusNotFound},
 	} {
-		d, here, there := probeOver(t, storeWith(t, http.DefaultTransport))
+		d, here, there := probeOver(t, storeWith(t, network(t)))
 		reads := 0
 		bent := side{name: there.name, do: func(request) answer {
 			reads++
@@ -279,7 +279,7 @@ func (refused) RoundTrip(*http.Request) (*http.Response, error) {
 func TestSkewIgnoresAPingNobodyAnswered(t *testing.T) {
 	t.Parallel()
 
-	d, _, there := probeOver(t, storeWith(t, http.DefaultTransport))
+	d, _, there := probeOver(t, storeWith(t, network(t)))
 	pings := 0
 	d.measureSkew(side{name: there.name, do: func(r request) answer {
 		pings++
@@ -303,7 +303,7 @@ func TestDeadPeerEndsTheRun(t *testing.T) {
 		t.Run(fmt.Sprintf("after %d answers", answers), func(t *testing.T) {
 			t.Parallel()
 
-			near := storeWith(t, http.DefaultTransport)
+			near := storeWith(t, network(t))
 			serve := handler(near)
 			var asked atomic.Int64
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -343,7 +343,7 @@ func TestDeadPeerEndsTheRun(t *testing.T) {
 func TestPeerThatDropsOneRequestIsNotGivenUp(t *testing.T) {
 	t.Parallel()
 
-	d, _, there := probeOver(t, storeWith(t, http.DefaultTransport))
+	d, _, there := probeOver(t, storeWith(t, network(t)))
 	drop := true
 	next := d.peer.client.Transport
 	d.peer.client.Transport = roundTrip(func(req *http.Request) (*http.Response, error) {

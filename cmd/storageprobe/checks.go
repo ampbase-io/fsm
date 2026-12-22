@@ -186,7 +186,7 @@ func drive(ctx context.Context, s *store, cfg settings) error {
 	d := &driver{
 		ctx:    ctx,
 		store:  s,
-		peer:   &peer{addr: cfg.peer, client: &http.Client{Timeout: 90 * time.Second}, patience: peerPatience},
+		peer:   &peer{addr: cfg.peer, client: newPeerClient(), patience: peerPatience},
 		cfg:    cfg,
 		id:     id,
 		prefix: "fsm-probe/" + id + "/",

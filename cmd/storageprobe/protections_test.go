@@ -197,7 +197,7 @@ func TestDeleteDenied(t *testing.T) {
 
 			s3 := fake.NewS3(t)
 			tc.bucket(s3)
-			s := storeOn(s3, &rewrite{next: http.DefaultTransport, bend: tc.bend})
+			s := storeOn(s3, &rewrite{next: network(t), bend: tc.bend})
 			if tc.strip {
 				delete(s.keys, workerKey)
 			}
@@ -252,7 +252,7 @@ func TestRevokedKeyRefused(t *testing.T) {
 
 			s3 := fake.NewS3(t)
 			tc.bucket(s3)
-			s := storeOn(s3, &rewrite{next: http.DefaultTransport, bend: tc.bend})
+			s := storeOn(s3, &rewrite{next: network(t), bend: tc.bend})
 			if tc.strip {
 				delete(s.keys, revokedKey)
 			}
@@ -346,7 +346,7 @@ func TestLifecycleSpares(t *testing.T) {
 			s3 := fake.NewS3(t)
 			s3.SetLifecycle(tc.rules...)
 
-			d, here, _ := probeOver(t, storeOn(s3, &rewrite{next: http.DefaultTransport, bend: tc.bend}))
+			d, here, _ := probeOver(t, storeOn(s3, &rewrite{next: network(t), bend: tc.bend}))
 			d.protect(lifecycle(), here)
 
 			assertFound(t, d.last(t), tc.want)
@@ -491,10 +491,10 @@ func TestProtectionsAreAskedOfBothSides(t *testing.T) {
 
 	s3 := fake.NewS3(t)
 	protect(s3)
-	far := storeOn(s3, http.DefaultTransport)
+	far := storeOn(s3, network(t))
 	delete(far.keys, workerKey)
 
-	d, here, there := probeBetween(t, storeOn(s3, http.DefaultTransport), far)
+	d, here, there := probeBetween(t, storeOn(s3, network(t)), far)
 	d.proveConditionalDelete(here, there)
 	proved := len(d.outcomes)
 	d.checkProtections(here, there)
@@ -524,7 +524,7 @@ func TestProtectionsAreAskedOfBothSides(t *testing.T) {
 func TestProtectionsAreSkippedUnlessRequired(t *testing.T) {
 	t.Parallel()
 
-	d, here, there := probeOver(t, storeWith(t, http.DefaultTransport))
+	d, here, there := probeOver(t, storeWith(t, network(t)))
 	d.cfg.protections = protectionsSkipped
 	d.eligibility = outcome{verdict: passes}
 	d.checkProtections(here, there)
@@ -657,7 +657,7 @@ func TestNewChecksSendEveryRequestLeaderRouted(t *testing.T) {
 	s3 := fake.NewS3(t)
 	protect(s3)
 	s3.SetLifecycle(fake.LifecycleRule{ID: "history", Prefix: "fsm/history/", ExpireDays: 30})
-	transport := &unrouted{next: http.DefaultTransport}
+	transport := &unrouted{next: network(t)}
 
 	d, here, there := probeOver(t, storeOn(s3, transport))
 	d.listAfterCreate(here, there, true)
@@ -1049,7 +1049,7 @@ func TestKeyDeleteDenied(t *testing.T) {
 			s3 := fake.NewS3(t)
 			tc.bucket(t, s3)
 			var sent sentAt
-			s := storeOn(s3, &rewrite{next: http.DefaultTransport, bend: tc.bend, intercept: func(req *http.Request) *http.Response {
+			s := storeOn(s3, &rewrite{next: network(t), bend: tc.bend, intercept: func(req *http.Request) *http.Response {
 				if tc.alter != nil {
 					tc.alter(req)
 				}
@@ -1215,7 +1215,7 @@ func TestSettlingHintIsAdviceOnly(t *testing.T) {
 
 			s3 := fake.NewS3(t)
 			tc.bucket(s3)
-			s := storeOn(s3, &rewrite{next: http.DefaultTransport, bend: tc.bend})
+			s := storeOn(s3, &rewrite{next: network(t), bend: tc.bend})
 			delete(s.keys, tc.strip)
 
 			d, here, there := probeOver(t, s)

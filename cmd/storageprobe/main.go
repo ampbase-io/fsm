@@ -726,6 +726,15 @@ func handler(s *store) http.Handler {
 	return mux
 }
 
+// newPeerClient reaches the far side over connections of its own. Anything in the process may close
+// the idle ones of http.DefaultTransport, and a request just written to one loses its answer.
+func newPeerClient() *http.Client {
+	return &http.Client{
+		Timeout:   90 * time.Second,
+		Transport: http.DefaultTransport.(*http.Transport).Clone(),
+	}
+}
+
 // peer is the far side, reached over the private network.
 type peer struct {
 	addr   string
