@@ -30,6 +30,14 @@ backend's distributed-execution design is the active work.
 - **The object-storage event log is the source of truth.** The bus is an accelerator: publish
   only after the durable write, never block a transition, tolerate dropped events. `owner_node`
   is a node identity, never a routable address — there is no worker-to-worker RPC in the design.
+- **A prefix belongs to one storage format, and v0.1.x and later versions never share one.** The
+  `format` record says which layout a prefix is on; `New` refuses any other (`ErrStorageFormat`).
+  v0.1.x does not read the record, so nothing stops it running over a newer prefix: point a newer
+  version only at a prefix no older worker can write to. **A change to what the object backend
+  stores raises `storageGeneration` (objstore_format.go) by one in the same pull request** — a key,
+  a manifest field's meaning, an event a reader must not ignore. Development generations count from
+  1001 and are never reused; 2 is reserved for the release, which sets it there. There is no
+  conversion between development generations: a refused development bucket is emptied.
 - **Logging is `log/slog` via `Config.Logger`; metrics are OpenTelemetry via
   `Config.MeterProvider`** (the global provider by default). Never import a logging framework or a
   metrics registry. Per-transition and per-wait lines are Debug; a run's start and stop, claims
@@ -100,6 +108,14 @@ backend's distributed-execution design is the active work.
   Once a FINISH commits, nothing after it returns an error to the finisher, whose retry would run
   the finalizers again: a failed step of `cleanUpFinished` is logged, counted
   (`fsm.run.cleanup.failures`) and left to what repairs a crash there.
+- `objstore_format.go` — the storage format check, `openFormat`: `newObjectStore` calls it once,
+  before the first goroutine and any other write, so a refused store leaves nothing behind (keep
+  anything that writes or spawns after it). One GET when there is a record; an empty prefix is
+  given one by a conditional create. A create that did not succeed settles nothing — the record,
+  read again, says who won — and neither does a listing with objects in it, which may be a peer's
+  record. Only a permanent refusal wraps `ErrStorageFormat`; storage that failed or did not answer
+  within the check's deadline does not. `testdata/format1.json` is what a real format 1 store
+  wrote: never regenerate it with a later build.
 - `coordinate.go` — the lease-coordinated background loop (`leaseCoordinator`): heartbeat
   (extend leases, sweep for lost leases and cancels), jittered claim pass, event-driven wakeups.
   The sweep (`cancelUnleased`) stops a run whose own FINISH ended its lease too, being unable to

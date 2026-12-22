@@ -1,0 +1,153 @@
+package fsm
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"time"
+
+	fsmv1 "github.com/ampbase-io/fsm/gen/fsm/v1"
+
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/service/s3"
+	"google.golang.org/protobuf/proto"
+)
+
+// storageGeneration is the layout this binary reads and writes, and the only one it starts on.
+//
+// It is a development generation: format 2 is unreleased, and a bucket written part way through
+// building it must never pass as a finished one. Every pull request that changes what is stored
+// raises it by one, so two builds with different layouts refuse each other's buckets. 2 is
+// reserved for the release, which sets it here.
+const storageGeneration int32 = 1001
+
+// firstDevelopmentGeneration is where the generations no release runs begin.
+const firstDevelopmentGeneration int32 = 1001
+
+// openFormat decides whether this store may run on its prefix, before it starts a goroutine or
+// writes anything else. A prefix with a format record is judged by it; an empty one is given a
+// record. One that holds objects and no record is refused: it is a format 1 store, or its record
+// was lost.
+//
+// The record is read here and never again, so a node does not notice one that changes under it.
+// Nor can this see a format 1 process that has yet to write: a prefix is safe to initialize only
+// if none can write to it, which is the operator's to ensure.
+//
+// The whole check is bounded, because New has no context of its caller's to end it.
+func (s *objectStore) openFormat(ctx context.Context) error {
+	ctx, cancel := context.WithTimeout(ctx, max(leaseReleaseTimeout, s.cfg.leaseTimeout()))
+	defer cancel()
+
+	err := s.readFormat(ctx)
+	if !errors.Is(err, ErrFsmNotFound) {
+		return err
+	}
+
+	switch first, err := s.firstKey(ctx); {
+	case err != nil:
+		return s.formatUnknown(err)
+	case first != "":
+		// A peer may have initialized the prefix since the read, and the key be its own. It wrote
+		// its record first, so a second read finds it.
+		return s.readFormatOr(ctx, s.refuseFormat("holds objects (first: %s) and no format record: it is a format 1 store, which this version cannot run, or its record was lost; convert it with the fsm migration tool, or use an empty prefix", first))
+	}
+	return s.createFormat(ctx)
+}
+
+// warnUnreleasedFormat says at every start that a development build's data has no way forward: no
+// release reads it, and the migration tool does not convert it.
+func (s *objectStore) warnUnreleasedFormat(ctx context.Context) {
+	if storageGeneration < firstDevelopmentGeneration {
+		return
+	}
+	s.logger.WarnContext(ctx, "unreleased storage format: no release will read what this version stores", "generation", storageGeneration)
+}
+
+// readFormat is nil when the prefix's format record is one this binary runs, and
+// ErrFsmNotFound when there is no record.
+func (s *objectStore) readFormat(ctx context.Context) error {
+	body, _, err := s.getObject(ctx, s.formatKey())
+	switch {
+	case errors.Is(err, ErrFsmNotFound):
+		return ErrFsmNotFound
+	case err != nil:
+		return s.formatUnknown(err)
+	}
+
+	var record fsmv1.StorageFormat
+	if err := proto.Unmarshal(body, &record); err != nil {
+		return s.refuseFormat("has a format record that cannot be parsed: %w", err)
+	}
+	switch generation, state := record.GetGeneration(), record.GetState(); {
+	case generation != storageGeneration:
+		return s.refuseFormat("is generation %d, state %s; this version runs generation %d only", generation, state, storageGeneration)
+	case state == fsmv1.StorageFormat_STATE_MIGRATING:
+		return s.refuseFormat("is being converted by migration %q; finish the migration before starting workers", record.GetMigration())
+	case state != fsmv1.StorageFormat_STATE_ACTIVE:
+		return s.refuseFormat("is in state %s; this version runs %s only", state, fsmv1.StorageFormat_STATE_ACTIVE)
+	}
+	return nil
+}
+
+// readFormatOr reads the record again, and answers with absent if there is still none.
+func (s *objectStore) readFormatOr(ctx context.Context, absent error) error {
+	err := s.readFormat(ctx)
+	if errors.Is(err, ErrFsmNotFound) {
+		return absent
+	}
+	return err
+}
+
+// createFormat gives an empty prefix its record. A create that did not succeed settles nothing: a
+// peer's may have, or a migration's, or this one with its answer lost. The record says which.
+func (s *objectStore) createFormat(ctx context.Context) error {
+	body, err := proto.Marshal(&fsmv1.StorageFormat{
+		Generation: storageGeneration,
+		State:      fsmv1.StorageFormat_STATE_ACTIVE,
+	})
+	if err != nil {
+		return fmt.Errorf("marshal format record: %w", err)
+	}
+	if err := s.putIfAbsent(ctx, s.formatKey(), body); err != nil {
+		return s.readFormatOr(ctx, s.formatUnknown(err))
+	}
+
+	s.logger.InfoContext(ctx, "initialized storage format", "bucket", s.cfg.Bucket, "prefix", s.key(""), "generation", storageGeneration)
+	return nil
+}
+
+// firstKey is the first key under the store's prefix, or empty when there is none. The prefix it
+// lists ends in a slash, so a neighbour that merely starts with the same letters is not in it.
+func (s *objectStore) firstKey(ctx context.Context) (string, error) {
+	prefix := s.key("")
+	start := time.Now()
+	page, err := s.client.ListObjectsV2(ctx, &s3.ListObjectsV2Input{
+		Bucket:  &s.cfg.Bucket,
+		Prefix:  &prefix,
+		MaxKeys: aws.Int32(1),
+	}, leaderRouted)
+	s.instruments.observeStorage(ctx, "list", start, err)
+	switch {
+	case err != nil:
+		return "", fmt.Errorf("list objects with prefix %s: %w", prefix, err)
+	case len(page.Contents) > 0:
+		return aws.ToString(page.Contents[0].Key), nil
+	case aws.ToBool(page.IsTruncated):
+		return "", fmt.Errorf("list objects with prefix %s: a page with no key says there are more", prefix)
+	}
+	return "", nil
+}
+
+func (s *objectStore) formatKey() string {
+	return s.key("format")
+}
+
+// refuseFormat is a permanent refusal: starting again finds the same.
+func (s *objectStore) refuseFormat(format string, args ...any) error {
+	return fmt.Errorf("%w: %s/%s %w", ErrStorageFormat, s.cfg.Bucket, s.key(""), fmt.Errorf(format, args...))
+}
+
+// formatUnknown is a check storage did not let finish, which says nothing about the prefix.
+func (s *objectStore) formatUnknown(cause error) error {
+	return fmt.Errorf("cannot establish the storage format of %s/%s: %w", s.cfg.Bucket, s.key(""), cause)
+}

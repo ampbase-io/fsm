@@ -209,6 +209,12 @@ func newObjectStore(ctx context.Context, logger *slog.Logger, instruments *instr
 		finishes:    map[ulid.ULID]*runFinish{},
 	}
 
+	// Before the first goroutine and the first write: a refused store leaves nothing behind.
+	if err := s.openFormat(ctx); err != nil {
+		return nil, err
+	}
+	s.warnUnreleasedFormat(ctx)
+
 	// The archive loop reclaims completed runs past retention. It is store-scoped (it only
 	// touches store objects) with its own context so Close can stop it independently of any run.
 	if !cfg.ArchiveDisabled {

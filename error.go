@@ -20,6 +20,11 @@ var (
 	// run records nothing and resumes where it left off on the next start or claim.
 	ErrShutdown = errors.New("manager shutting down")
 
+	// ErrStorageFormat reports that New refused an object storage prefix: it is on a storage format
+	// this version does not run, or part way through a migration. Trying again finds the same, where
+	// an error from New that is not this one may be storage that was unreachable.
+	ErrStorageFormat = errors.New("unsupported storage format")
+
 	// errFSMNotRegistered reports that no FSM matches the (type, action) an opaque Start named.
 	errFSMNotRegistered = errors.New("no FSM registered")
 
