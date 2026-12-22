@@ -305,6 +305,16 @@ Row 7 puts the last three in its own scope already, so nothing is asked of it th
 Row 9 does not need the read paths or `Runs`. In turn row 9 closes two of the gaps row 7 leaves
 open: a lock over an archived manifest, and `Wait` after history expires.
 
+**Where the two notes differ.** They do not contradict each other. The crash matrix in §4 and the
+split below take row 7's §6 as done: step 3 is its child repair, moved into the new pass. Three
+points meet:
+
+| Row 7's note | This one |
+|---|---|
+| §4: a manifest that belongs to another lock is an error | Holds for a compact record only if it keeps `queue` and `exclusive` (§3) |
+| §7: the link of a START that never committed waits for "row 6's abort, row 9's pass" | Row 9's pass collects it only once the abort branch exists (§9, 6). If row 9 lands first, the gap stays open until row 6 |
+| §2: `History`, `RunResult` and `Wait` are unchanged | True of row 7. Row 9 changes the first two (§5, §6) |
+
 | # | Pull request | Needs | Generation |
 |---|---|---|---|
 | 1 | BoltDB archive: loss and crash (defect a). Candidate for v0.1.x | — | — |
