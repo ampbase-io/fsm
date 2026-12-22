@@ -176,7 +176,11 @@ backend's distributed-execution design is the active work.
   provider does not do it), `NOT-CONFIGURED` (it can, and this bucket is not set up so),
   `INCONCLUSIVE` (the probe could not tell); keep them apart wherever a result surfaces (`findings`
   and `verdict.meaning`, checks.go). A request nobody answered (`answer.unanswered`) is silence,
-  never a fault, and what a check does after a write whose answer was lost must allow for its having
+  never a fault; any other answer that is not what the check needed is one, so classify it with
+  `findings.missed` and not by hand. Silence never erases a fault already proven: judge what was
+  answered before it (`judgeCounter`, `listing.owed`). Every S3 client is built by `newClient`,
+  which never retries: the SDK's own retry of a conditional write is refused by its first attempt,
+  and that 412 is not the provider's fault. What a check does after a write whose answer was lost must allow for its having
   landed; a peer that stops answering ends the run in an `INCONCLUSIVE` refusal (`peer.reach`). Every run checks LIST from both regions: list-after-create and
   -delete, byte order and `max-keys=1`, and pagination under concurrent creates and deletes.
   `FSM_PROBE_PROTECTIONS=require` adds what storage format 2 needs of the bucket's settings, and

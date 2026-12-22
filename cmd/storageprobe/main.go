@@ -280,8 +280,10 @@ type answer struct {
 	// Rules is the bucket's lifecycle configuration.
 	Rules []lifecycleRule `json:"rules"`
 
-	// Silent counts the requests inside a burst that were not answered.
-	Silent int `json:"silent"`
+	// Silent counts the requests inside a burst that were not answered, and Refused those storage
+	// answered with something no compare-and-swap expects.
+	Silent  int `json:"silent"`
+	Refused int `json:"refused"`
 }
 
 // unanswered reports a request nobody said the outcome of: it never got an answer, or got one
@@ -379,17 +381,35 @@ func newStore(ctx context.Context, bucket string, keys map[string]keyPair) (*sto
 	if err != nil {
 		return nil, err
 	}
-	pathStyle := func(o *s3.Options) { o.UsePathStyle = true }
-	s := &store{client: s3.NewFromConfig(cfg, pathStyle), bucket: bucket, keys: map[string]*s3.Client{}}
+	return storeFrom(cfg, bucket, keys), nil
+}
+
+// storeFrom is a side's store: a client for the probe's own credentials, and one for each of the
+// others it was given.
+func storeFrom(cfg aws.Config, bucket string, keys map[string]keyPair) *store {
+	s := &store{client: newClient(cfg), bucket: bucket, keys: map[string]*s3.Client{}}
 	for who, pair := range keys {
 		if pair.unset() {
 			continue
 		}
-		s.keys[who] = s3.NewFromConfig(cfg, pathStyle, func(o *s3.Options) {
-			o.Credentials = credentials.NewStaticCredentialsProvider(pair.id, pair.secret, "")
-		})
+		as := cfg.Copy()
+		as.Credentials = credentials.NewStaticCredentialsProvider(pair.id, pair.secret, "")
+		s.keys[who] = newClient(as)
 	}
-	return s, nil
+	return s
+}
+
+// newClient is the only way the probe makes a client, because none of them may retry by itself. A
+// conditional write that landed and lost its answer is refused when it is sent again, by its own
+// first attempt, and that 412 reads as storage breaking its word. So each request is sent once,
+// and one that is not answered is silence; the probe's own compare-and-swap loop reads the object
+// again before it writes. The retryer is replaced, not told to stop at one attempt, because
+// AWS_MAX_ATTEMPTS and a profile's max_attempts would put the attempts back.
+func newClient(cfg aws.Config) *s3.Client {
+	return s3.NewFromConfig(cfg, func(o *s3.Options) {
+		o.UsePathStyle = true
+		o.Retryer = aws.NopRetryer{}
+	})
 }
 
 func (s *store) do(ctx context.Context, r request) answer {
@@ -404,9 +424,10 @@ func (s *store) do(ctx context.Context, r request) answer {
 	return s.run(ctx, r)
 }
 
-// cutOff marks an answer whose operation the injected deadline ended.
+// cutOff marks an answer whose operation the injected deadline ended. One with a status was
+// answered, however close behind it the deadline came.
 func cutOff(ctx context.Context, a answer) answer {
-	a.Aborted = !a.OK && errors.Is(ctx.Err(), context.DeadlineExceeded)
+	a.Aborted = !a.OK && a.Status == 0 && errors.Is(ctx.Err(), context.DeadlineExceeded)
 	return a
 }
 
@@ -624,10 +645,11 @@ func (s *store) burst(ctx context.Context, r request) answer {
 			runCtx, stop := s.deadline(ctx, r, i)
 			defer stop()
 
-			value, silent, err := s.increment(runCtx, r.Key, r.Routed)
+			value, silent, refused, err := s.increment(runCtx, r.Key, r.Routed)
 			mu.Lock()
 			defer mu.Unlock()
 			got.Silent += silent
+			got.Refused += refused
 			if err != nil {
 				errs = append(errs, err.Error())
 				return
@@ -648,9 +670,10 @@ func (s *store) deadline(ctx context.Context, r request, i int) (context.Context
 }
 
 // increment claims the next counter value, creating the object when absent. It also counts the
-// requests of its own that were not answered: a write among them may have consumed a value no
-// increment will report.
-func (s *store) increment(ctx context.Context, key string, routed bool) (value int64, silent int, err error) {
+// requests of its own that were not answered, since a write among them may have consumed a value
+// no increment will report, and those that were refused other than for losing the race, which end
+// it: a store that will not do a compare-and-swap is not one to ask again.
+func (s *store) increment(ctx context.Context, key string, routed bool) (value int64, silent, refused int, err error) {
 	for attempt := range casAttempts {
 		if attempt > 0 {
 			time.Sleep(time.Duration(10+attempt*5) * time.Millisecond)
@@ -659,29 +682,32 @@ func (s *store) increment(ctx context.Context, key string, routed bool) (value i
 		read := s.get(ctx, key)
 		if !read.OK && read.Status != http.StatusNotFound {
 			if read.unanswered() {
-				silent++
+				return 0, silent + 1, 0, fmt.Errorf("read counter: %s", read.Err)
 			}
-			return 0, silent, fmt.Errorf("read counter: %s", read.Err)
+			return 0, silent, 1, fmt.Errorf("read counter: %s", read.Err)
 		}
 
 		claim, next := request{Op: "put-if-absent", Key: key, Body: "1", Routed: routed}, int64(1)
 		if read.OK {
 			last, err := strconv.ParseInt(strings.TrimSpace(read.Body), 10, 64)
 			if err != nil {
-				return 0, silent, fmt.Errorf("counter body %q: %w", read.Body, err)
+				return 0, silent, 0, fmt.Errorf("counter body %q: %w", read.Body, err)
 			}
 			next = last + 1
 			claim = request{Op: "put-if-match", Key: key, ETag: read.ETag, Body: strconv.FormatInt(next, 10), Routed: routed}
 		}
 		written := s.do(ctx, claim)
 		if written.OK {
-			return next, silent, nil
+			return next, silent, 0, nil
 		}
-		if written.unanswered() {
+		switch {
+		case written.unanswered():
 			silent++
+		case !refusedOnState(written):
+			return 0, silent, 1, fmt.Errorf("write counter: %s", written.Err)
 		}
 	}
-	return 0, silent, fmt.Errorf("counter %s: %d attempts exhausted", key, casAttempts)
+	return 0, silent, 0, fmt.Errorf("counter %s: %d attempts exhausted", key, casAttempts)
 }
 
 // handler answers one operation at a time on behalf of the driver.

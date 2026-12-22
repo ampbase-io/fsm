@@ -67,6 +67,9 @@ type finding struct {
 // findings sorts what a check saw by the failing verdict each observation supports, so a check
 // that met both a wrong answer and a missing one reports the wrong answer, and one that met only
 // missing answers does not report a property as absent.
+//
+// Silence never erases a fault already proven. A check that meets a request nobody answered still
+// judges everything it was told before it, and records the silence beside what that shows.
 type findings struct {
 	broken        []finding
 	misconfigured []finding
@@ -87,7 +90,8 @@ func (f *findings) setting(about, format string, args ...any) {
 	f.misconfigured = append(f.misconfigured, finding{about: about, text: fmt.Sprintf(format, args...)})
 }
 
-// silence records a request that was not answered, or not in a way that says anything.
+// silence records a request that was not answered, or not in a way that says anything. An answer
+// goes to missed, which asks whether it was one; a call here says why its status does not decide.
 func (f *findings) silence(about, format string, args ...any) {
 	f.unanswered = append(f.unanswered, finding{about: about, text: fmt.Sprintf(format, args...)})
 }
@@ -95,11 +99,19 @@ func (f *findings) silence(about, format string, args ...any) {
 // missed records a request that did not do what the check needed of it: silence if nobody said
 // what became of it, and a fault if storage answered and refused.
 func (f *findings) missed(about string, a answer, format string, args ...any) {
-	if a.unanswered() {
+	if shortfall(a) == unclear {
 		f.silence(about, format, args...)
 		return
 	}
 	f.fault(about, format, args...)
+}
+
+// shortfall is what a request that did not do what was needed of it shows.
+func shortfall(a answer) verdict {
+	if a.unanswered() {
+		return unclear
+	}
+	return fails
 }
 
 func (f findings) verdict() verdict {
@@ -225,6 +237,25 @@ func locationVerdict(here, there string) (verdict, string) {
 	}
 }
 
+// judgeLocation judges the bucket's location type as each side read it. One side is enough to show
+// an ineligible type and never enough to approve one. A read that was refused, whatever the
+// status, says nothing of the type: it is the bucket that is judged here, not the call.
+func judgeLocation(here, there answer) (verdict, string) {
+	if here.OK && there.OK {
+		return locationVerdict(here.Location, there.Location)
+	}
+	unread := fmt.Sprintf("the location could not be read: %s, %s", describe(here), describe(there))
+	for _, read := range []answer{here, there} {
+		if !read.OK {
+			continue
+		}
+		if v, detail := locationVerdict(read.Location, read.Location); v == misconfigured {
+			return v, detail + "; from one side " + unread
+		}
+	}
+	return unclear, unread
+}
+
 // checkLocation records whether the bucket may be deployed across regions at all, separately from
 // whether it behaved under load: a bucket can pass every measurement here and still be a type
 // nobody promises will pass the next one.
@@ -233,10 +264,7 @@ func (d *driver) checkLocation(here, there side) {
 	say("%s: %s", here.name, hereIs.Body)
 	say("%s: %s", there.name, thereIs.Body)
 
-	v, detail := locationVerdict(hereIs.Location, thereIs.Location)
-	if !hereIs.OK || !thereIs.OK {
-		v, detail = unclear, fmt.Sprintf("the location could not be read: %s, %s", describe(hereIs), describe(thereIs))
-	}
+	v, detail := judgeLocation(hereIs, thereIs)
 	d.eligibility = outcome{check: "bucket location type", routed: true, verdict: v, detail: detail}
 	say("%-14s %-34s %-16s %s", v, d.eligibility.check, "eligibility", detail)
 }
@@ -618,9 +646,9 @@ func (d *driver) ambiguousWrite(writer, reader side, routed bool) {
 			continue
 		}
 
-		// Only a write the injected deadline cut off was ambiguous. A 500 or a 412 is an answer,
-		// and an answer tells the writer what happened — so what the object holds afterwards says
-		// nothing about an interrupted write, and the round is set aside rather than counted.
+		// Only a write the injected deadline cut off was interrupted as this check means it. Any
+		// other answer sets the round aside rather than counting it: a refusal is a fault, as it
+		// is anywhere, and a 500 is silence nobody here timed.
 		attempt := writer.do(request{Op: "put-if-match", Key: key, ETag: created.ETag, Body: "after", Routed: routed, Abort: int(abort.Milliseconds())})
 		switch {
 		case attempt.OK:
@@ -629,7 +657,7 @@ func (d *driver) ambiguousWrite(writer, reader side, routed bool) {
 		case attempt.Aborted:
 			interrupted++
 		default:
-			f.silence(key, "round %d: the write answered %s instead of being cut off, so the round says nothing about ambiguity", round, describe(attempt))
+			f.missed(key, attempt, "round %d: the write answered %s instead of being cut off, so the round says nothing about ambiguity", round, describe(attempt))
 			continue
 		}
 
@@ -652,6 +680,7 @@ func (d *driver) ambiguousWrite(writer, reader side, routed bool) {
 	detail := fmt.Sprintf("%s, %d interrupted (%d landed, %d untouched), %d finished first, final abort %s",
 		d.rounds(), interrupted, landed, untouched, finished, abort.Round(time.Millisecond))
 	if interrupted == 0 {
+		// No answer is being classified: the probe failed to make its own condition happen.
 		f.silence("interruption", "no write was interrupted, so ambiguity was not exercised")
 	}
 	d.report(pairName("ambiguous write", writer, reader), routed, f, detail)
@@ -727,8 +756,8 @@ func (d *driver) visible(writer, reader side, routed bool) {
 		if first.OK && first.Body == "written" {
 			continue
 		}
-		if first.unanswered() {
-			f.silence(key, "round %d: the first read after the write %s, so it says nothing", round, describe(first))
+		if !first.OK && first.Status != http.StatusNotFound {
+			f.missed(key, first, "round %d: the first read after the write %s, which is neither the write nor its absence", round, describe(first))
 			continue
 		}
 		missed++
@@ -754,7 +783,8 @@ func (d *driver) visible(writer, reader side, routed bool) {
 }
 
 // waitVisible waits for a write a first read missed. It gives up at the cap, and as soon as a read
-// is not answered: the miss is already recorded, and how long it lasted can no longer be measured.
+// says neither what the key holds nor that it is absent: the miss is already recorded, and how
+// long it lasted can no longer be measured.
 func (d *driver) waitVisible(reader side, key, want string) (time.Duration, bool) {
 	began := time.Now()
 	for time.Since(began) < visibleCap {
@@ -762,7 +792,7 @@ func (d *driver) waitVisible(reader side, key, want string) (time.Duration, bool
 		switch {
 		case read.OK && read.Body == want:
 			return time.Since(began), true
-		case read.unanswered():
+		case !read.OK && read.Status != http.StatusNotFound:
 			return 0, false
 		}
 		time.Sleep(50 * time.Millisecond)
@@ -790,7 +820,7 @@ func (d *driver) deleteVisible(writer, reader side, routed bool) {
 		case read.OK:
 			f.fault(key, "round %d: the deleted key still reads %q", round, read.Body)
 		default:
-			f.silence(key, "round %d: the read after the delete %s, so it says nothing", round, describe(read))
+			f.missed(key, read, "round %d: the read after the delete %s, which is neither the object nor its absence", round, describe(read))
 		}
 	}
 	d.report(pairName("delete visible", writer, reader), routed, f, d.rounds())
@@ -805,7 +835,9 @@ type attempt struct {
 
 // raceVerdict judges one pair of conditional writes issued at the same instant. Exclusivity is one
 // success and one explicit 412. A success paired with a timeout, a 500 or a 409 says nothing
-// about whether the store would have serialized the two, so it is inconclusive — never a pass.
+// about whether the store would have serialized the two, so it is inconclusive — never a pass. A
+// 409 is an answer, and still not a fault: it is how a store says that two conditional writes met
+// and that it judged this one on neither. Any other refusal is one of a write it owed an outcome.
 func raceVerdict(a, b attempt) (winner attempt, v verdict, detail string) {
 	switch {
 	case a.got.OK && b.got.OK:
@@ -816,9 +848,14 @@ func raceVerdict(a, b attempt) (winner attempt, v verdict, detail string) {
 		return b, passes, ""
 	case a.got.Status == http.StatusPreconditionFailed && b.got.Status == http.StatusPreconditionFailed:
 		return attempt{}, fails, "neither write won; both were refused"
-	default:
-		return attempt{}, unclear, fmt.Sprintf("one side %s and the other %s, so neither won on a precondition", describe(a.got), describe(b.got))
 	}
+	v = unclear
+	for _, got := range []answer{a.got, b.got} {
+		if !got.OK && !refusedOnState(got) && shortfall(got) == fails {
+			v = fails
+		}
+	}
+	return attempt{}, v, fmt.Sprintf("one side %s and the other %s, so neither won on a precondition", describe(a.got), describe(b.got))
 }
 
 // exclusiveUpdate: of two If-Match writes on one ETag, issued from both regions at one instant,
@@ -832,8 +869,8 @@ func (d *driver) exclusiveUpdate(a, b side, routed bool) {
 		key := d.key("excl-update-%t-%d", routed, round)
 		created := a.do(request{Op: "put-if-absent", Key: key, Body: "base", Routed: routed})
 		if !created.OK {
-			f.silence(key, "round %d: create %s", round, describe(created))
-			tally[unclear]++
+			f.missed(key, created, "round %d: create %s", round, describe(created))
+			tally[shortfall(created)]++
 			continue
 		}
 
@@ -850,6 +887,7 @@ func (d *driver) exclusiveUpdate(a, b side, routed bool) {
 		case fails:
 			f.fault(key, "round %d: %s", round, why)
 		default:
+			// raceVerdict has asked both answers whether they were one.
 			f.silence(key, "round %d: %s", round, why)
 		}
 	}
@@ -876,6 +914,7 @@ func (d *driver) exclusiveCreate(a, b side, routed bool) {
 		case fails:
 			f.fault(key, "round %d: %s", round, why)
 		default:
+			// raceVerdict has asked both answers whether they were one.
 			f.silence(key, "round %d: %s", round, why)
 		}
 	}
@@ -905,10 +944,15 @@ func (d *driver) agreeOnWinner(f *findings, round int, key string, a, b side, wo
 // check has not exercised contention at all.
 //
 // A request nobody answered leaves the same gaps an abort does, so where one happened uninvited
-// neither completeness nor density can be judged. What was acknowledged still can.
+// neither completeness nor density can be judged. What was acknowledged still can, and is judged
+// on its own: whether the counter could be read back afterwards changes none of it.
 func judgeCounter(ra, rb answer, burst int, aborted bool, final answer) (findings, string) {
 	claimed := slices.Concat(ra.Values, rb.Values)
 	slices.Sort(claimed)
+	var highest int64
+	if len(claimed) > 0 {
+		highest = claimed[len(claimed)-1]
+	}
 
 	const counter = "counter"
 	var f findings
@@ -917,30 +961,39 @@ func judgeCounter(ra, rb answer, burst int, aborted bool, final answer) (finding
 			f.fault(counter, "value %d was allocated twice", claimed[i])
 		}
 	}
+	for _, got := range []answer{ra, rb} {
+		if got.Refused > 0 {
+			f.fault(counter, "%d requests were refused other than for losing the race: %s", got.Refused, got.Err)
+		}
+	}
 
 	body := strings.TrimSpace(final.Body)
 	last, err := strconv.ParseInt(body, 10, 64)
+	read := final.OK && err == nil
 	switch {
-	case final.unanswered():
-		f.silence(counter, "the counter could not be read back: %s", describe(final))
+	case final.Status == http.StatusNotFound && len(claimed) == 0:
+		// Nothing was acknowledged, so there need be no counter.
+	case !final.OK:
+		f.missed(counter, final, "the counter could not be read back: %s", describe(final))
 	case err != nil:
 		f.fault(counter, "the counter does not read as a number: %q", final.Body)
-	case len(claimed) > 0 && last < claimed[len(claimed)-1]:
-		f.fault(counter, "the counter is %d, below the highest acknowledged value %d", last, claimed[len(claimed)-1])
+	case last < highest:
+		f.fault(counter, "the counter is %d, below the highest acknowledged value %d", last, highest)
 	}
 
 	detail := fmt.Sprintf("%d increments from each side, %d acknowledged (%d and %d), counter %q", burst, len(claimed), len(ra.Values), len(rb.Values), body)
 	// Only where the counter and the acknowledged values agree so far: a counter that failed
 	// either test above must not be described as holding to anything.
-	if aborted && err == nil && f.verdict() == passes && len(claimed) > 0 {
-		detail += "; " + surplus(last, len(claimed), claimed[len(claimed)-1])
+	if aborted && read && f.verdict() == passes && len(claimed) > 0 {
+		detail += "; " + surplus(last, len(claimed), highest)
 	}
 
-	complete, dense := len(claimed) == 2*burst, last == int64(2*burst)
+	complete, dense := len(claimed) == 2*burst, read && last == int64(2*burst)
+	// The silence filed below is not an answer's to classify: it is requests inside a burst, which
+	// wentSilent has already told from those that were refused.
+	silent := ra.wentSilent() || rb.wentSilent()
 	switch {
-	case len(claimed) == 0:
-		// Nothing was acknowledged, so nothing seen above is evidence of anything.
-		f = findings{}
+	case len(claimed) == 0 && silent:
 		f.silence(counter, "no increment was acknowledged, so contention was not exercised: %s %s", ra.Err, rb.Err)
 	case aborted:
 		for _, got := range []answer{ra, rb} {
@@ -954,14 +1007,17 @@ func judgeCounter(ra, rb answer, burst int, aborted bool, final answer) (finding
 			}
 			f.fault(counter, nowhere)
 		}
-	case complete && dense:
-	case ra.wentSilent() || rb.wentSilent():
+	case silent && !(complete && dense):
 		f.silence(counter, "%d of %d increments completed, and some requests were not answered, so what is missing says nothing: %s %s", len(claimed), 2*burst, ra.Err, rb.Err)
+	case silent:
 	default:
 		if !complete {
 			f.fault(counter, "%d of %d increments completed with no aborts injected: %s %s", len(claimed), 2*burst, ra.Err, rb.Err)
 		}
-		if err == nil && !dense {
+		if highest > int64(len(claimed)) {
+			f.fault(counter, "the acknowledged values reach %d over %d increments, with every request answered and no aborts injected, so a value was skipped", highest, len(claimed))
+		}
+		if read && !dense {
 			f.fault(counter, "the counter is %d after %d increments with no aborts injected, so it is not dense", last, 2*burst)
 		}
 	}
@@ -1028,7 +1084,7 @@ func (d *driver) conditionalDelete(writer, reader side, routed bool) {
 		case stale.OK:
 			f.fault(key, "round %d: the stale etag deleted the object that replaced it", round)
 			continue
-		case !refusedDelete(stale):
+		case !refusedOnState(stale):
 			f.missed(key, stale, "round %d: the stale delete %s, which is neither a refusal nor a conflict", round, describe(stale))
 			continue
 		}
@@ -1082,7 +1138,7 @@ func (d *driver) deleteThenRecreate(writer, reader side, routed bool) {
 			f.fault(key, "round %d: the deleted object's etag removed the run that took the key after it", round)
 			continue
 		}
-		if !refusedDelete(stale) {
+		if !refusedOnState(stale) {
 			f.missed(key, stale, "round %d: the stale delete %s, which is neither a refusal nor a conflict", round, describe(stale))
 			continue
 		}
@@ -1094,7 +1150,9 @@ func (d *driver) deleteThenRecreate(writer, reader side, routed bool) {
 			f.fault(key, "round %d: after the refused delete the successor reads %q", round, after.Body)
 			continue
 		}
-		writer.do(request{Op: "delete-if-match", Key: key, ETag: second.ETag, Routed: routed})
+		if ended := writer.do(request{Op: "delete-if-match", Key: key, ETag: second.ETag, Routed: routed}); !ended.OK {
+			f.missed(key, ended, "round %d: deleting the successor under its own etag %s", round, describe(ended))
+		}
 
 		// The same bytes again. Where an etag is a hash of content this successor carries the
 		// deleted object's etag and is deletable under it, which is reported rather than failed:
@@ -1103,14 +1161,22 @@ func (d *driver) deleteThenRecreate(writer, reader side, routed bool) {
 		twin := d.key("twin-%s-%t-%d", writer.name, routed, round)
 		once := writer.do(request{Op: "put-if-absent", Key: twin, Body: "same", Routed: routed})
 		if !once.OK {
+			f.missed(twin, once, "round %d: create of the twin %s", round, describe(once))
 			continue
 		}
-		writer.do(request{Op: "delete-if-match", Key: twin, ETag: once.ETag, Routed: routed})
+		if gone := writer.do(request{Op: "delete-if-match", Key: twin, ETag: once.ETag, Routed: routed}); !gone.OK {
+			f.missed(twin, gone, "round %d: deleting the twin %s", round, describe(gone))
+			continue
+		}
 		if again := writer.do(request{Op: "put-if-absent", Key: twin, Body: "same", Routed: routed}); !again.OK {
+			f.missed(twin, again, "round %d: recreating the twin %s", round, describe(again))
 			continue
 		}
-		if writer.do(request{Op: "delete-if-match", Key: twin, ETag: once.ETag, Routed: routed}).OK {
+		switch reused := writer.do(request{Op: "delete-if-match", Key: twin, ETag: once.ETag, Routed: routed}); {
+		case reused.OK:
 			sameETag++
+		case !refusedOnState(reused):
+			f.missed(twin, reused, "round %d: deleting the second twin %s, which is neither done nor refused", round, describe(reused))
 		}
 	}
 	detail := fmt.Sprintf("%s, a successor holding different bytes was always safe; one holding the same bytes was deletable under the old etag in %d of %d",
@@ -1118,9 +1184,9 @@ func (d *driver) deleteThenRecreate(writer, reader side, routed bool) {
 	d.report(pairName("delete then recreate", writer, reader), routed, f, detail)
 }
 
-// refusedDelete reports a conditional delete the storage turned down rather than performed. A 409
-// is a concurrent conditional write on the key, which refuses this delete just as a 412 does.
-func refusedDelete(a answer) bool {
+// refusedOnState reports a conditional request the storage turned down for what the object holds.
+// A 409 is a concurrent conditional write on the key, which refuses this one just as a 412 does.
+func refusedOnState(a answer) bool {
 	return a.Status == http.StatusPreconditionFailed || a.Status == http.StatusConflict
 }
 
