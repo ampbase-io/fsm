@@ -216,7 +216,10 @@ backend's distributed-execution design is the active work.
   `approves_format_2: true` permits activation; a deployment approval says so in its result, its
   file name and `approves_deployment`, and there is deliberately no unscoped `approved` field. A
   report names keys by role and a fingerprint of the id (`identifyKey`), never the id, and nothing
-  derived from a secret (`redactor`); a new
+  derived from a secret (`redactor`). Each side cleans every answer whole at one place, `store.do`
+  (`cleanAnswer`), because the other side cannot redact a credential it does not hold; a setting
+  that holds one is refused at the start (`exposed`), and an identity field that arrives redacted
+  withholds approval (`identity.hidden`); a new
   field goes in the reference's schema table, which a test holds to the struct. Its own tests run
   it against `fake.S3` and bend what storage answers; they prove the harness, never the bucket.
 - **Resource locks are deleted conditionally** (`releaseLock`, `reapTerminalLock`, through

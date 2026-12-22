@@ -238,7 +238,7 @@ func newDriver(ctx context.Context, s *store, cfg settings) *driver {
 // had a driver leaves a report, including one that could not begin.
 func (d *driver) drive() error {
 	here := side{name: d.cfg.region, do: func(r request) answer { return d.store.do(d.ctx, r) }}
-	there := d.far.follow(side{name: d.cfg.peerRegion, do: func(r request) answer { return d.peer.do(d.ctx, r) }})
+	there := d.far.follow(side{name: d.cfg.peerRegion, do: func(r request) answer { return d.cfg.secrets.cleanAnswer(d.peer.do(d.ctx, r)) }})
 
 	d.say("bucket=%s mode=%s rounds=%d burst=%d prefix=%s", d.store.bucket, d.cfg.mode, d.cfg.rounds, d.cfg.burst, d.prefix)
 	if err := d.await(there); err != nil {

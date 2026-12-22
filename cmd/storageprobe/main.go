@@ -31,7 +31,8 @@
 // negative control the run is. The report approves the bucket the run was pointed at, with those
 // keys and that prefix. Only "approves_format_2": true is an approval to activate storage
 // format 2. No access key id or secret is printed or written; the report identifies each key by the
-// start of its id's SHA-256, and both sides must sign with the same keys.
+// start of its id's SHA-256, and both sides must sign with the same keys. A variable that holds one
+// of the credentials, or an endpoint with a user or password in it, is refused at the start.
 //
 // Each side retrieves its credentials once, when it starts, and signs with those until it exits:
 // start both processes with credentials that will outlast the run, since they are not refreshed.
@@ -83,6 +84,7 @@ import (
 	"log"
 	"maps"
 	"net/http"
+	"net/url"
 	"os"
 	"slices"
 	"strconv"
@@ -176,8 +178,16 @@ type settings struct {
 	label      string
 	reportPath string
 
+	// bucket and endpoint are where it all goes. The endpoint is only for the report: the SDK reads
+	// it for itself.
+	bucket   string
+	endpoint string
+
 	// secrets is every credential this side holds, to keep out of what it prints and writes.
 	secrets redactor
+
+	// given is every variable read that is not itself a credential, by name and as it was set.
+	given map[string]string
 }
 
 // labelLimit bounds FSM_PROBE_LABEL: a label names a run, and is not a place for its output.
@@ -211,9 +221,17 @@ func (e environ) keyPair(who string) keyPair {
 	return keyPair{id: e(name + "_ACCESS_KEY_ID"), secret: e(name + "_SECRET_ACCESS_KEY")}
 }
 
-func settingsFrom(e environ) settings {
-	keys := map[string]keyPair{workerKey: e.keyPair(workerKey), revokedKey: e.keyPair(revokedKey)}
-	secrets := secretsFrom(e, keys)
+func settingsFrom(env environ) settings {
+	keys := map[string]keyPair{workerKey: env.keyPair(workerKey), revokedKey: env.keyPair(revokedKey)}
+	secrets := secretsFrom(env, keys)
+
+	// Everything from here on is noted as it is read, so no variable can be left out of the search
+	// for one that holds a credential.
+	given := map[string]string{}
+	e := environ(func(name string) string {
+		given[name] = env(name)
+		return given[name]
+	})
 	return settings{
 		region:     e.or("FSM_PROBE_REGION", "here"),
 		peer:       e("FSM_PROBE_PEER"),
@@ -231,12 +249,47 @@ func settingsFrom(e environ) settings {
 
 		label:      secrets.clean(e("FSM_PROBE_LABEL")),
 		reportPath: e("FSM_PROBE_REPORT"),
+		bucket:     e("FSM_PROBE_BUCKET"),
+		endpoint:   e.or(endpointVars()[0], e.or(endpointVars()[1], "(default)")),
 		secrets:    secrets,
+		given:      given,
 	}
+}
+
+// endpointVars is the variables the SDK takes S3's endpoint from, the one it prefers first.
+func endpointVars() []string {
+	return []string{"AWS_ENDPOINT_URL_S3", "AWS_ENDPOINT_URL"}
+}
+
+// exposed refuses a setting that holds one of this side's credentials, by name and never by value.
+// Such a setting is a mistake. Redacting it would hide which, and leave the two sides comparing
+// something neither can state.
+func (cfg settings) exposed() error {
+	for _, name := range slices.Sorted(maps.Keys(cfg.given)) {
+		if value := cfg.given[name]; cfg.secrets.clean(value) != value {
+			return fmt.Errorf("%s contains one of the probe's credentials: that is no value for it", name)
+		}
+	}
+	return nil
+}
+
+// endpointUserinfo refuses an endpoint with a user or a password in it: that is a credential, and
+// one the probe does not know to redact. One that does not parse may hide them, and is refused too.
+func (cfg settings) endpointUserinfo() error {
+	for _, name := range endpointVars() {
+		if at, err := url.Parse(cfg.given[name]); err != nil || at.User != nil {
+			return fmt.Errorf("%s is not a plain URL: it must parse, and carry no user or password", name)
+		}
+	}
+	return nil
 }
 
 // validate refuses settings that would quietly check less than was asked for.
 func (cfg settings) validate() error {
+	// First, because the refusals below quote what they refuse.
+	if err := errors.Join(cfg.exposed(), cfg.endpointUserinfo()); err != nil {
+		return err
+	}
 	switch cfg.protections {
 	case protectionsSkipped, protectionsRequired:
 	default:
@@ -270,10 +323,6 @@ func (cfg settings) validate() error {
 		}
 	}
 	return nil
-}
-
-func env(name, def string) string {
-	return environ(os.Getenv).or(name, def)
 }
 
 // request is one operation, performed locally or asked of the far side.
@@ -469,7 +518,7 @@ func (s *store) introduce(ctx context.Context, cfg settings, endpoint string, b 
 		cfg.secrets = cfg.secrets.with(c.AccessKeyID, c.SecretAccessKey, c.SessionToken)
 	}
 	s.secrets = cfg.secrets
-	s.self = identityOf(cfg, newInstance(), s.bucket, cfg.secrets.clean(endpoint), b, accessKeyIDs(signing))
+	s.self = identityOf(cfg, newInstance(), s.bucket, endpoint, b, accessKeyIDs(signing))
 	return cfg
 }
 
@@ -497,13 +546,13 @@ func accessKeyIDs(signing map[string]aws.Credentials) map[string]string {
 	return ids
 }
 
-// do performs one operation. No answer leaves a side carrying one of its credentials: what an
-// error says is the SDK's to choose. Every answer names the process that gave it.
+// do performs one operation. Every answer names the process that gave it, and none leaves a side
+// carrying one of its credentials: only this side knows them, so what it lets out no reader can
+// recognise. This is the one way out, for the driver's own side and over the network alike.
 func (s *store) do(ctx context.Context, r request) answer {
 	a := s.perform(ctx, r)
-	a.Err = s.secrets.clean(a.Err)
 	a.Instance = s.self.Instance
-	return a
+	return s.secrets.cleanAnswer(a)
 }
 
 func (s *store) perform(ctx context.Context, r request) answer {
@@ -839,7 +888,7 @@ func say(out io.Writer, format string, args ...any) {
 }
 
 func (d *driver) say(format string, args ...any) {
-	say(d.out, format, args...)
+	say(d.out, "%s", d.cfg.secrets.clean(fmt.Sprintf(format, args...)))
 }
 
 func main() {
@@ -853,14 +902,18 @@ func run(ctx context.Context) error {
 	if err := cfg.validate(); err != nil {
 		return err
 	}
-	s, err := newStore(ctx, os.Getenv("FSM_PROBE_BUCKET"), cfg.keys)
+	s, err := newStore(ctx, cfg.bucket, cfg.keys)
 	if err != nil {
+		return cfg.secrets.cleanErr(err)
+	}
+	cfg = s.introduce(ctx, cfg, cfg.endpoint, buildInfo())
+	// Again, now that a credential from a profile or a machine's role is known too.
+	if err := cfg.exposed(); err != nil {
 		return err
 	}
-	cfg = s.introduce(ctx, cfg, env("AWS_ENDPOINT_URL_S3", "(default)"), buildInfo())
 	if cfg.peer == "" {
 		say(os.Stdout, "serving in %s on %s", cfg.region, cfg.listen)
-		return http.ListenAndServe(cfg.listen, handler(s))
+		return cfg.secrets.cleanErr(http.ListenAndServe(cfg.listen, handler(s)))
 	}
 	return newDriver(ctx, s, cfg).drive()
 }

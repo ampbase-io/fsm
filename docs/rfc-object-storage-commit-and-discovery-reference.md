@@ -1296,7 +1296,13 @@ included, records one that is not what ran; either leaves the result without a k
 the run is refused as `INCONCLUSIVE`, as it is when the two sides are different builds, name
 different buckets, key prefixes or permanent prefixes, sign with different keys in the same role,
 or carry one region label. The checks still run and are reported in full. No access key id or secret is written: each side replaces every credential it holds
-with `[redacted]` in whatever it prints, answers or writes.
+with `[redacted]` in whatever it prints, answers, writes or exits with, in every field, before it
+leaves that side, since the other cannot recognise a credential it does not hold. A side refuses
+to start when a variable it reads holds one of its credentials, naming the variable and not the
+value, or when its endpoint carries a user or password. If a field of `sides` arrives redacted all
+the same, the run is refused as `INCONCLUSIVE`, naming the field: what it said is gone, and two
+redacted fields that read alike are no match. The probe can only recognise the credentials it was
+given: any other secret put in a setting is written as it is.
 
 What a side says of itself is asked once, and describes one process. Each process of the probe
 mints a random instance id when it starts and puts it on every answer, and the driver compares

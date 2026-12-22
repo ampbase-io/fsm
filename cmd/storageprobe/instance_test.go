@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -58,20 +59,31 @@ func nameless(serving http.Handler) http.Handler {
 // driven runs the whole driver against a far side and returns the report it left.
 func driven(t *testing.T, near *store, server *httptest.Server) runReport {
 	t.Helper()
+	report, _ := drivenWith(t, near, server, nil)
+	return report
+}
 
-	cfg := settingsFrom(func(name string) string {
-		return map[string]string{
-			"FSM_PROBE_REGION":      "one",
-			"FSM_PROBE_PEER_REGION": "two",
-			"FSM_PROBE_PEER":        strings.TrimPrefix(server.URL, "http://"),
-			"FSM_PROBE_ROUNDS":      "1",
-			"FSM_PROBE_BURST":       "2",
-			"FSM_PROBE_REPORT":      filepath.Join(t.TempDir(), "report.json"),
-		}[name]
-	})
+// drivenWith is driven under these settings too. It also returns everything the run let out of
+// the driver's process: the report's file, what was printed and the error returned.
+func drivenWith(t *testing.T, near *store, server *httptest.Server, more map[string]string) (runReport, string) {
+	t.Helper()
+
+	given := map[string]string{
+		"FSM_PROBE_REGION":      "one",
+		"FSM_PROBE_PEER_REGION": "two",
+		"FSM_PROBE_PEER":        strings.TrimPrefix(server.URL, "http://"),
+		"FSM_PROBE_ROUNDS":      "1",
+		"FSM_PROBE_BURST":       "2",
+		"FSM_PROBE_REPORT":      filepath.Join(t.TempDir(), "report.json"),
+	}
+	maps.Copy(given, more)
+	cfg := settingsFrom(func(name string) string { return given[name] })
+	cfg.secrets = cfg.secrets.with(near.secrets...)
+
+	var out bytes.Buffer
 	d := newDriver(t.Context(), near, cfg)
 	d.cfg.lead = 10 * time.Millisecond
-	d.out = t.Output()
+	d.out = &out
 	err := d.drive()
 
 	data, readErr := os.ReadFile(cfg.reportPath)
@@ -85,7 +97,29 @@ func driven(t *testing.T, near *store, server *httptest.Server) runReport {
 	if (err == nil) != report.ApprovesDeployment {
 		t.Fatalf("the run returned %v and its report says approves_deployment=%t", err, report.ApprovesDeployment)
 	}
-	return report
+	return report, fmt.Sprintf("%s\n%s\n%v", data, out.String(), err)
+}
+
+// eligible is a bucket behind next whose location type is eligible and whose writes can be
+// interrupted, which with protect is everything a run needs to approve format 2 on the fake.
+func eligible(next http.RoundTripper) http.RoundTripper {
+	return &rewrite{
+		next: next,
+		delay: func(req *http.Request) time.Duration {
+			if isAmbiguousWrite(req) {
+				return 2 * time.Second
+			}
+			return 0
+		},
+		intercept: func(req *http.Request) *http.Response {
+			if !req.URL.Query().Has("location") {
+				return nil
+			}
+			resp := answered(http.StatusOK, "")
+			resp.Body = io.NopCloser(strings.NewReader(`<LocationConstraint xmlns="http://s3.amazonaws.com/doc/2006-03-01/">single</LocationConstraint>`))
+			return resp
+		},
+	}
 }
 
 // aboutTheProcess is the refusals that concern which process answered.
@@ -171,6 +205,7 @@ func TestReplacedPeerIsRefused(t *testing.T) {
 			first.self.Instance, second.self.Instance = "first", "second"
 			second.self.Revision = strings.Repeat("f", 40)
 			second.self.Keys[probeKey] = identifyKey("another")
+			near.secrets = redactor(nil).with(ownSecret) // so that what arrives is cleaned, as in a real run
 
 			reached := false
 			report := driven(t, near, swapping(t, func(r request) http.Handler {
@@ -329,55 +364,52 @@ func (s *signatures) RoundTrip(req *http.Request) (*http.Response, error) {
 	return http.DefaultTransport.RoundTrip(req)
 }
 
-// TestReportedKeySignsEveryRequest: credentials that would refresh to another key during the run
-// do not. On both sides every request is signed with the key the report fingerprints, or the
-// worker's or revoked key it was given, and no answer or report can carry the pinned token.
+// TestReportedKeySignsEveryRequest: a run that approves storage format 2 was signed throughout,
+// on both sides, with the keys its report fingerprints, whatever the provider behind them would
+// give if it were asked again.
 func TestReportedKeySignsEveryRequest(t *testing.T) {
 	t.Parallel()
 
 	s3 := fake.NewS3(t)
+	protect(s3)
 	signed := [2]*signatures{{seen: map[string]int{}}, {seen: map[string]int{}}}
-	keys := map[string]keyPair{workerKey: {id: workerID, secret: workerSecret}, revokedKey: {id: "tid_gone", secret: "tsec_gone"}}
-
 	var stores [2]*store
-	var cfg settings
 	for i, region := range []string{"one", "two"} {
+		cfg := settingsFrom(func(name string) string { return map[string]string{"FSM_PROBE_REGION": region}[name] })
+		cfg.keys = map[string]keyPair{workerKey: {id: fakeWorker, secret: workerSecret}, revokedKey: {id: fakeRevoked, secret: "tsec_revokedSecret"}}
 		stores[i] = storeFrom(t.Context(), aws.Config{
 			Region:       "auto",
 			BaseEndpoint: s3.Client().Options().BaseEndpoint,
-			HTTPClient:   &http.Client{Transport: signed[i]},
+			HTTPClient:   &http.Client{Transport: eligible(signed[i])},
 			Credentials:  aws.NewCredentialsCache(&rotating{}),
-		}, s3.Bucket(), keys)
-		cfg = settingsFrom(credentialed)
-		cfg.region = region
-		cfg = stores[i].introduce(t.Context(), cfg, "endpoint", build{revision: testRevision})
+		}, s3.Bucket(), cfg.keys)
+		stores[i].introduce(t.Context(), cfg, "endpoint", build{revision: testRevision})
 	}
-	report := driven(t, stores[0], swapping(t, func(request) http.Handler { return handler(stores[1]) }))
-	for _, s := range stores {
-		for _, who := range []string{workerKey, revokedKey} {
-			s.do(t.Context(), request{Op: "get", Key: "k", As: who})
-		}
-	}
+	server := swapping(t, func(request) http.Handler { return handler(stores[1]) })
+	report, _ := drivenWith(t, stores[0], server, map[string]string{"FSM_PROBE_PROTECTIONS": protectionsRequired})
 
+	if !report.ApprovesFormat2 {
+		t.Fatalf("the run did not approve format 2, so this shows nothing of an approval: %q", report.Refusals)
+	}
 	const pinnedID, pinnedToken = "tid_rotating1", "token_rotating1"
 	for i, side := range report.Sides {
 		if got := side.Keys[probeKey]; got != identifyKey(pinnedID) {
 			t.Errorf("%s: the probe's key is reported as %+v, want that of %s", side.Region, got, pinnedID)
 		}
-		want := map[string]bool{pinnedID + " " + pinnedToken: true, workerID + " ": true, "tid_gone ": true}
+		want := map[string]bool{pinnedID + " " + pinnedToken: true, fakeWorker + " ": true, fakeRevoked + " ": true}
 		for signer, n := range signed[i].seen {
 			if !want[signer] {
-				t.Errorf("%s: %d requests were signed by %q, which the report does not name", side.Region, n, signer)
+				t.Errorf("%s: format 2 was approved with %d requests signed by %q, which the report does not name", side.Region, n, signer)
 			}
 			delete(want, signer)
 		}
 		if len(want) != 0 {
 			t.Errorf("%s: nothing was signed by %v, so this shows nothing of it", side.Region, want)
 		}
-	}
-	for _, secret := range []string{pinnedID, "tsec_rotating1", pinnedToken} {
-		if got := cfg.secrets.clean("before " + secret + " after"); strings.Contains(got, secret) {
-			t.Errorf("the redactor does not hold a pinned credential: %q", got)
+		for _, secret := range []string{pinnedID, "tsec_rotating1", pinnedToken} {
+			if got := stores[i].secrets.clean("before " + secret + " after"); strings.Contains(got, secret) {
+				t.Errorf("%s: the redactor does not hold a pinned credential: %q", side.Region, got)
+			}
 		}
 	}
 }

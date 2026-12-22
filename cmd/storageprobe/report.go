@@ -1,16 +1,20 @@
 package main
 
 import (
+	"cmp"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
 	"runtime/debug"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -115,6 +119,23 @@ func (i identity) built() bool {
 	return i.Revision != "" && i.Revision != unknown
 }
 
+// hidden is each field something was redacted from, by its name in the report. What it said is
+// gone, and two sides whose fields both lost something read alike whether or not they were.
+func (i identity) hidden() []string {
+	var fields map[string]any
+	document, err := json.Marshal(i)
+	if err = errors.Join(err, json.Unmarshal(document, &fields)); err != nil {
+		return []string{"identity"}
+	}
+	var names []string
+	for _, name := range slices.Sorted(maps.Keys(fields)) {
+		if strings.Contains(fmt.Sprint(fields[name]), redacted) {
+			names = append(names, name)
+		}
+	}
+	return names
+}
+
 // keyIdentity says which access key a side signs with in one role, without giving its id.
 type keyIdentity struct {
 	Given       bool   `json:"given"`
@@ -194,6 +215,11 @@ func unidentified(sides [2]identity) []string {
 			refuse("the probe on %s was built from a checkout with uncommitted changes, so its commit %s does not say what ran", side.Region, side.Revision)
 		}
 	}
+	for _, side := range sides {
+		if hidden := side.hidden(); len(hidden) > 0 {
+			refuse("the probe on %s could not report its %s: it holds a credential, so nothing can be compared to it", side.Region, strings.Join(hidden, ", "))
+		}
+	}
 	here, there := sides[0], sides[1]
 	if !here.Identified || !there.Identified {
 		return why // there is nothing to compare
@@ -246,13 +272,32 @@ func secretsFrom(e environ, keys map[string]keyPair) redactor {
 	return redactor(nil).with(held...)
 }
 
-// with is the redactor holding these credentials too, longest first, so that one containing
-// another is replaced whole.
+// with is the redactor holding these credentials too, in every way one may be written, longest
+// first, so that one containing another is replaced whole.
 func (r redactor) with(more ...string) redactor {
-	held := slices.Concat(r, more)
-	held = slices.DeleteFunc(held, func(secret string) bool { return secret == "" })
-	slices.SortFunc(held, func(a, b string) int { return len(b) - len(a) })
-	return held
+	held := slices.Clone(r)
+	for _, secret := range more {
+		if secret != "" {
+			held = append(held, spellings(secret)...)
+		}
+	}
+	slices.SortFunc(held, func(a, b string) int {
+		return cmp.Or(len(b)-len(a), strings.Compare(a, b))
+	})
+	return slices.Compact(held)
+}
+
+// spellings is how a credential may appear in text made from it: as it is, escaped for the part of
+// a URL it was put in, with or without its slashes, or quoted.
+func spellings(secret string) []string {
+	spelt := []string{secret, strings.Trim(strconv.Quote(secret), `"`)}
+	if quoted, err := json.Marshal(secret); err == nil {
+		spelt = append(spelt, strings.Trim(string(quoted), `"`))
+	}
+	for _, escaped := range []string{url.PathEscape(secret), url.QueryEscape(secret)} {
+		spelt = append(spelt, escaped, strings.ReplaceAll(escaped, "%2F", "/"))
+	}
+	return spelt
 }
 
 func (r redactor) clean(s string) string {
@@ -286,6 +331,31 @@ func (r redactor) cleanJSON(document []byte) []byte {
 		}
 		return cleaned
 	})
+}
+
+// cleanAnswer cleans every string an answer holds, by way of the document it travels as, so a field
+// added to it is covered without being named here.
+func (r redactor) cleanAnswer(a answer) answer {
+	if len(r) == 0 {
+		return a
+	}
+	document, err := json.Marshal(a)
+	if err != nil {
+		return answer{Err: "the answer could not be written, so it could not be cleaned"}
+	}
+	cleaned := answer{received: a.received}
+	if err := json.Unmarshal(r.cleanJSON(document), &cleaned); err != nil {
+		return answer{Err: "the answer could not be read once cleaned"}
+	}
+	return cleaned
+}
+
+// cleanErr is err as text without a credential, or nil for none.
+func (r redactor) cleanErr(err error) error {
+	if err == nil || r.clean(err.Error()) == err.Error() {
+		return err
+	}
+	return errors.New(r.clean(err.Error()))
 }
 
 // control is something a check established before it trusted an answer: that a key works where it
@@ -516,9 +586,9 @@ func (d *driver) conclude() error {
 	path := d.reportPath(report.Approves)
 	if err := report.write(path, d.cfg.secrets); err != nil {
 		unrecorded := fmt.Errorf("the run's result is not recorded, so it approves nothing: writing the report to %s: %w", path, err)
-		return errors.Join(unrecorded, refusal(report.Refusals))
+		return d.cfg.secrets.cleanErr(errors.Join(unrecorded, refusal(report.Refusals)))
 	}
 	refused := d.summarize()
 	d.say("report: %s — %s", path, report.Result)
-	return refused
+	return d.cfg.secrets.cleanErr(refused)
 }
