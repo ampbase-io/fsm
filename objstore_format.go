@@ -19,7 +19,7 @@ import (
 // building it must never pass as a finished one. Every pull request that changes what is stored
 // raises it by one, so two builds with different layouts refuse each other's buckets. 2 is
 // reserved for the release, which sets it here.
-const storageGeneration int32 = 1002
+const storageGeneration int32 = 1006
 
 // firstDevelopmentGeneration is where the generations no release runs begin.
 const firstDevelopmentGeneration int32 = 1001

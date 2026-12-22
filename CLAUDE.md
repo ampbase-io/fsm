@@ -116,9 +116,20 @@ backend's distributed-execution design is the active work.
   (`fsm.run.cleanup.failures`) and left to what repairs a crash there.
   An archived run's compact record (`manifestArchived`, status `ARCHIVED`) is a manifest with only
   the run's identity, `queue` and `exclusive` (they decide its lock key), outcome, end event key and
-  completion time. Nothing writes one yet, and every reader accepts it: it is terminal, never
-  reaped, `checkFence` answers it `errRunSettled` before looking for an owner, it is nobody's win to
+  completion stamp. The archive pass writes it (`compactRecord`), and it is kept for good: it is
+  terminal, `checkFence` answers it `errRunSettled` before looking for an owner, it is nobody's win to
   confirm (`reconcileFinish`), and what it leaves out is in history or nowhere.
+- `objstore_archive.go` — the archive pass. It never lists `runs/`: FINISH writes an empty marker,
+  `archive-due/<stamp>/<version>`, beside its event and before the flip, and the CAS records the
+  same `completion_stamp`, so a finished run names its marker. The stamp is taken once per FINISH,
+  outside the CAS's retries. **What replaces a thing is durable before the thing is deleted**:
+  history before the events, the completion entry before the link, the compact record before the
+  marker, which goes last and is what brings the next pass back. A marker is deleted only over a run
+  that is archived or finished under another stamp; over anything else (`archiveResult`) it is kept
+  and counted. `completed_at` is never written: a format 1 archive loop must find nothing due.
+  **Archiving a run must not change what `RunResult` or `History` answers for it.** A run whose
+  manifest holds a response its history lacks, as a halted run's does, is therefore left whole
+  (`losesResult`, a stop-gap), until its FINISH event carries that response.
 - `objstore_format.go` — the storage format check, `openFormat`: `newObjectStore` calls it once,
   before the first goroutine and any other write, so a refused store leaves nothing behind (keep
   anything that writes or spawns after it). One GET when there is a record; an empty prefix is
@@ -136,8 +147,8 @@ backend's distributed-execution design is the active work.
   before the lock or link it takes over from goes.** So `commitFinish` writes the resource entry
   beside the event and awaits both before the flip (a failure is an unconfirmed FINISH), and
   `completeChild` writes the completion entry after the flip and only then deletes the link, in
-  `cleanUpFinished` and again in the archive pass, before the manifest that names the parent goes.
-  A link belongs to the child: reaping a parent leaves it. START writes no entry, and refuses an id
+  `cleanUpFinished` and again in the archive pass, before the marker goes.
+  A link belongs to the child: archiving a parent leaves it. START writes no entry, and refuses an id
   whose entry key storage would not take (`checkEntryFits`), which only its FINISH would meet.
   **A query lists locks or links first and entries second, sends no write, and returns every
   storage error**: a listed key that does not parse, an object that contradicts the one that led to

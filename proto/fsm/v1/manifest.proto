@@ -73,9 +73,8 @@ message RunManifest {
 
   int64 updated_at = 26;
 
-  // completed_at is Unix seconds, set once when the run reaches a terminal status. The archive
-  // loop reads it to decide when a completed run has aged past retention. A dedicated field,
-  // rather than reusing updated_at, so a later manifest CAS cannot move the retention clock.
+  // completed_at is storage format 1's retention clock. Never written now, so that a format 1
+  // archive loop let loose on this store finds no run it would delete.
   int64 completed_at = 27;
 
   // halt_kind classifies error, as on the StateEvent that recorded it.
@@ -96,4 +95,9 @@ message RunManifest {
   // The finish builds the lock key to delete from here; without it the finish would delete a key
   // nothing holds and leave the run's own lock for the next start to reap as a terminal one.
   bool exclusive = 31;
+
+  // completion_stamp is Unix seconds by the finisher's clock when the FINISH that ended the run
+  // began. It names the run's marker, archive-due/<completion_stamp>/<run_version>, which is what
+  // the archive loop finds the run by. Set once, by the CAS that makes the manifest terminal.
+  int64 completion_stamp = 34;
 }

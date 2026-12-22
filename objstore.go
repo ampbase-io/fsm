@@ -50,15 +50,19 @@ type ObjectStorageConfig struct {
 	WaitPollInterval    time.Duration // Default 100ms
 	WaitPollMaxInterval time.Duration // Default 2s
 
-	// ArchiveRetention is how long a completed run's transient objects (manifest, events,
-	// link under its parent, cancel sentinel) are kept before the archive loop reclaims them; its
-	// durable record in history/, runs-by-resource/ and runs-by-parent/ is untouched. Default-on
+	// ArchiveRetention is how long a completed run's transient objects (events, link under its
+	// parent, signals, cancel sentinel) are kept before the archive loop reclaims them and reduces
+	// its manifest to a compact record, kept for good; its durable record in history/,
+	// runs-by-resource/ and runs-by-parent/ is untouched. A lifecycle rule on history/ must keep
+	// objects for longer than this, or the loop writes the expired record again. Default-on
 	// at one week — leaving it unset enables deletion, it does not disable it.
 	ArchiveRetention time.Duration // Default 7 days
 
-	// ArchiveDisabled opts out of the archive loop entirely: no goroutine is started and nothing
-	// is reclaimed, for operators who bound growth with S3 lifecycle rules alone. No rule may
-	// expire the format record, at format under Prefix: New refuses a prefix that has lost it.
+	// ArchiveDisabled opts this node out of the archive loop: no goroutine is started. At least one
+	// node of a fleet must run the loop: it alone reclaims a finished run and repairs what a
+	// crashed finish left out, and no S3 lifecycle rule may take its place on events/, archive-due/,
+	// runs/ or the permanent prefixes. Nor may a rule expire the format record, at format under
+	// Prefix: New refuses a prefix that has lost it.
 	ArchiveDisabled bool
 
 	// ArchiveInterval is how often the archive pass runs, jittered per node. Default 10m.
@@ -183,6 +187,10 @@ type objectStore struct {
 	archiveCancel context.CancelFunc
 	archiveDone   chan struct{}
 	archiveCh     chan struct{}
+
+	// archivedThrough is the last marker the archive pass handled when it stopped early, where the
+	// next one goes on; empty starts at the oldest. In memory only, and only the pass touches it.
+	archivedThrough string
 }
 
 func newObjectStore(ctx context.Context, logger *slog.Logger, instruments *instruments, cfg *ObjectStorageConfig, nodeID string, bus EventBus, queues map[string]int) (*objectStore, error) {
@@ -530,7 +538,7 @@ func (s *objectStore) getObject(ctx context.Context, key string) ([]byte, string
 // listKeys returns all object keys under the given prefix in lexicographic order.
 func (s *objectStore) listKeys(ctx context.Context, prefix string) ([]string, error) {
 	var keys []string
-	err := s.listPages(ctx, prefix, nil, func(page []s3types.Object) bool {
+	err := s.listPages(ctx, prefix, "", nil, func(page []s3types.Object) bool {
 		for _, obj := range page {
 			keys = append(keys, aws.ToString(obj.Key))
 		}
@@ -550,7 +558,7 @@ func (s *objectStore) listKeys(ctx context.Context, prefix string) ([]string, er
 // for each marker.
 func (s *objectStore) firstKey(ctx context.Context, prefix string, pageSize *int32) (string, error) {
 	var first string
-	err := s.listPages(ctx, prefix, pageSize, func(page []s3types.Object) bool {
+	err := s.listPages(ctx, prefix, "", pageSize, func(page []s3types.Object) bool {
 		if len(page) == 0 {
 			return true
 		}
@@ -565,8 +573,11 @@ func (s *objectStore) firstKey(ctx context.Context, prefix string, pageSize *int
 // the listing back to where that page started. The SDK's paginator checks neither: it ends the
 // listing without an error at a page that does not say where the rest is, which passes a partial
 // listing off as a whole one, and asks for a repeated page for ever.
-func (s *objectStore) listPages(ctx context.Context, prefix string, pageSize *int32, visit func([]s3types.Object) bool) error {
+func (s *objectStore) listPages(ctx context.Context, prefix, after string, pageSize *int32, visit func([]s3types.Object) bool) error {
 	in := &s3.ListObjectsV2Input{Bucket: &s.cfg.Bucket, Prefix: &prefix, MaxKeys: pageSize}
+	if after != "" {
+		in.StartAfter = &after
+	}
 	for {
 		start := time.Now()
 		page, err := s.client.ListObjectsV2(ctx, in, leaderRouted)

@@ -267,12 +267,6 @@ func testResponsePresence(t *testing.T, b *backend) {
 	})
 }
 
-// sameResponse reports whether got is want, telling an empty response from none, which
-// bytes.Equal does not.
-func sameResponse(got, want []byte) bool {
-	return (got == nil) == (want == nil) && bytes.Equal(got, want)
-}
-
 func testResponsePresenceOf[W any](t *testing.T, b *backend, prefix string, first *W, encoded []byte, state func(*W) string) {
 	full := func() *Response[W] { return NewResponse(first) }
 	empty := func() *Response[W] { return NewResponse(new(W)) }

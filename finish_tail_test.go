@@ -350,8 +350,8 @@ func (f *outrunFSM) check(t *testing.T, m *Manager, reader *sdkmetric.ManualRead
 	}
 }
 
-// TestArchivedWinnerLeavesNoOutcome verifies a FINISH that finds no manifest, because the one that
-// beat it has been archived already, is a loser as any other: a stop behind it or not, its
+// TestArchivedWinnerLeavesNoOutcome verifies a FINISH that finds a compact record, because the one
+// that beat it has been archived already, is a loser as any other: a stop behind it or not, its
 // execution observes no outcome.
 func TestArchivedWinnerLeavesNoOutcome(t *testing.T) {
 	for _, swept := range []bool{true, false} {
@@ -367,8 +367,9 @@ func TestArchivedWinnerLeavesNoOutcome(t *testing.T) {
 				if err := finishWith(twin, other, winner); err != nil {
 					t.Errorf("the winning FINISH: %v", err)
 				}
-				if err := twin.reapRun(ctx, run.StartVersion, mustManifest(t, twin, run.StartVersion)); err != nil {
-					t.Errorf("failed to archive the run: %v", err)
+				marker := twin.parseMarker(markerOf(t, twin, run.StartVersion))
+				if result, err := twin.archiveRun(ctx, marker); err != nil || result != archiveCompacted {
+					t.Errorf("archiving the run: %s, %v", result, err)
 				}
 			})
 			f.check(t, m, reader, winner, func() {

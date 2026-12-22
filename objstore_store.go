@@ -27,7 +27,7 @@ func (s *objectStore) manifestKey(runVersion ulid.ULID) string {
 	return s.key("runs", runVersion.String())
 }
 
-// runsPrefix lists every run manifest; the archive loop scans it for completed runs to reclaim.
+// runsPrefix is where every run manifest and compact record is.
 func (s *objectStore) runsPrefix() string {
 	return s.key("runs") + "/"
 }
@@ -594,8 +594,8 @@ func (s *objectStore) appendFinish(ctx context.Context, run Run, event *fsmv1.St
 	}
 	switch {
 	case errors.Is(err, ErrFsmNotFound):
-		// Only a finished run's manifest is ever deleted, by the archive loop, and this FINISH is
-		// not known to be the one that finished it.
+		// Nothing here deletes a manifest: the loop leaves a compact record in its place. Whatever
+		// removed this one, the FINISH is not known to have ended the run.
 		s.logger.WarnContext(ctx, "manifest not found for finish event", versionAttr(run.StartVersion))
 		decided()
 		s.endSettled(ctx, token)
@@ -642,18 +642,22 @@ func (s *objectStore) unrecordable(ctx context.Context, run Run, event *fsmv1.St
 	return fmt.Errorf("%w: finish not recordable: %w", ErrLeaseLost, cause)
 }
 
-// commitFinish writes the FINISH event and the run's resource entry, then flips the manifest to
-// terminal under the fence. Both writes are acknowledged before the flip, so a finished run always
-// has its entry; if either fails, the flip is not sent. An entry whose FINISH is then refused names
-// a run that is still live, which a reader finds by its lock as well.
+// commitFinish writes the FINISH event, the run's resource entry and its archive marker, then flips
+// the manifest to terminal under the fence. All three are acknowledged before the flip, so a
+// finished run always has them; if any fails, the flip is not sent. An entry whose FINISH is then
+// refused names a run that is still live, which a reader finds by its lock as well, and a marker
+// whose FINISH is refused is dropped by the archive pass once the run finishes another way.
 //
 // It returns the terminal manifest when this event is the one that settled the run, whether this
 // call's write did it or an earlier send of the same write.
 func (s *objectStore) commitFinish(ctx context.Context, run Run, token *acquisition, event *fsmv1.StateEvent, eventKey string, eventBytes []byte) (*fsmv1.RunManifest, error) {
 	entryKey := s.runEntryKey(event.GetResourceType(), event.GetId(), event.GetAction(), run.StartVersion)
+	// Taken once, outside the CAS's retries: the marker and the manifest must name the same second.
+	stamp := time.Now().Unix()
 	if err := together(
 		func() error { return s.putIdempotent(ctx, eventKey, eventBytes) },
 		func() error { return s.putIdempotent(ctx, entryKey, nil) },
+		func() error { return s.putIdempotent(ctx, s.archiveDueKey(stamp, run.StartVersion), nil) },
 	); err != nil {
 		return nil, err
 	}
@@ -677,11 +681,7 @@ func (s *objectStore) commitFinish(ctx context.Context, run Run, token *acquisit
 		m.EndEventKey = []byte(eventKey)
 		m.LatestEventKey = []byte(eventKey)
 		m.EventCount++
-		// The retention clock the archive loop reads. Set once at the flip to terminal, never
-		// moved by a later CAS (see completed_at in manifest.proto).
-		if m.CompletedAt == 0 {
-			m.CompletedAt = time.Now().Unix()
-		}
+		m.CompletionStamp = stamp
 		// LatestResponse is not set here: the last transition's COMPLETE already materialized it
 		// (appendMidRun), so RunResult reads it from the terminal manifest, race-free and
 		// cross-node. The FINISH event still carries that same response for the history record.
@@ -1363,7 +1363,7 @@ func (s *objectStore) terminalHistory(ctx context.Context, runVersion ulid.ULID)
 func (s *objectStore) RunResult(ctx context.Context, runVersion ulid.ULID) ([]byte, error) {
 	switch manifest, _, err := s.getManifest(ctx, runVersion); {
 	case errors.Is(err, ErrFsmNotFound):
-		// Manifest archived away: the history record holds the same finish response.
+		// No manifest: the run's history record, if there is one, is all there is of it.
 		return responseFromHistory(s.History(ctx, runVersion))
 	case err != nil:
 		return nil, err

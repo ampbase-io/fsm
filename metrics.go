@@ -25,6 +25,7 @@ const (
 	attrLeaseResult    = attribute.Key("fsm.lease.result")
 	attrQueue          = attribute.Key("fsm.queue")
 	attrCleanupStep    = attribute.Key("fsm.cleanup.step")
+	attrArchiveResult  = attribute.Key("fsm.archive.result")
 )
 
 // The steps of a finished run's cleanup, as fsm.cleanup.step reports the one that failed.
@@ -59,6 +60,8 @@ type instruments struct {
 	depth           metric.Int64Gauge
 	queueCommits    metric.Int64Counter
 	cleanupFailures metric.Int64Counter
+	archiveMarkers  metric.Int64Counter
+	archiveOldest   metric.Int64Gauge
 }
 
 func newInstruments(meter metric.Meter) (*instruments, error) {
@@ -76,6 +79,9 @@ func newInstruments(meter metric.Meter) (*instruments, error) {
 	depth, err := meter.Int64Gauge("fsm.queue.depth", metric.WithUnit("{run}"), metric.WithDescription("Admitted (in-flight) runs in a queue's roster."))
 	errs = append(errs, err)
 
+	oldest, err := meter.Int64Gauge("fsm.archive.oldest_due", metric.WithUnit("s"), metric.WithDescription("How long the oldest marker of a finished run has been due for archival, 0 when none is."))
+	errs = append(errs, err)
+
 	i := &instruments{
 		runs:               counter("fsm.run.completed", "{run}", "Runs that reached an outcome, by status."),
 		runDuration:        histogram("fsm.run.duration", "Time from a run's start to its outcome.", runBuckets),
@@ -87,6 +93,8 @@ func newInstruments(meter metric.Meter) (*instruments, error) {
 		depth:              depth,
 		queueCommits:       counter("fsm.queue.commits", "{commit}", "Successful queue-roster CAS writes, by queue."),
 		cleanupFailures:    counter("fsm.run.cleanup.failures", "{failure}", "Cleanup steps that failed after a run finished, by step."),
+		archiveMarkers:     counter("fsm.archive.markers", "{marker}", "Due markers of finished runs the archive pass visited, by result."),
+		archiveOldest:      oldest,
 	}
 	return i, errors.Join(errs...)
 }
@@ -171,6 +179,16 @@ func (i *instruments) queueCommit(ctx context.Context, queue string) {
 // cleanupFailure counts a step of a finished run's cleanup that failed and was left to repair.
 func (i *instruments) cleanupFailure(ctx context.Context, step string) {
 	i.cleanupFailures.Add(ctx, 1, metric.WithAttributes(attrCleanupStep.String(step)))
+}
+
+// archiveVisit counts what the archive pass made of one due marker.
+func (i *instruments) archiveVisit(ctx context.Context, result archiveResult) {
+	i.archiveMarkers.Add(ctx, 1, metric.WithAttributes(attrArchiveResult.String(string(result))))
+}
+
+// archiveOldestDue records how long the oldest due marker has been due.
+func (i *instruments) archiveOldestDue(ctx context.Context, seconds int64) {
+	i.archiveOldest.Record(ctx, seconds)
 }
 
 // storageOutcome classifies a raw object storage error into the operation histogram's outcome

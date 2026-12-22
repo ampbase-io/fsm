@@ -14,9 +14,8 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-// compactRun replaces a finished run's manifest with the compact record an archive pass will leave
-// in its place: identity, the two options its lock key depends on, outcome, end event key and
-// completion time. No production code writes one yet.
+// compactRun replaces a finished run's manifest with its compact record, as the archive pass does,
+// and does nothing else the pass would.
 func compactRun(t *testing.T, s *objectStore, version ulid.ULID) {
 	t.Helper()
 	m, etag, err := s.getManifest(context.Background(), version)
@@ -26,21 +25,7 @@ func compactRun(t *testing.T, s *objectStore, version ulid.ULID) {
 	if !manifestTerminal(m) {
 		t.Fatalf("run %s is %s, not finished", version, m.GetStatus())
 	}
-	body, err := proto.Marshal(&fsmv1.RunManifest{
-		Status:       fsmv1.RunState_RUN_STATE_ARCHIVED,
-		ResourceType: m.GetResourceType(),
-		ResourceId:   m.GetResourceId(),
-		Action:       m.GetAction(),
-		RunVersion:   m.GetRunVersion(),
-		Parent:       m.GetParent(),
-		Queue:        m.GetQueue(),
-		Exclusive:    m.GetExclusive(),
-		Error:        m.GetError(),
-		HaltKind:     m.GetHaltKind(),
-		ErrorState:   m.GetErrorState(),
-		EndEventKey:  m.GetEndEventKey(),
-		CompletedAt:  m.GetCompletedAt(),
-	})
+	body, err := proto.Marshal(compactRecord(m))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -240,7 +225,7 @@ func finishElsewhere(t *testing.T, s *objectStore, version ulid.ULID) {
 	if _, err := s.casManifest(context.Background(), version, func(m *fsmv1.RunManifest) error {
 		m.Status = fsmv1.RunState_RUN_STATE_COMPLETE
 		m.EndEventKey = []byte("another finisher's event")
-		m.CompletedAt = time.Now().Unix()
+		m.CompletionStamp = time.Now().Unix()
 		return nil
 	}); err != nil {
 		t.Fatal(err)
