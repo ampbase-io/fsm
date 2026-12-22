@@ -56,7 +56,8 @@ type ObjectStorageConfig struct {
 	ArchiveRetention time.Duration // Default 7 days
 
 	// ArchiveDisabled opts out of the archive loop entirely: no goroutine is started and nothing
-	// is reclaimed, for operators who bound growth with S3 lifecycle rules alone.
+	// is reclaimed, for operators who bound growth with S3 lifecycle rules alone. No rule may
+	// expire the format record, at format under Prefix: New refuses a prefix that has lost it.
 	ArchiveDisabled bool
 
 	// ArchiveInterval is how often the archive pass runs, jittered per node. Default 10m.

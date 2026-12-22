@@ -30,10 +30,12 @@ backend's distributed-execution design is the active work.
 - **The object-storage event log is the source of truth.** The bus is an accelerator: publish
   only after the durable write, never block a transition, tolerate dropped events. `owner_node`
   is a node identity, never a routable address — there is no worker-to-worker RPC in the design.
-- **A prefix belongs to one storage format, and v0.1.x and later versions never share one.** The
-  `format` record says which layout a prefix is on; `New` refuses any other (`ErrStorageFormat`).
-  v0.1.x does not read the record, so nothing stops it running over a newer prefix: point a newer
-  version only at a prefix no older worker can write to. **A change to what the object backend
+- **A prefix belongs to one storage format, and a version from before the format record never
+  shares one with a later version.** The `format` record says which layout a prefix is on; `New`
+  refuses any other (`ErrStorageFormat`). v0.1.x and v0.2.0-alpha.0 do not read it, so nothing
+  stops them running over a newer prefix: point a newer version only at a prefix no older worker
+  can write to. No lifecycle rule may expire the record: a prefix that lost it is refused.
+  **A change to what the object backend
   stores raises `storageGeneration` (objstore_format.go) by one in the same pull request** — a key,
   a manifest field's meaning, an event a reader must not ignore. Development generations count from
   1001 and are never reused; 2 is reserved for the release, which sets it there. There is no

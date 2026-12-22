@@ -33,7 +33,7 @@ import (
 // The requests the format check sends, as formatWire names them.
 const (
 	getFormat  = "GET fsm/format"
-	listPrefix = "LIST fsm/ max-keys=1"
+	listPrefix = "LIST fsm/"
 	putFormat  = "PUT fsm/format"
 )
 
@@ -77,7 +77,11 @@ func nthSend(name string, nth int) string { return fmt.Sprintf("%s #%d", name, n
 
 func requestName(req *http.Request, bucket string) string {
 	if query := req.URL.Query(); query.Get("list-type") == "2" {
-		return fmt.Sprintf("LIST %s max-keys=%s", query.Get("prefix"), query.Get("max-keys"))
+		name := "LIST " + query.Get("prefix")
+		if query.Has("max-keys") {
+			name += " max-keys=" + query.Get("max-keys")
+		}
+		return name
 	}
 	return req.Method + " " + strings.TrimPrefix(req.URL.Path, "/"+bucket+"/")
 }
@@ -724,7 +728,7 @@ func TestPrefixHoldingOneObjectIsNeverInitialized(t *testing.T) {
 			if !errors.Is(err, ErrStorageFormat) || !strings.Contains(err.Error(), "first: "+key+")") {
 				t.Fatalf("got %v, want a refusal naming %s", err, key)
 			}
-			for _, cause := range []string{"a v0.1.x store", "lost its record", "control objects (fsm/fsm-probe/)", "folder marker (fsm/)"} {
+			for _, cause := range []string{"a v0.1.x or v0.2.0-alpha.0 store", "lost its record", "control objects (fsm/fsm-probe/)", "folder marker (fsm/)"} {
 				if !strings.Contains(err.Error(), cause) {
 					t.Errorf("the refusal does not name %q as a possibility: %v", cause, err)
 				}
@@ -835,7 +839,7 @@ func TestFormat1StoreIsRefused(t *testing.T) {
 	if err == nil {
 		m.Shutdown(5 * time.Second)
 	}
-	if !errors.Is(err, ErrStorageFormat) || !strings.Contains(err.Error(), "it may be a v0.1.x store") {
+	if !errors.Is(err, ErrStorageFormat) || !strings.Contains(err.Error(), "it may be a v0.1.x or v0.2.0-alpha.0 store") {
 		t.Fatalf("got %v, want a refusal of the format 1 store", err)
 	}
 	if !sameObjects(stored, objects(t, f)) {

@@ -120,13 +120,13 @@ func (s *objectStore) createFormat(ctx context.Context) error {
 // lists ends in a slash, so a neighbour that merely starts with the same letters is not in it.
 //
 // A page with no key is not the end while it says there are more: a versioned prefix that was
-// emptied can answer with pages of nothing but delete markers.
+// emptied can answer with pages of nothing but delete markers. The page size is left at storage's
+// own for the same reason: a page of one could cost a round trip for each marker.
 func (s *objectStore) firstKey(ctx context.Context) (string, error) {
 	prefix := s.key("")
 	paginator := s3.NewListObjectsV2Paginator(s.client, &s3.ListObjectsV2Input{
-		Bucket:  &s.cfg.Bucket,
-		Prefix:  &prefix,
-		MaxKeys: aws.Int32(1),
+		Bucket: &s.cfg.Bucket,
+		Prefix: &prefix,
 	})
 
 	for paginator.HasMorePages() {
@@ -158,7 +158,7 @@ func (s *objectStore) refuseFormat(format string, args ...any) error {
 // they are, so it names the first and what they may be.
 func (s *objectStore) refuseUnrecorded(first string) error {
 	return s.refuseFormat("holds objects (first: %s) and no format record, so this version will not initialize it: "+
-		"it may be a v0.1.x store, which this version cannot run, or have lost its record, "+
+		"it may be a v0.1.x or v0.2.0-alpha.0 store, which this version cannot run, or have lost its record, "+
 		"or hold what something else left there, such as storageprobe's control objects (%s) or a console's folder marker (%s)",
 		first, s.key("fsm-probe", ""), s.key(""))
 }
