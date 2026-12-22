@@ -96,7 +96,7 @@ The error text is not truncated, so there is no fixed bound.
 |---|---|
 | id, type, action, error, halt kind, error state | The manifest's |
 | response | The manifest's, whatever the outcome. Exact once the FINISH CAS sets it (§8, c) |
-| state | The last of `transitions`; for a run settled before it ran, `canceled` |
+| state | A field the FINISH writes, `final_state` (36). It cannot be worked out: an FSM may name a transition `canceled`, as a run settled before it ran ends |
 | retry count, iterations, consumed signals | **Unset**, as on a real FINISH (§9, 2) |
 | discarded signals | Unavailable |
 
@@ -314,9 +314,9 @@ table changed, and the root test suite passed **[T]**.
   explain a refusal has to do it in an earlier transition's response, or in the error.
 - v0.1.x can take both changes as they are.
 
-**Placement: row 9 fixes it, in a pull request of its own, held until JP rules.** Until then PR 111
-does not archive a run whose manifest holds a response its history lacks. That is a stop-gap: such
-runs are never reclaimed, so PR 111 must not merge before the ruling.
+**Placement: PR 117, against `main`**, since the review of PR 111 asked for the final response to be
+persisted at FINISH. PR 111 needs it, and no longer keeps halted runs unarchived. PR 117 also clears
+the response a request reused for a second start still held, which every FINISH would have recorded.
 
 ## 9. Where the reference is ambiguous or wrong
 
@@ -374,7 +374,7 @@ points meet:
 | 6 | Reconstruction, the flag, *history unavailable* | 2; edits the same code as 5 | +1 |
 
 Written so far, all drafts: 1 is PR 97, and PR 98 for v0.1.x; 3 is PR 103; 4 and 5 are together in PR
-111, at generation 1006. 2 waits for question 3, and 6 is PR 116, stacked on 111, at 1007. PR 111 starts its sweeps at the oldest
+111, at generation 1006; 2 is PR 117; 6 is PR 116, stacked on 111, at 1007. PR 111 starts its sweeps at the oldest
 marker, as the reference says, until question 5 is ruled on.
 
 ## 11. Tests
@@ -418,8 +418,8 @@ Today's tests that assert a missing manifest after archival, and
 |---|---|---|
 | 1 | Release the BoltDB fix (defect a) as v0.1.1, before any of row 9? | **Yes.** v0.1.0 can crash the process and lose runs |
 | 2 | Backport the small lock fix (defect b) to v0.1.x? | **Yes.** Two requests per archived run |
-| 3 | A halted run's `RunResult` is the last response it recorded, on both backends, before and after archival (§8, c)? | **Yes**, on `main` and on v0.1.x. ampbase decides from it whether a deploy was refused, and archival loses it today |
-| 3a | A successful FINISH puts its response on the manifest, on `main` and on v0.1.x? | **Yes**, both. All of ampbase's calls can read the wrong response today |
+| 3 | A halted run's `RunResult` is the last response it recorded, on both backends, before and after archival (§8, c)? | **Yes**, on `main` and on v0.1.x. ampbase decides from it whether a deploy was refused, and archival loses it today. **Ruled for `main`: PR 117.** v0.1.x is held |
+| 3a | A successful FINISH puts its response on the manifest, on `main` and on v0.1.x? | **Yes**, both. All of ampbase's calls can read the wrong response today. **Ruled for `main`: PR 117.** v0.1.x is held |
 | 4 | `RunResult` answers not-found, not nil, for an archived run whose history has expired or a run that never existed? | **Yes**, on `main`. By the lead's reading, ampbase returns it as a failed read and never asks about old runs |
 | 5 | Sweeps start at a random marker, where the reference says the oldest? | **Yes.** Otherwise more workers mostly repeat each other |
 | 6 | Keep `ArchiveDisabled`, documented as needing at least one node without it? | **Yes** |
