@@ -183,7 +183,8 @@ type Config struct {
 	AdminSocketPath string
 
 	// Queues defines which queues are available for FSMs to use. The key is the queue name and the
-	// value is the maximum number of FSMs that can run concurrently.
+	// value is the maximum number of FSMs that can run concurrently. New copies it: a later change to
+	// the map has no effect.
 	Queues map[string]int
 
 	// NodeID uniquely identifies this node in the object storage backend's run leases, for
@@ -217,6 +218,9 @@ func New(cfg Config) (*Manager, error) {
 	if cfg.Logger == nil {
 		cfg.Logger = slog.Default()
 	}
+	// The Manager and the store read the queues from their own goroutines for as long as they run, so
+	// they get a map the caller cannot change under them.
+	cfg.Queues = maps.Clone(cfg.Queues)
 
 	if cfg.DBPath == "" && cfg.ObjectStorage == nil {
 		return nil, errors.New("a storage backend is required: set DBPath (BoltDB) or ObjectStorage")
