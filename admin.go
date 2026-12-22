@@ -248,6 +248,17 @@ func startError(err error) error {
 		}
 		return connErr
 	}
+	// Both of these wrap the storage error behind them, so they are asked first.
+	if unknown, ok := errors.AsType[*StartUnknownError](err); ok {
+		connErr := connect.NewError(connect.CodeUnknown, errors.New(errorText(err)))
+		if detail, derr := connect.NewErrorDetail(&fsmv1.StartResponse{Version: unknown.Version.String()}); derr == nil {
+			connErr.AddDetail(detail)
+		}
+		return connErr
+	}
+	if errors.Is(err, ErrStartAborted) {
+		return connect.NewError(connect.CodeAborted, errors.New(errorText(err)))
+	}
 	switch {
 	case errors.Is(err, errFSMNotRegistered):
 		return connect.NewError(connect.CodeNotFound, err)
@@ -256,8 +267,6 @@ func startError(err error) error {
 	case errors.Is(err, ErrNodeUnregistered), errors.Is(err, ErrNodeSuperseded), errors.Is(err, ErrShutdown):
 		// Refused before anything was written, so the client can send it again, to any worker.
 		return connect.NewError(connect.CodeUnavailable, err)
-	case errors.Is(err, ErrStartAborted):
-		return connect.NewError(connect.CodeAborted, err)
 	default:
 		return connect.NewError(connect.CodeInternal, err)
 	}

@@ -26,12 +26,12 @@ func TestTakeLockPropagatesAnUnreadableManifest(t *testing.T) {
 	h.s3.SetFailGet(s.manifestKey(held.StartVersion))
 
 	second := Run{ID: "held", StartVersion: ulid.Make(), Action: "deploy", TypeName: "orderReq"}
-	versionBytes, err := second.StartVersion.MarshalText()
+	body, err := lockBody(second)
 	if err != nil {
-		t.Fatalf("marshaling the run version: %v", err)
+		t.Fatalf("marshaling the lock: %v", err)
 	}
 
-	err = s.takeLock(context.Background(), s.lockKey(second), second.StartVersion, versionBytes)
+	err = s.takeLock(context.Background(), &startAttempt{run: second, lockKey: s.lockKey(second)}, body)
 	var already *AlreadyRunningError
 	switch {
 	case errors.As(err, &already):

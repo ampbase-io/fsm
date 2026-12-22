@@ -23,13 +23,21 @@ import (
 // startAborted is ErrStartAborted for a run version with an abort record.
 type startAborted struct {
 	record *fsmv1.RunManifest
+
+	// cause is what the START itself failed with, when this is its outcome.
+	cause error
 }
 
 func (e *startAborted) Error() string {
 	return fmt.Sprintf("run %s: %v: %s", e.record.GetRunVersion(), ErrStartAborted, e.record.GetError())
 }
 
-func (e *startAborted) Unwrap() error { return ErrStartAborted }
+func (e *startAborted) Unwrap() []error {
+	if e.cause == nil {
+		return []error{ErrStartAborted}
+	}
+	return []error{ErrStartAborted, e.cause}
+}
 
 // errAbortUnfinished reports an abort that stopped part way. The lock is still there, and the next
 // to read it goes on.
@@ -81,27 +89,11 @@ func (s *objectStore) settleHolder(ctx context.Context, hold lockHold) (*fsmv1.R
 	return manifest, err
 }
 
-// abortStart creates the abort record of a version nothing is stored under. It returns what the key
+// abortStart aborts the version of an overdue START nothing is stored under. It returns what the key
 // holds then: a *startAborted, whoever's it is, or the manifest of a START that was first.
 func (s *objectStore) abortStart(ctx context.Context, hold lockHold) (*fsmv1.RunManifest, error) {
-	record := &fsmv1.RunManifest{
-		Status:          fsmv1.RunState_RUN_STATE_ABORTED,
-		ResourceType:    hold.typeName,
-		ResourceId:      hold.id,
-		Action:          hold.action,
-		RunVersion:      versionBytes(hold.version),
-		Parent:          optionalVersionBytes(hold.parent),
-		Error:           "the start did not commit in time",
-		Generation:      storageGeneration,
-		CompletionStamp: time.Now().Unix(),
-		AbortCause:      fsmv1.StartAbortCause_START_ABORT_CAUSE_READER,
-	}
-	body, err := proto.Marshal(record)
-	if err != nil {
-		return nil, fmt.Errorf("%w: marshal the record of %s: %w", errAbortUnfinished, hold.version, err)
-	}
-
-	switch err := s.putIfAbsent(ctx, s.manifestKey(hold.version), body); {
+	record := abortRecord(hold, fsmv1.StartAbortCause_START_ABORT_CAUSE_READER, "the start did not commit in time")
+	switch err := s.createAbort(ctx, hold.version, record); {
 	case errors.Is(err, errPreconditionFailed):
 		manifest, _, err := s.getManifest(ctx, hold.version)
 		return manifest, err
@@ -112,14 +104,43 @@ func (s *objectStore) abortStart(ctx context.Context, hold lockHold) (*fsmv1.Run
 	return nil, &startAborted{record: record}
 }
 
-// finishAbort does what the lock of an aborted version stands for. The marker is at the stored
-// record's stamp, so however many finish one abort, there is one marker.
+func abortRecord(hold lockHold, by fsmv1.StartAbortCause, reason string) *fsmv1.RunManifest {
+	return &fsmv1.RunManifest{
+		Status:          fsmv1.RunState_RUN_STATE_ABORTED,
+		ResourceType:    hold.typeName,
+		ResourceId:      hold.id,
+		Action:          hold.action,
+		RunVersion:      versionBytes(hold.version),
+		Parent:          optionalVersionBytes(hold.parent),
+		Error:           reason,
+		Generation:      storageGeneration,
+		CompletionStamp: time.Now().Unix(),
+		AbortCause:      by,
+	}
+}
+
+// createAbort stores the record, or returns errPreconditionFailed when the version's key is taken.
+func (s *objectStore) createAbort(ctx context.Context, version ulid.ULID, record *fsmv1.RunManifest) error {
+	body, err := proto.Marshal(record)
+	if err != nil {
+		return fmt.Errorf("marshal the abort record of %s: %w", version, err)
+	}
+	return s.putIfAbsent(ctx, s.manifestKey(version), body)
+}
+
+// markAbort writes the marker of a stored record. It is at the record's own stamp, so however many
+// finish one abort, there is one marker.
+func (s *objectStore) markAbort(ctx context.Context, version ulid.ULID, record *fsmv1.RunManifest) error {
+	return s.putIdempotent(ctx, s.archiveDueKey(record.GetCompletionStamp(), version), nil)
+}
+
+// finishAbort does what the lock of an aborted version stands for.
 func (s *objectStore) finishAbort(ctx context.Context, hold lockHold, record *fsmv1.RunManifest) error {
 	if err := checkAbortOf(hold, record); err != nil {
 		s.violation(ctx, violationLock, "resource lock is not that of the start it names, leaving it", "error", err, "key", hold.key)
 		return fmt.Errorf("%w: %w", errAbortUnfinished, err)
 	}
-	if err := s.putIdempotent(ctx, s.archiveDueKey(record.GetCompletionStamp(), hold.version), nil); err != nil {
+	if err := s.markAbort(ctx, hold.version, record); err != nil {
 		return fmt.Errorf("%w: %w", errAbortUnfinished, err)
 	}
 	if err := s.deleteUnchanged(ctx, hold.key, hold.etag); err != nil {

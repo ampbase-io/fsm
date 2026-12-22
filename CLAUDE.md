@@ -160,6 +160,17 @@ backend's distributed-execution design is the active work.
   archive loop must find nothing due.
   **Archiving a run must not change what `RunResult` or `History` answers for it.** That
   rests on every FINISH carrying the run's last response: history keeps it, the compact record does not.
+- `objstore_start.go` — a START's three writes and its outcome. The lock; the event and the parent's
+  link **together**, both returned before anything else is sent; the manifest, which commits. They
+  have one lease timeout in all (`writeStart`), and each request that settles a failure has time of
+  its own. Any failure ends in `settleStart`: **committed is what the key says, never who owns the
+  run**, so a run claimed or finished since is a START that succeeded, with no lease; a START that
+  failed creates an abort record at once, and that record's acknowledgement is what lets it say the
+  run will never exist; `StartUnknownError` is only for one that sent its manifest's create
+  (`committing`). `loose` says a write of it may exist or come to: set by a lock's create that was not
+  answered or a lock that cannot be read, and never by a refusal that names another run, which leaves
+  no record. An aborted starter writes the marker, deletes its event and link, then its lock; without
+  the marker it keeps the lock.
 - `objstore_abort.go` — a START that never commits. **A version is used once**: its manifest or an
   abort record (`RUN_STATE_ABORTED`) is created at `runs/<version>`, both conditionally, so one of
   them holds the key for good. `getManifest` is where a record is told from a manifest: it answers
