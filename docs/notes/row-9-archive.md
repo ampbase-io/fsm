@@ -1,0 +1,377 @@
+# Row 9 design note: archive
+
+|              |                                                                                  |
+|--------------|----------------------------------------------------------------------------------|
+| **For**      | Row 9 of the [commit and discovery RFC](../rfc-object-storage-commit-and-discovery.md)'s implementation plan: stamped markers, compaction in place, history reconstruction, progress |
+| **Status**   | Design. No code is written. §12 lists what is JP's to decide |
+| **Read at**  | `main` at `6435a1a`. Read-only: PR 92 (row 4) at `3b23a02`, the row 7 note (PR 93) at `37f855f`, PR 64 at `a6a4cb5` |
+
+"Reference" is `docs/rfc-object-storage-commit-and-discovery-reference.md`. **[R]** is a claim
+verified by reading the code; **[T]** by a throwaway test, run with `-race` against `fake.S3` or a
+temporary BoltDB file. None of those tests is in the repository. Nothing was run against a real
+bucket.
+
+**Summary**
+
+1. **The BoltDB archive loop is worse than the known defect, and v0.1.0 has it.** It loses a run
+   when a history write fails, as reported. Under load it also loses runs with no fault at all, and
+   crashes the process with SIGSEGV. It has nothing to do with format 2 and should be fixed first
+   (§8, defect a).
+2. The pass becomes: read the marker's run once, make its history and child records durable, delete
+   its events, replace its manifest with a compact record, delete the marker. Every crash point is
+   repaired by the marker still being there (§4).
+3. Compaction closes defect b. Defect c needs a rule: **a halted run has no result**.
+4. The reference is wrong or silent in thirteen places (§9). The two that matter most: a
+   reconstructed response is not "exact", and a late finisher must not take a compact record for
+   its own win.
+5. Six pull requests. Three do not need row 7 (§10).
+
+## 1. What the RFC requires
+
+| Requirement | Reference |
+|---|---|
+| `archive-due/<stamp>/<version>`, written by FINISH before the flip or by an abort, deleted by the archive pass. `<stamp>` is "ten digits of Unix seconds from the finisher's clock when the attempt begins" | *Object layouts* |
+| "The terminal CAS writes the same value as the manifest's completion time, so **a terminal manifest names its own marker**." It goes under "a **new field number**"; format 1's `completed_at` "is never written" | *Object layouts* |
+| `runs/<version>` is deleted "**never**". Compact record: "Identity, parent, the outcome triple, the end event key, the completion time. Status is the existing `ARCHIVED`" | *Object layouts* |
+| "A pass walks `archive-due/` in key order up to the retention cutoff and reads each named key once", acting by what the key holds | *Lifecycle*, Archive |
+| History is recovered "from the manifest and the FINISH event it names". Only if that event is "**definitively absent**" is it written "from the manifest alone, marked *reconstructed*. Any other read failure propagates and is retried next pass." It is "created only if absent" | *History reconstruction* |
+| "Until the pass runs, `History` returns a distinct *history unavailable* error, `RunResult` answers from the manifest and `Wait` is unaffected" | *History reconstruction* |
+| "A pass is bounded by its interval and by a count of candidates. Each node keeps, in memory only, the key at which its last pass stopped; the next continues from there and wraps at the cutoff" | *Scalability*, Archive progress |
+| "No lifecycle rule may cover `events/`, `archive-due/` or the permanent prefixes" | *Retention classes* |
+
+The plan lists row 9 as depending on rows 3, 4 and 7.
+
+## 2. What `main` does **[R]**
+
+| Step | Where | Behaviour |
+|---|---|---|
+| Find work | `objstore_archive.go:94` | Lists all of `runs/` and GETs every manifest, live and retained ones included, on every node, every ten minutes |
+| Choose | `objstore_archive.go:132` | Terminal, and `completed_at` (field 27) at or before the cutoff. An unreadable manifest is logged on every pass, for good |
+| Reap one run | `objstore_archive.go:168` | Ensure history; delete the prefixes `events/…`, `children/<version>/`; delete the cancel sentinel; delete the prefix `signals/<version>/`; delete the manifest last. **The lock is never touched** |
+| Ensure history | `objstore_archive.go:204` | GET the record; if missing, rebuild it from the manifest and the FINISH event. If the event is missing too, the run is skipped on every pass |
+| Set the clock | `objstore_store.go:670` | `CompletedAt` is the time of the flip, set inside the CAS |
+| Read history | `objstore_store.go:1324` | The record; else the terminal manifest and its event; else the record again, which is conclusive because history is written before anything is deleted |
+| Read a result | `objstore_store.go:1372` | The manifest's `latest_response`; if the manifest is gone, history's response |
+
+BoltDB's archive is separate code (`store.go:233`): every minute, with no retention period.
+
+## 3. The records
+
+**Marker.** Key `s.key("archive-due", stamp, version)`, the stamp written `%010d`. Empty body,
+`putIfAbsent`; an existing object is success. The stamp is taken once per call of `appendFinish`,
+outside the CAS's retry, so the marker, the manifest and a reconciled answer agree. A new attempt
+by a later claimant takes a new stamp and leaves the old marker redundant.
+
+It is deleted **unconditionally**. `deleteUnchanged` protects nothing on an empty body (CLAUDE.md).
+An unconditional delete is safe here because every reason to delete a marker is irreversible: a
+compact record stays compact, and a terminal manifest never changes its completion time. A late
+marker PUT that arrives afterwards is found over a compact record and deleted.
+
+**Manifest.** One new field, the completion stamp in Unix seconds. Field 27 stops being written.
+The number is set in the schema review with row 5: `main` ends at 31, PR 64 takes 32, and row 5
+adds `generation`.
+
+**Compact record.** The same `RunManifest` message, so every reader of `runs/` decodes one type.
+
+| Kept | Why |
+|---|---|
+| `status` = `ARCHIVED` | `manifestTerminal` already accepts it (`objstore_store.go:852`) |
+| `resource_type`, `resource_id`, `action`, `run_version`, `parent` | Identity. Row 7 refuses a manifest that does not name the version it was read at |
+| **`queue`, `exclusive`** | Not in the RFC's list. They decide the lock key (`Run.stacks`). Without them the key built from a queued run's record is not the one that run held **[T]**, and row 7's check that a manifest belongs to the lock it was reached by would call a leftover lock an error |
+| `error`, `halt_kind`, `error_state` | The outcome, for `Wait` |
+| `end_event_key`, the completion stamp | The winner's identity; the marker's name |
+| `generation` | Not in the RFC's list, but its own migration check wants it on "every manifest and compact record" |
+
+Everything else is dropped: resource, transitions, response, options, trace context, ownership.
+A record measured 139 to 183 bytes against 359 to 388 for the manifest, with very short ids **[T]**.
+The error text is not truncated, so there is no fixed bound.
+
+**History.** Key and message unchanged: `history/<date>/<version>`, `HistoryEvent`. One new field,
+`reconstructed`. The History RPC copies two named fields (`admin.go:208`) and must copy this one.
+
+**A reconstructed record** is `historyFromManifest` over a FINISH event built from the manifest:
+
+| Field | Value |
+|---|---|
+| id, type, action, error, halt kind, error state | The manifest's |
+| response | The manifest's, for a successful run. **None for a halted run** (§9, 1) |
+| state | The last of `transitions`; for a run settled before it ran, `canceled` |
+| retry count, iterations, consumed signals | **Unset**, as on a real FINISH (§9, 2) |
+| discarded signals | Unavailable |
+
+## 4. One marker, step by step
+
+The FINISH side first. The marker joins the group row 7 already writes before the flip.
+
+| The finisher stops | Left | Repaired by |
+|---|---|---|
+| During the group: event, resource entry, marker | A live run, perhaps with a marker | The next claimant finishes the run under a new stamp. The marker is kept while the run is live, then deleted as redundant |
+| Before the CAS, or the CAS is refused | The same | The same |
+| After the CAS | A terminal manifest whose marker is durable | The pass, for everything FINISH's cleanup would have written |
+
+If the marker PUT fails, the CAS is not sent and the FINISH is unconfirmed, as for a failed event
+PUT. So no manifest is terminal without a marker.
+
+The pass, for a marker whose key holds a terminal manifest with the marker's stamp:
+
+| # | Step | A crash just after leaves | Repaired by |
+|---|---|---|---|
+| 1 | GET `runs/<version>`, keep the ETag | Nothing changed | — |
+| 2 | GET history; if absent, build it and `putIfAbsent` | History durable, all else as it was | The marker: the next visit finds history and goes on |
+| 3 | A child only: ensure the completion entry, then delete the link | An entry, perhaps the link too. Queries show one child | The same |
+| 4 | LIST and delete the run's events | Some or no events. History does not need them now | The same |
+| 5 | LIST and delete its signals; delete its cancel sentinel | Nothing a reader uses | The same |
+| 6 | `putIfMatch` the compact record under step 1's ETag | A compact record and its marker | The next visit finds a compact record and deletes the marker |
+| 7 | Delete the marker | Finished | — |
+
+- **Step 2 before step 4** is invariant R: "A terminal manifest's FINISH event exists until its
+  history record does." **Step 6 before step 7** keeps the repairer until there is nothing to repair.
+- Any error in steps 1 to 6 ends this marker's visit and leaves the marker. It is counted by step.
+- Step 6 is not `casManifest`, which reads again and stamps `updated_at`. A 412 means a peer
+  compacted the run, or an earlier send of this write did. The marker is left for the next visit.
+- Two nodes on one marker are safe: every step is a create-if-absent, a delete of something no
+  longer needed, or a CAS that one of them wins.
+
+The other things a key may hold:
+
+| The key holds | The pass |
+|---|---|
+| A terminal manifest with another stamp, or a compact record | Deletes the marker |
+| A live manifest | Leaves the marker, counts it |
+| Nothing | Leaves the marker, logs at Error, counts it |
+| Anything else, an abort record included until row 6 defines it | Leaves the marker, counts it |
+| A read that failed or did not parse | Leaves the marker, counts it |
+
+## 5. When history was lost
+
+| History | FINISH event | The pass | `History` before the pass | `RunResult` |
+|---|---|---|---|---|
+| there | any | Goes on | The record | The manifest's |
+| absent | there | Writes the full record from both | Answered from both, as today | The manifest's |
+| absent | absent (a 404 for the key) | Writes a `reconstructed` record | ***history unavailable***, a new error | The manifest's |
+| absent | read fails, or does not parse | Leaves the marker | That error | The manifest's |
+| read fails, or does not parse | any | Leaves the marker | That error | The manifest's |
+
+Today the third row leaves the run in `runs/` for good and `History` answers not-found **[T]**. An
+unreadable record is never rebuilt over.
+
+After compaction, a missing history record means the operator's lifecycle rule removed it.
+`History` answers not-found. Today's read order stays: record, `runs/`, record again.
+
+## 6. Readers of a compact record
+
+Tested by writing one by hand over a finished run's manifest, on today's code **[T]**:
+
+| Reader | Today's code | Row 9 |
+|---|---|---|
+| `WaitRun` | Right, typed, with or without history | — |
+| `takeLock` over the run's leftover lock | The start succeeds at once | — |
+| Cancel | Not found | — |
+| `RunResult` | **Nil, though history has the response** | Read history when the record is `ARCHIVED` |
+| `History` with no record | "read finish event …: FSM not found" | A plain not-found |
+| RPC `Wait` on a halted run whose history has expired | **`CodeInternal`** (`admin.go:126`) | Take the error state from the record, not from history |
+| A late FINISH from a finisher that stalled past archival | `ErrLeaseLost`. When the manifest is deleted, as now, it is `errRunSettled` | `errRunSettled` (§9, 5) |
+| `cleanUpFinished`, if it ever ran from a compact record | **Writes a history record with no resource and no transitions** | It must never run from one (§9, 5) |
+
+## 7. Progress and requests
+
+**Progress.**
+
+- Each node keeps the last key it handled, in memory. A pass lists `archive-due/` from there with
+  `StartAfter`, handles each page with today's fan-out of 8, and moves the position on when the page
+  is done. It stops at the first stamp past the cutoff and wraps.
+- A pass ends at its interval, after 10,000 markers, or after one full sweep.
+- A marker that fails is passed over and met again on the next sweep. A block of them costs one read
+  each per sweep and stops nothing.
+- A restart loses only the position. The markers are the durable record of what is left to do.
+- Each sweep starts at a random stamp between the oldest marker and the cutoff, not at the oldest
+  (§9, 4). That costs one LIST of one key per sweep.
+
+**Requests**, for a finished run of one transition. "Today" is measured on the fake **[T]**; the
+design is arithmetic.
+
+| | GET | LIST | PUT | DELETE | Total |
+|---|---|---|---|---|---|
+| Pass today | 2 | 3 | 0 | 5 | **10**, plus a GET of every other manifest in the bucket |
+| Pass with row 7 | 2 | 2 | 0 | 5 | **9**, plus the same |
+| Pass with row 9 | 2 | 2 | 1 | 5 | **10**, plus a share of one LIST page |
+| … a child | 2 | 2 | 2 | 6 | 12 |
+| … history missing | 3 | 2 | 2 | 5 | 12 |
+| … a redundant marker, or one over a compact record | 1 | 0 | 0 | 1 | 2 |
+| … a marker that is kept | 1 | 0 | 0 | 0 | 1, per sweep |
+
+- Each further transition adds **one** DELETE. So does each recorded error and signal event.
+- FINISH gains one PUT, beside the two it already sends together. No step is added to its sequence.
+- With 20 finished runs inside retention and none due, today's pass costs 20 GET and 1 LIST **[T]**.
+  Row 9's costs 2 LIST.
+
+**Metrics.** The reference's list, as counters by result for markers (compacted, redundant, live,
+empty, unknown, failed by step) and gauges for the oldest due marker and the sweep's length.
+
+## 8. The known defects
+
+### a. BoltDB: a failed history write loses the run, and so does no fault at all
+
+**Confirmed, and wider than reported.**
+
+- The error of the history transaction is discarded: "NOTE: we don't care about the error here"
+  (`store.go:309`). The run's events, links and archive entry are deleted regardless (`:368`).
+  With the history database made read-only, one pass left a run with no history and no events
+  **[T]**. `Put`'s error is ignored too (`:326`), and a marshal failure skips the write but not the
+  delete (`:319`). Those two look unreachable in practice **[R]**.
+- **New: with no fault injected**, eight writers of 60 runs each and the archive loop signalled
+  continuously left 2, 0, 0, 2 and 1 runs of 480 with no history, over five runs **[T]**.
+- **New: the process crashes.** Two other runs of that test, out of seven in all, died with SIGSEGV
+  in `boltStore.archive`, one at the event delete (`store.go:371`) and one at the archive entry's
+  delete (`:385`) **[T]**. A `recover` cannot catch it.
+- The cause, by reading **[R]**: the loop keeps slices that bbolt says are "only valid for the life
+  of the transaction". `archiveKey` (`:276`), `childrenToDelete` (`:342`) and `eventsToDelete`
+  (`:359`) all outlive theirs and point into a memory map that is by then reused or unmapped. I have
+  not run the test against a fix. The test drives the loop far harder than its one-minute tick, so
+  the rate in service is lower; I do not know what it is.
+- A missing end event unmarshals as an empty one without error (`:260`), so such a run would be
+  archived as a success **[R]**.
+
+**Placement: not row 9's design. Its own pull request, first, with no change to what is stored.**
+Copy each key inside its transaction. Delete a run's records only after the history transaction that
+holds it has committed. Check every error. Leave a run whose end event is missing. `store.go` is
+identical on `release/v0.1`, so the fix applies there as it is.
+
+### b. Object storage: a lock whose delete failed blocks the resource once its manifest is reaped
+
+**Confirmed [T].** `takeLock` answers `AlreadyRunningError` for a lock with no manifest
+(`objstore_store.go:340`), and `reapRun` deletes the manifest without looking at the lock. The start
+is refused until a claim scan reaps the lock. That scan needs a node that registers the type.
+
+**Placement: row 9 fixes it, by compaction.** The key is never empty again, so `takeLock` finds a
+terminal record and reaps the lock itself. This was tested with a hand-written record **[T]**. The
+pass does not need to touch the lock.
+
+For v0.1.x, `reapRun` can call `releaseLock` before it deletes the manifest: one GET and one
+conditional DELETE per run.
+
+### c. A halted run's `RunResult` changes when it is archived
+
+**Confirmed [T], and it is not only halted runs.**
+
+| Run | Backend | Before archival | After |
+|---|---|---|---|
+| Halted after a transition returned a response | object | That partial response, over the RPC `Wait` too | none |
+| The same | BoltDB | none | none |
+| **Successful**, but the manifest write of its last COMPLETE failed | object | **The previous transition's response** | The right one |
+
+The manifest keeps the last recorded response whatever the outcome. The FINISH event carries one only
+if the run did not halt (`interceptor.go:36`), "a halted run's is its error". In the third case the
+canceller logs the failed append and goes on (`interceptor.go:143`), and FINISH does not correct the
+manifest (`objstore_store.go:673`).
+
+**Placement: row 9 fixes it, in a pull request of its own.** A halted run has no result, before or
+after, on both backends. A successful FINISH writes its event's response into the manifest in the
+CAS it already sends. That costs no request, and it is what makes a reconstructed response exact.
+
+## 9. Where the reference is ambiguous or wrong
+
+| # | The reference | The problem | What I would build |
+|---|---|---|---|
+| 1 | Reconstructed response: "manifest's latest response, exact" | Wrong for a halted run, and stale after a failed COMPLETE (§8, c) | None for a halted run; set at the flip otherwise |
+| 2 | Retry count, iterations, consumed signals: "derived: the last recorded values" | A real FINISH carries none of them (`finishEvent`, `interceptor.go:57`). A run that retried twice had none in its event **[T]**. A reconstruction would claim more than the record it replaces | Leave them unset |
+| 3 | "Each further transition adds two DELETEs" | It writes one COMPLETE event, so one **[T]** | Correct the text |
+| 4 | Capacity in workers, as if they add up; "a restart begins at the oldest marker" | Nodes that walk one list in one order meet the same runs. Two nodes over 40 due runs sent 374 and 408 requests: nearly everything twice **[T]**, on today's pass, which has the same shape | A random start for each sweep. Dividing the work between nodes stays out, as the reference says |
+| 5 | "The manifest names **its** event: the winner … runs cleanup with its event", and "the fence check precedes the terminal check" | A compact record names its winning event. A FINISH confirmed only after archival would run cleanup from it and could write a gutted history record **[T]**. The record has no fence to check either | `ARCHIVED` is asked first and answers `errRunSettled`, as CLAUDE.md already rules for an archived manifest. `reconcileFinish` counts a win only on `COMPLETE` |
+| 6 | The pass handles an abort record, and row 6 is not among row 9's dependencies | The record does not exist yet. Whether its marker waits out the retention period is not said | An unknown shape is kept and counted. Whichever row lands second adds the branch. The same cutoff applies |
+| 7 | "`History` and `RunResult` answer not-found" once history expires | Today `RunResult` answers nil with no error, which also means "no response" | Not-found, on both backends. RPC `Wait` then answers from the compact record with no result, not with an error |
+| 8 | "Until the pass runs, `History` returns … *history unavailable*" | Read literally, it would refuse a run whose event is still there, which `main` answers today | Only when the event is absent as well |
+| 9 | "No lifecycle rule may cover `events/`" | `ArchiveDisabled` is documented for "operators who bound growth with S3 lifecycle rules alone" (`objstore.go:58`). With it set everywhere, nothing is reclaimed or repaired | Keep it as a per-node switch. Document that at least one node must run the loop |
+| 10 | Accepted orphans: three kinds | A cancel checks the run and then writes, so its sentinel can land after the pass (`objstore_cancel.go:34`). A signal checks again and withdraws, but not if its sender stops in between (`objstore_signal.go:40`). A stray sentinel is listed by every heartbeat sweep | Add `cancel/` and `signals/` to the offline sweep |
+| 11 | "Definitively absent (a consistent read answers not-found)" | `getObject` reports every 404 as not-found, a missing bucket included (`objstore.go:509`) | Only a missing key counts |
+| 12 | Early collection through clock skew is covered; late is not. Nor is a history rule shorter than the retention period | A clock ahead delays collection by as much. A short history rule makes the pass write the record again | Accept both. Document that the history rule must outlast `ArchiveRetention` |
+| 13 | Compact record: "identity, parent, …" | Omits `generation`, `queue` and `exclusive` (§3) | Keep them |
+
+The plan also says rows 4 to 10 build "the format 2 store as its own implementation of `Store`".
+JP decided on 2026-12-22 to build it in place, and this note follows that.
+
+## 10. Row 7, and the split
+
+**What row 9 needs from row 7** (as its note has it, at `37f855f`):
+
+| | For |
+|---|---|
+| The event and the resource entry written together before the flip, both waited for | The marker joins that group |
+| The completion entry's key, and one function that ensures the entry and then deletes the link | Step 3 |
+| The archive no longer deletes `children/<version>/` | Otherwise a parent's archive drops running children: `ActiveChildren` went from 1 to 0 **[T]** |
+| `getManifest` refusing a body that does not name its version | "Anything else" in §4 |
+
+Row 7 puts the last three in its own scope already, so nothing is asked of it that is not there.
+Row 9 does not need the read paths or `Runs`. In turn row 9 closes two of the gaps row 7 leaves
+open: a lock over an archived manifest, and `Wait` after history expires.
+
+| # | Pull request | Needs | Generation |
+|---|---|---|---|
+| 1 | BoltDB archive: loss and crash (defect a). Candidate for v0.1.x | — | — |
+| 2 | A halted run has no result, and the FINISH CAS records the response (defect c) | row 4 | +1: what a manifest holds changes |
+| 3 | Every reader accepts a compact record; `RunResult` not-found. Nothing writes one yet | — | — |
+| 4 | The stamp, its field and the marker at FINISH. The present pass reads the new field and deletes the marker it names | 7 | +1 |
+| 5 | The marker-driven pass: compaction, the child step, progress, metrics (defect b) | 3, 4 | +1 |
+| 6 | Reconstruction, the flag, *history unavailable* | 2; edits the same code as 5 | +1 |
+
+Without row 7, pull requests 1, 2 and 3 can be written now, and 6 except for its place in the pass.
+
+## 11. Tests
+
+On `fake.S3`, both backends where the behaviour is shared (`runBackends`). Each fault names the
+write it hits. Each control is the rule reverted in the editor.
+
+| Fault or case | Expect | Control |
+|---|---|---|
+| FINISH's marker PUT fails | No CAS is sent; the run stays live; a later claimant finishes it | Send the CAS regardless |
+| FINISH's CAS refused, then a new attempt | Two markers. The first is kept while the run is live, then deleted; the second archives the run | Delete a live run's marker |
+| FINISH's CAS applied, response lost | The manifest's stamp is the marker's | Take the stamp inside the CAS |
+| The process stops after each of steps 1 to 6 | The next pass ends in the same objects as an unbroken one | Move each step past the next |
+| History PUT fails | No event deleted; marker kept | Delete events first |
+| Completion entry PUT fails | Link, events and marker kept | Delete the link regardless |
+| Link, event, signal or sentinel DELETE fails | No compaction; marker kept; done on the next pass | Compact regardless |
+| Compaction refused (412), and applied with its response lost | Marker kept, then deleted over the compact record | Delete the marker on any answer |
+| Marker DELETE fails | The next pass deletes it in 2 requests | — |
+| FINISH event absent | History is written and flagged; the RPC shows the flag | Skip, as today |
+| FINISH event read fails, answers 404 for the bucket, or does not parse | Nothing written; marker kept | Reconstruct on any error |
+| A record appears between the history GET and its PUT | The record stands | Write unconditionally |
+| A marker over an empty key, a live run, an unknown shape | Kept and counted | Delete it |
+| A block of failing markers longer than a page (`PageSize`) | Later runs are archived in the same sweep | Stop at the first failure |
+| A marker inside retention | Its manifest is not read | Drop the cutoff |
+| Two nodes over one backlog | Every run compacted once; less duplicated work than from the oldest | Start at the oldest |
+| Lock DELETE fails at FINISH, then the pass runs (b) | The next start succeeds with no claim scan; a queued run's lock too | Delete the manifest; drop `queue` |
+| Each reader over a compact record, with and without history | §6 | — |
+| A FINISH confirmed after its run was compacted | `errRunSettled`; history unchanged | Accept `ARCHIVED` as a win |
+| `RunResult` of a halted run, and of one whose last COMPLETE failed, before and after archival, over the RPC (c) | The same answer both times | Drop either half of the fix |
+| The whole archive suite with `DenyDeletes` on every permanent prefix | Passes | Delete the manifest |
+| Request counts of §7 | — | — |
+| BoltDB: history write refused | Events and archive entry kept; done on the next pass | Discard the error |
+| BoltDB: writers against a continuous archive loop | No crash; every run has history | Keep the slices |
+
+Today's tests that assert a missing manifest after archival, and
+`TestArchiveSkipsUnreconstructableHistory`, change with pull requests 5 and 6.
+
+## 12. Decisions, and what was not checked
+
+| # | Question for JP | Recommendation |
+|---|---|---|
+| 1 | Release the BoltDB fix (defect a) as v0.1.1, before any of row 9? | **Yes.** v0.1.0 can crash the process and lose runs |
+| 2 | Backport the small lock fix (defect b) to v0.1.x? | **Yes.** Two requests per archived run |
+| 3 | A halted run has no result, on both backends and over the RPC (defect c)? | **Yes**, on `main`. Not on v0.1.x: a caller may read the partial response today |
+| 4 | `RunResult` answers not-found, not nil, for a run whose history has expired or that never existed? | **Yes.** Nil already means the run had no response |
+| 5 | Sweeps start at a random marker, where the reference says the oldest? | **Yes.** Otherwise more workers mostly repeat each other |
+| 6 | Keep `ArchiveDisabled`, documented as needing at least one node without it? | **Yes** |
+| 7 | An archived run answers a late finisher `errRunSettled`, ahead of the fence check? | **Yes.** It is what `main` answers now |
+| 8 | Leave the abort branch to whichever of rows 6 and 9 lands second? | **Yes** |
+| 9 | Correct the reference for §9 in a docs change of its own? | **Yes**, once these are ruled on |
+
+**Not checked:**
+
+- A real bucket, for anything here. The design's request counts are arithmetic, and its latency and
+  capacity are unknown.
+- The design itself: there is no prototype. §6 was tested with hand-written records.
+- That copying the keys ends the BoltDB crash, and how often it happens at the loop's normal pace.
+- `ampbase-io/ampbase`: whether it reads a halted run's result, or `RunResult`'s nil. The row 3 note
+  says it does not use BoltDB.
+- Rows 5 and 6 beyond what the reference and PR 64 say, and row 7's code, which I have not seen.
+- The repository's whole test suite was not run; this change is documentation only.
