@@ -315,10 +315,9 @@ fails, log and start as today**. Then v0.1.x gains no new way to fail when stora
 belongs in v0.1.0 itself if that does not delay the tag, otherwise in v0.1.1. It does not replace
 revoking keys: it acts only at a start, and does nothing about binaries from before v0.1.0.
 
-**Changed since, for JP to confirm.** #102 is built the other way on a failed read, on the lead's
-recommendation: it reads again for five seconds and then `New` fails with an ordinary error. Starting
-gives way just when storage misbehaves, which is when workers restart. The price is the new way to
-fail that this section wanted to avoid.
+#102 builds this. It reads again for up to five seconds before it logs and starts. The stricter
+alternative, where `New` fails instead, is a separate draft, #112. It would stop a fleet whose key is
+scoped to v0.1's own prefixes and may not read `format`.
 
 ## 6. Existing tests and benchmarks
 
@@ -512,7 +511,7 @@ Numbers 1 to 13 and 15 are as in the first revision. 14 is replaced.
 | 17 | A record with another development generation, and one with 2, are refused by a development build | Accept any generation from 1001 up |
 | 18 | `errors.Is(err, ErrStorageFormat)` holds for A to C and not for D or E | Wrap D or E as well |
 | 19 | Changing the caller's `Prefix` or `Bucket` after `New` moves nothing: the store keeps a copy of the config it checked | Keep the caller's pointer |
-| v1 | On `release/v0.1`, if decision 1 is accepted: any object at `format` refuses; none starts; a failed read is tried again for five seconds, then `New` fails with an ordinary error (#102; for JP to confirm, §5) | Skip the check; start on a failed read |
+| v1 | On `release/v0.1`, if decision 1 is accepted: any object at `format` refuses; none starts; a failed read is tried again for five seconds, then starts and logs (#102) | Skip the check; treat a failed read as a refusal |
 
 - **Test 12's first control proves the fake's guard, not test 3.** The fake answers an
   unconditional PUT at `format` with 400 and fails the test itself (`s3.go:294`). That is the RFC's
