@@ -66,8 +66,8 @@ type Store interface {
 	// WaitRun blocks until the run reaches a terminal state or ctx ends, returning the run's
 	// recorded error (nil on success), or ErrFsmNotFound for a run the backend does not know.
 	WaitRun(ctx context.Context, runVersion ulid.ULID) error
-	// RunResult returns the marshaled W response of a completed run, or nil when it recorded
-	// none. Safe to read the moment WaitRun returns: the object backend answers from the
+	// RunResult returns the last marshaled W response a finished run recorded, whether it succeeded
+	// or halted, or nil when it recorded none. Safe to read the moment WaitRun returns: the object backend answers from the
 	// terminal manifest, the BoltDB backend from the record written at FINISH.
 	RunResult(ctx context.Context, runVersion ulid.ULID) ([]byte, error)
 	// ListActive returns every incomplete run the backend knows about.
@@ -696,8 +696,10 @@ func (m *Manager) History(ctx context.Context, version ulid.ULID) (*fsmv1.Histor
 	return m.store.History(ctx, version)
 }
 
-// RunResult returns the marshaled W response of a completed run, or nil when the run recorded
-// none (an error before any transition produced a result). The bytes are opaque — a client
+// RunResult returns the marshaled W response of a finished run, or nil when the run recorded none
+// (an error before any transition produced a result). It is the last response a transition
+// supplied, whether the run then succeeded or halted; one returned together with the error that
+// halts the run is not recorded. Wait says which way the run ended. The bytes are opaque — a client
 // decodes them with the same response codec the FSM was registered with.
 func (m *Manager) RunResult(ctx context.Context, version ulid.ULID) ([]byte, error) {
 	return m.store.RunResult(ctx, version)
