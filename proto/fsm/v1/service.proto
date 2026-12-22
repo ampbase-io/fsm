@@ -71,12 +71,16 @@ message WaitResponse {
   // Wait returns only once the run is terminal, so terminality is implicit; the outcome is the
   // error and its kind (unspecified on success), the state the run halted in, and the result.
   string error = 1;   // run error, empty on success
-  bytes result = 2;   // last marshaled W response, of a halted run too; opaque, decoded by the client
+
+  // result is the last marshaled W response, of a halted run too; opaque, decoded by the client. It
+  // is empty when the run recorded none, and when the history that held it has expired.
+  bytes result = 2;
 
   // halt_kind classifies error, as recorded: what a client switches on instead of the text.
   HaltKind halt_kind = 3;
 
-  // error_state is the transition the run halted in; empty on success.
+  // error_state is the transition the run halted in; empty on success, and if the run was forgotten
+  // while the reply was made.
   string error_state = 4;
 }
 

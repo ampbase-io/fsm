@@ -82,7 +82,7 @@ func archivedRun(t *testing.T, s *objectStore, parent ulid.ULID, outcome RunErr)
 
 // TestCompactRecord_Readers: a peer answers for an archived run from its compact record and its
 // history, and once the operator's lifecycle rule has expired the history, from the record alone:
-// the outcome for good, the detail as not found, and nothing as an internal error.
+// the outcome for good, the result and the detail as not found, and nothing as an internal error.
 func TestCompactRecord_Readers(t *testing.T) {
 	ctx := context.Background()
 	halt := RunErr{Err: halt(Abort(errors.New("boom"))), State: "exploding"}
@@ -113,8 +113,8 @@ func TestCompactRecord_Readers(t *testing.T) {
 			}
 
 			result, err := peer.RunResult(ctx, version)
-			if err != nil || string(result) != tc.result {
-				t.Errorf("RunResult: %q, %v, want %q", result, err, tc.result)
+			if errors.Is(err, ErrFsmNotFound) != tc.expired || (err != nil && !tc.expired) || string(result) != tc.result {
+				t.Errorf("RunResult: %q, %v, want %q, or not found once the history has expired", result, err, tc.result)
 			}
 
 			history, err := peer.History(ctx, version)
