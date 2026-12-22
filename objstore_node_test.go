@@ -1019,6 +1019,35 @@ func TestShutdownWaitsForWrites(t *testing.T) {
 	}
 }
 
+// TestShutdownWaitsForItsRenewal verifies Close writes nothing to the node's record until a renewal
+// in flight has been answered: the fence is made from what that renewal left.
+func TestShutdownWaitsForItsRenewal(t *testing.T) {
+	t.Parallel()
+	h := newBareHarness(t)
+	h.peer = h.store("peer", time.Minute)
+	h.self = h.open(func(cfg *ObjectStorageConfig) { cfg.HeartbeatPeriod = time.Second })
+	renewing, release := make(chan struct{}), make(chan struct{})
+	h.next(putSelf, after(func() { close(renewing); <-release }))
+	within(t, renewing, 10*time.Second, "a renewal")
+
+	closed := make(chan struct{})
+	before := len(h.wire.all())
+	go func() {
+		defer close(closed)
+		h.self.Close()
+	}()
+	eventually(t, 5*time.Second, func() bool { return h.self.refusal() != nil }, "the store never retired")
+	time.Sleep(50 * time.Millisecond)
+	if sent := h.wire.all()[before:]; len(sent) != 0 {
+		t.Errorf("Close sent %q with a renewal in flight", sent)
+	}
+	close(release)
+	within(t, closed, 5*time.Second, "the close")
+	if !h.node("self").live.GetFenced() {
+		t.Error("the node was not fenced once its renewal was answered")
+	}
+}
+
 // TestLockBodies verifies a lock says who holds it as the message or not at all: one that cannot
 // be read is reported, is taken by nobody, and costs a scan no other run.
 func TestLockBodies(t *testing.T) {
