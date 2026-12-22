@@ -866,3 +866,87 @@ func TestRPCReportsARecordOfAnotherRun(t *testing.T) {
 	}
 	check("without it,")
 }
+
+// TestArchiveLeavesLocksAlone archives a finished run that a contradictory lock names. The pass reads
+// no lock and deletes none. The compact record still says which lock was the run's, so a claim scan
+// goes on reporting the contradictory one, and a START of the resource it holds goes on failing.
+func TestArchiveLeavesLocksAlone(t *testing.T) {
+	t.Parallel()
+	for _, tc := range contradictions {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			s, wire, reader := newLeaseHarness(t).countedStore("node-a")
+			ctx := context.Background()
+			run := dueRun(t, s, "locked", 0)
+			lock := tc.lock(s, run)
+			putLock(t, s, lock, run.StartVersion)
+
+			sent := len(wire.requests())
+			s.runArchive(ctx)
+			if !isArchived(t, s, run.StartVersion) {
+				t.Fatal("the run was not archived")
+			}
+			for _, request := range wire.since(sent) {
+				if strings.Contains(request, s.locksPrefix()) {
+					t.Errorf("the pass sent %q", request)
+				}
+			}
+
+			if n := lockViolations(t, reader); n != 0 {
+				t.Fatalf("%d violations before the scan, want none", n)
+			}
+			if entries, err := s.scanLocks(ctx, s.locksPrefix()); err != nil || len(entries) != 0 {
+				t.Errorf("scan: %v, %v, want nothing to claim", entries, err)
+			}
+			if n := lockViolations(t, reader); n != 1 {
+				t.Errorf("%d violations counted, want 1", n)
+			}
+			if objectGone(t, s, lock) {
+				t.Error("the contradictory lock was deleted")
+			}
+		})
+	}
+}
+
+// TestArchiveReportsAnUnusableManifest: a marker that leads to a manifest that is no record of its run,
+// or is of another storage generation, is kept, and counted as what needs an operator.
+func TestArchiveReportsAnUnusableManifest(t *testing.T) {
+	t.Parallel()
+	for name, spoil := range map[string]func(*testing.T, *objectStore, Run){
+		"does not decode": func(t *testing.T, s *objectStore, run Run) {
+			_, etag, err := s.getManifest(context.Background(), run.StartVersion)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := s.putIfMatch(context.Background(), s.manifestKey(run.StartVersion), []byte("\xff\xff"), etag); err != nil {
+				t.Fatal(err)
+			}
+		},
+		"another run's": func(t *testing.T, s *objectStore, run Run) {
+			setManifest(t, s, run.StartVersion, func(m *fsmv1.RunManifest) { m.RunVersion = versionBytes(ulid.Make()) })
+		},
+		"another generation": func(t *testing.T, s *objectStore, run Run) {
+			setManifest(t, s, run.StartVersion, func(m *fsmv1.RunManifest) { m.Generation++ })
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			h := newLeaseHarness(t)
+			s, _, reader := h.countedStore("node-a")
+			run := dueRun(t, s, "spoiled", 0)
+			marker := markerOf(t, s, run.StartVersion)
+			spoil(t, s, run)
+			before := objects(t, h.s3)
+
+			if got, err := visit(s, marker); got != archiveUnknown || err == nil {
+				t.Errorf("the pass made %q of the marker, %v; want %q and an error", got, err, archiveUnknown)
+			}
+			if !sameObjects(before, objects(t, h.s3)) {
+				t.Error("the pass changed what is stored")
+			}
+			if n := counterValue(t, collect(t, reader), "fsm.object_storage.violations", attrViolation, violationOwnership); n != 1 {
+				t.Errorf("%d violations counted, want 1", n)
+			}
+		})
+	}
+}
