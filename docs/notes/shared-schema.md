@@ -132,7 +132,8 @@ it. The field's comment, which speaks of a FINISH only, then needs widening.*
 **6. An empty manifest is counted by row 5 and not after row 7 [T].** On #110 alone a claim pass
 reports it as a violation of kind `ownership`. With #96, `getManifest` refuses it earlier
 (`errManifestMismatch`): it is logged and `fsm.object_storage.violations` stays at 0. Row 7's
-refusal is the better one. *Whichever merges second counts it where `resolveLock` skips it.*
+refusal is the better one. *The later of the two to merge restores the count, where `resolveLock`
+skips the manifest: #110 as things stand, or #96 if it lands second.*
 
 ### Wording and smaller points
 
