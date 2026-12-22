@@ -1,6 +1,7 @@
 package fsm
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"testing"
@@ -200,5 +201,148 @@ func testRunResultOfAReusedRequest(t *testing.T, b *backend) {
 		if result, err := m.RunResult(ctx, version); err != nil || !sameResponse(result, tc.want) {
 			t.Errorf("RunResult of %q = %q, %v; want %q", tc.id, result, err, tc.want)
 		}
+	}
+}
+
+// expireHistory has the backend forget an archived run's history record.
+func expireHistory(t *testing.T, m *Manager, version ulid.ULID) {
+	t.Helper()
+	date := ulid.Time(version.Time()).Format(time.DateOnly)
+	switch s := m.store.(type) {
+	case *objectStore:
+		if err := s.deleteObject(context.Background(), s.historyKey(date, version)); err != nil {
+			t.Fatal(err)
+		}
+	case *boltStore:
+		if err := s.history.Update(func(tx *bbolt.Tx) error {
+			return tx.Bucket(bytes.Join([][]byte{historyBucket, []byte(date)}, keySeparator)).Delete([]byte(version.String()))
+		}); err != nil {
+			t.Fatal(err)
+		}
+	default:
+		t.Fatalf("no history to expire on %T", s)
+	}
+}
+
+// TestRunResultNotFound verifies a run whose result nothing can tell any more is told apart from one
+// that recorded none, and from one still going.
+func TestRunResultNotFound(t *testing.T) { runBackends(t, testRunResultNotFound) }
+
+func testRunResultNotFound(t *testing.T, b *backend) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	m, _ := b.newManager(nil)
+
+	entered, release := make(chan struct{}, 1), make(chan struct{})
+	start, _, err := m.Register[orderReq, orderResp]("forgotten").
+		Start("one", func(ctx context.Context, _ *Request[orderReq, orderResp]) (*Response[orderResp], error) {
+			entered <- struct{}{}
+			select {
+			case <-release:
+			case <-ctx.Done():
+			}
+			return nil, ctx.Err()
+		}).
+		End("done").
+		Build(ctx)
+	if err != nil {
+		t.Fatalf("failed to build FSM: %v", err)
+	}
+	version, err := start(ctx, "forgotten-1", NewRequest(&orderReq{}, &orderResp{}))
+	if err != nil {
+		t.Fatalf("failed to start FSM: %v", err)
+	}
+
+	recordedNone := func(when string) {
+		t.Helper()
+		if result, err := m.RunResult(ctx, version); err != nil || result != nil {
+			t.Errorf("RunResult of a run %s = %q, %v; want none and no error", when, result, err)
+		}
+	}
+	<-entered
+	recordedNone("still going")
+	close(release)
+	if err := m.Wait(ctx, version); err != nil {
+		t.Fatalf("Wait: %v", err)
+	}
+	eventually(t, 5*time.Second, func() bool { _, running := m.executing(version); return !running },
+		"the finished run's goroutine did not return")
+	recordedNone("that finished")
+	archiveNow(t, m, version)
+	recordedNone("that was archived")
+
+	expireHistory(t, m, version)
+	if result, err := m.RunResult(ctx, version); !errors.Is(err, ErrFsmNotFound) {
+		t.Errorf("RunResult of a run whose history has expired = %q, %v; want %v", result, err, ErrFsmNotFound)
+	}
+	if result, err := m.RunResult(ctx, ulid.Make()); !errors.Is(err, ErrFsmNotFound) {
+		t.Errorf("RunResult of a run that never was = %q, %v; want %v", result, err, ErrFsmNotFound)
+	}
+}
+
+// forgetful is a store whose runs' history expires between their outcome and their result.
+type forgetful struct{ Store }
+
+func (forgetful) RunResult(context.Context, ulid.ULID) ([]byte, error) { return nil, ErrFsmNotFound }
+
+// TestRPCWaitOutlivesTheResult verifies the RPC Wait still answers how a run ended when its result can
+// no longer be told.
+func TestRPCWaitOutlivesTheResult(t *testing.T) { runBackends(t, testRPCWaitOutlivesTheResult) }
+
+func testRPCWaitOutlivesTheResult(t *testing.T, b *backend) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	m, _ := b.newManager(nil)
+	start, _, err := m.Register[orderReq, orderResp]("outlived").
+		Start("one", func(context.Context, *Request[orderReq, orderResp]) (*Response[orderResp], error) {
+			return nil, Abort(errors.New("boom"))
+		}).
+		End("done").
+		Build(ctx)
+	if err != nil {
+		t.Fatalf("failed to build FSM: %v", err)
+	}
+	version, err := start(ctx, "outlived-1", NewRequest(&orderReq{}, &orderResp{}))
+	if err != nil {
+		t.Fatalf("failed to start FSM: %v", err)
+	}
+	if err := m.Wait(ctx, version); err == nil {
+		t.Fatal("the run did not halt")
+	}
+	eventually(t, 5*time.Second, func() bool { _, running := m.executing(version); return !running },
+		"the finished run's goroutine did not return")
+
+	admin := &adminServer{m: &Manager{logger: m.logger, store: forgetful{m.store}}}
+	resp, err := admin.Wait(ctx, connect.NewRequest(&fsmv1.WaitRequest{Version: version.String()}))
+	if err != nil {
+		t.Fatalf("the RPC Wait: %v", err)
+	}
+	if resp.Msg.GetError() != "boom" || resp.Msg.GetErrorState() != "one" || resp.Msg.GetResult() != nil {
+		t.Errorf("the RPC Wait answered %v, want the halt and no result", resp.Msg)
+	}
+}
+
+// TestRunResultWhileACancelIsRecorded verifies a BoltDB run canceled before it began, whose waiters are
+// released before its FINISH is written, is not reported unknown in between.
+func TestRunResultWhileACancelIsRecorded(t *testing.T) {
+	ctx := context.Background()
+	m := newTestManager(t)
+	s := m.store.(*boltStore)
+
+	run := Run{ID: "canceled", StartVersion: ulid.Make(), Action: "deploy", TypeName: "orderReq"}
+	if _, err := s.Start(ctx, run, &fsmv1.StateEvent{
+		Type: fsmv1.EventType_EVENT_TYPE_START, Id: run.ID, ResourceType: run.TypeName, Action: run.Action,
+	}, &startRecord{Resource: []byte("{}"), Transitions: []string{"one", "done"}}); err != nil {
+		t.Fatal(err)
+	}
+	cause := &CancelError{Reason: "stop"}
+	if _, err := s.takePending(run.StartVersion, RunErr{Err: halt(cause), State: cancelBeforeExecState}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.WaitRun(ctx, run.StartVersion); !isHalt(err) {
+		t.Fatalf("WaitRun = %v, want the cancel", err)
+	}
+	if result, err := s.RunResult(ctx, run.StartVersion); err != nil || result != nil {
+		t.Errorf("RunResult = %q, %v; want none and no error", result, err)
 	}
 }

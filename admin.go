@@ -114,7 +114,8 @@ func (s *adminServer) Wait(ctx context.Context, req *connect.Request[fsmv1.WaitR
 	// TODO(follow-up): RunResult re-reads the terminal manifest WaitRun's last poll already
 	// fetched; have WaitRun return the response bytes to drop this second GET.
 	result, err := s.m.RunResult(ctx, version)
-	if err != nil {
+	// A run can outlive its history, and its outcome is still the answer, without the result.
+	if err != nil && !errors.Is(err, ErrFsmNotFound) {
 		return nil, connect.NewError(connect.CodeInternal, err)
 	}
 

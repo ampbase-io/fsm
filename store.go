@@ -1202,24 +1202,47 @@ func (s *boltStore) History(ctx context.Context, runVersion ulid.ULID) (*fsmv1.H
 }
 
 // RunResult returns the run's marshaled response from the FINISH record, written into the
-// archive at completion so it is available as soon as WaitRun returns. A run with no recorded
-// history yields nil.
+// archive at completion so it is available as soon as WaitRun returns.
 func (s *boltStore) RunResult(ctx context.Context, runVersion ulid.ULID) ([]byte, error) {
-	return responseFromHistory(s.History(ctx, runVersion))
+	// Asked before the record is read, so that a run without one was unfinished when asked. A row is
+	// not enough to go by: a finished run's stays.
+	unfinished, err := s.unfinished(runVersion)
+	if err != nil {
+		return nil, err
+	}
+
+	result, err := responseFromHistory(s.History(ctx, runVersion))
+	if unfinished && errors.Is(err, ErrFsmNotFound) {
+		// Still going, or canceled before it began with its FINISH, which carries no response, on its
+		// way: cancelPending releases the run's waiters first.
+		return nil, nil
+	}
+	return result, err
 }
 
-// responseFromHistory extracts a run's marshaled response from its history record, mapping a
-// missing record to nil. It takes History's return pair directly so callers pipe straight
-// through.
-func responseFromHistory(he *fsmv1.HistoryEvent, err error) ([]byte, error) {
-	switch {
-	case errors.Is(err, ErrFsmNotFound):
-		return nil, nil
-	case err != nil:
-		return nil, err
-	default:
-		return he.GetLastEvent().GetResponse(), nil
+// unfinished reports whether the run is one this process knows of whose FINISH is not recorded.
+func (s *boltStore) unfinished(version ulid.ULID) (bool, error) {
+	txn := s.memDB.Txn(false)
+	defer txn.Abort()
+
+	item, err := txn.First(fsmTable, idIndex, version.String())
+	if err != nil || item == nil {
+		return false, err
 	}
+	rs, ok := item.(runSnapshot)
+	if !ok {
+		return false, fmt.Errorf("unexpected type %T", item)
+	}
+	return s.active(rs.Run)
+}
+
+// responseFromHistory extracts a run's marshaled response from its history record. It takes
+// History's return pair directly so callers pipe straight through.
+func responseFromHistory(he *fsmv1.HistoryEvent, err error) ([]byte, error) {
+	if err != nil {
+		return nil, err
+	}
+	return he.GetLastEvent().GetResponse(), nil
 }
 
 // Runs returns the versions of runs recorded for the resource by scanning the events bucket,
