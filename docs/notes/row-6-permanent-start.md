@@ -5,6 +5,9 @@ Design for row 6 of the plan in
 A run version is used once: either a START commits it, or an *abort record* at `runs/<version>` says
 that no START ever will. The record's fields were settled in the shared schema review (#115).
 
+> **Before any migration is activated, row 11 must add the legacy-lock rule.** Row 6 does not build it.
+> Without it, a late format 1 lock landing in a migrated bucket blocks its id for good (§9, 2).
+
 The code will be a draft on top of the stack (#92, #96, #105, #104, #110, #111, #116). Function names
 below are those of that stack. What is said to be measured was run on #110 at `8c4cb026`; the rest is
 by reading.
@@ -257,16 +260,17 @@ Also:
 3. **`WithRunAfter` an aborted run** starts the dependent run. That is today's behaviour for a run that
    does not exist.
 
-## 10. Questions for JP
+## 10. Decided
 
-| # | Question | Recommendation |
-|---|---|---|
-| 1 | The names `ErrStartAborted` and `StartUnknownError`, and `aborted` and `unknown` over the RPC? | **Yes** |
-| 2 | Should a START whose create failed abort its version at once, rather than try the create again? | **Yes.** The S3 client has already retried, and an aborted START is safe to repeat |
-| 3 | An abort record for every START that fails after its first write was sent (§9, 1), which goes beyond the reference? | **Yes.** One path instead of two, and nothing left that no pass can find |
-| 4 | `ErrFsmNotFound` from `Cancel` and `SendSignal` for an aborted version, and `ErrStartAborted` only from `Start` and `Wait`? | **Yes.** To them there is no run to act on |
+JP decided all four on 2026-12-22, as recommended:
 
-I will build on these readings unless told otherwise.
+1. The names are `ErrStartAborted` and `StartUnknownError`, and `aborted` and `unknown` over the RPC.
+2. A START whose manifest create fails aborts its version at once and does not try the create again.
+   The S3 client has already retried, and an aborted START is safe to repeat.
+3. Every START that fails after its first write was sent writes an abort record (§9, 1). This goes
+   beyond the reference: there is one path instead of two, and nothing is left that no pass can find.
+4. `Cancel` and `SendSignal` return `ErrFsmNotFound` for an aborted version: to them there is no run to
+   act on. Only `Start` and `Wait` return `ErrStartAborted`.
 
 ## 11. Not checked
 
