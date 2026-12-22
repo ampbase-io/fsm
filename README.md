@@ -387,7 +387,7 @@ come from the global tracer provider.
 | `fsm.queue.depth` | gauge | `fsm.queue` |
 | `fsm.queue.commits` | counter | `fsm.queue` |
 | `fsm.run.cleanup.failures` | counter | `fsm.cleanup.step` (`lock`, `cancel_sentinel`, `history`, `completion_entry`, `child_link`, `queue_slot`) |
-| `fsm.object_storage.violations` | counter | `fsm.violation` (`lock`) |
+| `fsm.object_storage.violations` | counter | `fsm.violation` (`lock`, `resource_entry`) |
 
 A run is recorded once, when its finisher returns, by the node that finishes it. Its duration
 runs from submission through its finalizers, whether it succeeded or halted. A run resumed after a
@@ -403,7 +403,10 @@ met, and any count above zero needs an operator. `lock` is a resource lock that 
 own run: its key or body does not parse, or the run's manifest does not decode or records another
 type, id, action or version. The library writes no such lock. The claim pass logs it at Error,
 leaves it and claims the other runs; a `Start` on that resource, and a query that reads the lock,
-fail with an error until it is corrected.
+fail with an error until it is corrected. `resource_entry` is a finished run's entry under its
+resource whose key does not parse, or that names a run another entry already names. A query that
+reads it logs it at Error, leaves it and fails: `Runs` of that id, with or without a limit, and
+`WaitByID`.
 
 A transition can run for hours, so the duration histograms carry explicit bucket advice up to
 4 h for an SDK with no View. The recommended configuration is a base-2 exponential histogram,

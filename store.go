@@ -1445,27 +1445,33 @@ func (s *boltStore) Runs(ctx context.Context, resourceType, resourceID string, n
 	return newestVersions(runs, newest), nil
 }
 
-// eventRun is the run an EVENT entry belongs to and the resource id it is of. An id or an action
-// may hold the separator, so a key with more of them than its form has does not say where the id
-// ends, and the event does.
+// eventRun is the run an EVENT entry belongs to and the resource id it is of, by the rule runEvents
+// goes by: the key is the run's prefix and one event version (isEventUnder). An id or an action may
+// hold the separator, so a key with more of them than its form has does not say where the id ends.
+// The event does, and only as long as its own id and action make that prefix.
 func eventRun(k, v []byte) (ulid.ULID, string, error) {
 	parts := bytes.Split(k, keySeparator)
 	if len(parts) < 4 {
 		return ulid.ULID{}, "", fmt.Errorf("malformed event key %q", k)
 	}
-	version, err := ulid.ParseStrict(string(parts[len(parts)-2]))
+	recorded := parts[len(parts)-2]
+	version, err := ulid.ParseStrict(string(recorded))
 	if err != nil {
 		return ulid.ULID{}, "", fmt.Errorf("malformed event key %q: %w", k, err)
 	}
-	if len(parts) == 4 {
-		return version, string(parts[0]), nil
-	}
 
-	var event fsmv1.StateEvent
-	if err := proto.Unmarshal(v, &event); err != nil {
-		return ulid.ULID{}, "", fmt.Errorf("unmarshal event %q: %w", k, err)
+	id, action := string(parts[0]), string(parts[1])
+	if len(parts) > 4 {
+		var event fsmv1.StateEvent
+		if err := proto.Unmarshal(v, &event); err != nil {
+			return ulid.ULID{}, "", fmt.Errorf("unmarshal event %q: %w", k, err)
+		}
+		id, action = event.GetId(), event.GetAction()
 	}
-	return version, event.GetId(), nil
+	if !isEventUnder(eventPrefix(id, action, recorded), k) {
+		return ulid.ULID{}, "", fmt.Errorf("event key %q is not one of id %q and action %q", k, id, action)
+	}
+	return version, id, nil
 }
 
 // LatestRun is the last of Runs, so of the runs whose events are not yet archived.

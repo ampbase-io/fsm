@@ -2,6 +2,7 @@ package fsm
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"path/filepath"
@@ -16,6 +17,7 @@ import (
 	"connectrpc.com/connect"
 	"github.com/oklog/ulid/v2"
 	"go.etcd.io/bbolt"
+	"google.golang.org/protobuf/proto"
 )
 
 // TestRunsNewest: a limit takes the newest runs of an id over every type and action, unfinished
@@ -183,13 +185,30 @@ func testRunsKeepsIDsApart(t *testing.T, b *backend) {
 	}
 }
 
-// TestBoltRunsReturnsAKeyItCannotRead: a damaged event key is an error, not a run left out.
+// TestBoltRunsReturnsAKeyItCannotRead: a damaged event key is an error, not a run left out or one that
+// never was. Where the key does not say where its id ends, an event of some other run is no answer.
 func TestBoltRunsReturnsAKeyItCannotRead(t *testing.T) {
-	version := ulid.Make().String()
-	for name, key := range map[string]string{
-		"no version":      "bad-1#act#" + strings.Repeat("!", 26) + "#" + version,
-		"too few parts":   "bad-1#" + version + "#" + version,
-		"unreadable body": "bad-1#x#act#" + version + "#" + version,
+	version, unreadable := ulid.Make().String(), []byte("\xff\xff")
+	event := func(id, action string) []byte {
+		body, err := proto.Marshal(&fsmv1.StateEvent{Id: id, Action: action})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return body
+	}
+	for name, stored := range map[string]struct {
+		key   string
+		event []byte
+	}{
+		"no version":                        {"bad-1#act#" + strings.Repeat("!", 26) + "#" + version, unreadable},
+		"no event version":                  {"bad-1#act#" + version + "#" + strings.Repeat("!", 26), event("bad-1", "act")},
+		"empty event version":               {"bad-1#act#" + version + "#", event("bad-1", "act")},
+		"short event version":               {"bad-1#act#" + version + "#" + version[1:], event("bad-1", "act")},
+		"no event version, separator in id": {"bad-1#x#act#" + version + "#" + strings.Repeat("!", 26), event("bad-1#x", "act")},
+		"too few parts":                     {"bad-1#" + version + "#" + version, unreadable},
+		"unreadable body":                   {"bad-1#x#act#" + version + "#" + version, unreadable},
+		"another action's event":            {"bad-1#x#act#" + version + "#" + version, event("bad-1", "act")},
+		"another id's event":                {"bad-1#x#act#" + version + "#" + version, event("bad-2", "x#act")},
 	} {
 		t.Run(name, func(t *testing.T) {
 			m, err := New(Config{DBPath: filepath.Join(t.TempDir(), "fsm")})
@@ -199,7 +218,7 @@ func TestBoltRunsReturnsAKeyItCannotRead(t *testing.T) {
 			t.Cleanup(func() { m.Shutdown(time.Second) })
 			s := m.store.(*boltStore)
 			if err := s.db.Update(func(tx *bbolt.Tx) error {
-				return tx.Bucket(eventsBucket).Put([]byte(key), []byte("\xff\xff"))
+				return tx.Bucket(eventsBucket).Put([]byte(stored.key), stored.event)
 			}); err != nil {
 				t.Fatalf("storing the key: %v", err)
 			}
@@ -306,19 +325,24 @@ func TestRunsNewestUnusableAnswers(t *testing.T) {
 	names := newLeaseHarness(t).store("names", 10*time.Second)
 	older := names.runEntryKey("orderReq", "odd-1", "deploy", testULID(t, 1_700_000_000_000))
 	newer := names.runEntryKey("orderReq", "odd-1", "deploy", testULID(t, 1_700_000_000_001))
+	newest := names.runEntryKey("orderReq", "odd-1", "deploy", testULID(t, 1_700_000_000_002))
 
 	for _, tc := range []struct {
 		name  string
 		pages []func(*http.Request, sender) (*http.Response, error)
+		// stored is whether a stored record is at fault, rather than the answer.
+		stored bool
 	}{
-		{"out of order on a page", []func(*http.Request, sender) (*http.Response, error){answers(http.StatusOK, page("", older, newer))}},
-		{"out of order across pages", []func(*http.Request, sender) (*http.Response, error){answers(http.StatusOK, page("next", older)), answers(http.StatusOK, page("", newer))}},
-		{"one key twice", []func(*http.Request, sender) (*http.Response, error){answers(http.StatusOK, page("next", newer)), answers(http.StatusOK, page("", newer))}},
-		{"second page refused", []func(*http.Request, sender) (*http.Response, error){answers(http.StatusOK, page("next", newer)), answers(http.StatusForbidden, "")}},
+		{"out of order on a page", []func(*http.Request, sender) (*http.Response, error){answers(http.StatusOK, page("", older, newer))}, false},
+		{"out of order across pages", []func(*http.Request, sender) (*http.Response, error){answers(http.StatusOK, page("next", older)), answers(http.StatusOK, page("", newer))}, false},
+		{"out of order past the limit", []func(*http.Request, sender) (*http.Response, error){answers(http.StatusOK, page("next", newest)), answers(http.StatusOK, page("", older, newer))}, false},
+		{"malformed past the limit", []func(*http.Request, sender) (*http.Response, error){answers(http.StatusOK, page("next", newest)), answers(http.StatusOK, page("", older, older+"/x"))}, true},
+		{"one key twice", []func(*http.Request, sender) (*http.Response, error){answers(http.StatusOK, page("next", newer)), answers(http.StatusOK, page("", newer))}, false},
+		{"second page refused", []func(*http.Request, sender) (*http.Response, error){answers(http.StatusOK, page("next", newer)), answers(http.StatusForbidden, "")}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			s, wire := newLeaseHarness(t).wiredStore("node-a")
+			s, wire, reader := newLeaseHarness(t).countedStore("node-a")
 			list := "LIST " + s.runEntryPrefix("orderReq", "odd-1") + " max-keys=2"
 			for i, answer := range tc.pages {
 				wire.on(list, i+1, answer)
@@ -329,6 +353,54 @@ func TestRunsNewestUnusableAnswers(t *testing.T) {
 			if sent := wire.requests(); !slices.Contains(sent, list) {
 				t.Errorf("never sent %q: %q", list, sent)
 			}
+			// A page out of order is storage's answer, and nothing stored is at fault.
+			if n := counterValue(t, collect(t, reader), "fsm.object_storage.violations", "fsm.violation", "resource_entry"); (n != 0) != tc.stored {
+				t.Errorf("%d violations counted; a stored record is at fault: %t", n, tc.stored)
+			}
 		})
 	}
+}
+
+// TestRunsRefusesAnEntryNoRunWrites: a run has one resource entry. Two of one run would each take a
+// place in the limit, and one answer would be short by a run that exists, so the query fails, and
+// says so to an operator like any stored record the library does not write.
+func TestRunsRefusesAnEntryNoRunWrites(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name string
+		// damage is the key stored beside the two runs' own entries.
+		damage           func(*objectStore, ulid.ULID) string
+		newest, pageSize int
+	}{
+		{name: "one run under two actions", newest: 2, damage: secondAction},
+		{name: "one run under two actions, no limit", damage: secondAction},
+		{name: "one run under two actions on two pages", newest: 2, pageSize: 1, damage: secondAction},
+		{name: "no run's key", newest: 2, damage: func(s *objectStore, run ulid.ULID) string {
+			return s.runEntryKey("orderReq", "twice-1", "deploy", run) + "/x"
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			h := newLeaseHarness(t)
+			h.s3.PageSize = tc.pageSize
+			s, wire, reader := h.countedStore("node-a")
+			runs := storedEntries(t, h.s3, s, "twice-1", 2)
+			seed(t, h.s3, tc.damage(s, runs[1]), nil)
+
+			sent := len(wire.requests())
+			if got, err := s.Runs(context.Background(), "orderReq", "twice-1", tc.newest); !errors.Is(err, errEntryUnusable) {
+				t.Errorf("Runs = %v, %v; want the entry refused", got, err)
+			}
+			if n := countRequests(wire.since(sent)); n.puts+n.deletes != 0 {
+				t.Errorf("the query wrote: %q", wire.since(sent))
+			}
+			if n := counterValue(t, collect(t, reader), "fsm.object_storage.violations", "fsm.violation", "resource_entry"); n != 1 {
+				t.Errorf("%d violations counted, want 1", n)
+			}
+		})
+	}
+}
+
+func secondAction(s *objectStore, run ulid.ULID) string {
+	return s.runEntryKey("orderReq", "twice-1", "destroy", run)
 }
