@@ -357,15 +357,10 @@ func TestStorageFormatAtStart(t *testing.T) {
 			sent:    []string{getFormat},
 		},
 		{
-			name:    "an empty record",
-			held:    body(""),
+			// It parses and names no generation, so it is a record, and not this version's.
+			name:    "a record of nothing this version knows",
+			held:    body("\x78\x01"),
 			refusal: "is generation 0,",
-			sent:    []string{getFormat},
-		},
-		{
-			name:    "a record that does not parse",
-			held:    body("junk"),
-			refusal: "cannot be parsed",
 			sent:    []string{getFormat},
 		},
 	} {
@@ -438,6 +433,16 @@ func TestStorageFormatUnreachable(t *testing.T) {
 			place: func(w *formatWire) { w.on(listPrefix, 1, answers(http.StatusOK, emptyPage(""))) },
 			says:  "it says there are more: true, and names where they start: false",
 			sent:  []string{getFormat, listPrefix},
+		},
+		{
+			name: "a page says there are more where it started",
+			place: func(w *formatWire) {
+				w.on(listPrefix, 1, answers(http.StatusOK, emptyPage("a")))
+				w.on(listPrefix, 2, answers(http.StatusOK, emptyPage("a")))
+				w.on(listPrefix, 3, answers(http.StatusForbidden, ""))
+			},
+			says: "it says there are more where it started",
+			sent: []string{getFormat, listPrefix, listPrefix},
 		},
 		{
 			name: "a later page cannot be listed",
@@ -711,14 +716,14 @@ func TestUnusableListing(t *testing.T) {
 	}
 }
 
-// TestUnusableRecord: a 200 for the record whose body is not a whole record is neither a missing
-// record, which would go on to list and create, nor one to start on.
+// TestUnusableRecord: a 200 for the record whose body is no record is a failure of storage. It is
+// neither a missing record, which would go on to list and create, nor one to start on, nor a
+// refusal of what the prefix is on. A record cut where it still parses is refused as what it says.
 func TestUnusableRecord(t *testing.T) {
 	t.Parallel()
 
 	bodies := map[string]string{
 		"another document": "<html>unavailable</html>",
-		"leading newlines": "\n\n<!DOCTYPE html><html>unavailable</html>",
 		"an error":         "<Error><Code>NoSuchKey</Code></Error>",
 		"json":             `{"generation":1001,"state":2}`,
 	}
@@ -726,6 +731,8 @@ func TestUnusableRecord(t *testing.T) {
 	for cut := range len(whole) {
 		bodies[fmt.Sprintf("the first %d bytes of a record", cut)] = whole[:cut]
 	}
+	// Cut after its generation, and after its state.
+	parses := []string{whole[:3], whole[:5]}
 	for name, body := range bodies {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -733,8 +740,12 @@ func TestUnusableRecord(t *testing.T) {
 			wire := newFormatWire(f)
 			wire.on(getFormat, 1, answers(http.StatusOK, body))
 
-			if err := wire.open(t); !errors.Is(err, ErrStorageFormat) {
-				t.Errorf("got %v, want a refusal", err)
+			err := wire.open(t)
+			if want := slices.Contains(parses, body); err == nil || errors.Is(err, ErrStorageFormat) != want {
+				t.Errorf("got %v, want an error that is a refusal of the format: %t", err, want)
+			}
+			if held := objects(t, f); len(held) != 0 {
+				t.Errorf("the bucket holds %q after a start that failed", slices.Sorted(maps.Keys(held)))
 			}
 			if want, got := []string{getFormat}, wire.requests(); !slices.Equal(got, want) {
 				t.Errorf("sent %q, want %q", got, want)
