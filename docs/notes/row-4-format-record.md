@@ -101,7 +101,7 @@ later version. "`main`" is `main` from row 4 on.
 | generation 1, any state | any | starts; reads nothing | refuses: **C**. Nothing writes this: format 1 is the absence of a record |
 | generation 2, state unspecified or unknown | any | starts; reads nothing | refuses: **C** |
 | any other generation, including 0 | any | starts; reads nothing | refuses: **C** |
-| body does not parse | any | starts; reads nothing | refuses: **D** |
+| body is empty or does not parse | any | starts; reads nothing | refuses: **D** |
 | GET fails, other than not-found | not looked at | starts; reads nothing | refuses: **E** |
 | absent | LIST fails, or its answer is unusable (§3) | starts; reads nothing | refuses: **E** |
 | absent | empty, create fails and the re-read finds nothing | starts; reads nothing | refuses: **E** |
@@ -122,15 +122,19 @@ The prefix is listed only when the record is absent.
 | **A** | `holds objects (first: <key>) and no format record, so this version will not initialize it: it may be a v0.1.x or v0.2.0-alpha.0 store, which this version cannot run, or have lost its record, or hold what something else left there, such as storageprobe's control objects (<p>fsm-probe/) or a console's folder marker (<p>)` | No |
 | **B** | `is being converted by migration <id>; finish the migration before starting workers` | Only after activation |
 | **C** | `is generation <n>, state <s>; this version runs generation <g> only`, or `is in state <s>; this version runs STATE_ACTIVE only` | No |
-| **D** | `has a format record that cannot be parsed: <cause>` | No |
+| **D** | `cannot establish the storage format of <b>/<p>: the format record is empty`, or `cannot be parsed: <cause>` | Yes |
 | **E** | `cannot establish the storage format of <b>/<p>: <request>: <cause>` | Yes |
 
-A to D begin `unsupported storage format: <b>/<p>`.
+A to C begin `unsupported storage format: <b>/<p>`.
 
 - **A departs from the RFC's wording**, which has the message say "format 1" (line 198). The worker
   cannot know that, so it names the first key, which lets an operator tell, and what the objects may
   be. It names no migration tool: there is none until row 11.
-- A to D wrap one exported error, `ErrStorageFormat`, so a supervisor can tell a permanent refusal
+- **D is an ordinary error, by the lead's ruling, for JP to confirm.** It was permanent when JP decided
+  10. A body that is no format record says nothing about the prefix, just as an unusable listing does
+  not: a gateway's error page would have stopped a worker for good. It is still never "no record" and
+  never a record to start on. A body that parses with generation 0 is a record, and refused with C.
+- A to C wrap one exported error, `ErrStorageFormat`, so a supervisor can tell a permanent refusal
   from an outage, which is worth retrying. `New` returns it from row 4 on (decision 10).
 
 **A worker against partially converted records is refused.** `apply` creates `2 / MIGRATING` before
@@ -169,7 +173,7 @@ GET format
   body included, as a page with no key. A page must carry `KeyCount` and `IsTruncated`; the count
   must match its entries, a token must be there exactly when it is truncated, and every key must be
   under the prefix. `Name` and `Prefix`, when present, must be this store's. Anything else refuses
-  with E. That a real Tigris listing carries `KeyCount` and `IsTruncated` is to be confirmed.
+  with E, and so does a page that says there are more where it started. That a real Tigris listing carries `KeyCount` and `IsTruncated` is to be confirmed.
 - **Every request is leader-routed** (`objstore.go:239`), the LIST included. That LIST sees every
   acknowledged create was measured across two regions once, on one
   bucket since destroyed (reference, line 945).
@@ -501,7 +505,7 @@ Numbers 1 to 13 and 15 are as in the first revision. 14 is replaced.
 | 15 | An object lands between the LIST and the PUT: the worker starts. Pins the known gap in §3 | None: it records a limitation, not a rule |
 | 16 | A second manager on the same prefix starts, resumes the first's runs, and leaves one record | Treat a present record as a failure |
 | 17 | A record with another development generation, and one with 2, are refused by a development build | Accept any generation from 1001 up |
-| 18 | `errors.Is(err, ErrStorageFormat)` holds for A to D and not for E | Wrap E as well |
+| 18 | `errors.Is(err, ErrStorageFormat)` holds for A to C and not for D or E | Wrap D or E as well |
 | 19 | Changing the caller's `Prefix` or `Bucket` after `New` moves nothing: the store keeps a copy of the config it checked | Keep the caller's pointer |
 | v1 | On `release/v0.1`, if decision 1 is accepted: any object at `format` refuses; none starts; a failed read starts and logs | Skip the check; treat a failed read as a refusal |
 
