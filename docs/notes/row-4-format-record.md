@@ -3,7 +3,7 @@
 |              |                                                                                  |
 |--------------|----------------------------------------------------------------------------------|
 | **For**      | Row 4 of the [commit and discovery RFC](../rfc-object-storage-commit-and-discovery.md)'s implementation plan; reference section *The storage format record* |
-| **Status**   | Design, for review. No code. Second revision: format 2 is built in place         |
+| **Status**   | Design. JP decided 1, 2, 4, 8, 9 and 10 as recommended (§11). Format 2 is built in place |
 | **Read at**  | `main` at `113d4f2`. PR 64 at `a6a4cb5`, PR 54 at `05a26ed`, PR 59 at `14cfaa1`, PR 84 at `1ae069f`, PR 87 at `5e03bba`, PR 89 at `3f35da8`, PR 72 at `02ecb14`, all read-only |
 
 "Reference" is `docs/rfc-object-storage-commit-and-discovery-reference.md`. Each claim is marked
@@ -499,24 +499,25 @@ Numbers 1 to 13 and 15 are as in the first revision. 14 is replaced.
   does both. `Hold` serves tests 3, 4 and the silent half of 10, and `SetPrePut` tests 5 and 15.
 - The same PR fixes §6's four assertions.
 
-## 11. Open decisions, and what was not checked
+## 11. Decisions, and what was not checked
 
-### Decisions for JP
+### Decisions
 
-Numbers 2 to 7 are the same questions as in the first revision, with the same recommendations.
+JP has ruled on 1, 2, 4, 8, 9 and 10, each as recommended, relayed by the lead. 3, 5, 6 and 7 are
+runbook wording and wait for row 11; until then the code follows the recommendation.
 
-| # | Question | Recommendation |
-|---|---|---|
-| 1 | **Changed.** Does v0.1.x do anything about the record? (§5) | **Yes: refuse to start if it exists; start as today if it cannot be read.** In v0.1.0 if that does not delay it. I recommended "nothing" before |
-| 2 | Accept the second GET after a non-empty LIST, and amend the RFC's table? (§3) | **Yes.** Without it a fresh fleet's first deploy can refuse at random |
-| 3 | Accept that initialization is safe only with no format 1 process able to write, and state it in the RFC and the release runbook, for empty prefixes too? (§3) | **Yes.** No check can replace it |
-| 4 | Bound the start-up check, and by how much? (§4) | **Yes**, by `max(leaseReleaseTimeout, leaseTimeout)`: 30 s at the defaults |
-| 5 | Should first use of a fresh bucket need the probe's approval? | **In the runbook, not in code.** The library cannot see an approval, and small or single-region deployments may not run the probe |
-| 6 | How is a mistaken record removed? | **By an operator with an administrative key, every worker stopped, after confirming nothing format 2 is under the prefix.** Written in row 11's runbook; no command |
-| 7 | Exempt the probe's leftovers from the emptiness check? (§3) | **No.** Name the key in the refusal and order the steps in the runbook |
-| 8 | **New.** How is a bucket made by unreleased `main` kept from passing as format 2? (§7) | **A development generation from 1001, raised by every layout change; 2 reserved for the release** |
-| 9 | **New.** Tag `main` with a v0.2.0 pre-release right after the v0.1.0 branch point? (§7) | **Yes**, so `go get -u` cannot move a `main` user to v0.1.x |
-| 10 | **New.** Export `ErrStorageFormat` from row 4? (§2) | **Yes.** `New` is public and now has a permanent failure and a retryable one |
+| # | Question | Recommendation | Ruling |
+|---|---|---|---|
+| 1 | **Changed.** Does v0.1.x do anything about the record? (§5) | **Yes: refuse to start if it exists; start as today if it cannot be read.** In v0.1.0 if that does not delay it. I recommended "nothing" before | **Decided: yes, in v0.1.1** on `release/v0.1`, not in row 4's pull request |
+| 2 | Accept the second GET after a non-empty LIST, and amend the RFC's table? (§3) | **Yes.** Without it a fresh fleet's first deploy can refuse at random | **Decided: yes** |
+| 3 | Accept that initialization is safe only with no format 1 process able to write, and state it in the RFC and the release runbook, for empty prefixes too? (§3) | **Yes.** No check can replace it | Row 11 |
+| 4 | Bound the start-up check, and by how much? (§4) | **Yes**, by `max(leaseReleaseTimeout, leaseTimeout)`: 30 s at the defaults | **Decided: yes**, by that amount |
+| 5 | Should first use of a fresh bucket need the probe's approval? | **In the runbook, not in code.** The library cannot see an approval, and small or single-region deployments may not run the probe | Row 11 |
+| 6 | How is a mistaken record removed? | **By an operator with an administrative key, every worker stopped, after confirming nothing format 2 is under the prefix.** Written in row 11's runbook; no command | Row 11 |
+| 7 | Exempt the probe's leftovers from the emptiness check? (§3) | **No.** Name the key in the refusal and order the steps in the runbook | Row 11. The code has no exemption and names the key |
+| 8 | **New.** How is a bucket made by unreleased `main` kept from passing as format 2? (§7) | **A development generation from 1001, raised by every layout change; 2 reserved for the release** | **Decided: yes** |
+| 9 | **New.** Tag `main` with a v0.2.0 pre-release right after the v0.1.0 branch point? (§7) | **Yes**, so `go get -u` cannot move a `main` user to v0.1.x | **Decided: yes**, as v0.2.0-alpha.0 |
+| 10 | **New.** Export `ErrStorageFormat` from row 4? (§2) | **Yes.** `New` is public and now has a permanent failure and a retryable one | **Decided: yes** |
 
 ### To confirm about the direction itself
 
@@ -526,7 +527,8 @@ The direction reached this note through the lead. These follow from it and were 
   Any feature or fix one needs goes to `release/v0.1`, and usually to `main` as well.
 - "Or more if needed" cannot mean a release from `main` partway through. The layout would not be
   final, and a bucket made by it could not be carried forward.
-- Row 4 starts before the RFC is formally approved (reference, line 1291).
+- Row 4 starts before the RFC is formally approved (reference, line 1291). **Decided: yes**, before
+  the amendment is written.
 - Whether PR 54 is wanted in v0.1.0, since `main` stops being format 1 after the tag.
 
 ### Where the RFC is silent, or the text and the code disagree
