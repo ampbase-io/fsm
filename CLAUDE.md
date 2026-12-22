@@ -127,9 +127,8 @@ backend's distributed-execution design is the active work.
   marker, which goes last and is what brings the next pass back. A marker is deleted only over a run
   that is archived or finished under another stamp; over anything else (`archiveResult`) it is kept
   and counted. `completed_at` is never written: a format 1 archive loop must find nothing due.
-  **Archiving a run must not change what `RunResult` or `History` answers for it.** A run whose
-  manifest holds a response its history lacks, as a halted run's does, therefore keeps its manifest,
-  events and marker (`losesResult`, a stop-gap), until its FINISH event carries that response.
+  **Archiving a run must not change what `RunResult` or `History` answers for it.** That
+  rests on every FINISH carrying the run's last response: history keeps it, the compact record does not.
 - `objstore_format.go` — the storage format check, `openFormat`: `newObjectStore` calls it once,
   before the first goroutine and any other write, so a refused store leaves nothing behind (keep
   anything that writes or spawns after it). One GET when there is a record; an empty prefix is

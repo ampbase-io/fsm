@@ -173,7 +173,7 @@ func TestFailedCleanupDoesNotRepeatFinalizers(t *testing.T) {
 				t.Fatalf("History = %v, %v; want the run's record from its manifest", he, err)
 			}
 			restore()
-			if _, err := s.ensureHistory(ctx, version, mustManifest(t, s, version)); err != nil {
+			if err := s.ensureHistory(ctx, version, mustManifest(t, s, version)); err != nil {
 				t.Fatalf("the archive loop's history repair: %v", err)
 			}
 			if _, err := s.readHistory(ctx, version); err != nil {

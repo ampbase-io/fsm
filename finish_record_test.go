@@ -384,3 +384,9 @@ func testResponsePresenceOf[W any](t *testing.T, b *backend, prefix string, firs
 		}
 	}
 }
+
+// sameResponse reports whether two recorded responses are the same, telling an empty response from
+// none, which bytes.Equal does not.
+func sameResponse(got, want []byte) bool {
+	return (got == nil) == (want == nil) && bytes.Equal(got, want)
+}

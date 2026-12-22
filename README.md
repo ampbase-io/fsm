@@ -387,7 +387,7 @@ come from the global tracer provider.
 | `fsm.lease.renewals` | counter | `fsm.lease.result` |
 | `fsm.queue.depth` | gauge | `fsm.queue` |
 | `fsm.queue.commits` | counter | `fsm.queue` |
-| `fsm.archive.markers` | counter | `fsm.archive.result` (`compacted`, `redundant`, `live`, `contended`, `withheld`, `missing`, `unknown`, `failed`) |
+| `fsm.archive.markers` | counter | `fsm.archive.result` (`compacted`, `redundant`, `live`, `contended`, `missing`, `unknown`, `failed`) |
 | `fsm.archive.oldest_due` (s) | gauge | |
 | `fsm.run.cleanup.failures` | counter | `fsm.cleanup.step` (`lock`, `cancel_sentinel`, `history`, `completion_entry`, `child_link`, `queue_slot`) |
 
@@ -403,8 +403,7 @@ same passes that repair a crash at that point.
 The object backend's archive pass counts every marker of a finished run that is past
 `ArchiveRetention` by what it made of it. `compacted` is a run archived; `redundant` a marker that
 was no longer needed. The rest stay and are visited again: `live` and `contended` settle by
-themselves, `withheld` is a run whose archival would lose the last response a halted run recorded,
-and `missing`, `unknown` and `failed` are logged as errors. `fsm.archive.oldest_due` is how long the
+themselves, and `missing`, `unknown` and `failed` are logged as errors. `fsm.archive.oldest_due` is how long the
 oldest marker has been due; one that keeps growing means the pass is behind, or cannot process it.
 
 A transition can run for hours, so the duration histograms carry explicit bucket advice up to

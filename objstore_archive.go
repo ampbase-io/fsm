@@ -1,7 +1,6 @@
 package fsm
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -65,8 +64,6 @@ const (
 	// The manifest changed under the pass, which is a peer archiving the same run. Kept for the
 	// next visit to delete.
 	archiveContended archiveResult = "contended"
-	// Archiving the run would change what RunResult answers. Kept, with its manifest and events.
-	archiveWithheld archiveResult = "withheld"
 	// No manifest under the run's version, a marker or a manifest this version cannot make sense
 	// of, and a step that failed. Kept, and logged at Error.
 	archiveMissing archiveResult = "missing"
@@ -118,9 +115,6 @@ func (s *objectStore) runArchive(ctx context.Context) {
 	}
 	if len(pass.results) > 0 {
 		s.logger.InfoContext(ctx, "archive: visited finished runs past retention", "results", pass.results, "complete", done)
-	}
-	if n := pass.results[archiveWithheld]; n > 0 {
-		s.logger.WarnContext(ctx, "archive: kept runs whose history lacks the result their manifest holds", "count", n)
 	}
 }
 
@@ -264,8 +258,7 @@ func (s *objectStore) dropMarker(ctx context.Context, m archiveMarker, result ar
 // entry before the link, and the compact record before the marker, which until then brings the next
 // pass back to whatever this one left undone.
 func (s *objectStore) compactRun(ctx context.Context, m archiveMarker, manifest *fsmv1.RunManifest, etag string) (archiveResult, error) {
-	history, err := s.ensureHistory(ctx, m.version, manifest)
-	if err != nil {
+	if err := s.ensureHistory(ctx, m.version, manifest); err != nil {
 		return archiveFailed, err
 	}
 
@@ -281,11 +274,6 @@ func (s *objectStore) compactRun(ctx context.Context, m archiveMarker, manifest 
 	}
 	if err := s.deleteObject(ctx, s.cancelKey(m.version)); err != nil {
 		return archiveFailed, err
-	}
-
-	// After the repairs above, which are owed to a run whether or not it can be archived.
-	if losesResult(manifest, history) {
-		return archiveWithheld, nil
 	}
 
 	// TODO(scale): deletePrefix deletes one key per round trip; a very event-heavy run could use an
@@ -305,15 +293,6 @@ func (s *objectStore) compactRun(ctx context.Context, m archiveMarker, manifest 
 		return archiveFailed, err
 	}
 	return s.dropMarker(ctx, m, archiveCompacted)
-}
-
-// losesResult reports whether archiving the run would change what RunResult answers for it: from
-// then on that is history's response, and a halted run's last one is only in its manifest.
-//
-// TODO(row 9): a stop-gap, under which such a run is never archived. It goes, with archiveWithheld,
-// once every FINISH event carries the run's last recorded response.
-func losesResult(manifest *fsmv1.RunManifest, history *fsmv1.HistoryEvent) bool {
-	return !sameResponse(history.GetLastEvent().GetResponse(), manifest.GetLatestResponse())
 }
 
 // compactRecord is what is kept of an archived run's manifest, for good: which run it was, the two
@@ -337,35 +316,28 @@ func compactRecord(m *fsmv1.RunManifest) *fsmv1.RunManifest {
 	}
 }
 
-// sameResponse reports whether two recorded responses are the same, telling an empty response from
-// none, which bytes.Equal does not.
-func sameResponse(got, want []byte) bool {
-	return (got == nil) == (want == nil) && bytes.Equal(got, want)
-}
-
 // ensureHistory verifies the run's durable history record exists, reconstructing it from the
 // manifest and the FINISH event it points at when a finish that crashed after the manifest flip
 // but before the history write left it missing (the RFC's history-verify step, which repairs that
-// window for free), and returns it. It errors on a storage failure, on a record that is not one, and
+// window for free). It errors on a storage failure, on a record that is not one, and
 // when history is missing and cannot be rebuilt because the FINISH event is gone too, so the caller
 // leaves a run it cannot back up as it is.
-func (s *objectStore) ensureHistory(ctx context.Context, version ulid.ULID, manifest *fsmv1.RunManifest) (*fsmv1.HistoryEvent, error) {
+func (s *objectStore) ensureHistory(ctx context.Context, version ulid.ULID, manifest *fsmv1.RunManifest) error {
 	switch history, err := s.readHistory(ctx, version); {
 	case err == nil && history.GetLastEvent().GetType() != fsmv1.EventType_EVENT_TYPE_FINISH:
 		// An empty body parses, and is no reason to delete what the record could be rebuilt from.
-		return nil, fmt.Errorf("history of %s holds no finish event", version)
+		return fmt.Errorf("history of %s holds no finish event", version)
 	case err == nil:
-		return history, nil // already durable
+		return nil // already durable
 	case !errors.Is(err, ErrFsmNotFound):
-		return nil, err
+		return err
 	}
 
 	finishEvent, err := s.finishEventFromManifest(ctx, manifest)
 	if err != nil {
-		return nil, fmt.Errorf("reconstruct history for %s: %w", version, err)
+		return fmt.Errorf("reconstruct history for %s: %w", version, err)
 	}
-	history := historyFromManifest(manifest, finishEvent)
-	return history, s.writeHistory(ctx, version, history)
+	return s.writeHistory(ctx, version, historyFromManifest(manifest, finishEvent))
 }
 
 // finishEventFromManifest reads the FINISH event the terminal manifest points at, for history
