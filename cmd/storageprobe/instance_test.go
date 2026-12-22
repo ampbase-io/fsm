@@ -116,7 +116,7 @@ func eligible(next http.RoundTripper) http.RoundTripper {
 				return nil
 			}
 			resp := answered(http.StatusOK, "")
-			resp.Body = io.NopCloser(strings.NewReader(`<LocationConstraint xmlns="http://s3.amazonaws.com/doc/2006-03-01/">single</LocationConstraint>`))
+			resp.Body = io.NopCloser(strings.NewReader(`<LocationConstraint xmlns="http://s3.amazonaws.com/doc/2006-03-01/">iad</LocationConstraint>`))
 			return resp
 		},
 	}

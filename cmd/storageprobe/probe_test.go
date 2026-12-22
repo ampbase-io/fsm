@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/http/httptrace"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -306,6 +307,15 @@ func TestLocationVerdict(t *testing.T) {
 		{name: "global by its other name", here: "auto", there: "auto", want: misconfigured},
 		{name: "a dual-region pair", here: "iad,sjc", there: "iad,sjc", want: misconfigured},
 		{name: "no constraint at all", here: "", there: "", want: unclear},
+		{name: "a region of S3's", here: "eu-west-1", there: "eu-west-1", want: passes, says: "a single region"},
+		{name: "S3's old name for a region", here: "EU", there: "EU", want: passes, says: "a single region"},
+		{name: "a location nobody documents", here: "apac", there: "apac", want: unclear, says: "not a location this probe knows"},
+		{name: "a region mistyped", here: "iadd", there: "iadd", want: unclear, says: "not a location this probe knows"},
+		{name: "a region in capitals", here: "IAD", there: "IAD", want: unclear, says: "not a location this probe knows"},
+		{name: "a region with a space", here: "iad ", there: "iad ", want: unclear, says: "not a location this probe knows"},
+		{name: "a geography mistyped", here: "us", there: "us", want: unclear, says: "not a location this probe knows"},
+		{name: "a blank", here: " ", there: " ", want: unclear, says: "not a location this probe knows"},
+		{name: "an unknown location against a known one", here: "iad", there: "iadd", want: fails},
 		{name: "the two regions disagree", here: "usa", there: "global", want: fails},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -320,6 +330,27 @@ func TestLocationVerdict(t *testing.T) {
 				t.Errorf("%q is described as %q, want %q in it", tc.here, detail, tc.says)
 			}
 		})
+	}
+}
+
+// TestUnknownLocationIsNotApproved gives a run on which every measurement passed a location
+// the probe does not know, and none at all: neither may be approved.
+func TestUnknownLocationIsNotApproved(t *testing.T) {
+	t.Parallel()
+
+	for _, location := range []string{"apac", "iadd", ""} {
+		d := approvable(t)
+		d.eligibility = locationType(locationVerdict(location, location))
+		if why := d.refusals(); !slices.ContainsFunc(why, func(why string) bool {
+			return strings.Contains(why, "location type is "+string(unclear))
+		}) {
+			t.Errorf("a run on a bucket whose location is %q is refused for %q", location, why)
+		}
+	}
+	d := approvable(t)
+	d.eligibility = locationType(locationVerdict("iad", "iad"))
+	if why := d.refusals(); len(why) != 0 {
+		t.Errorf("the same run on a single-region bucket is refused for %q", why)
 	}
 }
 
