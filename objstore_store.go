@@ -682,6 +682,7 @@ func (s *objectStore) commitFinish(ctx context.Context, run Run, token *acquisit
 		m.LatestEventKey = []byte(eventKey)
 		m.EventCount++
 		m.CompletionStamp = stamp
+		m.FinalState = event.GetState()
 		// The last COMPLETE may have failed to record its response here, which a run survives, so
 		// the FINISH has the last word on what RunResult answers.
 		if event.GetResponse() != nil {

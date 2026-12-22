@@ -128,8 +128,8 @@ message HistoryEvent {
   StateEvent last_event = 2;
 
   // reconstructed is a record rebuilt from the run's manifest alone, because its FINISH event was
-  // gone before the record was written. How the run ended and its response are exact. last_event has
-  // no signals the run left unread, and its state is the manifest's best account of it.
+  // gone before the record was written. It is the record that was lost, but for the signals the run
+  // left unread, which last_event does not have.
   bool reconstructed = 3;
 }
 

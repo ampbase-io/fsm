@@ -637,8 +637,8 @@ type HistoryEvent struct {
 	ActiveEvent *ActiveEvent           `protobuf:"bytes,1,opt,name=active_event,json=activeEvent,proto3" json:"active_event,omitempty"`
 	LastEvent   *StateEvent            `protobuf:"bytes,2,opt,name=last_event,json=lastEvent,proto3" json:"last_event,omitempty"`
 	// reconstructed is a record rebuilt from the run's manifest alone, because its FINISH event was
-	// gone before the record was written. How the run ended and its response are exact. last_event has
-	// no signals the run left unread, and its state is the manifest's best account of it.
+	// gone before the record was written. It is the record that was lost, but for the signals the run
+	// left unread, which last_event does not have.
 	Reconstructed bool `protobuf:"varint,3,opt,name=reconstructed,proto3" json:"reconstructed,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache

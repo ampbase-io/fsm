@@ -11,6 +11,7 @@ import (
 	fsmv1 "github.com/ampbase-io/fsm/gen/fsm/v1"
 
 	"connectrpc.com/connect"
+	"github.com/oklog/ulid/v2"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protoreflect"
 )
@@ -93,16 +94,27 @@ func TestReconstructedHistoryIsTheRecordLost(t *testing.T) {
 		})
 	}
 
-	t.Run("canceled before it began", func(t *testing.T) {
-		t.Parallel()
-		s := newLeaseHarness(t).store("node-a", 10*time.Second)
-		run := startRun(t, s, "lost")
-		recordTestSignal(t, s, run, "pause")
-		if err := s.cancelOwnedRun(ctx, run.token, &CancelError{Reason: "operator"}); err != nil {
-			t.Fatal(err)
-		}
-		check(t, s, run)
-	})
+	// Nothing keeps an FSM from naming a transition what a run canceled before it began is settled
+	// under, so the names cannot tell which of the two a run was.
+	for name, transitions := range map[string][]string{
+		"canceled before it began":                                      {"created", "done"},
+		"canceled before it began, with a transition of that name":      {"created", cancelBeforeExecState, "done"},
+		"canceled before it began, with a last transition of that name": {"created", cancelBeforeExecState},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			s := newLeaseHarness(t).store("node-a", 10*time.Second)
+			run := Run{ID: "lost", StartVersion: ulid.Make(), Action: "deploy", TypeName: "orderReq"}
+			if err := appendStartedWith(s, &run, &startRecord{Resource: []byte("{}"), Transitions: transitions}); err != nil {
+				t.Fatal(err)
+			}
+			recordTestSignal(t, s, run, "pause")
+			if err := s.cancelOwnedRun(ctx, run.token, &CancelError{Reason: "operator"}); err != nil {
+				t.Fatal(err)
+			}
+			check(t, s, run)
+		})
+	}
 }
 
 // TestReconstructionKeepsAHaltedRunsResponse: the manifest is where a halted run's last response is,
@@ -247,7 +259,7 @@ func TestReconstructionYieldsToARecord(t *testing.T) {
 func TestCompactRecordDecidesEveryField(t *testing.T) {
 	dropped := []protoreflect.Name{
 		// In the history record.
-		"resource", "transitions", "latest_response", "start_event_key", "delay_until", "run_after", "trace_context",
+		"resource", "transitions", "latest_response", "final_state", "start_event_key", "delay_until", "run_after", "trace_context",
 		// Of a run in progress.
 		"completed_states", "retry_count", "latest_event_key", "event_count", "iterations", "consumed_signals", "updated_at",
 		// Of the run's owner: an archived run has none.

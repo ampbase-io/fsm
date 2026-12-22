@@ -149,6 +149,7 @@ message RunManifest {
   HaltKind halt_kind = 28;       // Classifies error
   map<string, uint32> iterations = 29;  // Completed iterations of each repeated transition
   int64  completion_stamp = 34;  // Set on FINISH; names the run's marker under archive-due/
+  string final_state = 36;      // Set on FINISH; the state its event recorded
 }
 ```
 

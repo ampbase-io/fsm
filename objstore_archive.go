@@ -376,24 +376,13 @@ func reconstructedFinish(m *fsmv1.RunManifest) *fsmv1.StateEvent {
 		Id:           m.GetResourceId(),
 		ResourceType: m.GetResourceType(),
 		Action:       m.GetAction(),
-		State:        settledState(m),
+		State:        m.GetFinalState(),
 		Error:        m.GetError(),
 		HaltKind:     m.GetHaltKind(),
 		ErrorState:   m.GetErrorState(),
 		Response:     m.GetLatestResponse(),
 		RunVersion:   m.GetRunVersion(),
 	}
-}
-
-// settledState is the state a finished run's FINISH recorded: its last transition, or, for a run
-// canceled before it began, the label it was settled under.
-func settledState(m *fsmv1.RunManifest) string {
-	transitions := m.GetTransitions()
-	settled := m.GetErrorState() == cancelBeforeExecState && !slices.Contains(transitions, cancelBeforeExecState)
-	if settled || len(transitions) == 0 {
-		return m.GetErrorState()
-	}
-	return transitions[len(transitions)-1]
 }
 
 // finishEventFromManifest reads the FINISH event the terminal manifest points at. The error is
