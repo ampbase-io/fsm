@@ -705,8 +705,8 @@ func TestInitializationRequests(t *testing.T) {
 }
 
 // TestFormat1StoreIsRefused starts a manager on what a format 1 build stored: a finished run and
-// one that was still running. testdata/format1.json was written by the library as it stood at
-// 113d4f2, the last commit whose object store kept no format record.
+// one that was still running. testdata/format1.json was written by the library as of v0.1.0, whose
+// object store keeps no format record.
 func TestFormat1StoreIsRefused(t *testing.T) {
 	t.Parallel()
 

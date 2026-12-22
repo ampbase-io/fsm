@@ -114,8 +114,8 @@ backend's distributed-execution design is the active work.
   given one by a conditional create. A create that did not succeed settles nothing — the record,
   read again, says who won — and neither does a listing with objects in it, which may be a peer's
   record. Only a permanent refusal wraps `ErrStorageFormat`; storage that failed or did not answer
-  within the check's deadline does not. `testdata/format1.json` is what a real format 1 store
-  wrote: never regenerate it with a later build.
+  within the check's deadline does not. `testdata/format1.json` is what v0.1.0 wrote:
+  never regenerate it with a later build.
 - `coordinate.go` — the lease-coordinated background loop (`leaseCoordinator`): heartbeat
   (extend leases, sweep for lost leases and cancels), jittered claim pass, event-driven wakeups.
   The sweep (`cancelUnleased`) stops a run whose own FINISH ended its lease too, being unable to
