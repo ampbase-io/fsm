@@ -1359,11 +1359,12 @@ func (s *boltStore) unfinished(version ulid.ULID) (bool, error) {
 		cursor := tx.Bucket(activeBucket).Cursor()
 		for k, v := cursor.First(); k != nil && !found; k, v = cursor.Next() {
 			var active fsmv1.ActiveEvent
-			if err := proto.Unmarshal(v, &active); err != nil {
-				unread = fmt.Errorf("unmarshal active event %s: %w", k, err)
+			var named ulid.ULID
+			if err := errors.Join(proto.Unmarshal(v, &active), named.UnmarshalText(active.GetStartVersion())); err != nil {
+				unread = fmt.Errorf("read active event %s: %w", k, err)
 				continue
 			}
-			found = string(active.GetStartVersion()) == version.String()
+			found = named == version
 		}
 		return nil
 	})

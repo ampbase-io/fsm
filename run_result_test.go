@@ -313,16 +313,18 @@ func TestRunResultBeforeTheFinish(t *testing.T) {
 	}
 
 	// Nor does another run's entry that cannot be read hide it, though it leaves an unknown run unsettled.
-	if err := s.db.Update(func(tx *bbolt.Tx) error {
-		return tx.Bucket(activeBucket).Put([]byte("a"), []byte("\xff"))
-	}); err != nil {
-		t.Fatal(err)
-	}
-	if result, err := s.RunResult(ctx, run.StartVersion); err != nil || result != nil {
-		t.Errorf("beside a damaged entry RunResult = %q, %v; want none and no error", result, err)
-	}
-	if result, err := s.RunResult(ctx, ulid.Make()); err == nil || errors.Is(err, ErrFsmNotFound) {
-		t.Errorf("RunResult of an unknown run beside a damaged entry = %q, %v; want the failure to read it", result, err)
+	for damage, value := range map[string]string{"no message": "\xff", "no version": ""} {
+		if err := s.db.Update(func(tx *bbolt.Tx) error {
+			return tx.Bucket(activeBucket).Put([]byte("a"), []byte(value))
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if result, err := s.RunResult(ctx, run.StartVersion); err != nil || result != nil {
+			t.Errorf("beside an entry with %s RunResult = %q, %v; want none and no error", damage, result, err)
+		}
+		if result, err := s.RunResult(ctx, ulid.Make()); err == nil || errors.Is(err, ErrFsmNotFound) {
+			t.Errorf("beside an entry with %s RunResult of an unknown run = %q, %v; want the failure to read it", damage, result, err)
+		}
 	}
 
 	// Nor is one a restart, or a resume that failed, left out of the index.
