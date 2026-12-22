@@ -262,10 +262,13 @@ from then on refuses starts with `fsm.ErrNodeSuperseded` until it is restarted u
 `Start` returns `fsm.ErrNodeUnregistered` in the moments a node declared dead takes to register
 again; it is safe to retry. Both refuse every start alike, queued ones and those over the RPC
 included, before anything is written. The RPC answers them, and a start on a `Manager` that has shut
-down, with `unavailable`, and another worker can take the same request. The records are the objects under `nodes/` and `nodes-epoch`, and no S3
-lifecycle rule may expire them: with `nodes-epoch` gone, a node whose own record is not there does
-not start. `fsm.object_storage.violations` counts objects no version of the library writes, which
-it leaves alone for an operator.
+down, with `unavailable`, and another worker can take the same request. The records are the objects
+under `nodes/` and `nodes-epoch`, and no S3 lifecycle rule may expire them: with `nodes-epoch` gone,
+a node whose own record is not there does not start. `fsm.object_storage.violations` counts objects
+no version of the library writes, which it leaves alone for an operator. A run whose manifest is
+one, under kind `ownership`, is stopped with `fsm.ErrLeaseLost` by the node executing it, and no
+node takes it until the object is repaired: until then it stays active, waits on it do not end, a
+cancel is not applied, and a run that holds its id goes on holding it.
 
 A run whose persisted request no longer decodes with the registered definition cannot be
 resumed. The node that fails it releases the run and leaves it for ten lease timeouts (five

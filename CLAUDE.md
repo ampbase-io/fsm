@@ -33,8 +33,10 @@ backend's distributed-execution design is the active work.
   record is fenced at that epoch or carries a later one, and an expired record is not a death until
   the claimant's own fencing write lands. A missing, unusable or earlier record, and any ownership
   the validity table (`invalidOwnership`, `claimable`) does not name, is a violation: reported,
-  counted, claimed by nobody, never written over. Epochs come from `nodes-epoch` alone, whose write
-  must be acknowledged. Neither may be deleted or expired.
+  counted, claimed by nobody, never written over — its own node included: every write to an
+  unfinished manifest asks `checkOwnership`, and a holder that meets one loses the lease and gives
+  back its queue slot (`endFenced`), since no node will take the run. Epochs come from `nodes-epoch`
+  alone, whose write must be acknowledged. Neither may be deleted or expired.
 - **The object-storage event log is the source of truth.** The bus is an accelerator: publish
   only after the durable write, never block a transition, tolerate dropped events. `owner_node`
   is a node identity, never a routable address — there is no worker-to-worker RPC in the design.
