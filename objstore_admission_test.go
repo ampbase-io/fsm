@@ -380,3 +380,137 @@ func TestReadmissionAsksTheManifest(t *testing.T) {
 		})
 	}
 }
+
+// TestLostLeaseLeavesItsQueue verifies a run whose lease this node lost keeps its queue slot until
+// the run's goroutine has returned, and not longer: the node claims it again at once.
+func TestLostLeaseLeavesItsQueue(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	t.Run("executing", func(t *testing.T) {
+		t.Parallel()
+		h := newNodeHarness(t)
+		run := h.admitted("lost")
+		loseNode(t, h.self)
+		if jobs := h.roster(); len(jobs) != 1 {
+			t.Fatalf("the roster is %v while the run may still execute", jobs)
+		}
+		h.self.endExecution(run.token)
+		if jobs := h.roster(); len(jobs) != 0 {
+			t.Errorf("the roster is %v after the run returned", jobs)
+		}
+	})
+	t.Run("never dispatched", func(t *testing.T) {
+		t.Parallel()
+		h := newNodeHarness(t)
+		startQueuedRun(t, h.peer, "lost", "deploys")
+		claimed := h.claim()
+		if len(claimed) != 1 {
+			t.Fatalf("claimed %v, want the run", claimed)
+		}
+		loseNode(t, h.self)
+		if h.self.beginExecution(claimed[0].resource.token) {
+			t.Fatal("a lost lease began an execution")
+		}
+		if jobs := h.roster(); len(jobs) != 0 {
+			t.Errorf("the roster is %v after the dispatch was refused", jobs)
+		}
+	})
+	t.Run("held", func(t *testing.T) {
+		t.Parallel()
+		h := newNodeHarness(t)
+		run := h.admitted("held")
+		if h.self.beginExecution(run.token) {
+			t.Fatal("one lease began two executions")
+		}
+		h.self.endExecution(run.token)
+		if jobs := h.roster(); len(jobs) != 1 {
+			t.Errorf("the roster is %v, want the held run's entry", jobs)
+		}
+		h.self.heartbeatQueues(ctx)
+	})
+}
+
+// TestClaimSparesHeldAdmissions verifies a claim that finds this node's own entries late, as one
+// late in a long pass does, does not reclaim them for the run it is claiming.
+func TestClaimSparesHeldAdmissions(t *testing.T) {
+	t.Parallel()
+	h := newNodeHarness(t)
+	run := h.admitted("held")
+	h.rewriteRoster(func(q *fsmv1.QueueFile) { q.Capacity, q.Jobs[0].Heartbeat = 1, 1 })
+	startQueuedRun(t, h.peer, "waiting", "deploys")
+	if claimed := h.claim(); len(claimed) != 0 {
+		t.Errorf("claimed %v over the queue's capacity", claimed)
+	}
+	if jobs := h.roster(); len(jobs) != 1 || string(jobs[0].GetAdmission()) != string(h.self.admissionOf(acquisitionFor(run))) {
+		t.Errorf("the roster is %v, want the held run's entry", jobs)
+	}
+}
+
+// TestFullQueueIsAskedOnce verifies a queue that refused one run is not asked about the others.
+func TestFullQueueIsAskedOnce(t *testing.T) {
+	t.Parallel()
+	h := newNodeHarness(t)
+	h.admitted("evicted-1")
+	h.admitted("evicted-2")
+	h.rewriteRoster(func(q *fsmv1.QueueFile) { evict(q); q.Capacity = 0 })
+	sent := h.sentBy(func() { h.self.heartbeatQueues(context.Background()) })
+	if len(sent) != 3 || sent[0] != getRoster || sent[2] != getRoster {
+		t.Errorf("the heartbeat sent %q, want one renewal and one run asked about", sent)
+	}
+	if got, want := h.queueMetrics(), (queueMetrics{unadmitted: 2, lost: 2, refused: 1}); got != want {
+		t.Errorf("counted %+v, want %+v", got, want)
+	}
+}
+
+// TestReadmissionWaitsForRenewals verifies every queue is renewed before a run of any is admitted
+// again.
+func TestReadmissionWaitsForRenewals(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	s := newNodeHarness(t)
+	s.self.queues = map[string]int{"deploys": 4, "builds": 1}
+	run := s.admitted("evicted")
+	other := startQueuedRun(t, s.peer, "other", "builds")
+	s.claim()
+	s.rewriteRoster(evict)
+	if tokenOf(s.self, other.StartVersion) == nil {
+		t.Fatal("the other queue's run was not claimed")
+	}
+	const getBuilds, putBuilds = "GET fsm/queues/builds", "PUT fsm/queues/builds"
+	// Map order decides which queue is first, so a few ticks see both.
+	for range 12 {
+		s.rewriteRoster(evict)
+		sent := s.sentBy(func() { s.self.heartbeatQueues(ctx) })
+		read, renewed := slices.Index(sent, getRun(run)), slices.Index(sent, putBuilds)
+		if read < 0 || renewed < 0 || read < renewed || !slices.Contains(sent, getBuilds) {
+			t.Fatalf("the heartbeat sent %q, want builds renewed before the run is read", sent)
+		}
+	}
+}
+
+// TestStoppedPassClaimsNoMore verifies a claim pass whose context has ended leaves the entries it
+// has yet to come to, instead of asking about each on a context of its own.
+func TestStoppedPassClaimsNoMore(t *testing.T) {
+	t.Parallel()
+	h := newNodeHarness(t)
+	for _, id := range []string{"a", "b", "c"} {
+		startQueuedRun(t, h.peer, id, "deploys")
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	h.next(getRoster, after(cancel))
+	sent := h.sentBy(func() {
+		if _, err := h.self.claimRuns(ctx, []fsmKey{deployKey}); err != nil {
+			t.Errorf("claiming: %v", err)
+		}
+	})
+	rosters := 0
+	for _, name := range sent {
+		if name == getRoster {
+			rosters++
+		}
+	}
+	if rosters > 2 {
+		t.Errorf("the stopped pass read the roster %d times: %q", rosters, sent)
+	}
+}

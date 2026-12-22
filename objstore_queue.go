@@ -209,6 +209,19 @@ func (s *objectStore) admissionOf(token *acquisition) []byte {
 	return token.admission
 }
 
+// heldAdmissions is the identities of the admissions this node's leases have.
+func (s *objectStore) heldAdmissions() map[string]struct{} {
+	s.leaseMu.Lock()
+	defer s.leaseMu.Unlock()
+	held := map[string]struct{}{}
+	for _, l := range s.leases {
+		if l.state.held() && l.token.admission != nil {
+			held[string(l.token.admission)] = struct{}{}
+		}
+	}
+	return held
+}
+
 // dropAdmission forgets id once it is known to be on no roster, unless token has a later one.
 func (s *objectStore) dropAdmission(token *acquisition, id []byte) {
 	s.leaseMu.Lock()
@@ -281,20 +294,39 @@ func (s *objectStore) heartbeatQueues(ctx context.Context) {
 	}
 	defer s.end()
 	held := byQueue(maps.Values(s.snapshotOwned()))
+	renewed := make(map[string][]*acquisition, len(held))
 	for name, tokens := range held {
-		if err := s.renewAdmissions(ctx, name, tokens); err != nil {
-			if !errors.Is(err, context.Canceled) {
-				s.logger.ErrorContext(ctx, "failed to heartbeat queue roster", "error", err, "queue", name)
-			}
-			continue
+		switch err := s.renewAdmissions(ctx, name, tokens); {
+		case err == nil:
+			renewed[name] = tokens
+		case !errors.Is(err, context.Canceled):
+			s.logger.ErrorContext(ctx, "failed to heartbeat queue roster", "error", err, "queue", name)
 		}
+	}
+	// Every queue is renewed before any run is admitted again, which takes requests for each run
+	// and could keep another queue's entries waiting until they are stale.
+	s.readmitAll(ctx, renewed)
+	s.reportUnadmitted(ctx, held)
+}
+
+// readmitAll asks for a new admission for each run that has none, until a queue has refused one:
+// it would refuse the others too. It starts none once it has taken a heartbeat period, since
+// whatever else the caller does each period waits for it, and leaves the rest to the next.
+func (s *objectStore) readmitAll(ctx context.Context, byName map[string][]*acquisition) {
+	deadline := time.Now().Add(s.cfg.heartbeatPeriod())
+	for name, tokens := range byName {
 		for _, token := range tokens {
-			if s.admissionOf(token) == nil {
-				s.readmit(ctx, name, token)
+			if s.admissionOf(token) != nil {
+				continue
+			}
+			if ctx.Err() != nil || time.Now().After(deadline) {
+				return
+			}
+			if !s.readmit(ctx, name, token) {
+				break
 			}
 		}
 	}
-	s.reportUnadmitted(ctx, held)
 }
 
 // renewAdmissions refreshes the entries of the admissions tokens hold, reclaims the stale ones of
@@ -304,7 +336,7 @@ func (s *objectStore) renewAdmissions(ctx context.Context, name string, tokens [
 	gone := map[*acquisition][]byte{}
 	roster, err := s.casQueue(ctx, name, func(q *fsmv1.QueueFile) error {
 		clear(gone)
-		now, changed := time.Now().UnixMilli(), false
+		now, changed := time.Now().UnixMilli(), s.reclaimStaleJobs(q)
 		for _, token := range tokens {
 			id := s.admissionOf(token)
 			if id == nil || !s.holds(token) {
@@ -317,8 +349,7 @@ func (s *objectStore) renewAdmissions(ctx context.Context, name string, tokens [
 			}
 			job.Heartbeat, changed = now, true
 		}
-		// After this node's own are fresh: late is not lost while nobody has reclaimed them.
-		if !s.reclaimStaleJobs(q) && !changed {
+		if !changed {
 			return errQueueNoChange
 		}
 		return nil
@@ -347,14 +378,15 @@ func (s *objectStore) renewAdmissions(ctx context.Context, name string, tokens [
 // lease is asked for on every attempt of the write, which the identity is recorded before, and once
 // more after it. The last is for a FINISH that read the roster before this entry was on it, found
 // nothing to remove and wrote nothing, which leaves this write to land on the roster it read.
-func (s *objectStore) readmit(ctx context.Context, name string, token *acquisition) {
+// It reports false when the queue had no room.
+func (s *objectStore) readmit(ctx context.Context, name string, token *acquisition) bool {
 	manifest, _, err := s.getManifest(ctx, token.version)
 	switch {
 	case err != nil:
 		s.logger.ErrorContext(ctx, "failed to read a run to admit again", "error", err, versionAttr(token.version), "queue", name)
-		return
+		return true
 	case manifestTerminal(manifest), s.checkFence(manifest, token) != nil:
-		return
+		return true
 	}
 	id := s.mintAdmission(token)
 	verdict, err := s.admit(ctx, name, token.version, id, func() error {
@@ -372,20 +404,21 @@ func (s *objectStore) readmit(ctx context.Context, name string, token *acquisiti
 		if err := s.removeAdmissions(ctx, name, [][]byte{id}); err != nil {
 			s.logger.ErrorContext(ctx, "failed to release queue slot", "error", err, versionAttr(token.version), "queue", name)
 		}
-		return
+		return true
 	}
 	switch {
 	case err != nil:
 		// Unanswered: the identity stays, and the next heartbeat finds its entry or does not.
 		s.logger.ErrorContext(ctx, "failed to admit an executing run again", "error", err, versionAttr(token.version), "queue", name)
-		return
+		return true
 	case verdict == admissionGranted:
 		s.logger.InfoContext(ctx, "executing run admitted to its queue again", versionAttr(token.version), "queue", name)
-		return
+		return true
 	case verdict == admissionFull:
 		s.instruments.readmissionRefused(ctx, name)
 	}
 	s.dropAdmission(token, id)
+	return verdict != admissionFull
 }
 
 // reportUnadmitted records how many of the runs held have no admission, for each queue, and a last
@@ -422,7 +455,9 @@ func (s *objectStore) reportUnadmitted(ctx context.Context, held map[string][]*a
 
 // reclaimStaleJobs drops roster entries whose heartbeat is older than the lease timeout — the slots
 // of nodes that died or lost the run — and reports whether any were removed. Staleness uses the
-// lease timeout so a job and its owner's registration expire together on a crash.
+// lease timeout so a job and its owner's registration expire together on a crash. An entry of a run
+// this node holds is never one of them: late is not lost while nobody else has reclaimed it, and a
+// claim pass that outlasts the timeout must not admit another run in its place.
 //
 // Staleness is a local-clock liveness heuristic, as a node's expiry is, and nothing fences the
 // holder of a reclaimed slot: it finds out at its next heartbeat. So a node whose clock runs far ahead
@@ -432,10 +467,11 @@ func (s *objectStore) reportUnadmitted(ctx context.Context, held map[string][]*a
 // rests on the epoch CAS; only the concurrency count is heuristic).
 func (s *objectStore) reclaimStaleJobs(q *fsmv1.QueueFile) bool {
 	cutoff := time.Now().Add(-s.cfg.leaseTimeout()).UnixMilli()
+	mine := s.heldAdmissions()
 	kept := q.Jobs[:0]
 	removed := false
 	for _, job := range q.Jobs {
-		if job.GetHeartbeat() < cutoff {
+		if _, held := mine[string(job.GetAdmission())]; job.GetHeartbeat() < cutoff && !held {
 			removed = true
 			continue
 		}

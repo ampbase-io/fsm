@@ -285,17 +285,36 @@ func (s *objectStore) forgetDeletedSignals(token *acquisition, ids []string) {
 // hold or whose run a goroutine is already executing.
 func (s *objectStore) beginExecution(f fenceable) bool {
 	token := acquisitionOf(f)
-	return token != nil && s.advance(token, executionBegun)
+	if token == nil {
+		return false
+	}
+	if s.advance(token, executionBegun) {
+		return true
+	}
+	s.leaveLost(token)
+	return false
 }
 
 // endExecution gives the goroutine's hold back. A lease still held stays held: the goroutine of
-// a run stopped at shutdown returns before Close releases it.
+// a run stopped at shutdown returns before Close releases it. One that was lost has kept its queue
+// slot until now, while the run could still be executing.
 func (s *objectStore) endExecution(f fenceable) {
 	token := acquisitionOf(f)
 	if token == nil {
 		return
 	}
+	s.leaveLost(token)
 	s.advance(token, executionEnded)
+}
+
+// leaveLost gives back the queue admission of a lease that ended with nobody to release it. This
+// node's own next claim of the run would otherwise be refused by the entry until it is stale.
+func (s *objectStore) leaveLost(token *acquisition) {
+	if token.queue == "" || s.admissionOf(token) == nil || s.holds(token) || s.begin() != nil {
+		return
+	}
+	defer s.end()
+	s.leaveUnclaimed(token.queue, token)
 }
 
 func (s *objectStore) snapshotOwned() map[ulid.ULID]*acquisition {
@@ -599,6 +618,10 @@ func (s *objectStore) claimLocks(ctx context.Context, typeName string, registere
 	// At most one claim per lock, so the scan bounds the result exactly.
 	claimed := make([]claimedRun, 0, len(entries))
 	for _, e := range entries {
+		if ctx.Err() != nil {
+			// What was won is still returned, for the Manager to run or give back.
+			break
+		}
 		key := fsmKey{typeName: typeName, action: e.action}
 		if _, ok := registered[key]; !ok {
 			continue
@@ -692,8 +715,8 @@ func (s *objectStore) claimQueued(ctx context.Context, key fsmKey, e lockEntry, 
 	return claimedRun{}, false
 }
 
-// leaveUnclaimed gives back the admission of a claim that did not take its run, or may have been
-// admitted without knowing it. It has a context of its own: a shutdown can be what ended the claim.
+// leaveUnclaimed gives back the admission of an acquisition that does not hold its run: a claim that
+// did not take it, or may have been admitted without knowing it, or a lease that was lost. It has a context of its own: a shutdown can be what ended the claim.
 func (s *objectStore) leaveUnclaimed(queue string, r *acquisition) {
 	ctx, cancel := context.WithTimeout(context.Background(), leaseReleaseTimeout)
 	defer cancel()
