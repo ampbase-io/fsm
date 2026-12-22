@@ -1211,16 +1211,18 @@ func (s *boltStore) RunResult(ctx context.Context, runVersion ulid.ULID) ([]byte
 
 	// A run without a record may be unfinished: still going, waiting to be resumed, or canceled before
 	// it began, when cancelPending releases its waiters ahead of its FINISH.
-	switch unfinished, err := s.unfinished(runVersion); {
-	case err != nil:
-		return nil, err
-	case unfinished:
+	unfinished, scanErr := s.unfinished(runVersion)
+	if unfinished {
 		return nil, nil
 	}
 
 	// It may have finished since the first read. FINISH writes the record as it drops the run's ACTIVE
-	// entry, which makes this read conclusive.
-	return responseFromHistory(s.History(ctx, runVersion))
+	// entry, so a record found now is the answer, whatever kept the entries from being read.
+	result, err = responseFromHistory(s.History(ctx, runVersion))
+	if scanErr != nil && errors.Is(err, ErrFsmNotFound) {
+		return nil, scanErr
+	}
+	return result, err
 }
 
 // unfinished reports whether an ACTIVE entry names the run. It reads them all, their keys being by
