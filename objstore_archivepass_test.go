@@ -259,7 +259,7 @@ func TestArchiveCompactionLosesItsAnswer(t *testing.T) {
 }
 
 // TestArchiveKeepsWhatRunResultAnswers: archival changes neither what RunResult nor what History
-// answers for a run, however it ended. A run it would change it for is left whole.
+// answers for a run, however it ended.
 func TestArchiveKeepsWhatRunResultAnswers(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
@@ -270,15 +270,14 @@ func TestArchiveKeepsWhatRunResultAnswers(t *testing.T) {
 		// recorded is the response of the run's COMPLETE, and final its FINISH's.
 		recorded, final []byte
 		cause           error
-		want            archiveResult
 	}{
-		{"succeeded", []byte("w"), []byte("w"), nil, archiveCompacted},
-		{"succeeded with an empty response", []byte{}, []byte{}, nil, archiveCompacted},
-		{"succeeded with none", nil, nil, nil, archiveCompacted},
-		{"halted with none", nil, nil, boom, archiveCompacted},
-		{"halted after a response", []byte("w"), nil, boom, archiveWithheld},
-		{"halted after an empty response", []byte{}, nil, boom, archiveWithheld},
-		{"its manifest behind its FINISH", nil, []byte("w"), nil, archiveWithheld},
+		{"succeeded", []byte("w"), []byte("w"), nil},
+		{"succeeded with an empty response", []byte{}, []byte{}, nil},
+		{"succeeded with none", nil, nil, nil},
+		{"halted with none", nil, nil, boom},
+		{"halted after a response", []byte("w"), []byte("w"), boom},
+		{"halted after an empty response", []byte{}, []byte{}, boom},
+		{"its manifest behind its FINISH", nil, []byte("w"), nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -308,12 +307,8 @@ func TestArchiveKeepsWhatRunResultAnswers(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			objects := len(listed(t, s, s.key("")))
-			if got, err := visit(s, markerOf(t, s, run.StartVersion)); got != tc.want || err != nil {
-				t.Fatalf("the pass made %q of the marker, %v; want %q", got, err, tc.want)
-			}
-			if left := len(listed(t, s, s.key(""))); tc.want == archiveWithheld && left != objects {
-				t.Errorf("a run that is kept went from %d objects to %d", objects, left)
+			if got, err := visit(s, markerOf(t, s, run.StartVersion)); got != archiveCompacted || err != nil {
+				t.Fatalf("the pass made %q of the marker, %v; want %q", got, err, archiveCompacted)
 			}
 			if got, err := s.RunResult(ctx, run.StartVersion); err != nil || !sameResponse(got, result) {
 				t.Errorf("RunResult = %q, %v; it was %q", got, err, result)
@@ -322,46 +317,6 @@ func TestArchiveKeepsWhatRunResultAnswers(t *testing.T) {
 				t.Errorf("History = %v, %v; it was %v", got, err, history)
 			}
 		})
-	}
-}
-
-// TestArchiveRepairsWhatItWithholds: a run that is not archived still gets what its own cleanup left
-// to the pass.
-func TestArchiveRepairsWhatItWithholds(t *testing.T) {
-	t.Parallel()
-	ctx := context.Background()
-	s, wire := newLeaseHarness(t).wiredStore("node-a")
-	run := startChild(t, s, "child-1", ulid.Make())
-	if _, err := s.Append(ctx, run, &fsmv1.StateEvent{
-		Type: fsmv1.EventType_EVENT_TYPE_COMPLETE, Id: run.ID, ResourceType: run.TypeName,
-		Action: run.Action, State: "created", Response: []byte("w"),
-	}); err != nil {
-		t.Fatal(err)
-	}
-	recordTestSignal(t, s, run, "pause")
-	plantSentinel(t, s, run.StartVersion, "operator")
-	wire.refuse("PUT " + s.completionPrefix(run.Parent))
-	wire.refuse("DELETE " + s.cancelKey(run.StartVersion))
-	if err := finishWith(s, run, &CancelError{Reason: "operator"}); err != nil {
-		t.Fatal(err)
-	}
-	wire.allow()
-	ageRun(t, s, run.StartVersion, pastRetention)
-	events := listed(t, s, s.eventPrefix(run.ID, run.Action, run.StartVersion))
-
-	if got, err := visit(s, markerOf(t, s, run.StartVersion)); got != archiveWithheld || err != nil {
-		t.Fatalf("the pass made %q of the marker, %v; want %q", got, err, archiveWithheld)
-	}
-	for _, prefix := range []string{s.cancelKey(run.StartVersion), s.signalPrefix(run.StartVersion), s.childPrefix(run.Parent)} {
-		if left := listed(t, s, prefix); len(left) != 0 {
-			t.Errorf("the pass left %q", left)
-		}
-	}
-	if objectGone(t, s, s.completionKey(run.Parent, run.StartVersion)) {
-		t.Error("the pass did not record the child under its parent")
-	}
-	if left := listed(t, s, s.eventPrefix(run.ID, run.Action, run.StartVersion)); !slices.Equal(left, events) {
-		t.Errorf("the events of a run it keeps went from %q to %q", events, left)
 	}
 }
 

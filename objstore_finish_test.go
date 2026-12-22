@@ -291,3 +291,57 @@ func TestFinishCleanupAfterEviction(t *testing.T) {
 		t.Fatal("replacement cleanup left a finish registered")
 	}
 }
+
+// TestFinishRecordsAResponseItsCompleteLost verifies a run whose last COMPLETE never reached the
+// manifest, which the run goes on past, still answers with that transition's response: the FINISH
+// puts it there.
+func TestFinishRecordsAResponseItsCompleteLost(t *testing.T) {
+	ctx := context.Background()
+	for name, last := range map[string]error{"succeeded": nil, "halted": Abort(errors.New("boom"))} {
+		t.Run(name, func(t *testing.T) {
+			s3 := fake.NewS3(t)
+			cfg := &ObjectStorageConfig{Bucket: s3.Bucket(), Client: s3.Client(), WaitPollInterval: time.Millisecond, WaitPollMaxInterval: 10 * time.Millisecond}
+			quietLeases(cfg)
+			m, err := New(Config{ObjectStorage: cfg, NodeID: "node-1", Logger: slog.New(slog.DiscardHandler)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { m.Shutdown(5 * time.Second) })
+			s := m.store.(*objectStore)
+
+			const want = `{"Status":"second"}`
+			start, _, err := m.Register[orderReq, orderResp]("lost-complete").
+				Start("one", func(context.Context, *Request[orderReq, orderResp]) (*Response[orderResp], error) {
+					return NewResponse(&orderResp{Status: "first"}), nil
+				}).
+				To("two", func(_ context.Context, req *Request[orderReq, orderResp]) (*Response[orderResp], error) {
+					s3.SetFailPut(s.manifestKey(req.Run().StartVersion))
+					return NewResponse(&orderResp{Status: "second"}), nil
+				}).
+				To("three", func(_ context.Context, req *Request[orderReq, orderResp]) (*Response[orderResp], error) {
+					if got := mustManifest(t, s, req.Run().StartVersion).GetLatestResponse(); string(got) != `{"Status":"first"}` {
+						t.Errorf("the manifest's response = %q, want the COMPLETE to have failed", got)
+					}
+					s3.SetFailPut("")
+					return nil, last
+				}).
+				End("done").
+				Build(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			version, err := start(ctx, "lost-1", NewRequest(&orderReq{}, &orderResp{}))
+			if err != nil {
+				t.Fatal(err)
+			}
+			waitCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			defer cancel()
+			if err := m.Wait(waitCtx, version); !errors.Is(err, last) {
+				t.Fatalf("Wait = %v, want %v", err, last)
+			}
+			if result, err := m.RunResult(ctx, version); err != nil || string(result) != want {
+				t.Errorf("RunResult = %q, %v; want %q", result, err, want)
+			}
+		})
+	}
+}

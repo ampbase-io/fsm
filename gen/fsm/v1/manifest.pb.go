@@ -42,8 +42,8 @@ type RunManifest struct {
 	CompletedStates []string `protobuf:"bytes,11,rep,name=completed_states,json=completedStates,proto3" json:"completed_states,omitempty"`
 	// resource is the serialized request (the R in Request[R, W]).
 	Resource []byte `protobuf:"bytes,12,opt,name=resource,proto3" json:"resource,omitempty"`
-	// latest_response is the serialized response from the most recent COMPLETE event that carries
-	// one. It carries presence as StateEvent.response does: an empty response is not the absence
+	// latest_response is the serialized response from the most recent COMPLETE or FINISH event that
+	// carries one. It carries presence as StateEvent.response does: an empty response is not the absence
 	// of one. Manifests written before the field carried presence stored an empty response as
 	// absent and read as none supplied.
 	LatestResponse []byte            `protobuf:"bytes,13,opt,name=latest_response,json=latestResponse,proto3,oneof" json:"latest_response,omitempty"`

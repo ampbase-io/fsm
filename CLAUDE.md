@@ -132,9 +132,8 @@ backend's distributed-execution design is the active work.
   a record. Until the pass gets there `History` answers `ErrHistoryUnavailable`, never not-found. A
   manifest field is either copied by `compactRecord` or listed as dropped in its test: a new one
   takes a decision. `completed_at` is never written: a format 1 archive loop must find nothing due.
-  **Archiving a run must not change what `RunResult` or `History` answers for it.** A run whose
-  manifest holds a response its history lacks, as a halted run's does, therefore keeps its manifest,
-  events and marker (`losesResult`, a stop-gap), until its FINISH event carries that response.
+  **Archiving a run must not change what `RunResult` or `History` answers for it.** That
+  rests on every FINISH carrying the run's last response: history keeps it, the compact record does not.
 - `objstore_format.go` — the storage format check, `openFormat`: `newObjectStore` calls it once,
   before the first goroutine and any other write, so a refused store leaves nothing behind (keep
   anything that writes or spawns after it). One GET when there is a record; an empty prefix is
@@ -186,7 +185,9 @@ backend's distributed-execution design is the active work.
   A run's response is the last one a transition supplied: the COMPLETE event's `response` carries
   presence (`optional bytes`), as does the manifest's `latest_response`, so a response that
   marshals to no bytes replaces an earlier one and a transition that supplies none leaves it
-  standing. Nil means none supplied: `marshalResponse` is the one place a response is encoded and
+  standing. The finisher puts it on every FINISH, a halted run's included, and the FINISH CAS copies
+  it to the manifest, so `RunResult` and `History` answer the same before and after archival; a
+  response returned together with the halting error is not recorded. Nil means none supplied: `marshalResponse` is the one place a response is encoded and
   never returns nil. Test a response for nil, never for length, and in a test never with
   `bytes.Equal` alone (`sameResponse`).
   An append that finds the run finished under another event (`errRunSettled`) stops the run like a
