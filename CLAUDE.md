@@ -93,7 +93,8 @@ backend's distributed-execution design is the active work.
   gives the lease back** (`releaseManifest`, which hands back a terminal manifest it meets, then
   `endRelease`, held for `finishRetryInterval`) and reports `ErrLeaseLost` so `retry` does not
   re-run the finalizers in place. A reconciled winner skips `endRelease`: its queue slot is
-  `cleanUpFinished`'s to free, after its waiters are released. A settle (`run.unstarted`) only reads: the lease it holds may by then belong to an
+  `cleanUpFinished`'s to free, after its waiters are released. **No roster write comes between a
+  FINISH's verdict and its waiters**: any other attempt calls `decided` before it frees its slot. A settle (`run.unstarted`) only reads: the lease it holds may by then belong to an
   execution that began under it. A FINISH that does not serialize is given back on the
   failed-resume interval (`unrecordable`).
   Once a FINISH commits, nothing after it returns an error to the finisher, whose retry would run

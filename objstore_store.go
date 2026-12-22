@@ -572,7 +572,10 @@ func withoutIDs(ids, drop []string) []string {
 
 func (s *objectStore) appendFinish(ctx context.Context, run Run, event *fsmv1.StateEvent, eventKey string, eventBytes []byte) error {
 	finish := s.beginFinish(run.StartVersion)
-	defer s.settleFinish(run.StartVersion, finish)
+	// A waiter that meets a terminal manifest holds for this attempt until it is decided,
+	// so an attempt that did not win says so before it frees its queue slot.
+	decided := sync.OnceFunc(func() { s.settleFinish(run.StartVersion, finish) })
+	defer decided()
 
 	token := acquisitionFor(run)
 	if !s.holds(token) {
@@ -581,17 +584,19 @@ func (s *objectStore) appendFinish(ctx context.Context, run Run, event *fsmv1.St
 
 	manifest, err := s.commitFinish(ctx, run, token, event, eventKey, eventBytes)
 	if unconfirmed(err) {
-		manifest, err = s.reconcileFinish(ctx, run, token, eventKey, err)
+		manifest, err = s.reconcileFinish(ctx, run, token, eventKey, err, decided)
 	}
 	switch {
 	case errors.Is(err, ErrFsmNotFound):
 		s.logger.WarnContext(ctx, "manifest not found for finish event", versionAttr(run.StartVersion))
+		decided()
 		s.endSettled(ctx, token)
 		return nil
 	case errors.Is(err, ErrLeaseLost):
 		s.advance(token, leaseLost)
 		return err
 	case errors.Is(err, errRunSettled):
+		decided()
 		s.endSettled(ctx, token)
 		return err
 	case err != nil:
@@ -693,8 +698,9 @@ func unconfirmed(err error) bool {
 // given its lease back and reports it lost, and a settle reports why it failed.
 //
 // Only a release this call began is its to end. A winner's leaves the queue admission to
-// cleanUpFinished, which frees it once the waiters are released, as for any winner.
-func (s *objectStore) reconcileFinish(ctx context.Context, run Run, token *acquisition, eventKey string, cause error) (*fsmv1.RunManifest, error) {
+// cleanUpFinished, which frees it once the waiters are released, as for any winner. Any other
+// attempt has its verdict here, and calls decided before it frees its own.
+func (s *objectStore) reconcileFinish(ctx context.Context, run Run, token *acquisition, eventKey string, cause error, decided func()) (*fsmv1.RunManifest, error) {
 	ctx, cancel := context.WithTimeout(ctx, leaseReleaseTimeout)
 	defer cancel()
 
@@ -704,6 +710,7 @@ func (s *objectStore) reconcileFinish(ctx context.Context, run Run, token *acqui
 	case began && won:
 		s.advance(token, releaseEnded)
 	case began:
+		decided()
 		s.endRelease(ctx, token, settled, s.finishRetryInterval())
 	}
 

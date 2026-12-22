@@ -324,6 +324,96 @@ func TestReconciledFinishCompletesBeforeRoster(t *testing.T) {
 	}
 }
 
+// TestDecidedFinishFreesRoster verifies a FINISH that did not win frees the queue slot its lease
+// held, in one write, and that no waiter in its process is kept for that write: the attempt's
+// verdict is in once it knows it lost, gave the run back or found no manifest.
+func TestDecidedFinishFreesRoster(t *testing.T) {
+	const queue = "deploys"
+	winner := Abort(errors.New("the winner's outcome"))
+	// lost settles the run through a and hands back a second store that holds its lease.
+	lost := func(t *testing.T, a *objectStore, run Run) (*objectStore, Run) {
+		twin, loser := sameNodeStore(t, a, nil, run.StartVersion)
+		if err := finishWith(a, run, winner); err != nil {
+			t.Fatalf("the winning FINISH: %v", err)
+		}
+		mustAdmit(t, twin, queue, run.StartVersion, true)
+		return twin, loser
+	}
+	for _, tc := range []struct {
+		name string
+		// arrange returns the store and run whose FINISH will not win.
+		arrange func(t *testing.T, h *leaseHarness, a *objectStore, reads *manifestReads, run Run) (*objectStore, Run)
+		want    error
+		waited  error // what a waiter gets meanwhile, for a run that will not finish again
+	}{
+		{
+			name: "a loser told by its CAS",
+			arrange: func(t *testing.T, _ *leaseHarness, a *objectStore, _ *manifestReads, run Run) (*objectStore, Run) {
+				return lost(t, a, run)
+			},
+			want:   errRunSettled,
+			waited: winner,
+		},
+		{
+			name: "a loser told by the reconciling read",
+			arrange: func(t *testing.T, _ *leaseHarness, a *objectStore, reads *manifestReads, run Run) (*objectStore, Run) {
+				twin, loser := lost(t, a, run)
+				reads.arm(func(n int) bool { return n == 1 })
+				return twin, loser
+			},
+			want:   errRunSettled,
+			waited: winner,
+		},
+		{
+			name: "a run given back",
+			arrange: func(_ *testing.T, h *leaseHarness, a *objectStore, _ *manifestReads, run Run) (*objectStore, Run) {
+				failManifestPut(h.s3, 1)
+				return a, run
+			},
+			want: ErrLeaseLost,
+		},
+		{
+			name: "a run with no manifest",
+			arrange: func(t *testing.T, _ *leaseHarness, a *objectStore, _ *manifestReads, run Run) (*objectStore, Run) {
+				if err := a.deleteObject(context.Background(), a.manifestKey(run.StartVersion)); err != nil {
+					t.Fatalf("failed to delete the manifest: %v", err)
+				}
+				return a, run
+			},
+			waited: ErrFsmNotFound,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newLeaseHarness(t)
+			reads := &manifestReads{}
+			a := h.faultyStore("worker", nil, map[string]int{queue: 1}, reads)
+			s, run := tc.arrange(t, h, a, reads, executingQueuedRun(t, a, "decided-1", queue))
+
+			finished := make(chan error, 1)
+			held, puts := parkRosterPuts(h, s, queue)
+			go func() { finished <- finishWith(s, run, Abort(errors.New("not the outcome"))) }()
+			within(t, held.Arrived(), 5*time.Second, "the roster write")
+
+			if _, state := s.localFinish(run.StartVersion); state != finishUnknown {
+				t.Errorf("with the roster write in flight the attempt's finish is in state %v, want finishUnknown", state)
+			}
+			if tc.waited != nil {
+				ctx, cancel := context.WithTimeout(context.Background(), leaseReleaseTimeout/5)
+				defer cancel()
+				if err := s.WaitRun(ctx, run.StartVersion); err == nil || !strings.Contains(err.Error(), tc.waited.Error()) {
+					t.Errorf("a waiter got %v with the roster write in flight, want %q", err, tc.waited)
+				}
+			}
+
+			held.Release()
+			if err := within(t, finished, 5*time.Second, "the FINISH"); !errors.Is(err, tc.want) {
+				t.Fatalf("the FINISH returned %v, want %v", err, tc.want)
+			}
+			checkRosterFreed(t, s, queue, run.StartVersion, puts)
+		})
+	}
+}
+
 // TestReconciledFinishSurvivesFailedHistory verifies a FINISH that learns it won from the
 // reconciling read is finished for its finisher as one confirmed by its CAS is: a history record
 // it then cannot write is not an error for the finisher's retry to run the finalizers on.
