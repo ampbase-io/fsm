@@ -176,6 +176,11 @@ func testDelayedResume(t *testing.T, opts ...StartOptionsFn) {
 	second, history := finishedAndSucceeded(t, m, start, entered, first, opts...)
 	started(second)
 
+	// The first run's Wait returns at its FINISH and its goroutine some time after, and a dispatch
+	// that comes in between is refused before it reaches SetRunning, which is what this is about.
+	eventually(t, 10*time.Second, func() bool { return !executing(m, first.run.StartVersion) },
+		"the first run's goroutine did not return")
+
 	// The Resume dispatches what it read.
 	close(gate.proceed)
 	if err := within(t, resumed, 10*time.Second, "the resume"); err != nil {
