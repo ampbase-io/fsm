@@ -145,7 +145,7 @@ message RunManifest {
 
   int64  created_at = 25;
   int64  updated_at = 26;
-  int64  completed_at = 27;     // Storage format 1's retention clock; no longer written
+  reserved 27;                  // completed_at, storage format 1's retention clock
   HaltKind halt_kind = 28;       // Classifies error
   map<string, uint32> iterations = 29;  // Completed iterations of each repeated transition
   int64  completion_stamp = 34;  // Set on FINISH; names the run's marker under archive-due/

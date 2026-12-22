@@ -66,7 +66,7 @@ type FSMServiceClient interface {
 	// Signal records a signal for the run once its name and payload match the run's FSM; the
 	// owning worker delivers it.
 	Signal(context.Context, *connect.Request[v1.SignalRequest]) (*connect.Response[v1.SignalResponse], error)
-	// Runs lists the versions of every run recorded for a resource id, oldest first.
+	// Runs lists the versions of the runs recorded for a resource id, oldest first.
 	Runs(context.Context, *connect.Request[v1.RunsRequest]) (*connect.Response[v1.RunsResponse], error)
 	// History returns the archived terminal record for a completed run.
 	History(context.Context, *connect.Request[v1.HistoryRequest]) (*connect.Response[v1.HistoryEvent], error)
@@ -200,7 +200,7 @@ type FSMServiceHandler interface {
 	// Signal records a signal for the run once its name and payload match the run's FSM; the
 	// owning worker delivers it.
 	Signal(context.Context, *connect.Request[v1.SignalRequest]) (*connect.Response[v1.SignalResponse], error)
-	// Runs lists the versions of every run recorded for a resource id, oldest first.
+	// Runs lists the versions of the runs recorded for a resource id, oldest first.
 	Runs(context.Context, *connect.Request[v1.RunsRequest]) (*connect.Response[v1.RunsResponse], error)
 	// History returns the archived terminal record for a completed run.
 	History(context.Context, *connect.Request[v1.HistoryRequest]) (*connect.Response[v1.HistoryEvent], error)

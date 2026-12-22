@@ -26,6 +26,16 @@ var (
 	// was unreachable.
 	ErrStorageFormat = errors.New("unsupported storage format")
 
+	// ErrNodeSuperseded reports that another process has registered this Manager's NodeID in the
+	// object storage backend. This one has stopped its runs and takes no more: it has to be
+	// restarted, under an id no other process uses.
+	ErrNodeSuperseded = errors.New("node superseded by another process with its id")
+
+	// ErrNodeUnregistered refuses every Start, queued or not, in Go or over the RPC, while this node
+	// has no registration in the object storage backend: a peer declared it dead, and it is
+	// registering again. A later Start can succeed.
+	ErrNodeUnregistered = errors.New("node is not registered")
+
 	// ErrIDTooLong reports that a Start was refused because the object storage backend could never
 	// finish the run: the key that records it finished, built from its type, id and action, would be
 	// longer than storage allows. Nothing was written, and trying again with the same id is refused

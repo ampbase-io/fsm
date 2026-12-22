@@ -110,7 +110,7 @@ A transition's context ends for one of three reasons, and `context.Cause(ctx)` n
 |---|---|---|
 | `*fsm.CancelError` | `Manager.Cancel` was called; `Reason` carries its cause. | Stop. The run halts, skips its remaining transitions, and runs its finalizers. |
 | `fsm.ErrShutdown` | This `Manager` is shutting down. | Return promptly and record nothing; the run resumes on the next start or claim. |
-| `fsm.ErrLeaseLost` | Another node now owns the run (object storage backend only). | Return promptly and record nothing; the new owner is already running it. |
+| `fsm.ErrLeaseLost` | This node no longer owns the run (object storage backend only). | Return promptly and record nothing; another node may already be running it. |
 
 ```go
 <-ctx.Done()
@@ -254,6 +254,22 @@ pass. The record is the object `format` under the prefix, written once: no S3 li
 expire it. v0.1.x does not read the record, and neither does v0.2.0-alpha.0, so nothing stops
 either running on a newer version's prefix: never let one share it.
 
+Each `Manager` registers its `Config.NodeID` under the prefix and renews that one record for all of
+its runs; peers take them once the record has expired and they have fenced it, or at once after a
+clean `Shutdown`. **No two live processes may share a `NodeID`** — leave it empty for one of the
+process's own. If two do, the later to start takes the id over: the earlier stops its runs, and
+from then on refuses starts with `fsm.ErrNodeSuperseded` until it is restarted under another id. A
+`Start` returns `fsm.ErrNodeUnregistered` in the moments a node declared dead takes to register
+again; it is safe to retry. Both refuse every start alike, queued ones and those over the RPC
+included, before anything is written. The RPC answers them, and a start on a `Manager` that has shut
+down, with `unavailable`, and another worker can take the same request. The records are the objects
+under `nodes/` and `nodes-epoch`, and no S3 lifecycle rule may expire them: with `nodes-epoch` gone,
+a node whose own record is not there does not start. `fsm.object_storage.violations` counts objects
+no version of the library writes, which it leaves alone for an operator. A run whose manifest is
+one, under kind `ownership`, is stopped with `fsm.ErrLeaseLost` by the node executing it, and no
+node takes it until the object is repaired: until then it stays active, waits on it do not end, a
+cancel is not applied, and a run that holds its id goes on holding it.
+
 An id's finished runs, and a parent's finished children, are listed from the objects under
 `runs-by-resource/` and `runs-by-parent/`. The library never deletes them, and no S3 lifecycle rule
 may expire them. The same goes for `runs/`, where an archived run leaves a compact record of how it
@@ -291,7 +307,8 @@ bus := natsbus.New(nc, logger, natsbus.WithSubjectPrefix("org.acme"))
 - **"Start this child unless I already did" needs more than that error.** Transitions and
   finalizers run at least once, so a parent re-enters the code that starts its children.
   `AlreadyRunningError` covers only a child still running: a finished child's id can be started
-  again, and a plain queued start stacks. Check `Runs(id)` before starting.
+  again, and a plain queued start stacks. Check `Runs(id)` before starting, without a limit:
+  `WithNewest(n)` can leave out the run you are looking for.
 
 ## Queues and exclusivity
 
@@ -384,11 +401,15 @@ come from the global tracer provider.
 | `fsm.transition.duration` (s) | histogram | same |
 | `fsm.object_storage.operation.duration` (s) | histogram | `fsm.storage.op`, `fsm.storage.outcome` |
 | `fsm.object_storage.cas.retries` | counter | `fsm.cas.kind` |
-| `fsm.lease.renewals` | counter | `fsm.lease.result` |
+| `fsm.object_storage.violations` | counter | `fsm.violation` (`ownership`, `lock`, `node_liveness`, `epoch_counter`) |
+| `fsm.lease.renewals` | counter | `fsm.lease.result` (`extended`, `lost`: the node's registration; `claimed`, `claim_lost`: a run) |
 | `fsm.queue.depth` | gauge | `fsm.queue` |
 | `fsm.queue.commits` | counter | `fsm.queue` |
 | `fsm.archive.markers` | counter | `fsm.archive.result` (`compacted`, `redundant`, `live`, `contended`, `missing`, `unknown`, `failed`) |
 | `fsm.archive.oldest_due` (s) | gauge | |
+| `fsm.queue.unadmitted` | gauge | `fsm.queue` |
+| `fsm.queue.admissions.lost` | counter | `fsm.queue` |
+| `fsm.queue.readmissions.refused` | counter | `fsm.queue` |
 | `fsm.run.cleanup.failures` | counter | `fsm.cleanup.step` (`lock`, `cancel_sentinel`, `history`, `completion_entry`, `child_link`, `queue_slot`) |
 
 A run is recorded once, when its finisher returns, by the node that finishes it. Its duration

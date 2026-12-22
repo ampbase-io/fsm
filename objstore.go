@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"net/http"
 	"net/url"
 	"os"
@@ -148,8 +149,8 @@ type objectStore struct {
 	cfg         *ObjectStorageConfig
 
 	// node identifies this node in run manifests for lease ownership and on run spans as
-	// fsm.owner_node. It must be unique per process: a zombie sharing a NodeID is still fenced
-	// by the lease epoch. Read through the nodeID() accessor, which the leaseCoordinator
+	// fsm.owner_node. It must be unique per process: of two that share one, the later to register
+	// supersedes the other. Read through the nodeID() accessor, which the leaseCoordinator
 	// interface exposes.
 	node string
 
@@ -166,11 +167,35 @@ type objectStore struct {
 
 	// leases tracks this node's claim on each run: mid-claim (reserved, so concurrent
 	// same-store claimers cannot both win) or held at the epoch that every run-mutating
-	// manifest CAS re-verifies. Any loss — a fence tripped in Append, a steal discovered at
-	// heartbeat, a release — just drops the entry; the coordinate loop cancels local runs by
-	// sweeping for executing runs that no longer hold a lease.
-	leaseMu sync.Mutex
-	leases  map[ulid.ULID]lease
+	// manifest CAS re-verifies. Any loss — a fence tripped in Append, the node's registration
+	// lost, a release — just drops the entry; the Manager cancels local runs by sweeping for
+	// executing runs that no longer hold a lease.
+	//
+	// The node's registration is one piece of state with them, under one lock, so a slot never
+	// outlives the registration it was taken under. registration is nil while the node has none,
+	// and retired is why it will never have another. lost wakes the Manager's sweep.
+	leaseMu      sync.Mutex
+	leases       map[ulid.ULID]lease
+	registration *registration
+	retired      error
+	lost         chan struct{}
+
+	// unadmitted is the queues this node last reported runs without an admission in, under leaseMu.
+	unadmitted map[string]struct{}
+
+	// operations counts the storage operations in flight that can write a run's state, under
+	// leaseMu; settled is signaled as each ends. Only Close reads them.
+	operations int
+	settled    *sync.Cond
+
+	// liveness is this node's liveness object as last written or read here, whether or not its
+	// registration still stands. registrant is what it names this process by. The renewal goroutine
+	// alone uses liveness, and Close once stopRenewing has ended that.
+	liveness     nodeRecord
+	registrant   []byte
+	stopRenewing func(context.Context)
+
+	closing sync.Once
 
 	// finishes records this process's knowledge of run finishes, preserving typed run errors
 	// for same-process waiters. An entry is created when appendFinish begins, overwritten with
@@ -219,16 +244,27 @@ func newObjectStore(ctx context.Context, logger *slog.Logger, instruments *instr
 		cfg:         cfg,
 		node:        nodeID,
 		bus:         busOrNoop(bus),
-		queues:      queues,
+		queues:      maps.Clone(queues),
 		leases:      map[ulid.ULID]lease{},
+		lost:        make(chan struct{}, 1),
+		registrant:  versionBytes(ulid.Make()),
 		finishes:    map[ulid.ULID]*runFinish{},
 	}
+	s.settled = sync.NewCond(&s.leaseMu)
 
 	// Before the first goroutine and the first write: a refused store leaves nothing behind.
 	if err := s.openFormat(ctx); err != nil {
 		return nil, err
 	}
 	s.warnUnreleasedFormat(ctx)
+
+	// Before any run is started or claimed: each names the registration it was taken under.
+	registering, cancel := context.WithTimeout(ctx, s.nodeTimeout())
+	defer cancel()
+	if err := s.register(registering); err != nil {
+		return nil, err
+	}
+	s.startRenewing()
 
 	// The archive loop reclaims completed runs past retention. It is store-scoped (it only
 	// touches store objects) with its own context so Close can stop it independently of any run.
@@ -329,6 +365,13 @@ func isPreconditionFailed(err error) bool {
 	return hasHTTPStatus(err, http.StatusPreconditionFailed)
 }
 
+// isUpdateRefused reports a write under an ETag that storage refused because the object is no longer
+// the one the ETag was read from. When there is no object any more Tigris and S3 say 404 and others 412;
+// either way the object has to be read again.
+func isUpdateRefused(err error) bool {
+	return isPreconditionFailed(err) || isNotFound(err)
+}
+
 // isConditionalConflict checks if an S3 error is a 409 Conflict response. S3 returns 409
 // (ConditionalRequestConflict) when concurrent conditional writes race on the same key; the
 // request should be retried, after which the winner's object exists and the retry observes 412.
@@ -385,16 +428,18 @@ func (s *objectStore) waitBackoff(ctx context.Context) backoff.BackOff {
 
 // putConditional issues a conditional PutObject — set applies the condition header — and retries
 // on 409 Conflict, which S3 returns when concurrent conditional writes race on a key. It returns
-// the raw PutObject error otherwise; callers map a 412 to their own sentinel.
-func (s *objectStore) putConditional(ctx context.Context, key string, body []byte, set func(*s3.PutObjectInput)) error {
+// the object's new ETag, or the raw PutObject error; callers map a 412 to their own sentinel.
+func (s *objectStore) putConditional(ctx context.Context, key string, body []byte, set func(*s3.PutObjectInput)) (string, error) {
+	var etag string
 	op := func() error {
 		in := &s3.PutObjectInput{Bucket: &s.cfg.Bucket, Key: &key, Body: bytes.NewReader(body)}
 		set(in)
 		start := time.Now()
-		_, err := s.client.PutObject(ctx, in, leaderRouted)
+		out, err := s.client.PutObject(ctx, in, leaderRouted)
 		s.instruments.observeStorage(ctx, "put", start, err)
 		switch {
 		case err == nil:
+			etag = aws.ToString(out.ETag)
 			return nil
 		case isConditionalConflict(err):
 			s.instruments.casRetry(ctx, "conflict")
@@ -404,15 +449,20 @@ func (s *objectStore) putConditional(ctx context.Context, key string, body []byt
 			return backoff.Permanent(err)
 		}
 	}
-	return backoff.Retry(op, retryBackoff(ctx, maxConditionalRetries))
+	err := backoff.Retry(op, retryBackoff(ctx, maxConditionalRetries))
+	return etag, err
+}
+
+func ifAbsent(in *s3.PutObjectInput) { in.IfNoneMatch = aws.String("*") }
+
+func ifMatch(etag string) func(*s3.PutObjectInput) {
+	return func(in *s3.PutObjectInput) { in.IfMatch = aws.String(etag) }
 }
 
 // putIfAbsent writes an object only if it does not already exist (If-None-Match: *), returning
 // errPreconditionFailed if it does.
 func (s *objectStore) putIfAbsent(ctx context.Context, key string, body []byte) error {
-	switch err := s.putConditional(ctx, key, body, func(in *s3.PutObjectInput) {
-		in.IfNoneMatch = aws.String("*")
-	}); {
+	switch _, err := s.putConditional(ctx, key, body, ifAbsent); {
 	case err == nil:
 		return nil
 	case isPreconditionFailed(err):
@@ -425,12 +475,10 @@ func (s *objectStore) putIfAbsent(ctx context.Context, key string, body []byte) 
 // putIfMatch writes an object only if its current ETag matches (If-Match), giving compare-and-
 // swap semantics. Returns errEtagMismatch if the object changed since etag was read.
 func (s *objectStore) putIfMatch(ctx context.Context, key string, body []byte, etag string) error {
-	switch err := s.putConditional(ctx, key, body, func(in *s3.PutObjectInput) {
-		in.IfMatch = aws.String(etag)
-	}); {
+	switch _, err := s.putConditional(ctx, key, body, ifMatch(etag)); {
 	case err == nil:
 		return nil
-	case isPreconditionFailed(err):
+	case isUpdateRefused(err):
 		return errEtagMismatch
 	default:
 		return fmt.Errorf("put object %s: %w", key, err)
@@ -553,12 +601,11 @@ func (s *objectStore) listKeys(ctx context.Context, prefix string) ([]string, er
 // firstKey is the first key under prefix, or empty when there is none.
 //
 // A page with no key is not the end while it says there are more: a versioned prefix that was
-// emptied can answer with pages of nothing but delete markers. For the same reason pageSize is
-// best left nil, storage's own, where keys are ever deleted: a page of one could cost a round trip
-// for each marker.
-func (s *objectStore) firstKey(ctx context.Context, prefix string, pageSize *int32) (string, error) {
+// emptied can answer with pages of nothing but delete markers. For the same reason the page size is
+// storage's own: a page of one could cost a round trip for each marker.
+func (s *objectStore) firstKey(ctx context.Context, prefix string) (string, error) {
 	var first string
-	err := s.listPages(ctx, prefix, "", pageSize, func(page []s3types.Object) bool {
+	err := s.listPages(ctx, prefix, "", nil, func(page []s3types.Object) bool {
 		if len(page) == 0 {
 			return true
 		}

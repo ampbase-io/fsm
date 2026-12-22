@@ -313,6 +313,7 @@ func compactRecord(m *fsmv1.RunManifest) *fsmv1.RunManifest {
 		ErrorState:      m.GetErrorState(),
 		EndEventKey:     m.GetEndEventKey(),
 		CompletionStamp: m.GetCompletionStamp(),
+		Generation:      m.GetGeneration(),
 	}
 }
 

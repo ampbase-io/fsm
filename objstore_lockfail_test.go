@@ -82,7 +82,7 @@ func TestFinishFreesTheQueueSlotWhenHistoryFails(t *testing.T) {
 	t.Cleanup(func() { s.Close() })
 
 	run := startRun(t, s, "queued")
-	switch admitted, err := s.admitQueued(ctx, "q", run.StartVersion); {
+	switch admitted, err := tryAdmit(ctx, s, "q", run.StartVersion); {
 	case err != nil:
 		t.Fatalf("admitting the run: %v", err)
 	case !admitted:
@@ -113,7 +113,7 @@ func TestFinishFreesTheQueueSlotWhenHistoryFails(t *testing.T) {
 	}
 
 	// The slot is free to the next run now, not once the roster entry goes stale.
-	switch admitted, err := s.admitQueued(ctx, "q", ulid.Make()); {
+	switch admitted, err := tryAdmit(ctx, s, "q", ulid.Make()); {
 	case err != nil:
 		t.Fatalf("admitting the waiting run: %v", err)
 	case !admitted:

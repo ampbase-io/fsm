@@ -221,8 +221,6 @@ func TestUnconfirmedFinishRetriedHere(t *testing.T) {
 				return
 			}
 			fault.arm(manifestTerminal)
-			// A heartbeat writes the manifest between the arming and the FINISH.
-			m.store.(*objectStore).extendLeases(ctx)
 		})).
 		Build(ctx)
 	if err != nil {
