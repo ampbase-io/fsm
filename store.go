@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"iter"
 	"log/slog"
 	"path/filepath"
 	"slices"
@@ -359,9 +360,9 @@ func (s *boltStore) gatherArchive(ctx context.Context) map[string][]*archiveEven
 // run is not found. Earlier versions could delete a run's events, its history written, and leave
 // its entry behind. An entry, event or record that is another run's is an errRecordMismatch.
 func (s *boltStore) archivedRun(tx *bbolt.Tx, version ulid.ULID, ae *fsmv1.ActiveEvent) (*fsmv1.HistoryEvent, error) {
-	// The events between these two keys are what the archive deletes.
-	prefix := bytes.Join([][]byte{[]byte(ae.GetResourceId()), []byte(ae.GetAction()), versionBytes(version), emptyPrefix}, keySeparator)
-	if !bytes.HasPrefix(ae.GetStartEvent(), prefix) || !bytes.HasPrefix(ae.GetEndEvent(), prefix) {
+	// The run's events between these two keys are what the archive deletes.
+	prefix := eventPrefix(ae.GetResourceId(), ae.GetAction(), versionBytes(version))
+	if !isEventUnder(prefix, ae.GetStartEvent()) || !isEventUnder(prefix, ae.GetEndEvent()) {
 		return nil, fmt.Errorf("%w: archive entry of %s names the events %q to %q", errRecordMismatch, version, ae.GetStartEvent(), ae.GetEndEvent())
 	}
 
@@ -491,17 +492,29 @@ func putProto(b *bbolt.Bucket, key []byte, m proto.Message) error {
 // dropArchived deletes the events, child links and archive entry of a run whose history is
 // durable, all or none.
 func (s *boltStore) dropArchived(event *archiveEvent) error {
-	links := bytes.Join([][]byte{event.archiveKey, emptyPrefix}, keySeparator)
-
 	return s.db.Update(func(tx *bbolt.Tx) error {
-		if err := deleteKeys(tx.Bucket(eventsBucket), event.entry.GetStartEvent(), func(k []byte) bool {
-			return bytes.Compare(k, event.entry.GetEndEvent()) <= 0
-		}); err != nil {
+		// Keys are collected before any is deleted, because a write can invalidate the cursor, and
+		// copied, so that nothing here depends on what a delete does to the memory they came from.
+		var events, children [][]byte
+		eventB := tx.Bucket(eventsBucket)
+		for k := range runEvents(eventB, event.entry) {
+			if bytes.Compare(k, event.entry.GetEndEvent()) > 0 {
+				break
+			}
+			events = append(events, bytes.Clone(k))
+		}
+		if err := deleteKeys(eventB, events); err != nil {
 			return fmt.Errorf("delete events: %w", err)
 		}
-		if err := deleteKeys(tx.Bucket(childrenBucket), links, func(k []byte) bool {
-			return bytes.HasPrefix(k, links)
-		}); err != nil {
+
+		// <parent_run_version>#<child_run_version>, both of one length: no other run's begins so.
+		links := bytes.Join([][]byte{event.archiveKey, emptyPrefix}, keySeparator)
+		childrenB := tx.Bucket(childrenBucket)
+		c := childrenB.Cursor()
+		for k, _ := c.Seek(links); k != nil && bytes.HasPrefix(k, links); k, _ = c.Next() {
+			children = append(children, bytes.Clone(k))
+		}
+		if err := deleteKeys(childrenB, children); err != nil {
 			return fmt.Errorf("delete child links: %w", err)
 		}
 		if err := tx.Bucket(archiveBucket).Delete(event.archiveKey); err != nil {
@@ -511,21 +524,44 @@ func (s *boltStore) dropArchived(event *archiveEvent) error {
 	})
 }
 
-// deleteKeys deletes the keys of b from first on, for as long as in holds. They are collected
-// before any is deleted, because a write can invalidate the cursor, and copied, so that nothing
-// here depends on what a delete does to the memory they came from.
-func deleteKeys(b *bbolt.Bucket, first []byte, in func(k []byte) bool) error {
-	var keys [][]byte
-	c := b.Cursor()
-	for k, _ := c.Seek(first); k != nil && in(k); k, _ = c.Next() {
-		keys = append(keys, bytes.Clone(k))
-	}
+func deleteKeys(b *bbolt.Bucket, keys [][]byte) error {
 	for _, k := range keys {
 		if err := b.Delete(k); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+// eventPrefix begins the key of every event of a run: <resource_id>#<action>#<run_version>#
+func eventPrefix(id, action string, version []byte) []byte {
+	return bytes.Join([][]byte{[]byte(id), []byte(action), version, emptyPrefix}, keySeparator)
+}
+
+// isEventUnder reports whether k is prefix and one event version, which makes it an event of the run
+// prefix is of. The prefix alone does not: an id may hold the separator, and another run's id may
+// begin with this run's prefix, or with a whole key of one of its events.
+func isEventUnder(prefix, k []byte) bool {
+	eventVersion, ok := bytes.CutPrefix(k, prefix)
+	if !ok {
+		return false
+	}
+	_, err := ulid.ParseStrict(string(eventVersion))
+	return err == nil
+}
+
+// runEvents walks the events of ae's run in order, from its START, passing over those of other runs
+// that sort among them. What it yields is valid only until the transaction ends or writes.
+func runEvents(b *bbolt.Bucket, ae *fsmv1.ActiveEvent) iter.Seq2[[]byte, []byte] {
+	prefix := eventPrefix(ae.GetResourceId(), ae.GetAction(), ae.GetStartVersion())
+	return func(yield func(k, v []byte) bool) {
+		c := b.Cursor()
+		for k, v := c.Seek(ae.GetStartEvent()); k != nil && bytes.HasPrefix(k, prefix); k, v = c.Next() {
+			if isEventUnder(prefix, k) && !yield(k, v) {
+				return
+			}
+		}
+	}
 }
 
 type activeResource struct {
@@ -676,14 +712,10 @@ func (s *boltStore) Active(ctx context.Context, key fsmKey) ([]*activeResource, 
 // foldEvents walks a run's recorded events from its START and returns what resume needs from
 // them: the transitions completed, the latest response, the retry count and any halt.
 func (s *boltStore) foldEvents(ctx context.Context, eventB *bbolt.Bucket, ae *fsmv1.ActiveEvent) activeResource {
-	// EVENT Bucket
-	// <resource_id>#<action>#<run_version>
-	eventPrefix := bytes.Join([][]byte{[]byte(ae.GetResourceId()), []byte(ae.GetAction()), ae.StartVersion, emptyPrefix}, keySeparator)
-	s.logger.DebugContext(ctx, "iterating events", "start_event", string(ae.StartEvent), "event_prefix", string(eventPrefix))
+	s.logger.DebugContext(ctx, "iterating events", "start_event", string(ae.StartEvent))
 
 	folded := activeResource{active: ae}
-	cursor := eventB.Cursor()
-	for eventKey, eventValue := cursor.Seek(ae.StartEvent); eventKey != nil && bytes.HasPrefix(eventKey, eventPrefix); eventKey, eventValue = cursor.Next() {
+	for eventKey, eventValue := range runEvents(eventB, ae) {
 		var event fsmv1.StateEvent
 		if err := proto.Unmarshal(eventValue, &event); err != nil {
 			s.logger.ErrorContext(ctx, "failed to unmarshal event", "error", err, "key", string(eventKey))

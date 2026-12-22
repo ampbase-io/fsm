@@ -396,6 +396,9 @@ func TestBoltArchive_KeepsARunWhoseRecordIsNotIts(t *testing.T) {
 		"entry: another version":     {plant: entry(func(ae, other *fsmv1.ActiveEvent) { ae.StartVersion = other.StartVersion })},
 		"entry: another start event": {plant: entry(func(ae, other *fsmv1.ActiveEvent) { ae.StartEvent = other.StartEvent })},
 		"entry: another end event":   {plant: entry(func(ae, other *fsmv1.ActiveEvent) { ae.EndEvent = other.EndEvent })},
+		"entry: the start event of a run named after it": {plant: entry(func(ae, other *fsmv1.ActiveEvent) {
+			ae.StartEvent = slices.Concat(ae.StartEvent, keySeparator, other.StartEvent)
+		})},
 		"entry: past another run's end, and a record that agrees": {plant: func(t *testing.T, s *boltStore, run Run, he, other *fsmv1.HistoryEvent) {
 			he.ActiveEvent.EndEvent = append(bytes.Clone(other.ActiveEvent.EndEvent), 'x')
 			plantState(t, s, archiveBucket, []byte(run.StartVersion.String()), he.ActiveEvent)
