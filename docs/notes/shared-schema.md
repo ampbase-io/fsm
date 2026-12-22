@@ -2,7 +2,7 @@
 
 The plan has the shared records reviewed together before row 6 starts. This lists every stored
 record those rows add, change or remove on object storage, taken from the branches, and what does
-not fit. Row 6 is permanent START occupation: a START that never committed gets an *abort record*
+not fit. JP has answered its questions (§5). Row 6 is permanent START occupation: a START that never committed gets an *abort record*
 at `runs/<version>`.
 
 | Row | Pull request | Read at | Generation |
@@ -15,12 +15,16 @@ at `runs/<version>`.
 | 9, archive | #111 | `eed1fc34` | 1006 |
 | 9, reconstruction, stacked on #111 | #116 | `db3063c7` | 1007 |
 
+The table and §2 describe the branches as they were read, before they were restacked; §3, 1 has the
+numbers they merge with.
+
 **[T]** marks what I ran on a trial merge of all of these but #116, which came later. It is not
 pushed. The rest is by reading, #116 included.
 
 ## 1. Result
 
-- **No field number is used twice.** `RunManifest` 32 and 33 are row 5's, 34 is row 9's.
+- **No field number is used twice.** `RunManifest` 32 and 33 are row 5's, 34 and 36 are row 9's, 35
+  is row 6's.
   `HistoryEvent` 3 is #116's.
 - **With its conflicts resolved, the trial merge passes the root suite with `-race` [T].**
 - **Six things do not fit** (§3). Two are in open pull requests: the compact record drops
@@ -68,9 +72,11 @@ these prefixes are reclaimed through the marker instead of a listing of `runs/`.
 | `RunManifest.completed_at` | 27 | int64 | **nobody**, from row 9 | nobody | 9 |
 | `RunManifest.completion_stamp` | 34 | int64 | the flip to terminal | the archive pass | 9 |
 | `RunManifest.status` = `ARCHIVED` | 1 | existing value | the archive pass | every reader | 9 |
+| `RunManifest.final_state` | 36 | string | FINISH | the archive pass, for a record built from the manifest alone | 9, #116 |
 | `HistoryEvent.reconstructed` | 3 | bool | the archive pass, on a record built from the manifest alone | callers of the history API; the library does not act on it | 9, #116 |
 
-Next free: `RunManifest` 35, `ResourceLock` 3, `QueueJob` 5, `HistoryEvent` 4, `RunState` 5.
+`RunManifest` 35 and `RunState` 5 are row 6's (§5). Next free: `RunManifest` 37, `ResourceLock` 3,
+`QueueJob` 5, `HistoryEvent` 4, `RunState` 6.
 
 ### The shapes of `runs/<version>`
 
@@ -96,14 +102,18 @@ are a layout that is neither 1002 nor 1003. If `main` keeps row 5's 1003, a buck
 an error. The same holds for 1004, and for 1006, which was built without rows 5 and 5b. My own note
 in #95 said a merge takes the next number only after a *higher* one, which is not enough.
 
-> **Rule proposed.** A pull request keeps its number only if it merges onto exactly the layout it
-> was developed on. Otherwise it takes the next number no branch has used. That starts at 1008,
-> since #116 has 1007; 1005 is on no branch and stays unused.
+> **JP's rule, 2026-12-22.** "Assign generations in merge order, never reusing a generation
+> previously assigned to a different storage layout, including unmerged branches. The next unused
+> number is 1008."
 
-| Merge order | #92 | #96 | #104 | #110 | #111 | #116 |
-|---|---|---|---|---|---|---|
-| Row 7 first | 1001 | 1002 | 1008 | 1009 | 1010 | 1011 |
-| Rows 5 and 5b first | 1001 | 1008 | 1003 | 1004 | 1009 | 1010 |
+The branches are now one stack, and merge in its order:
+
+| | #92 | #96 | #105 | #104 | #110 | #111 | #116 | row 6 |
+|---|---|---|---|---|---|---|---|---|
+| Generation | 1001 | 1002 | none of its own | 1008 | 1009 | 1010 | 1011 | the next unused after row 9 |
+
+#104 and #110 are restacked and carry their numbers, at `f4b6944f` and `8c4cb026`. #111 and #116
+take theirs as they are restacked. Any other change to what is stored takes the next unused number.
 
 **2. The compact record drops `generation` [T].** `compactRecord` copies named fields, and 33 did
 not exist on its branch. Archiving a run of generation 1006 leaves a record of generation 0. No
@@ -138,8 +148,8 @@ it. The field's comment, which speaks of a FINISH only, then needs widening.*
 **6. An empty manifest is counted by row 5 and not after row 7 [T].** On #110 alone a claim pass
 reports it as a violation of kind `ownership`. With #96, `getManifest` refuses it earlier
 (`errManifestMismatch`): it is logged and `fsm.object_storage.violations` stays at 0. Row 7's
-refusal is the better one. *The later of the two to merge restores the count, where `resolveLock`
-skips the manifest: #110 as things stand, or #96 if it lands second.*
+refusal is the better one. *Done in #104, which now has row 7 under it: `resolveLock` counts
+it, and an owner that meets one stops the run.*
 
 ### Wording and smaller points
 
@@ -169,22 +179,22 @@ skips the manifest: #110 as things stand, or #96 if it lands second.*
 | 7 | The link's key; readers that leave an abort out; `readLock` accepting one | The key only (§3, 3 and 4) |
 | 9 | The marker's key, `completion_stamp`, and a branch in the pass that deletes an abort's events and link, then the marker | The first two. The pass keeps what it does not know, so nothing is lost before the branch exists |
 
-Proposed for row 6: `RunState` 5, `RUN_STATE_ABORTED`, and `RunManifest` 35, the cause: by its
+For row 6: `RunState` 5, `RUN_STATE_ABORTED`, and `RunManifest` 35, the cause: by its
 starter, by a scan, or excluded at migration. `HistoryEvent` 3 is taken by #116's `reconstructed`.
 `RunState` is also in the RPC API, so clients can see the new value.
 
-## 5. Decisions for JP
+## 5. Decided by JP, 2026-12-22
 
-| # | Question | Recommendation |
+| # | Question | Answer |
 |---|---|---|
-| 1 | The numbering rule of §3, 1? | **Yes** |
-| 2 | `RunState` 5 and `RunManifest` 35 for the abort record, `HistoryEvent` 3 for `reconstructed`? | **Yes** |
-| 3 | The abort record carries `generation` and `completion_stamp`? | **Yes** |
-| 4 | The compact record keeps `generation`, `queue` and `exclusive`, and the reference says so? | **Yes** |
-| 5 | Reserve `completed_at`, in row 9? | **Yes** |
+| 1 | A numbering rule for generations | **Yes**, in the words of §3, 1 |
+| 2 | `RunState` 5 and `RunManifest` 35 for the abort record, `HistoryEvent` 3 for `reconstructed` | **Yes** |
+| 3 | The abort record carries `generation` and `completion_stamp` | **Yes** |
+| 4 | The compact record keeps `generation`, `queue` and `exclusive`, and the reference says so | **Yes** |
+| 5 | Reserve `completed_at`, in row 9 | **Yes** |
 
-With these settled, nothing in the schema stands in the way of row 6. Points 2 and 6 of §3 are
-fixes to make as the branches merge.
+Row 6 may start. Of the fixes to make as the branches merge, point 6 of §3 is done in #104; point 2
+is #111's.
 
 ## 6. Not checked
 
