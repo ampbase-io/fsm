@@ -69,6 +69,9 @@ func (s *objectStore) lockResourcePrefix(resourceType, resourceID string) string
 	return s.key("locks", escapeSegment(resourceType), escapeSegment(resourceID)) + "/"
 }
 
+// errManifestMismatch reports a manifest object that does not name the run it is stored under.
+var errManifestMismatch = errors.New("manifest does not name its run")
+
 // getManifest reads a run manifest with a consistent read, returning the manifest and the ETag
 // to CAS against.
 func (s *objectStore) getManifest(ctx context.Context, runVersion ulid.ULID) (*fsmv1.RunManifest, string, error) {
@@ -83,7 +86,7 @@ func (s *objectStore) getManifest(ctx context.Context, runVersion ulid.ULID) (*f
 	}
 	// An empty body parses, as a run in no state.
 	if recorded := string(manifest.GetRunVersion()); recorded != runVersion.String() {
-		return nil, "", fmt.Errorf("manifest %s records run version %q", runVersion, recorded)
+		return nil, "", fmt.Errorf("%w: manifest %s records run version %q", errManifestMismatch, runVersion, recorded)
 	}
 	return &manifest, etag, nil
 }
@@ -978,6 +981,10 @@ func (s *objectStore) resolveLock(ctx context.Context, lockKey string) (*lockEnt
 			return nil, nil
 		}
 		logger.WarnContext(ctx, "lock held but manifest missing, skipping")
+		return nil, nil
+	case errors.Is(err, errManifestMismatch):
+		// Reading it again finds the same, so it must not keep the other runs from being claimed.
+		logger.ErrorContext(ctx, "lock held but manifest unusable, skipping", "error", err)
 		return nil, nil
 	case err != nil:
 		return nil, err

@@ -647,6 +647,31 @@ func TestQueriesRefuseRecordsThatContradict(t *testing.T) {
 	})
 }
 
+// TestClaimScanPassesAnUnusableManifest: a manifest that names no run is an error to a query, and
+// costs the claim scan that run alone.
+func TestClaimScanPassesAnUnusableManifest(t *testing.T) {
+	t.Parallel()
+	h := newLeaseHarness(t)
+	s := h.store("node-a", 10*time.Second)
+	ctx := context.Background()
+
+	good := startQueuedRun(t, s, "good-1", "") // no queue: only unowned
+	bad := Run{ID: "bad-1", Action: "deploy", TypeName: "orderReq", StartVersion: ulid.Make()}
+	putLock(t, s, s.lockKey(bad), bad.StartVersion)
+	seed(t, h.s3, s.manifestKey(bad.StartVersion), nil)
+
+	claimed, err := s.claimRuns(ctx, []fsmKey{deployKey})
+	if err != nil || len(claimed) != 1 || claimed[0].resource.version != good.StartVersion {
+		t.Errorf("claimRuns = %v, %v; want the good run alone", claimed, err)
+	}
+	if objectGone(t, s, s.lockKey(bad)) {
+		t.Error("the claim scan freed the resource of a run it could not read")
+	}
+	if active, err := s.ListActive(ctx); err == nil {
+		t.Errorf("ListActive = %v and no error", active)
+	}
+}
+
 // TestQueriesWriteNothing: over a finished run's lock, a stale lock with no run and a recent one,
 // no query sends a write or a delete. The claim scan still deletes the first two.
 func TestQueriesWriteNothing(t *testing.T) {
