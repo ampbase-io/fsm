@@ -8,9 +8,9 @@ only by our own choice. These are the answers of a real bucket, measured on 2026
 | **Bucket** | Single-region, by the owner's statement. Two APIs agree. S3's `GetBucketLocation` answers the one region `iad`, as measured here. Tigris's management API lists the bucket with regions `["iad"]`, type Regular, private, as read by the lead through the owner's Tigris connector on 2026-12-22, not by this test |
 | **Endpoint** | `https://t3.storage.dev`, path-style, from one machine outside the bucket's region and through its HTTPS proxy |
 | **How** | `TestBucketAnswers` (`objstore_answers_test.go`), which records the response before the SDK interprets it. Retries are off |
-| **Runs** | Three, the same day. The key could read the lifecycle configuration only in the second, which followed the owner giving it the Admin role on the bucket. Every other question asked more than once was answered the same each time. The ETag and missing-bucket questions were asked only in the third |
+| **Runs** | Five, the same day. The last two, which made and then checked the recording, added the questions about old ETags, races and key order, and are described under *Asking again*. Of the first three: The key could read the lifecycle configuration only in the second, which followed the owner giving it the Admin role on the bucket. Every other question asked more than once was answered the same each time. The ETag and missing-bucket questions were asked only in the third |
 | **Volume** | In each run: each question 3 times with the leader-routing header and 3 times without; each read-back 50 times with and 50 without |
-| **Left behind** | Nothing: 236 objects in each of the first two runs and 242 in the third, each run under a prefix of its own, deleted, and a listing of it is empty. The bucket was empty before, and is not versioned |
+| **Left behind** | Nothing: 236 objects in each of the first two runs and 242 in the third, each run under a prefix of its own, deleted, and a listing of it is empty. The same holds for the last two, of about 330 objects each. The bucket was empty before, and is not versioned |
 
 **Result.** Every answer is one that #92, #104, #110, #111 and #116 expect. There is one mismatch, on
 `main` and on the branches without #104: a PUT with `If-Match` to a key that is gone answers 404, and
@@ -33,6 +33,10 @@ Each was the same every time, with the header and without.
 | GET and LIST, a bucket that does not exist | **404 `NoSuchBucket`** |
 | The ETag of a PUT, 600 to 4,097 bytes, 400 writes | **The MD5 of the body** |
 | The same bytes written again: over themselves, after other bytes, and after a delete | **The first ETag again** |
+| PUT `If-Match`, the ETag of bytes that were replaced and have come back | **200** |
+| DELETE `If-Match`, the ETag of bytes that were deleted and written again | **204** |
+| 16 requests at once on one object: creates, swaps under one ETag, or swaps and deletes under one ETag, 6 rounds of each a run | One accepted, every time. The rest refused, with 412, 409 or 404, which the test does not tell apart |
+| LIST of 13 keys with spaces, punctuation, `/`, `%`, capitals and characters beyond ASCII | In byte order |
 | HEAD, key never written or deleted | 404 with no body, so no code. The backend sends no HEAD |
 | DELETE `If-Match`, key never written or deleted | 404 `NoSuchKey` |
 | DELETE `If-Match`, key exists with another ETag | 412 `PreconditionFailed` |
@@ -70,19 +74,29 @@ reads the object as missing:
 From #111 on no manifest is deleted, which leaves only the roster. #104 fixes both. Until it lands,
 nothing here seems worth a change of its own.
 
-**The fake differs in two answers** on `main`: it answers 412 to an `If-Match` PUT or DELETE of a
-missing key, and a bare 404 to a GET. #104 adds the 404 for the PUT as an option
-(`MissingNotFound`), and #116 adds the `NoSuchKey`. Once both are in, 404 `NoSuchKey` should be the
-default for all three, since it is what the provider does.
+**The fake now gives these answers.** On `main` it gave its own to the requests below. None of them is an
+option any more, except the ETags: `fake.S3.ContentETags` can be cleared, which only
+`TestLateAdmissionMeetsADrainedQueue` does, to show what a repeated ETag is the cause of.
 
-**Two more things the fake does not show.** Both are by reading the fake.
+| Asked | The fake on `main` | Tigris, and the fake now |
+|---|---|---|
+| The ETag of a PUT | One of its own for every write | The MD5 of the body |
+| PUT `If-Match` with an old ETag, the same bytes back after others | 412 | 200 |
+| DELETE `If-Match` with an old ETag, the same bytes back after a delete | 412 | 204 |
+| PUT `If-Match`, key missing | 412 | 404 `NoSuchKey` |
+| DELETE `If-Match`, key missing | 412 | 404 `NoSuchKey` |
+| GET, key missing | 404 with no code | 404 `NoSuchKey` |
+| Any request for a bucket that does not exist | As if for a key of the one it has | 404 `NoSuchBucket`. GET and LIST were asked of Tigris, the others not |
+| A condition that fails | 412 with no code | 412 `PreconditionFailed` |
+| HEAD of an object, or of the bucket | 501 | 200, or 404 with no body |
 
-- **Its ETags never repeat.** They count writes to the key, where Tigris's are the MD5 of the body. So a
-  test on the fake cannot catch a conditional write or delete that an old ETag lets through because the
-  same bytes came back. `If-Match` proves what an object holds, not that nobody wrote it since. This is
-  the rule for `deleteUnchanged` in CLAUDE.md, and it applies to a conditional PUT too. The MD5 was
-  measured only for single PUTs; a multipart upload was not asked, and the backend makes none.
-- **It has no missing bucket.** It takes a request for another bucket as one for a key it does not hold.
+**`If-Match` proves what an object holds, not that nobody wrote it since.** This is the rule for
+`deleteUnchanged` in CLAUDE.md, and it applies to a conditional PUT too. The MD5 was measured only for
+single PUTs; a multipart upload was not asked, and the backend makes none.
+
+**It still differs in three ways, on purpose.** It has no location to give. It refuses a key of 1,025
+bytes, as S3's documented limit is 1,024. And it fails a test that sends `If-Match: *` under a permanent
+prefix, which the backend must never do.
 
 ## The lifecycle question
 
@@ -145,11 +159,20 @@ minute.
 
 ## Asking again
 
+The answers are recorded in `testdata/answers-tigris.json`: for each question, every distinct answer to
+a leader-routed request. `TestFakeAnswersLikeTigris` puts the same questions to the fake on every run of
+the suite, and fails on any difference. To ask a real bucket, and hold it to the recording:
+
 ```
 FSM_ANSWERS_BUCKET=<bucket> go test -run TestBucketAnswers -v -count=1 .
 ```
 
 with the AWS SDK's environment (`AWS_ENDPOINT_URL_S3`, `AWS_REGION`, credentials) set. It takes about
-two minutes, logs the count of each answer, and fails if one is not what the backend expects. It
-writes only under `fsm-check/<ulid>/`, which it empties; a run that is killed leaves that prefix. It
-reads the bucket's settings and changes none.
+two minutes, logs the count of each answer, and fails if one is not what the backend expects or not the
+one recorded. It writes only under `fsm-check/<ulid>/`, which it empties; a run that is killed leaves
+that prefix. It reads the bucket's settings and changes none.
+
+**To record anew**, add `FSM_ANSWERS_RECORD=1`, against a Tigris bucket and no other. A run that failed
+records nothing. Do so after adding a question, and read the diff: an old answer that changed means
+Tigris did. Answers about the one bucket or key, which are its lifecycle, its location and
+`HeadBucket`, are logged and not recorded.

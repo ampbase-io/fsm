@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/md5"
+	"encoding/json"
 	"encoding/xml"
 	"errors"
 	"fmt"
@@ -22,17 +23,30 @@ import (
 	awsconfig "github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/oklog/ulid/v2"
+
+	"github.com/ampbase-io/fsm/fsmtest/fake"
 )
 
 // answersBucketEnv names the real bucket TestBucketAnswers asks, reached through the AWS SDK's
 // default configuration (AWS_ENDPOINT_URL_S3, AWS_REGION, credentials). Unset skips it.
 const answersBucketEnv = "FSM_ANSWERS_BUCKET"
 
+// answersRecordEnv, set to anything, makes TestBucketAnswers replace the recording with what the
+// bucket answers instead of holding the bucket to it.
+const answersRecordEnv = "FSM_ANSWERS_RECORD"
+
+// answersRecording is what Tigris answered, by question. The fake is held to it on every run, and a
+// real bucket whenever one is asked.
+const answersRecording = "testdata/answers-tigris.json"
+
 const (
 	// answersRepeats is how often each question is asked, answersRounds how often an object is
 	// written, read, replaced and read again.
 	answersRepeats = 3
 	answersRounds  = 50
+
+	// answersRacers is how many requests contend for one object.
+	answersRacers = 16
 )
 
 // wireAnswer is one response as it arrived, before the SDK made anything of it: the SDK reads an
@@ -115,13 +129,74 @@ type interview struct {
 	opts    []func(*s3.Options)
 	routing string
 
-	answers map[string]map[string]int
+	// answers counts every answer. recorded is what a recording holds of them: the distinct answers
+	// to a leader-routed request, the only kind the backend makes.
+	answers  map[string]map[string]int
+	recorded map[string][]string
+}
+
+// newInterview prepares to ask the bucket behind client, under a prefix nothing else uses, and
+// empties that prefix when the test ends.
+func newInterview(t *testing.T, client *s3.Client, bucket string) *interview {
+	wire := &answerRecorder{}
+	i := &interview{
+		t: t, wire: wire, bucket: bucket,
+		prefix:   "fsm-check/" + ulid.Make().String() + "/",
+		answers:  map[string]map[string]int{},
+		recorded: map[string][]string{},
+		// A retry would hide the first answer.
+		client: s3.New(client.Options(), func(o *s3.Options) {
+			o.UsePathStyle, o.Retryer = true, aws.NopRetryer{}
+			o.DisableLogOutputChecksumValidationSkipped = true
+			wire.next, o.HTTPClient = o.HTTPClient, wire
+		}),
+	}
+	t.Cleanup(i.sweep)
+	return i
+}
+
+// run asks every question, with the leader-routing header and without.
+func (i *interview) run() {
+	defer i.report()
+	for _, routing := range []struct {
+		name string
+		opts []func(*s3.Options)
+	}{
+		{"routed", []func(*s3.Options){leaderRouted}},
+		{"unrouted", nil},
+	} {
+		i.routing, i.opts = routing.name, routing.opts
+		for round := range answersRepeats {
+			i.settings()
+			i.missing(round)
+			i.refused(round)
+			i.listings(round)
+			i.rewritten(round)
+			i.races(round)
+			i.noBucket()
+		}
+		for round := range answersRounds {
+			i.readsBack("roster", 600, round)
+			i.readsBack("manifest", 4096, round)
+		}
+	}
 }
 
 func (i *interview) key(name string) *string { return aws.String(i.prefix + name) }
 
+// note counts an answer that says how the provider behaves, which is what a recording is of.
 func (i *interview) note(question, answer string) {
-	question = fmt.Sprintf("%-48s %-8s", question, i.routing)
+	i.tally(question, answer)
+	if i.opts == nil || slices.Contains(i.recorded[question], answer) {
+		return
+	}
+	i.recorded[question] = append(i.recorded[question], answer)
+	slices.Sort(i.recorded[question])
+}
+
+// tally counts an answer without recording it: one about this bucket or this access key.
+func (i *interview) tally(question, answer string) {
+	question = fmt.Sprintf("%-60s %-8s", question, i.routing)
 	if i.answers[question] == nil {
 		i.answers[question] = map[string]int{}
 	}
@@ -210,6 +285,8 @@ func (i *interview) refused(round int) {
 	_, err = i.put(name, []byte("second"), onlyIf(neverWritten))
 	i.ask("PUT If-Match, existing, another etag", err, "412")
 	i.ask("DELETE If-Match, existing, another etag", i.delete(name, aws.String(neverWritten)), "412")
+	_, err = i.client.HeadObject(i.t.Context(), &s3.HeadObjectInput{Bucket: &i.bucket, Key: i.key(name)}, i.opts...)
+	i.ask("HEAD, existing", err) // the backend sends none
 }
 
 // askedListing is one listing to walk: the pages it asks for and the keys it must hold.
@@ -274,6 +351,10 @@ func (i *interview) listings(round int) {
 		i.mustPut(dir+"many/"+name, []byte(name))
 	}
 	i.mustPut(dir+"one/a", []byte("a"))
+	odd := []string{"a b", "a!", "a%2F", "a&b", "a+b", "a-b", "a/b", "a0", "aB", "a_b", "a~", "aé", "a日"}
+	for _, name := range odd {
+		i.mustPut(dir+"odd/"+name, []byte(name))
+	}
 
 	for _, l := range []askedListing{
 		{question: "empty prefix", under: dir + "none/"},
@@ -284,6 +365,7 @@ func (i *interview) listings(round int) {
 		{question: "five keys, max-keys 1", under: dir + "many/", maxKeys: aws.Int32(1), want: many},
 		{question: "five keys, max-keys 2", under: dir + "many/", maxKeys: aws.Int32(2), want: many},
 		{question: "five keys, max-keys 5", under: dir + "many/", maxKeys: aws.Int32(5), want: many},
+		{question: "keys in byte order, max-keys 2", under: dir + "odd/", maxKeys: aws.Int32(2), want: odd},
 		{question: "start-after a key, max-keys 2", under: dir + "many/", maxKeys: aws.Int32(2), after: "b", want: many[2:]},
 		{question: "start-after no key, max-keys 2", under: dir + "many/", maxKeys: aws.Int32(2), after: "bb", want: many[2:]},
 		{question: "start-after the last key", under: dir + "many/", after: "e"},
@@ -330,7 +412,9 @@ func (i *interview) derived(what string, body []byte, etag string) {
 }
 
 // rewritten asks whether an ETag comes back with the bytes it was given for: after an overwrite
-// with the same ones, after others in between, and after a delete.
+// with the same ones, after others in between, and after a delete. And whether a condition on the
+// ETag then holds, for a request that read the object before all of that. The backend may rest on
+// neither, so nothing is wanted: only the recording says what the answers are.
 func (i *interview) rewritten(round int) {
 	name := fmt.Sprintf("rewritten-%s-%d", i.routing, round)
 	first := i.mustPut(name, []byte("same"))
@@ -344,10 +428,69 @@ func (i *interview) rewritten(round int) {
 	compare("over themselves")
 	i.mustPut(name, []byte("other"))
 	compare("after others")
+	_, err := i.put(name, []byte("same"), onlyIf(first))
+	i.ask("PUT If-Match, its bytes back after others", err)
 	if err := i.delete(name, nil); err != nil {
 		i.t.Errorf("failed to delete %s: %v", name, err)
 	}
 	compare("after a delete")
+	i.ask("DELETE If-Match, its bytes back after a delete", i.delete(name, &first))
+}
+
+// races has many requests contend for one object under one condition, of which storage may accept
+// exactly one: that is what makes a lock, a claim and a FINISH exclusive.
+func (i *interview) races(round int) {
+	create := func(name string, n int, _ string) error {
+		_, err := i.put(name, fmt.Appendf(nil, "racer %d", n), onlyIfAbsent)
+		return err
+	}
+	swap := func(name string, n int, etag string) error {
+		_, err := i.put(name, fmt.Appendf(nil, "racer %d", n), onlyIf(etag))
+		return err
+	}
+	remove := func(name string, _ int, etag string) error { return i.delete(name, &etag) }
+
+	for _, race := range []struct {
+		kind     string
+		contends []func(name string, n int, etag string) error
+		exists   bool
+	}{
+		{kind: "creates", contends: []func(string, int, string) error{create}},
+		{kind: "swaps", contends: []func(string, int, string) error{swap}, exists: true},
+		{kind: "swaps and deletes", contends: []func(string, int, string) error{swap, remove}, exists: true},
+	} {
+		name, etag := fmt.Sprintf("race-%s-%s-%d", race.kind, i.routing, round), ""
+		if race.exists {
+			etag = i.mustPut(name, []byte("contended"))
+		}
+		errs := make([]error, answersRacers)
+		var racers sync.WaitGroup
+		for n := range errs {
+			racers.Go(func() { errs[n] = race.contends[n%len(race.contends)](name, n, etag) })
+		}
+		racers.Wait()
+		i.raced(fmt.Sprintf("%d %s at once", answersRacers, race.kind), errs)
+	}
+}
+
+// raced notes how a race ended. Which refusal a loser gets depends on the order storage took them
+// in, so they count as one answer: 412, 409, or 404 once a delete won.
+func (i *interview) raced(question string, errs []error) {
+	i.t.Helper()
+	won := 0
+	for _, err := range errs {
+		switch {
+		case err == nil:
+			won++
+		case isPreconditionFailed(err), isConditionalConflict(err), isNotFound(err):
+		default:
+			i.t.Errorf("%s: %v", question, err)
+		}
+	}
+	i.note(question, fmt.Sprintf("%d accepted", won))
+	if won != 1 {
+		i.t.Errorf("%s: %d accepted, want one", question, won)
+	}
 }
 
 // noBucket reads from a bucket that does not exist, under a name nobody else has. The answers are
@@ -381,21 +524,22 @@ func (i *interview) readBack(what, name string, want []byte, etag string) {
 	}
 }
 
-// settings reads what the bucket says of itself, and changes nothing.
+// settings reads what the bucket says of itself, and changes nothing. The answers depend on where the
+// bucket is and what the key may read, so no recording holds them.
 func (i *interview) settings() {
 	lifecycle, err := i.client.GetBucketLifecycleConfiguration(i.t.Context(), &s3.GetBucketLifecycleConfigurationInput{Bucket: &i.bucket}, i.opts...)
 	answer := i.wire.answer().String()
 	if err == nil {
 		answer = fmt.Sprintf("200 with %d rules", len(lifecycle.Rules))
 	}
-	i.note("lifecycle configuration", answer)
+	i.tally("lifecycle configuration", answer)
 
 	location, err := i.client.GetBucketLocation(i.t.Context(), &s3.GetBucketLocationInput{Bucket: &i.bucket}, i.opts...)
 	answer = i.wire.answer().String()
 	if err == nil {
 		answer = fmt.Sprintf("200 with constraint %q", location.LocationConstraint)
 	}
-	i.note("location", answer)
+	i.tally("location", answer)
 
 	_, _ = i.client.HeadBucket(i.t.Context(), &s3.HeadBucketInput{Bucket: &i.bucket}, i.opts...)
 	head := i.wire.answer()
@@ -406,7 +550,7 @@ func (i *interview) settings() {
 		}
 	}
 	slices.Sort(said[1:])
-	i.note("HEAD bucket", strings.Join(said, " "))
+	i.tally("HEAD bucket", strings.Join(said, " "))
 }
 
 // report prints the tally, which is what a note about a bucket quotes.
@@ -448,12 +592,65 @@ func (i *interview) sweep() {
 	i.t.Errorf("objects are still listed under %s", i.prefix)
 }
 
+// holdTo fails the test for every question whose answers are not the ones recorded.
+func (i *interview) holdTo(recording map[string][]string) {
+	i.t.Helper()
+	questions := maps.Clone(recording)
+	maps.Copy(questions, i.recorded)
+	for _, question := range slices.Sorted(maps.Keys(questions)) {
+		if got, want := i.recorded[question], recording[question]; !slices.Equal(got, want) {
+			i.t.Errorf("%s: answered %q, and Tigris is recorded as answering %q", question, got, want)
+		}
+	}
+}
+
+func readRecording(t *testing.T) map[string][]string {
+	t.Helper()
+	raw, err := os.ReadFile(answersRecording)
+	if err != nil {
+		t.Fatalf("failed to read the recorded answers: %v", err)
+	}
+	var recording map[string][]string
+	if err := json.Unmarshal(raw, &recording); err != nil {
+		t.Fatalf("failed to read the recorded answers: %v", err)
+	}
+	return recording
+}
+
+func writeRecording(t *testing.T, recording map[string][]string) {
+	t.Helper()
+	var raw bytes.Buffer
+	out := json.NewEncoder(&raw)
+	out.SetEscapeHTML(false)
+	out.SetIndent("", "  ")
+	if err := out.Encode(recording); err != nil {
+		t.Fatalf("failed to encode the answers: %v", err)
+	}
+	if err := os.WriteFile(answersRecording, raw.Bytes(), 0o644); err != nil {
+		t.Fatalf("failed to record the answers: %v", err)
+	}
+}
+
+// TestFakeAnswersLikeTigris holds the in-memory S3 to what Tigris answered to the same requests.
+// Every other test of the object backend believes the fake, so a difference is a fault of the fake:
+// correct it there, and never in the recording, which only TestBucketAnswers writes.
+func TestFakeAnswersLikeTigris(t *testing.T) {
+	f := fake.NewS3(t)
+	i := newInterview(t, f.Client(), f.Bucket())
+	i.run()
+	i.holdTo(readRecording(t))
+}
+
 // TestBucketAnswers asks a real bucket the questions the backend's handling of storage rests on,
-// and logs every answer. It fails where an answer is not one the backend expects. It is about
-// what the provider answers and not about consistency between regions, which cmd/storageprobe
-// checks. Everything it writes is under one prefix of its own, which it empties. Run it with -v:
+// and logs every answer. It fails where an answer is not one the backend expects, or not the one
+// recorded. It is about what the provider answers and not about consistency between regions, which
+// cmd/storageprobe checks. Everything it writes is under one prefix of its own, which it empties.
+// Run it with -v:
 //
 //	FSM_ANSWERS_BUCKET=<bucket> go test -run TestBucketAnswers -v -count=1 .
+//
+// To record a Tigris bucket's answers anew, add FSM_ANSWERS_RECORD=1. A run that failed records
+// nothing.
 func TestBucketAnswers(t *testing.T) {
 	bucket := os.Getenv(answersBucketEnv)
 	if bucket == "" {
@@ -463,40 +660,14 @@ func TestBucketAnswers(t *testing.T) {
 	if err != nil {
 		t.Fatalf("failed to load AWS config: %v", err)
 	}
-	wire := &answerRecorder{}
-	i := &interview{
-		t: t, wire: wire, bucket: bucket,
-		prefix:  "fsm-check/" + ulid.Make().String() + "/",
-		answers: map[string]map[string]int{},
-		// A retry would hide the first answer.
-		client: s3.NewFromConfig(cfg, func(o *s3.Options) {
-			o.UsePathStyle, o.Retryer = true, aws.NopRetryer{}
-			o.DisableLogOutputChecksumValidationSkipped = true
-			wire.next, o.HTTPClient = o.HTTPClient, wire
-		}),
-	}
-	t.Cleanup(i.sweep)
-	defer i.report()
-
-	for _, routing := range []struct {
-		name string
-		opts []func(*s3.Options)
-	}{
-		{"routed", []func(*s3.Options){leaderRouted}},
-		{"unrouted", nil},
-	} {
-		i.routing, i.opts = routing.name, routing.opts
-		for round := range answersRepeats {
-			i.settings()
-			i.missing(round)
-			i.refused(round)
-			i.listings(round)
-			i.rewritten(round)
-			i.noBucket()
-		}
-		for round := range answersRounds {
-			i.readsBack("roster", 600, round)
-			i.readsBack("manifest", 4096, round)
-		}
+	i := newInterview(t, s3.NewFromConfig(cfg), bucket)
+	i.run()
+	switch {
+	case os.Getenv(answersRecordEnv) == "":
+		i.holdTo(readRecording(t))
+	case t.Failed():
+		t.Log("the recording is left as it was")
+	default:
+		writeRecording(t, i.recorded)
 	}
 }

@@ -78,8 +78,9 @@ func TestPutLeavesTheObjectWhenTheBodyIsCutOff(t *testing.T) {
 }
 
 // TestDeleteHonoursIfMatch pins the fake to the conditional delete the backend releases a resource
-// lock with: a stale etag removes nothing, and a key rewritten after a delete carries a new etag,
-// so the etag of a deleted object can never match the run that takes the key next.
+// lock with: an etag of other bytes removes nothing, and one of the same bytes removes the object,
+// though it was read before the key was deleted and taken again. So what protects a lock is that its
+// body names its run, which no other run's does.
 func TestDeleteHonoursIfMatch(t *testing.T) {
 	f := NewS3(t)
 	ctx := context.Background()
@@ -112,16 +113,19 @@ func TestDeleteHonoursIfMatch(t *testing.T) {
 	if err != nil {
 		t.Fatalf("taking the lock again: %v", err)
 	}
-	if *again.ETag == *first.ETag {
-		t.Fatal("a key rewritten after a delete carries the etag of the object that was deleted")
+	if *again.ETag != *first.ETag {
+		t.Fatalf("the same body has etag %s after a delete, want %s again", *again.ETag, *first.ETag)
+	}
+	if _, err := f.Client().DeleteObject(ctx, &s3.DeleteObjectInput{Bucket: &bucket, Key: &key, IfMatch: first.ETag}); err != nil {
+		t.Fatalf("the etag of the bytes the key holds did not delete it: %v", err)
 	}
 }
 
-// TestContentETagsRepeatWithTheBody covers what ContentETags is for: the bytes an object began with
-// bring its first ETag back, after an overwrite and after a delete, and a condition on it holds again.
+// TestContentETagsRepeatWithTheBody covers the ETags the fake gives unasked: the bytes an object began
+// with bring its first ETag back, after an overwrite and after a delete, and a condition on it holds
+// again.
 func TestContentETagsRepeatWithTheBody(t *testing.T) {
 	f := NewS3(t)
-	f.ContentETags = true
 	ctx := context.Background()
 	bucket, key := f.Bucket(), "roster"
 	put := func(body string, ifMatch *string) (*s3.PutObjectOutput, error) {

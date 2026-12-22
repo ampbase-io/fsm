@@ -1,0 +1,158 @@
+{
+  "16 creates at once": [
+    "1 accepted"
+  ],
+  "16 swaps and deletes at once": [
+    "1 accepted"
+  ],
+  "16 swaps at once": [
+    "1 accepted"
+  ],
+  "DELETE If-Match, deleted": [
+    "404 NoSuchKey"
+  ],
+  "DELETE If-Match, existing, another etag": [
+    "412 PreconditionFailed"
+  ],
+  "DELETE If-Match, its bytes back after a delete": [
+    "204"
+  ],
+  "DELETE If-Match, its etag": [
+    "204"
+  ],
+  "DELETE If-Match, never written": [
+    "404 NoSuchKey"
+  ],
+  "DELETE, deleted": [
+    "204"
+  ],
+  "DELETE, never written": [
+    "204"
+  ],
+  "ETag of manifest, created": [
+    "the MD5 of the body"
+  ],
+  "ETag of manifest, replaced": [
+    "the MD5 of the body"
+  ],
+  "ETag of roster, created": [
+    "the MD5 of the body"
+  ],
+  "ETag of roster, replaced": [
+    "the MD5 of the body"
+  ],
+  "ETag, same bytes after a delete": [
+    "the first one again"
+  ],
+  "ETag, same bytes after others": [
+    "the first one again"
+  ],
+  "ETag, same bytes over themselves": [
+    "the first one again"
+  ],
+  "GET manifest, after an overwrite": [
+    "what was written"
+  ],
+  "GET manifest, after its create": [
+    "what was written"
+  ],
+  "GET roster, after an overwrite": [
+    "what was written"
+  ],
+  "GET roster, after its create": [
+    "what was written"
+  ],
+  "GET, deleted": [
+    "404 NoSuchKey"
+  ],
+  "GET, never written": [
+    "404 NoSuchKey"
+  ],
+  "GET, no such bucket": [
+    "404 NoSuchBucket"
+  ],
+  "HEAD, deleted": [
+    "404 no code, 0 byte body"
+  ],
+  "HEAD, existing": [
+    "200"
+  ],
+  "HEAD, never written": [
+    "404 no code, 0 byte body"
+  ],
+  "LIST empty prefix, last page": [
+    "200 with KeyCount, IsTruncated"
+  ],
+  "LIST empty prefix, max-keys 1, last page": [
+    "200 with KeyCount, IsTruncated"
+  ],
+  "LIST five keys, last page": [
+    "200 with KeyCount, IsTruncated"
+  ],
+  "LIST five keys, max-keys 1, last page": [
+    "200 with KeyCount, IsTruncated"
+  ],
+  "LIST five keys, max-keys 1, more to come": [
+    "200 with KeyCount, IsTruncated, NextContinuationToken"
+  ],
+  "LIST five keys, max-keys 2, last page": [
+    "200 with KeyCount, IsTruncated"
+  ],
+  "LIST five keys, max-keys 2, more to come": [
+    "200 with KeyCount, IsTruncated, NextContinuationToken"
+  ],
+  "LIST five keys, max-keys 5, last page": [
+    "200 with KeyCount, IsTruncated"
+  ],
+  "LIST keys in byte order, max-keys 2, last page": [
+    "200 with KeyCount, IsTruncated"
+  ],
+  "LIST keys in byte order, max-keys 2, more to come": [
+    "200 with KeyCount, IsTruncated, NextContinuationToken"
+  ],
+  "LIST one key, last page": [
+    "200 with KeyCount, IsTruncated"
+  ],
+  "LIST one key, max-keys 1, last page": [
+    "200 with KeyCount, IsTruncated"
+  ],
+  "LIST prefix just emptied, last page": [
+    "200 with KeyCount, IsTruncated"
+  ],
+  "LIST start-after a key, max-keys 2, last page": [
+    "200 with KeyCount, IsTruncated"
+  ],
+  "LIST start-after a key, max-keys 2, more to come": [
+    "200 with KeyCount, IsTruncated, NextContinuationToken"
+  ],
+  "LIST start-after no key, max-keys 2, last page": [
+    "200 with KeyCount, IsTruncated"
+  ],
+  "LIST start-after no key, max-keys 2, more to come": [
+    "200 with KeyCount, IsTruncated, NextContinuationToken"
+  ],
+  "LIST start-after the last key, last page": [
+    "200 with KeyCount, IsTruncated"
+  ],
+  "LIST, no such bucket": [
+    "404 NoSuchBucket"
+  ],
+  "PUT If-Match, deleted": [
+    "404 NoSuchKey"
+  ],
+  "PUT If-Match, existing, another etag": [
+    "412 PreconditionFailed"
+  ],
+  "PUT If-Match, its bytes back after others": [
+    "200"
+  ],
+  "PUT If-Match, never written": [
+    "404 NoSuchKey"
+  ],
+  "PUT If-None-Match: *, existing": [
+    "412 PreconditionFailed"
+  ],
+  "PUT If-None-Match: *, never written": [
+    "200"
+  ]
+}

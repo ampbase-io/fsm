@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -24,9 +25,10 @@ import (
 const bucket = "test-bucket"
 
 // S3 is a minimal path-style S3 server covering the operations the object storage backend uses:
-// conditional PUT (If-None-Match: * and If-Match compare-and-swap), GET, DELETE, DeleteObjects,
+// conditional PUT (If-None-Match: * and If-Match compare-and-swap), GET, HEAD, DELETE, DeleteObjects,
 // paginated ListObjectsV2, and a read of the lifecycle configuration. It answers instantly and
-// holds everything in memory. The fault hooks let a test land a write at an exact point inside a
+// holds everything in memory. What it answers is what Tigris answered to the same requests, which
+// fsm's TestFakeAnswersLikeTigris holds it to. The fault hooks let a test land a write at an exact point inside a
 // CAS loop, or fail one operation, instead of racing on timing; Hold parks any request, and
 // DenyDeletes, Confine and Revoke make what an access key may do part of what the bucket answers.
 type S3 struct {
@@ -62,8 +64,9 @@ type S3 struct {
 
 	// ContentETags makes an ETag the MD5 of the object's body, as Tigris's and S3's are for a
 	// single PUT: writing the same bytes again brings the old ETag back, and a write or delete
-	// conditional on it goes through. By default every accepted write gets an ETag of its own, which
-	// hides that. Set it before the first request.
+	// conditional on it goes through. NewS3 sets it. Without it every accepted write gets an ETag
+	// of its own, which no provider promises and which hides that: clear it, before the first
+	// request, only to show what a repeated ETag is the cause of.
 	ContentETags bool
 
 	denied    map[string][]string
@@ -91,12 +94,13 @@ func NewS3(t testing.TB) *S3 {
 	t.Helper()
 
 	f := &S3{
-		t:        t,
-		objects:  map[string][]byte{},
-		revs:     map[string]int{},
-		denied:   map[string][]string{},
-		confined: map[string]string{},
-		revoked:  map[string]bool{},
+		t:            t,
+		objects:      map[string][]byte{},
+		revs:         map[string]int{},
+		ContentETags: true,
+		denied:       map[string][]string{},
+		confined:     map[string]string{},
+		revoked:      map[string]bool{},
 	}
 	f.server = httptest.NewServer(f.Handler(bucket))
 	t.Cleanup(f.server.Close)
@@ -219,8 +223,9 @@ func (f *S3) firePreDelete(key string) {
 	}
 }
 
-// etag returns the current ETag for a key. It changes on every accepted write, so If-Match detects
-// concurrent modification, unless ContentETags has it follow the body. Callers hold f.mu.
+// etag returns the current ETag for a key: the MD5 of its body, so If-Match proves what the object
+// holds and not that nobody wrote it since. Without ContentETags it changes on every accepted
+// write. Callers hold f.mu.
 func (f *S3) etag(key string) string {
 	if f.ContentETags {
 		return fmt.Sprintf("%q", fmt.Sprintf("%x", md5.Sum(f.objects[key])))
@@ -228,15 +233,20 @@ func (f *S3) etag(key string) string {
 	return fmt.Sprintf("%q", fmt.Sprintf("%s#%d", key, f.revs[key]))
 }
 
-// Handler serves the fake for the named bucket, for a consumer that runs its own server.
+// Handler serves the fake for the named bucket, for a consumer that runs its own server. A request
+// that names another is answered NoSuchBucket.
 //
 // A request is authorized as it arrives, before any hold parks it: a request accepted under a key
 // that is then revoked still completes, as one a real bucket has already accepted does.
 func (f *S3) Handler(bucket string) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		key := strings.TrimPrefix(strings.TrimPrefix(r.URL.Path, "/"+bucket), "/")
+		asked, key, _ := strings.Cut(strings.TrimPrefix(r.URL.Path, "/"), "/")
+		if asked != bucket {
+			refuse(w, http.StatusNotFound, "NoSuchBucket")
+			return
+		}
 		if f.refuses(r, key) {
-			accessDenied(w)
+			refuse(w, http.StatusForbidden, "AccessDenied")
 			return
 		}
 		accepted := f.acceptBatch(r)
@@ -259,6 +269,8 @@ func (f *S3) Handler(bucket string) http.Handler {
 			f.del(w, r, key)
 		case http.MethodGet:
 			f.get(w, r, bucket, key)
+		case http.MethodHead:
+			f.head(w, key)
 		case http.MethodPost:
 			f.deleteMany(w, accepted)
 		default:
@@ -326,11 +338,10 @@ func (f *S3) put(w http.ResponseWriter, r *http.Request, key string) {
 	}
 	_, exists := f.objects[key]
 	if ifNoneMatch && exists {
-		w.WriteHeader(http.StatusPreconditionFailed)
+		refuse(w, http.StatusPreconditionFailed, "PreconditionFailed")
 		return
 	}
-	if ifMatch != "" && (!exists || ifMatch != f.etag(key)) {
-		w.WriteHeader(http.StatusPreconditionFailed)
+	if ifMatch != "" && !f.matches(w, key, ifMatch) {
 		return
 	}
 	// S3 stores an object only once its whole body has arrived; a request cut off in flight is
@@ -372,12 +383,11 @@ func (f *S3) del(w http.ResponseWriter, r *http.Request, key string) {
 		w.WriteHeader(http.StatusConflict)
 		return
 	}
-	_, exists := f.objects[key]
-	if ifMatch := r.Header.Get("If-Match"); ifMatch != "" && (!exists || ifMatch != f.etag(key)) {
-		w.WriteHeader(http.StatusPreconditionFailed)
+	if conditional && !f.matches(w, key, r.Header.Get("If-Match")) {
 		return
 	}
-	// The revision outlives the object, so a key deleted and written again gets a new ETag.
+	// The revision outlives the object, so that without ContentETags a key deleted and written
+	// again gets a new ETag.
 	delete(f.objects, key)
 	if conditional && f.LostDeletes > 0 {
 		f.LostDeletes--
@@ -385,6 +395,36 @@ func (f *S3) del(w http.ResponseWriter, r *http.Request, key string) {
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
+}
+
+// matches reports whether key's object carries etag, and answers the request when it does not: a
+// missing object is NoSuchKey, not a failed precondition. Callers hold f.mu.
+func (f *S3) matches(w http.ResponseWriter, key, etag string) bool {
+	if _, exists := f.objects[key]; !exists {
+		refuse(w, http.StatusNotFound, "NoSuchKey")
+		return false
+	}
+	if etag != f.etag(key) {
+		refuse(w, http.StatusPreconditionFailed, "PreconditionFailed")
+		return false
+	}
+	return true
+}
+
+// head answers a HEAD of an object, or of the bucket when it names none. An answer to a HEAD has no
+// body, so a refusal has no code. Callers hold f.mu.
+func (f *S3) head(w http.ResponseWriter, key string) {
+	body, exists := f.objects[key]
+	switch {
+	case key == "":
+		w.WriteHeader(http.StatusOK)
+	case !exists:
+		w.WriteHeader(http.StatusNotFound)
+	default:
+		w.Header().Set("ETag", f.etag(key))
+		w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+		w.WriteHeader(http.StatusOK)
+	}
 }
 
 // get answers a lifecycle read, a ListObjectsV2 or a single object read. Callers hold f.mu.
@@ -405,7 +445,7 @@ func (f *S3) get(w http.ResponseWriter, r *http.Request, bucket, key string) {
 	}
 	body, ok := f.objects[key]
 	if !ok {
-		w.WriteHeader(http.StatusNotFound)
+		refuse(w, http.StatusNotFound, "NoSuchKey")
 		return
 	}
 	w.Header().Set("ETag", f.etag(key))
@@ -518,4 +558,16 @@ func (f *S3) countRead(r *http.Request) {
 		return
 	}
 	f.nonConsistentReads++
+}
+
+// refuse answers a request with an error the way S3 words one: the status, and the code that says
+// which of the reasons for that status it is.
+func refuse(w http.ResponseWriter, status int, code string) {
+	w.Header().Set("Content-Type", "application/xml")
+	w.WriteHeader(status)
+	xml.NewEncoder(w).Encode(struct {
+		XMLName xml.Name `xml:"Error"`
+		Code    string   `xml:"Code"`
+		Message string   `xml:"Message"`
+	}{Code: code, Message: code})
 }
