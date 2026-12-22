@@ -508,9 +508,8 @@ func TestClaimRaceSameStore(t *testing.T) {
 
 // TestClaimSurvivesLostResponse covers the lost-200 replay on the claim path: the claim's
 // manifest CAS succeeds server-side but its response is lost, so the client sends it again, is
-// refused, and re-reads its own half-acknowledged claim (this registration's, which claimable accepts) and bumps the epoch again.
-// The double bump is harmless only if nothing retains the older epoch — the tracked lease
-// must match the manifest as written, and the claimer must not fence itself.
+// refused, and reads its own claim back. It has the run then, at the epoch it wrote, and the
+// claimer must not fence itself.
 func TestClaimSurvivesLostResponse(t *testing.T) {
 	h := newLeaseHarness(t)
 	ctx := context.Background()
@@ -527,8 +526,8 @@ func TestClaimSurvivesLostResponse(t *testing.T) {
 	}
 
 	manifest := mustManifest(t, b, run.StartVersion)
-	if got := manifest.GetLeaseEpoch(); got != 3 {
-		t.Fatalf("expected the lost response to double-bump the epoch to 3, got %d", got)
+	if got := manifest.GetLeaseEpoch(); got != 2 {
+		t.Fatalf("expected the one claim to raise the epoch to 2, got %d", got)
 	}
 	if epoch, ok := b.ownedEpoch(run.StartVersion); !ok || epoch != manifest.GetLeaseEpoch() {
 		t.Fatalf("expected the tracked epoch to match the manifest's %d, got %d (tracked=%v)", manifest.GetLeaseEpoch(), epoch, ok)

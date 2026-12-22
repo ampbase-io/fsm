@@ -43,14 +43,10 @@ func TestNoWriteOverAnotherGeneration(t *testing.T) {
 			run := Run{ID: "changed", StartVersion: ulid.Make(), Action: "deploy", TypeName: "orderReq"}
 			landing(h, run, http.StatusPreconditionFailed, change)
 			start := &startRecord{Resource: []byte("{}"), Transitions: []string{"created", "done"}, Unowned: unowned}
-			err := appendStartedWith(h.self, &run, start)
-			switch {
-			case !unowned:
-				return run, err
-			case err != nil:
+			if err := appendStartedWith(h.self, &run, start); err != nil {
 				return run, fmt.Errorf("the run exists, and its start returned: %v", err)
 			}
-			return run, ErrLeaseLost // it had none to lose
+			return run, ErrLeaseLost // the slot tells, and it has no caller to
 		}
 	}
 
