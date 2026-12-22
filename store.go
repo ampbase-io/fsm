@@ -1252,24 +1252,60 @@ func (s *boltStore) recordedOutcome(ctx context.Context, runVersion ulid.ULID) (
 }
 
 // RunResult returns the run's marshaled response from the FINISH record, written into the
-// archive at completion so it is available as soon as WaitRun returns. A run with no recorded
-// history yields nil.
+// archive at completion so it is available as soon as WaitRun returns.
 func (s *boltStore) RunResult(ctx context.Context, runVersion ulid.ULID) ([]byte, error) {
-	return responseFromHistory(s.History(ctx, runVersion))
+	result, err := responseFromHistory(s.History(ctx, runVersion))
+	if !errors.Is(err, ErrFsmNotFound) {
+		return result, err
+	}
+
+	// A run without a record may be unfinished: still going, waiting to be resumed, or canceled before
+	// it began, when cancelPending releases its waiters ahead of its FINISH.
+	unfinished, scanErr := s.unfinished(runVersion)
+	if unfinished {
+		return nil, nil
+	}
+
+	// It may have finished since the first read. FINISH writes the record as it drops the run's ACTIVE
+	// entry, so a record found now is the answer, whatever kept the entries from being read.
+	result, err = responseFromHistory(s.History(ctx, runVersion))
+	if scanErr != nil && errors.Is(err, ErrFsmNotFound) {
+		return nil, scanErr
+	}
+	return result, err
 }
 
-// responseFromHistory extracts a run's marshaled response from its history record, mapping a
-// missing record to nil. It takes History's return pair directly so callers pipe straight
-// through.
-func responseFromHistory(he *fsmv1.HistoryEvent, err error) ([]byte, error) {
-	switch {
-	case errors.Is(err, ErrFsmNotFound):
-		return nil, nil
-	case err != nil:
-		return nil, err
-	default:
-		return he.GetLastEvent().GetResponse(), nil
+// unfinished reports whether an ACTIVE entry names the run. It reads them all, their keys being by
+// resource, and asks the database because a run waiting to be resumed is not in the index. An entry
+// that cannot be read may be the run's, so without a readable one that is, the answer is an error.
+func (s *boltStore) unfinished(version ulid.ULID) (bool, error) {
+	found := false
+	var unread error
+	err := s.db.View(func(tx *bbolt.Tx) error {
+		cursor := tx.Bucket(activeBucket).Cursor()
+		for k, v := cursor.First(); k != nil && !found; k, v = cursor.Next() {
+			var active fsmv1.ActiveEvent
+			if err := proto.Unmarshal(v, &active); err != nil {
+				unread = fmt.Errorf("unmarshal active event %s: %w", k, err)
+				continue
+			}
+			found = string(active.GetStartVersion()) == version.String()
+		}
+		return nil
+	})
+	if err != nil || found {
+		return found, err
 	}
+	return false, unread
+}
+
+// responseFromHistory extracts a run's marshaled response from its history record. It takes
+// History's return pair directly so callers pipe straight through.
+func responseFromHistory(he *fsmv1.HistoryEvent, err error) ([]byte, error) {
+	if err != nil {
+		return nil, err
+	}
+	return he.GetLastEvent().GetResponse(), nil
 }
 
 // Runs returns the versions of runs recorded for the resource by scanning the events bucket,

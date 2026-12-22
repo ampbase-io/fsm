@@ -925,8 +925,20 @@ func checkFinishOf(m *fsmv1.RunManifest, event *fsmv1.StateEvent) error {
 		event.GetHaltKind() != m.GetHaltKind(),
 		event.GetErrorState() != m.GetErrorState():
 		return fmt.Errorf("%w: finish event of %s records another outcome", errRecordMismatch, m.GetRunVersion())
+	case !manifestArchived(m) && event.GetState() != m.GetFinalState():
+		// As with the response below, the compact record keeps none.
+		return fmt.Errorf("%w: finish event of %s records another final state", errRecordMismatch, m.GetRunVersion())
+	case !manifestArchived(m) && !sameResponse(event.GetResponse(), m.GetLatestResponse()):
+		// A FINISH leaves its response in the manifest; the compact record keeps none.
+		return fmt.Errorf("%w: finish event of %s records another response", errRecordMismatch, m.GetRunVersion())
 	}
 	return nil
+}
+
+// sameResponse reports whether two recorded responses are the same, telling an empty response from
+// none, which bytes.Equal does not.
+func sameResponse(got, want []byte) bool {
+	return (got == nil) == (want == nil) && bytes.Equal(got, want)
 }
 
 // manifestTerminal reports whether the manifest records a run that will make no further
