@@ -134,7 +134,8 @@ action; the entry's is about 46 plus type, id and action. For a type name over 1
 the longer. Today `index/` has the same shape and START writes it, so such an id fails there with
 nothing committed. With the entry written only at FINISH, the run would commit, execute, and fail
 every FINISH, running its finalizers on each retry without end. START therefore refuses an entry key
-over 1,024 bytes before its first request.
+over 1,024 bytes before its first request, with the exported `ErrIDTooLong`: permanent, so a caller
+can tell it from storage that failed. Over RPC it is `InvalidArgument`.
 
 ### Interrupted
 
@@ -225,11 +226,22 @@ I proceed on the recommendation in each case.
 
 | # | Question for JP | Recommendation |
 |---|---|---|
-| 1 | `Manager.Active` will include a resource held by an unresolved START, in state `RUN_STATE_UNSPECIFIED`. A consumer that takes any entry for a running run will see one that may never exist | **Yes.** The reference asks for it, and a start on that resource is refused meanwhile |
+| 1 | `Manager.Active` will include a resource held by an unresolved START, in state `RUN_STATE_UNSPECIFIED`. A consumer that takes any entry for a running run will see one that may never exist | **Yes.** The reference asks for it, and a start on that resource is refused meanwhile. See below for its consumers |
 | 2 | `WaitByID` prefers an active run of any type over a finished one of another (§4) | **Yes.** Today's answer depends on map order |
 | 3 | START refuses an id whose entry key would exceed 1,024 bytes (§5) | **Yes.** Otherwise the run can never finish. It was refused before too, by the bucket |
 | 4 | The gaps of §7 stay on `main` until rows 6 and 9 | **Yes.** Closing them here would mean building part of those rows |
 | 5 | One unreadable manifest fails the whole claim scan of its type, although `claimRuns`'s comment says one bad manifest cannot block the rest. The reference allows a skip | **Leave it here**; a separate change. An explicit `Resume` reports that failure today and a test holds it |
+
+**Question 1's consumers.** The lead read ampbase's four calls of `Manager.Active` (`entrypool.go`,
+`assigner.go`, `deploy_run.go`, `rollout_guard.go`). Each matches on the action or version, none reads
+the state, and each takes presence for busy, which is the safe side for an unresolved START. I have
+not read them myself. `rollout_guard` passes the version on, so what it answers matters:
+
+| On the version of an unresolved START | Answer |
+|---|---|
+| `Wait` | `ErrFsmNotFound`, at once. It does not wait for the START to create the run |
+| `RunResult` | Nil and no error, as for any version it does not know. It cannot be told from a run with no response, so ask `Wait` first |
+| Either, once the START has created the run | The run's own answer |
 
 **Where the reference is silent or loose**
 
@@ -240,8 +252,7 @@ I proceed on the recommendation in each case.
 - It gives the completion-entry repair to the archive pass, which is row 9. It is needed as soon as
   the entry exists, because the pass deletes the manifest that names the parent.
 
-**Not checked:** a real bucket, for anything here, the key limit included; consumers' use of
-`Active`; what rows 5 and 6 will need of the split scan beyond what their sections say.
+**Not checked:** a real bucket, for anything here, the key limit included; what rows 5 and 6 will need of the split scan beyond what their sections say.
 
 **Split.** One pull request. The writes and the reads cannot land apart: either half alone leaves
 finished runs that no query lists.
