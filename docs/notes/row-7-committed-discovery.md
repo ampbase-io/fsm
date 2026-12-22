@@ -133,9 +133,13 @@ separators common to both, the longest key START writes is the event's, about 62
 action; the entry's is about 46 plus type, id and action. For a type name over 16 bytes the entry is
 the longer. Today `index/` has the same shape and START writes it, so such an id fails there with
 nothing committed. With the entry written only at FINISH, the run would commit, execute, and fail
-every FINISH, running its finalizers on each retry without end. START therefore refuses an entry key
-over 1,024 bytes before its first request, with the exported `ErrIDTooLong`: permanent, so a caller
-can tell it from storage that failed. Over RPC it is `InvalidArgument`.
+every FINISH, running its finalizers on each retry without end. A first version of #96 checked the
+entry's key alone. Review found two others that can be the longest: the event's, for a short type
+name, whose START then took the lock and failed; and a child's completion entry, under a long prefix,
+whose cleanup then failed for good. START therefore checks every key the run writes over its life
+(`runKeys`) before its first request, and refuses one over 1,024 bytes with the exported
+`ErrIDTooLong`: permanent, so a caller can tell it from storage that failed. Over RPC it is
+`InvalidArgument`. A later row that has a run write a new key adds it to that list.
 
 **Empty names.** An FSM may be registered under an empty action, and v0.1.0 runs one on both
 backends. Its entry's key then ends in a slash. The code first refused such a key, and one such run
@@ -235,7 +239,7 @@ I proceed on the recommendation in each case.
 |---|---|---|
 | 1 | `Manager.Active` will include a resource held by an unresolved START, in state `RUN_STATE_UNSPECIFIED`. A consumer that takes any entry for a running run will see one that may never exist | **Yes.** The reference asks for it, and a start on that resource is refused meanwhile. See below for its consumers |
 | 2 | `WaitByID` prefers an active run of any type over a finished one of another (§4) | **Yes.** Today's answer depends on map order |
-| 3 | START refuses an id whose entry key would exceed 1,024 bytes (§5) | **Yes.** Otherwise the run can never finish. It was refused before too, by the bucket |
+| 3 | START refuses a run any of whose keys would exceed 1,024 bytes (§5) | **Yes.** Otherwise the run can never finish. It was refused before too, by the bucket |
 | 4 | The gaps of §7 stay on `main` until rows 6 and 9 | **Yes.** Closing them here would mean building part of those rows |
 | 5 | One unreadable manifest fails the whole claim scan of its type, although `claimRuns`'s comment says one bad manifest cannot block the rest. The reference allows a skip | **Leave it here**; a separate change. An explicit `Resume` reports that failure today and a test holds it |
 
