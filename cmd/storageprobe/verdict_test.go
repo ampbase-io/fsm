@@ -317,7 +317,7 @@ func TestEveryClientSendsARequestOnce(t *testing.T) {
 
 	w := &wire{next: network(t), status: http.StatusInternalServerError, picked: func(int64, *http.Request) bool { return true }}
 	s3 := fake.NewS3(t)
-	s := storeFrom(aws.Config{
+	s := storeFrom(t.Context(), aws.Config{
 		Region:           "auto",
 		BaseEndpoint:     s3.Client().Options().BaseEndpoint,
 		HTTPClient:       &http.Client{Transport: w},

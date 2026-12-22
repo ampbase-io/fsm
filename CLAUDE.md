@@ -102,6 +102,12 @@ backend's distributed-execution design is the active work.
   (`fsm.run.cleanup.failures`) and left to what repairs a crash there.
 - `coordinate.go` — the lease-coordinated background loop (`leaseCoordinator`): heartbeat
   (extend leases, sweep for lost leases and cancels), jittered claim pass, event-driven wakeups.
+  The sweep (`cancelUnleased`) stops a run whose own FINISH ended its lease too, being unable to
+  tell it from a lost one; `execute` disregards any stop once the finisher (`transition.finishes`)
+  returned without error, or the run's outcome would never be observed. So **a FINISH append
+  returns nil only when that FINISH is the run's outcome**, on both backends: any other end is an
+  error, `errRunSettled` when the run finished without it — a manifest already archived and a
+  stale BoltDB dispatch included.
 - `eventbus.go` — `EventPublisher`/`EventSubscriber`/`EventBus`, the protobuf `fsmv1.RunEvent`
   payload, run-addressed subjects, no-op default.
 - `manager.go` / `fsm.go` / `builder.go` / `runner.go` / `interceptor.go` — the `Manager` API,
@@ -222,8 +228,28 @@ backend's distributed-execution design is the active work.
   check passed and a rehearsal of that request on the probe's own object was refused on its ETag
   (`unsafeToSend`); otherwise it sends nothing and the check is `INCONCLUSIVE`. Never send a plain
   or multi-object delete at those two keys, so that those forms are refused there is inferred from
-  the policy, not measured. Its own tests run it against `fake.S3` and bend what storage answers;
-  they prove the harness, never the bucket.
+  the policy, not measured. **An approval is of the bucket the run was pointed at, with those keys and
+  that key prefix**: it does not carry to another bucket, and a change to the bucket's location
+  type, keys or lifecycle rules voids it. Every run writes a JSON report (`FSM_PROBE_REPORT`, or a
+  file named for its result; report.go), approved or not, and one that cannot be written fails the
+  run; keep the report of the run an activation rests on. **Build the probe with `go build` from a
+  clean commit on both machines**: the report records the commit from the build info, and
+  `go run`, an uncommitted change or two different builds refuse the approval as `INCONCLUSIVE`,
+  as do two sides naming different buckets, key prefixes, permanent prefixes or keys, and a far side
+  answered by more than one process (`tenure`, instance.go: every answer carries its process's
+  random id). Credentials are retrieved once per process and pinned (`storeFrom`), so what is
+  fingerprinted is what signs; build no client on the default chain. Every way out
+  of `drive` is through `conclude`, so a run that began always leaves a report, and `conclude`
+  stores it before printing anything that reads as an approval (`d.say`, never `fmt`). Only
+  `approves_format_2: true` permits activation; a deployment approval says so in its result, its
+  file name and `approves_deployment`, and there is deliberately no unscoped `approved` field. A
+  report names keys by role and a fingerprint of the id (`identifyKey`), never the id, and nothing
+  derived from a secret (`redactor`). Each side cleans every answer whole at one place, `store.do`
+  (`cleanAnswer`), because the other side cannot redact a credential it does not hold; a setting
+  that holds one is refused at the start (`exposed`), and an identity field that arrives redacted
+  withholds approval (`identity.hidden`); a new
+  field goes in the reference's schema table, which a test holds to the struct. Its own tests run
+  it against `fake.S3` and bend what storage answers; they prove the harness, never the bucket.
 - **Resource locks are deleted conditionally** (`releaseLock`, `reapTerminalLock`, through
   `deleteUnchanged`), which deviates from the RFC's unconditional DELETE and fixes a race the
   unconditional form loses. It holds only once every worker against the bucket runs a version

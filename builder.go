@@ -378,7 +378,9 @@ func (s *fsmTransition[R, W]) End(name string, opts ...EndOption[R, W]) *fsmEnd[
 		finalizers = append(finalizers, newFinalizer(f))
 	}
 
-	s.f.registeredTransitions[s.f.transitionKey(name)] = newTransition(name, s.m.finisher[R, W](finalizers), cfg)
+	end := newTransition(name, s.m.finisher[R, W](finalizers), cfg)
+	end.finishes = true
+	s.f.registeredTransitions[s.f.transitionKey(name)] = end
 	s.f.transitions = s.f.transitions.Append(name)
 	s.f.endState = name
 	s.f.resumeOne = s.m.resumeOne[R, W](s.f)

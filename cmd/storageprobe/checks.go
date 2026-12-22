@@ -3,7 +3,9 @@ package main
 import (
 	"context"
 	"fmt"
+	"io"
 	"net/http"
+	"os"
 	"slices"
 	"strconv"
 	"strings"
@@ -78,6 +80,16 @@ type findings struct {
 	// unsettled marks findings a key or policy changed moments ago would also produce. It is
 	// advice for whoever reads the check and takes no part in its verdict.
 	unsettled bool
+
+	// controls is what the check established before trusting an answer, whether or not it held.
+	// A control that did not hold is also a finding; this is the record of each one that was
+	// tried.
+	controls []control
+}
+
+// control records one thing the check established first, and how it came out.
+func (f *findings) control(name string, held bool, saw string) {
+	f.controls = append(f.controls, control{Name: name, Held: held, Saw: saw})
 }
 
 // fault records storage answering wrongly.
@@ -146,6 +158,33 @@ type outcome struct {
 
 	// found is what the notes were written from, for a check that sorts its observations.
 	found findings
+
+	// protection marks a check of the bucket's keys and rules rather than of its behaviour.
+	protection bool
+
+	// measures is the numbers a detail was written from, for a check that injects a failure.
+	measures map[string]int64
+}
+
+// kind is what sort of check an outcome is, as a report names it. An unrouted check is a control
+// or an observation, and is not counted.
+func (o outcome) kind() string {
+	switch {
+	case o.protection:
+		return kindProtection
+	case !o.routed:
+		return kindControl
+	default:
+		return kindVerification
+	}
+}
+
+// name tells an outcome from the same check's at the other routing mode.
+func (o outcome) name() string {
+	if !o.routed {
+		return o.check + " (plain)"
+	}
+	return o.check
 }
 
 // side is one end of the pair, reached the same way whichever end it is.
@@ -178,35 +217,67 @@ type driver struct {
 	// round trip so it lands inside an increment rather than before one has begun.
 	abort time.Duration
 
+	// sides is what each end of the run said it is, this side first. now is the run's one clock,
+	// and started when it began.
+	sides   [2]identity
+	now     func() time.Time
+	started time.Time
+
+	// far follows which process answers for the far side.
+	far tenure
+
+	// out is where the run says what it finds.
+	out io.Writer
+
+	// patience is how long the far side is given to answer, and stopped is why the run ended
+	// before its checks, or empty for one that ran them.
+	patience time.Duration
+	stopped  string
+
 	// eligibility is the bucket's location type judged on its own. A deployment needs both this
 	// and the verification below: measurements say what this bucket did under this load, and the
 	// location type says what it is promised to do under any.
 	eligibility outcome
 }
 
-func drive(ctx context.Context, s *store, cfg settings) error {
+func newDriver(ctx context.Context, s *store, cfg settings) *driver {
 	id := ulid.Make().String()
 	d := &driver{
-		ctx:    ctx,
-		store:  s,
-		peer:   &peer{addr: cfg.peer, client: newPeerClient(), patience: peerPatience},
-		cfg:    cfg,
-		id:     id,
-		prefix: "fsm-probe/" + id + "/",
-		abort:  abortFloor,
+		ctx:      ctx,
+		store:    s,
+		peer:     &peer{addr: cfg.peer, client: newPeerClient(), patience: peerPatience},
+		cfg:      cfg,
+		id:       id,
+		prefix:   "fsm-probe/" + id + "/",
+		abort:    abortFloor,
+		patience: 2 * time.Minute,
+		now:      time.Now,
+		out:      os.Stdout,
 	}
+	d.started = d.now()
+	d.eligibility = locationType(unclear, "the run stopped before it was read")
+	return d
+}
 
-	here := side{name: cfg.region, do: func(r request) answer { return d.store.do(ctx, r) }}
-	there := side{name: cfg.peerRegion, do: func(r request) answer { return d.peer.do(ctx, r) }}
+// drive runs every check and concludes. Every way out of it is through conclude, so a run that
+// had a driver leaves a report, including one that could not begin.
+func (d *driver) drive() error {
+	here := side{name: d.cfg.region, do: func(r request) answer { return d.store.do(d.ctx, r) }}
+	there := d.far.follow(side{name: d.cfg.peerRegion, do: func(r request) answer { return d.cfg.secrets.cleanAnswer(d.peer.do(d.ctx, r)) }})
 
+	d.say("bucket=%s mode=%s rounds=%d burst=%d prefix=%s", d.store.bucket, d.cfg.mode, d.cfg.rounds, d.cfg.burst, d.prefix)
 	if err := d.await(there); err != nil {
-		return err
+		d.far.settle("the wait for it to be ready")
+		d.stopped = d.cfg.secrets.clean(err.Error())
+		d.sides = [2]identity{identified(here, here.do(request{Op: "where"})), unidentifiedSide(there.name)}
+		return d.conclude()
 	}
-	say("bucket=%s mode=%s rounds=%d burst=%d prefix=%s", s.bucket, cfg.mode, cfg.rounds, cfg.burst, d.prefix)
 	d.checkLocation(here, there)
+	d.far.settle("the reading of the location type")
 	d.measureSkew(there)
+	d.far.settle("the measuring of the clock skew")
 
-	switch cfg.mode {
+	switch d.cfg.mode {
 	case "compare", "control":
 		d.allChecks(here, there, true)
 		d.allChecks(here, there, false)
@@ -216,7 +287,7 @@ func drive(ctx context.Context, s *store, cfg settings) error {
 	d.checkProtections(here, there)
 
 	d.cleanUp(here)
-	return d.summarize()
+	return d.conclude()
 }
 
 // locationVerdict judges a bucket's location constraint against what the backend needs: that two
@@ -264,12 +335,40 @@ func judgeLocation(here, there answer) (verdict, string) {
 // nobody promises will pass the next one.
 func (d *driver) checkLocation(here, there side) {
 	hereIs, thereIs := here.do(request{Op: "where"}), there.do(request{Op: "where"})
-	say("%s: %s", here.name, hereIs.Body)
-	say("%s: %s", there.name, thereIs.Body)
+	d.say("%s: %s", here.name, hereIs.Body)
+	d.say("%s: %s", there.name, thereIs.Body)
 
 	v, detail := judgeLocation(hereIs, thereIs)
-	d.eligibility = outcome{check: "bucket location type", routed: true, verdict: v, detail: detail}
-	say("%-14s %-34s %-16s %s", v, d.eligibility.check, "eligibility", detail)
+	d.sides = [2]identity{identified(here, hereIs), identified(there, thereIs)}
+	d.eligibility = locationType(v, d.cfg.secrets.clean(detail))
+	d.say("%-14s %-34s %-16s %s", v, d.eligibility.check, "eligibility", d.eligibility.detail)
+}
+
+func locationType(v verdict, detail string) outcome {
+	return outcome{check: "bucket location type", routed: true, verdict: v, detail: detail}
+}
+
+// identified is what a side said it is. A side that did not say is known by its name alone, which
+// leaves its build and its bucket unknown and so withholds approval.
+func identified(s side, where answer) identity {
+	said := unidentifiedSide(s.name)
+	if where.Identity != nil && where.Identity.Identified {
+		said = *where.Identity
+	}
+	said.Location = unknown
+	if where.OK {
+		said.Location = where.Location
+	}
+	if !said.Identified {
+		return said
+	}
+	if said.Region != s.name {
+		// The driver names its checks by the region it was told the peer is in. A peer that calls
+		// itself something else is not the side those names describe.
+		said.Region = fmt.Sprintf("%s (expected %s)", said.Region, s.name)
+		said.Revision = unknown
+	}
+	return said
 }
 
 // allChecks runs every check at one routing mode. Leader-routed runs first in every mode, so no
@@ -317,30 +416,48 @@ func (d *driver) key(format string, args ...any) string {
 	return key
 }
 
-func (d *driver) record(check string, routed bool, v verdict, detail string, notes []string) {
-	d.outcomes = append(d.outcomes, outcome{check: check, routed: routed, verdict: v, detail: detail, notes: notes})
+// record keeps one check's outcome and prints it. Whatever it carries is cleaned of credentials
+// first, so neither the line nor the report can hold one.
+func (d *driver) record(o outcome) {
+	d.far.settle(o.name())
+	o.detail = d.cfg.secrets.clean(o.detail)
+	o.notes = d.cfg.secrets.cleanAll(o.notes)
+	for _, found := range [][]finding{o.found.broken, o.found.misconfigured, o.found.unanswered} {
+		for i := range found {
+			found[i].text = d.cfg.secrets.clean(found[i].text)
+		}
+	}
+	for i := range o.found.controls {
+		o.found.controls[i].Saw = d.cfg.secrets.clean(o.found.controls[i].Saw)
+	}
+	d.outcomes = append(d.outcomes, o)
 
 	routing := "leader-routed"
-	if !routed {
+	if !o.routed {
 		routing = "plain"
 		if d.cfg.mode == "control" {
 			routing = "plain (control)"
 		}
 	}
-	say("%-14s %-34s %-16s %s", v, check, routing, detail)
-	for i, note := range notes {
+	d.say("%-14s %-34s %-16s %s", o.verdict, o.check, routing, o.detail)
+	for i, note := range o.notes {
 		if i == 5 {
-			say("               ... and %d more", len(notes)-5)
+			d.say("               ... and %d more", len(o.notes)-5)
 			return
 		}
-		say("               %s", note)
+		d.say("               %s", note)
 	}
 }
 
 // report records a check by what it found.
 func (d *driver) report(check string, routed bool, f findings, detail string) {
-	d.record(check, routed, f.verdict(), detail, f.notes())
-	d.outcomes[len(d.outcomes)-1].found = f
+	d.reportMeasured(check, routed, f, detail, nil)
+}
+
+// reportMeasured is report for a check that injects a failure, with the numbers its detail is
+// written from.
+func (d *driver) reportMeasured(check string, routed bool, f findings, detail string, measures map[string]int64) {
+	d.record(outcome{check: check, routed: routed, verdict: f.verdict(), detail: detail, notes: f.notes(), found: f, measures: measures})
 }
 
 // scope is one check's own corner of the run's prefix: where it lists, and where its keys go.
@@ -365,7 +482,34 @@ func (s scope) key(format string, args ...any) string {
 // deliberately unrouted check failing is the expected finding on a bucket that needs routing, and
 // must not make a successful verification look like a failure.
 func (d *driver) summarize() error {
-	routed, plain := map[verdict]int{}, map[verdict]int{}
+	routed, plain := d.tallies()
+	if n := checks(plain); n > 0 {
+		d.say("plain writes: %d of %d checks did not pass", n-plain[passes], n)
+	}
+	d.say("bucket location type: %s — %s", d.eligibility.verdict, d.eligibility.detail)
+	d.say("leader-routed verification: %d of %d checks passed", routed[passes], checks(routed))
+	for _, v := range failing() {
+		d.say("  %-14s %d — %s", v, routed[v], v.meaning())
+	}
+
+	if err := refusal(d.refusals()); err != nil {
+		return err
+	}
+	d.say("%s", d.approval())
+	return nil
+}
+
+// refusal is the error a run ends with for these reasons, or nil for none.
+func refusal(why []string) error {
+	if len(why) == 0 {
+		return nil
+	}
+	return fmt.Errorf("not approved: %s", strings.Join(why, "; "))
+}
+
+// tallies counts the outcomes by verdict: those that decide the result, and those that do not.
+func (d *driver) tallies() (routed, plain map[verdict]int) {
+	routed, plain = map[verdict]int{}, map[verdict]int{}
 	for _, o := range d.outcomes {
 		if o.routed {
 			routed[o.verdict]++
@@ -373,21 +517,7 @@ func (d *driver) summarize() error {
 		}
 		plain[o.verdict]++
 	}
-
-	if n := checks(plain); n > 0 {
-		say("plain writes: %d of %d checks did not pass", n-plain[passes], n)
-	}
-	say("bucket location type: %s — %s", d.eligibility.verdict, d.eligibility.detail)
-	say("leader-routed verification: %d of %d checks passed", routed[passes], checks(routed))
-	for _, v := range failing() {
-		say("  %-14s %d — %s", v, routed[v], v.meaning())
-	}
-
-	if why := d.refusals(routed); len(why) > 0 {
-		return fmt.Errorf("not approved: %s", strings.Join(why, "; "))
-	}
-	say("%s", d.approval())
-	return nil
+	return routed, plain
 }
 
 // failing is every verdict that withholds approval, in the order a summary names them.
@@ -406,14 +536,19 @@ func checks(tally map[verdict]int) int {
 // refusals is every reason the bucket is not approved, one per requirement and per failing
 // verdict, so a bucket that is misconfigured is never reported as one the provider cannot serve.
 // The location type and the measurements are separate requirements and both must hold: a bucket
-// whose type is not eligible is not approved by having passed today's measurements.
-func (d *driver) refusals(routed map[verdict]int) []string {
+// whose type is not eligible is not approved by having passed today's measurements. Nor is a
+// result approved that cannot say what produced it, or that its two sides probed one bucket.
+func (d *driver) refusals() []string {
+	routed, _ := d.tallies()
 	var why []string
+	if d.stopped != "" {
+		why = append(why, inconclusive("the run stopped before its checks: %s", d.stopped))
+	}
 	if lost := d.peer.gone(); lost != "" {
-		why = append(why, fmt.Sprintf("%s, %s — the run stopped before its checks were done: %s", unclear, unclear.meaning(), lost))
+		why = append(why, inconclusive("the run stopped before its checks were done: %s", lost))
 	}
 	if d.uncompared {
-		why = append(why, fmt.Sprintf("%s, %s — the two sides' clocks were never compared, so no race here was shown to be one", unclear, unclear.meaning()))
+		why = append(why, inconclusive("the two sides' clocks were never compared, so no race here was shown to be one"))
 	}
 	if v := d.eligibility.verdict; v != passes {
 		why = append(why, fmt.Sprintf("the bucket's location type is %s, %s — %s", v, v.meaning(), d.eligibility.detail))
@@ -423,7 +558,7 @@ func (d *driver) refusals(routed map[verdict]int) []string {
 			why = append(why, fmt.Sprintf("%d of %d leader-routed checks are %s, %s", n, checks(routed), v, v.meaning()))
 		}
 	}
-	return append(why, d.unproven()...)
+	return slices.Concat(why, d.unproven(), unidentified(d.sides), d.far.refusals())
 }
 
 // approval says what a passing run approved. Without the protection checks that is today's format
@@ -435,17 +570,23 @@ func (d *driver) approval() string {
 	return "approved for deployment across regions on today's storage format; the bucket's keys and lifecycle rules were not checked (FSM_PROBE_PROTECTIONS=require), so this does not approve activating format 2"
 }
 
-// await waits for the far side, so a machine still booting does not fail the run.
+// await waits for the far side, so a machine still booting does not fail the run. The far side is
+// ready once it reads a key nobody wrote and finds nothing there.
 func (d *driver) await(there side) error {
-	deadline := time.Now().Add(2 * time.Minute)
-	for time.Now().Before(deadline) {
-		if a := there.do(request{Op: "get", Key: d.prefix + "ping"}); a.Status == http.StatusNotFound {
+	const between = 2 * time.Second
+	deadline := time.Now().Add(d.patience)
+	for {
+		a := there.do(request{Op: "get", Key: d.prefix + "ping"})
+		if a.Status == http.StatusNotFound {
 			d.peer.expected = true
 			return nil
 		}
-		time.Sleep(2 * time.Second)
+		left := time.Until(deadline)
+		if left <= 0 {
+			return fmt.Errorf("the peer in %s at %s was not ready within %s, %s", there.name, d.peer.addr, d.patience, describe(a))
+		}
+		time.Sleep(min(between, left))
 	}
-	return fmt.Errorf("peer %s never answered", d.peer.addr)
 }
 
 // measureSkew estimates the far side's clock offset from round trips, so the simultaneity the
@@ -465,7 +606,7 @@ func (d *driver) measureSkew(there side) {
 	}
 	d.skew, d.uncompared = offset, best == 0
 	d.abort = max(abortFloor, counterAbort*best)
-	say("clock skew %s, best round trip %s, firing lead %s, counter abort %s",
+	d.say("clock skew %s, best round trip %s, firing lead %s, counter abort %s",
 		offset.Round(time.Millisecond), best.Round(time.Millisecond), d.cfg.lead, d.abort.Round(time.Millisecond))
 }
 
@@ -695,7 +836,14 @@ func (d *driver) ambiguousWrite(writer, reader side, routed bool) {
 		// No answer is being classified: the probe failed to make its own condition happen.
 		f.silence("interruption", "no write was interrupted, so ambiguity was not exercised")
 	}
-	d.report(pairName("ambiguous write", writer, reader), routed, f, detail)
+	d.reportMeasured(pairName("ambiguous write", writer, reader), routed, f, detail, map[string]int64{
+		"rounds":         int64(d.cfg.rounds),
+		"interrupted":    int64(interrupted),
+		"landed":         int64(landed),
+		"untouched":      int64(untouched),
+		"finished_first": int64(finished),
+		"final_abort_ms": abort.Milliseconds(),
+	})
 }
 
 // staleETag: a conditional write on an ETag several writes out of date is refused and leaves the
@@ -1074,7 +1222,25 @@ func (d *driver) counter(a, b side, routed, aborted bool) {
 
 	final := a.do(request{Op: "get", Key: key})
 	f, detail := judgeCounter(ra, rb, d.cfg.burst, aborted, final)
-	d.report(label, routed, f, detail)
+	d.reportMeasured(label, routed, f, detail, counted(ra, rb, d.cfg.burst, abort, final.Body))
+}
+
+// counted is the numbers a counter check's detail is written from. A counter that does not read as
+// a number has none to give, and is left out.
+func counted(ra, rb answer, burst, abortMs int, final string) map[string]int64 {
+	measures := map[string]int64{
+		"increments_sent_each_side": int64(burst),
+		"acknowledged_first_side":   int64(len(ra.Values)),
+		"acknowledged_second_side":  int64(len(rb.Values)),
+		"abort_ms":                  int64(abortMs),
+	}
+	if claimed := slices.Concat(ra.Values, rb.Values); len(claimed) > 0 {
+		measures["highest_acknowledged"] = slices.Max(claimed)
+	}
+	if last, err := strconv.ParseInt(strings.TrimSpace(final), 10, 64); err == nil {
+		measures["counter"] = last
+	}
+	return measures
 }
 
 // conditionalDeleteCheck is the name conditionalDelete records under. The protection checks look
@@ -1228,5 +1394,5 @@ func (d *driver) cleanUp(here side) {
 		}
 		left++
 	}
-	say("cleanup: %d objects deleted, %d refused", gone, left)
+	d.say("cleanup: %d objects deleted, %d refused", gone, left)
 }

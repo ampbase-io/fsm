@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -315,11 +316,13 @@ func TestDeadPeerEndsTheRun(t *testing.T) {
 			t.Cleanup(server.Close)
 
 			began := time.Now()
-			err := drive(t.Context(), near, settings{
+			d := newDriver(t.Context(), near, settings{
 				region: "one", peerRegion: "two", peer: strings.TrimPrefix(server.URL, "http://"),
 				mode: "compare", rounds: 10, burst: 3, lead: time.Millisecond, protections: protectionsRequired,
-				keyPrefix: "fsm/", permanent: permanentPrefixes(),
+				keyPrefix: "fsm/", permanent: permanentPrefixes(), reportPath: filepath.Join(t.TempDir(), "report.json"),
 			})
+			d.out = io.Discard
+			err := d.drive()
 			if err == nil || !strings.Contains(err.Error(), "stopped answering") || !strings.Contains(err.Error(), unclear.meaning()) {
 				t.Fatalf("the run returned %v, want an inconclusive refusal naming the peer", err)
 			}

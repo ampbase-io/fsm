@@ -110,7 +110,7 @@ const (
 // also sets what the fake allows each.
 func storeOn(s3 *fake.S3, transport http.RoundTripper) *store {
 	given := s3.Client().Options()
-	return storeFrom(aws.Config{
+	return storeFrom(context.Background(), aws.Config{
 		Region:       given.Region,
 		BaseEndpoint: given.BaseEndpoint,
 		Credentials:  given.Credentials,
@@ -169,9 +169,13 @@ func probeBetween(t *testing.T, s, far *store) (*driver, side, side) {
 			keyPrefix:   "fsm/",
 			permanent:   permanentPrefixes(),
 		},
-		id:     id,
-		prefix: "fsm-probe/" + id + "/",
-		abort:  abortFloor,
+		id:      id,
+		prefix:  "fsm-probe/" + id + "/",
+		abort:   abortFloor,
+		sides:   knownSides(),
+		now:     fixedFinish,
+		started: fixedStart(),
+		out:     io.Discard,
 	}
 	here := side{name: d.cfg.region, do: func(r request) answer { return s.do(d.ctx, r) }}
 	there := side{name: d.cfg.peerRegion, do: func(r request) answer { return d.peer.do(d.ctx, r) }}
@@ -276,7 +280,7 @@ func TestApprovalNeedsBothRequirements(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			d := &driver{peer: &peer{}, cfg: settings{mode: "compare"}, outcomes: tc.outcomes, eligibility: tc.eligibility}
+			d := &driver{peer: &peer{}, cfg: settings{mode: "compare"}, outcomes: tc.outcomes, eligibility: tc.eligibility, sides: knownSides(), out: io.Discard}
 			switch err := d.summarize(); {
 			case err == nil && tc.wantErr:
 				t.Fatal("the deployment was approved")

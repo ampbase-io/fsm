@@ -570,6 +570,8 @@ func withoutIDs(ids, drop []string) []string {
 	return slices.DeleteFunc(ids, func(id string) bool { return slices.Contains(drop, id) })
 }
 
+// appendFinish records a run's outcome. It returns nil only when this event is the one the
+// manifest records as the run's FINISH, which is what the run loop takes a nil to mean (execute).
 func (s *objectStore) appendFinish(ctx context.Context, run Run, event *fsmv1.StateEvent, eventKey string, eventBytes []byte) error {
 	finish := s.beginFinish(run.StartVersion)
 	// A waiter that meets a terminal manifest holds for this attempt until it is decided,
@@ -588,10 +590,12 @@ func (s *objectStore) appendFinish(ctx context.Context, run Run, event *fsmv1.St
 	}
 	switch {
 	case errors.Is(err, ErrFsmNotFound):
+		// Only a finished run's manifest is ever deleted, by the archive loop, and this FINISH is
+		// not known to be the one that finished it.
 		s.logger.WarnContext(ctx, "manifest not found for finish event", versionAttr(run.StartVersion))
 		decided()
 		s.endSettled(ctx, token)
-		return nil
+		return errRunSettled
 	case errors.Is(err, ErrLeaseLost):
 		s.advance(token, leaseLost)
 		return err

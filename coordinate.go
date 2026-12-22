@@ -221,18 +221,18 @@ func stoppedTimer() *time.Timer {
 // running run whose lease is gone — fenced in Append, stolen at heartbeat, released — is
 // canceled with ErrLeaseLost. Runs not yet executing are covered by the same ownership check
 // at execute-start; fencing remains the correctness backstop either way, cancellation is a
-// latency courtesy. A run in its finish tail (lease already dropped, goroutine not yet
-// deregistered) may be swept benignly: its durable writes are done, and Append is
-// cancellation-immune regardless.
+// latency courtesy. A run in its finish tail, whose own FINISH ended its lease and whose
+// goroutine has yet to return, is canceled too, for the sweep cannot tell it from a lost one:
+// the run loop can, and disregards a stop once the FINISH is recorded (execute). For the same
+// reason a lost lease is logged where the loss is found, never here.
 func (m *Manager) cancelUnleased(f fencer) {
 	m.mu.RLock()
 	running := maps.Clone(m.running)
 	m.mu.RUnlock()
-	for version, handle := range running {
+	for _, handle := range running {
 		if f.holds(handle.token) {
 			continue
 		}
-		m.logger.Warn("run lease lost", versionAttr(version))
 		handle.stop(ErrLeaseLost)
 	}
 }

@@ -212,7 +212,7 @@ func TestClocksNeverComparedWithholdApproval(t *testing.T) {
 			}
 			return there.do(r)
 		}})
-		if why := d.refusals(nil); (len(why) == 1) != silent {
+		if why := d.refusals(); (len(why) == 1) != silent {
 			t.Errorf("every ping silent: %t, and the run is refused for %q", silent, why)
 		}
 	}

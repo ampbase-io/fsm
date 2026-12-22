@@ -150,7 +150,7 @@ func checkRefusedDispatch(t *testing.T, s Store, r Run) {
 		}},
 		transitions: immutable.NewList[*transition](
 			&transition{name: "body", impl: body},
-			&transition{name: "finish", impl: body},
+			&transition{name: "finish", impl: body, finishes: true},
 		),
 	}
 	run(t.Context(), req, m, defaultRunner(), ri)
