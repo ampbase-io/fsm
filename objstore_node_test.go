@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io"
 	"log/slog"
 	"math"
 	"net/http"
@@ -19,6 +20,7 @@ import (
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
+	"github.com/cenkalti/backoff/v4"
 	"github.com/oklog/ulid/v2"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	"google.golang.org/protobuf/proto"
@@ -1179,5 +1181,243 @@ func TestConfigIsCopied(t *testing.T) {
 	cfg.LeaseTimeout, queues["deploys"] = time.Second, 9
 	if s.cfg.LeaseTimeout != time.Minute || s.queues["deploys"] != 2 {
 		t.Errorf("the store follows its caller: %v, %v", s.cfg.LeaseTimeout, s.queues)
+	}
+}
+
+// TestLostRegistrationMeetsASuccessor verifies a node that lost its registration, and finds another
+// process's later one when it goes to register again, stands down for good. Registering over it
+// would have two processes take the id from each other in turn.
+func TestLostRegistrationMeetsASuccessor(t *testing.T) {
+	t.Parallel()
+	h := newNodeHarness(t)
+	h.self.loseRegistration()
+	successor := h.open(nil)
+	h.self.maintain(context.Background())
+	if err := h.self.refusal(); !errors.Is(err, ErrNodeSuperseded) {
+		t.Errorf("the node goes on with %v, want ErrNodeSuperseded", err)
+	}
+	if got, want := h.node("self").live.GetEpoch(), successor.currentRegistration().epoch; got != want {
+		t.Errorf("the record is at epoch %d, want the successor's %d", got, want)
+	}
+}
+
+// TestMissingRecordRefusesUpdate verifies an update of an object that is gone is a refusal to read
+// again, whichever way storage says so: AWS S3 answers it with a 404 and others with a 412.
+func TestMissingRecordRefusesUpdate(t *testing.T) {
+	t.Parallel()
+	for name, notFound := range map[string]bool{"404": true, "412": false} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			h := newNodeHarness(t)
+			h.s3.MissingNotFound = notFound
+			before := h.epoch()
+
+			h.remove("fsm/nodes/self")
+			h.self.maintain(context.Background())
+			if h.violations(violationLiveness) != 1 || h.self.currentRegistration() == nil || h.epoch() <= before {
+				t.Errorf("reported %d times, at epoch %d after %d, want one report and a new registration", h.violations(violationLiveness), h.epoch(), before)
+			}
+
+			run := startRun(t, h.self, "gone")
+			h.next(putRun(run), after(func() { h.remove("fsm/runs/" + run.StartVersion.String()) }))
+			_, err := h.self.casManifest(context.Background(), run.StartVersion, func(m *fsmv1.RunManifest) error {
+				m.RetryCount++
+				return nil
+			})
+			if !errors.Is(err, ErrFsmNotFound) {
+				t.Errorf("an update of a manifest that is gone: %v, want ErrFsmNotFound", err)
+			}
+		})
+	}
+}
+
+// TestLateClaimCannotLand verifies a claim that gave up on its write leaves the manifest so that the
+// write cannot land afterwards. It would make this live node the owner of a run it is not running,
+// and a cancel's claim can be of an FSM this node does not run, which no claim pass here looks for.
+func TestLateClaimCannotLand(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name  string
+		owner func(h *nodeHarness) owner
+	}{
+		{"unowned", func(*nodeHarness) owner { return owner{} }},
+		{"a dead owner's", func(h *nodeHarness) owner {
+			dead := h.store("dead", time.Minute)
+			o := nodeOwner(dead)
+			declareDead(t, dead)
+			return o
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			h := newNodeHarness(t)
+			run := h.unowned("late")
+			h.ownedBy(run.StartVersion, tc.owner(h))
+			var late func() int
+			h.next(putRun(run), func(req *http.Request, send sender) (*http.Response, error) {
+				body, err := io.ReadAll(req.Body)
+				if err != nil {
+					return nil, err
+				}
+				late = func() int {
+					again := req.Clone(context.Background())
+					again.Body = io.NopCloser(bytes.NewReader(body))
+					resp, err := send(again)
+					if err != nil {
+						t.Fatal(err)
+					}
+					return resp.StatusCode
+				}
+				return reply(req, unanswered, ""), nil
+			})
+			if err := h.self.cancelPending(context.Background(), run.StartVersion, errors.New("stop")); err == nil {
+				t.Error("the cancel did not report the write that failed")
+			}
+			if status := late(); status != http.StatusPreconditionFailed {
+				t.Errorf("the late write was answered %d, want 412", status)
+			}
+			m := mustManifest(t, h.peer, run.StartVersion)
+			if o := ownerOf(m); o != (owner{}) || slot(h.self, run.StartVersion) != leaseFree {
+				t.Errorf("the run is owned by %v with the slot %v", o, slot(h.self, run.StartVersion))
+			}
+			if err := h.peer.cancelPending(context.Background(), run.StartVersion, errors.New("stop")); err != nil {
+				t.Errorf("a peer's cancel: %v", err)
+			}
+			if !manifestTerminal(mustManifest(t, h.peer, run.StartVersion)) {
+				t.Error("a peer could not settle the run")
+			}
+		})
+	}
+}
+
+// TestCancelLeavesAStartedRunsOwner verifies a cancel of a run a peer has started, which it may not
+// settle, does not ask about that peer, let alone fence it.
+func TestCancelLeavesAStartedRunsOwner(t *testing.T) {
+	t.Parallel()
+	h := newNodeHarness(t)
+	run := startRun(t, h.peer, "started")
+	h.rewriteRun(run.StartVersion, func(m *fsmv1.RunManifest) { m.Status = fsmv1.RunState_RUN_STATE_RUNNING })
+	h.rewriteNode("peer", func(l *fsmv1.NodeLiveness) { l.Expiry = 1 })
+	sent := h.sentBy(func() {
+		if err := h.self.cancelPending(context.Background(), run.StartVersion, errors.New("stop")); err != nil {
+			t.Errorf("cancelPending: %v", err)
+		}
+	})
+	if !slices.Equal(sent, []string{getRun(run)}) {
+		t.Errorf("the cancel sent %q, want one read of the run", sent)
+	}
+	if h.node("peer").live.GetFenced() {
+		t.Error("the cancel fenced the peer")
+	}
+}
+
+// TestCancelSaysWhyItSettledNothing verifies a node that may not claim does not report a cancel as
+// one with nothing to settle.
+func TestCancelSaysWhyItSettledNothing(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	t.Run("before the claim", func(t *testing.T) {
+		t.Parallel()
+		h := newNodeHarness(t)
+		run := h.unowned("waiting")
+		h.self.loseRegistration()
+		if err := h.self.cancelPending(ctx, run.StartVersion, errors.New("stop")); !errors.Is(err, ErrNodeUnregistered) {
+			t.Errorf("got %v, want ErrNodeUnregistered", err)
+		}
+	})
+	t.Run("during the claim", func(t *testing.T) {
+		t.Parallel()
+		h := newNodeHarness(t)
+		run := h.unowned("waiting")
+		h.next(getRun(run), after(func() { h.self.loseRegistration() }))
+		if err := h.self.cancelPending(ctx, run.StartVersion, errors.New("stop")); !errors.Is(err, ErrNodeUnregistered) {
+			t.Errorf("got %v, want ErrNodeUnregistered", err)
+		}
+	})
+}
+
+// TestCancelOfFinishedRunLeavesItsQueue verifies a lease ended because the run was found finished
+// gives its queue slot back with it.
+func TestCancelOfFinishedRunLeavesItsQueue(t *testing.T) {
+	t.Parallel()
+	h := newNodeHarness(t)
+	run := startQueuedRun(t, h.peer, "finished", "deploys")
+	claimed := h.claim()
+	if len(claimed) != 1 {
+		t.Fatalf("claimed %v, want the run", claimed)
+	}
+	h.rewriteRun(run.StartVersion, func(m *fsmv1.RunManifest) { m.Status = fsmv1.RunState_RUN_STATE_COMPLETE })
+	if err := h.self.cancelOwnedRun(context.Background(), claimed[0].resource.token, errors.New("stop")); err != nil {
+		t.Fatal(err)
+	}
+	q, _, err := h.peer.getQueue(context.Background(), "deploys")
+	if err != nil || len(q.GetJobs()) != 0 {
+		t.Errorf("the roster keeps %v (err=%v)", q.GetJobs(), err)
+	}
+}
+
+// TestCounterViolationIsCountedOnce verifies a registration that has to raise the counter again
+// reports what is wrong with it once.
+func TestCounterViolationIsCountedOnce(t *testing.T) {
+	t.Parallel()
+	for name, wrong := range map[string]func(*nodeHarness){
+		"behind":  func(*nodeHarness) {},
+		"missing": func(h *nodeHarness) { h.remove("fsm/nodes-epoch") },
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			h := newNodeHarness(t)
+			h.rewriteNode("self", func(l *fsmv1.NodeLiveness) { l.Epoch = 40 })
+			wrong(h)
+			h.next("PUT fsm/nodes-epoch", answers(http.StatusPreconditionFailed, ""))
+			h.self = h.open(nil)
+			if got := h.violations(violationCounter); got != 1 {
+				t.Errorf("one registration counted %d violations, want 1", got)
+			}
+		})
+	}
+}
+
+// TestRefusedClaimPassIsQuiet verifies a claim pass of a node that may not claim does not log an
+// error each time: the loss was logged when it was found.
+func TestRefusedClaimPassIsQuiet(t *testing.T) {
+	t.Parallel()
+	for _, refusal := range []error{ErrNodeUnregistered, ErrNodeSuperseded, ErrShutdown} {
+		var out bytes.Buffer
+		m := &Manager{logger: slog.New(slog.NewTextHandler(&out, nil))}
+		m.claimPass(context.Background(), refusingClaimer{err: refusal})
+		if out.Len() != 0 {
+			t.Errorf("%v logged %q", refusal, out.String())
+		}
+	}
+	var out bytes.Buffer
+	m := &Manager{logger: slog.New(slog.NewTextHandler(&out, nil))}
+	m.claimPass(context.Background(), refusingClaimer{err: errors.New("storage down")})
+	if !strings.Contains(out.String(), "level=ERROR") {
+		t.Errorf("a failed pass logged %q, want an error", out.String())
+	}
+}
+
+type refusingClaimer struct{ err error }
+
+func (c refusingClaimer) claimRuns(context.Context, []fsmKey) ([]claimedRun, error) {
+	return nil, c.err
+}
+
+// TestReleasePace verifies the attempts at an unanswered release spread out, to the lease timeout and
+// no further, and never run out.
+func TestReleasePace(t *testing.T) {
+	t.Parallel()
+	s := &objectStore{cfg: &ObjectStorageConfig{HeartbeatPeriod: time.Second, LeaseTimeout: 10 * time.Second}}
+	pace := s.releasePace()
+	first, last := pace.NextBackOff(), time.Duration(0)
+	for range 100 {
+		last = pace.NextBackOff()
+		if last == backoff.Stop || last > 15*time.Second {
+			t.Fatalf("an attempt waits %v", last)
+		}
+	}
+	if first > 1500*time.Millisecond || last < 5*time.Second {
+		t.Errorf("the attempts wait from %v to %v, want about 1s to about 10s", first, last)
 	}
 }
