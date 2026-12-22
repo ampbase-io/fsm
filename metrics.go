@@ -33,6 +33,7 @@ const (
 const (
 	violationOwnership = "ownership"
 	violationLock      = "lock"
+	violationEntry     = "resource_entry"
 	violationLiveness  = "node_liveness"
 	violationCounter   = "epoch_counter"
 )
