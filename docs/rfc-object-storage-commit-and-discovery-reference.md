@@ -1349,7 +1349,7 @@ Schema `fsm.storageprobe.report/v1`. Verdicts are the printed strings: `PASS`, `
 | `location_type` | The eligibility check, in the shape of a check |
 | `checks` | Every check in the order it ran. `name`; `kind`: `verification`, `protection`, `control` (an unrouted run, which decides nothing) or `eligibility`; `counted`, whether it decides the result; `verdict` and its `meaning`; `detail`; `findings`, each with a `class` of `broken`, `misconfigured` or `unanswered`, what it is `about` and its `text`; `notes`, for a check that does not sort its observations; `controls`; `measures` |
 | `controls` | What a protection check established before trusting a refusal, each with a `name`, whether it `held` and what it `saw`. One that held is recorded too. The revocation check has none |
-| `measures` | The numbers behind a check that injects a failure: for the counter, increments sent and acknowledged per side, the highest acknowledged value, the final counter and the abort in milliseconds; for the ambiguous write, how many were interrupted, landed, were left untouched or finished first |
+| `measures` | The numbers behind a check that injects a failure: for the counter, increments sent and acknowledged per side, the writes nobody answered, the highest acknowledged value, the final counter and the abort in milliseconds; for the ambiguous write, how many were interrupted, landed, were left untouched or finished first |
 | `summary` | `counted` and `uncounted`, the checks by verdict; `unproven`, each protection with no recorded pass from a side, which are also refusals |
 
 ### Benchmark acceptance

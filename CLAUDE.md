@@ -200,7 +200,9 @@ backend's distributed-execution design is the active work.
   error, so a new operation must check for what it needs, and an acknowledged delete, which holds
   nothing to check, is read back (`readsAbsent`). Any other answer that is not what the check needed is one, so classify it with
   `findings.missed` and not by hand. Silence never erases a fault already proven: judge what was
-  answered before it (`judgeCounter`, `listing.owed`). Every S3 client is built by `newClient`,
+  answered before it (`judgeCounter`, `listing.owed`). A counter may be ahead of what was
+  acknowledged only by as many values as there were writes nobody answered (`answer.Unseen`),
+  under aborts too. Every S3 client is built by `newClient`,
   which never retries: the SDK's own retry of a conditional write is refused by its first attempt,
   and that 412 is not the provider's fault. What a check does after a write whose answer was lost must allow for its having
   landed; a peer that stops answering ends the run in an `INCONCLUSIVE` refusal (`peer.reach`). Every run checks LIST from both regions: list-after-create and

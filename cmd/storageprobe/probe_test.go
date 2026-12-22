@@ -488,6 +488,11 @@ func TestRaceVerdict(t *testing.T) {
 	}
 }
 
+// unseen is a burst that acknowledged these values and sent n writes nobody answered.
+func unseen(n int, values ...int64) answer {
+	return answer{OK: true, Status: http.StatusOK, Silent: n, Unseen: n, Values: values}
+}
+
 func TestCounterVerdict(t *testing.T) {
 	values := func(v ...int64) answer { return answer{OK: true, Values: v} }
 
@@ -502,7 +507,10 @@ func TestCounterVerdict(t *testing.T) {
 		{name: "a value allocated twice", a: values(1, 2, 3), b: values(3, 4, 5), final: "5", want: fails},
 		{name: "an increment never completed", a: values(1, 2), b: values(3, 4, 5), final: "5", want: fails},
 		{name: "not dense without aborts", a: values(1, 2, 3), b: values(4, 5, 7), final: "7", want: fails},
-		{name: "gaps are fine under aborts", a: values(1, 2), b: values(5, 6), aborted: true, final: "7", want: passes},
+		{name: "as many skipped under aborts as writes went unseen", a: unseen(1, 1, 2), b: unseen(2, 5, 6), aborted: true, final: "7", want: passes},
+		{name: "one more skipped than writes went unseen", a: unseen(1, 1, 2), b: unseen(1, 5, 6), aborted: true, final: "7", want: fails},
+		{name: "a gap under aborts with every request answered", a: values(1, 2), b: values(5, 6), aborted: true, final: "6", want: fails},
+		{name: "one more skipped than writes went unseen, without aborts", a: unseen(1, 1, 2, 3), b: values(4, 5, 8), final: "8", want: fails},
 		{name: "one region got nowhere under aborts", a: values(1, 2, 3), b: answer{OK: true}, aborted: true, final: "4", want: fails},
 		{name: "the counter is below the highest acknowledged", a: values(1, 2, 3), b: values(4, 5, 6), final: "4", want: fails},
 		{name: "the counter is not a number", a: values(1, 2, 3), b: values(4, 5, 6), final: "six", want: fails},
@@ -540,7 +548,7 @@ func TestCounterDetailNamesTheSurplus(t *testing.T) {
 	}{
 		{
 			name: "thirteen acknowledged and a counter of fourteen",
-			a:    values(1, 2, 4, 5, 7, 8, 10), b: values(3, 6, 9, 11, 13, 14), aborted: true, final: "14",
+			a:    unseen(1, 1, 2, 4, 5, 7, 8, 10), b: values(3, 6, 9, 11, 13, 14), aborted: true, final: "14",
 			want: passes,
 			says: []string{
 				"13 acknowledged (7 and 6)", `counter "14"`, "the highest acknowledged value is 14",
@@ -550,7 +558,7 @@ func TestCounterDetailNamesTheSurplus(t *testing.T) {
 		},
 		{
 			name: "a surplus of several",
-			a:    values(1, 2), b: values(5, 6), aborted: true, final: "7",
+			a:    unseen(1, 1, 2), b: unseen(2, 5, 6), aborted: true, final: "7",
 			want:  passes,
 			says:  []string{"the highest acknowledged value is 6", "the counter is 3 above the 4 acknowledged", "consistent with"},
 			omits: causes,
@@ -575,6 +583,12 @@ func TestCounterDetailNamesTheSurplus(t *testing.T) {
 			a:    values(1), b: values(9), aborted: true, final: "5",
 			want:  fails,
 			omits: []string{observed, "above the", "equals the", "consistent with"},
+		},
+		{
+			name: "a surplus beyond the writes that went unseen",
+			a:    unseen(1, 1, 2), b: values(5, 6), aborted: true, final: "7",
+			want:  fails,
+			omits: []string{observed, "consistent with"},
 		},
 		{
 			name: "a value allocated twice",

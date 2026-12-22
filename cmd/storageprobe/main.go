@@ -392,6 +392,10 @@ type answer struct {
 	// race, or a success that holds no counter or no ETag. Both kinds are the storage's fault, so
 	// they are one count, and Err says which it was.
 	Silent int `json:"silent"`
+
+	// Unseen counts the writes among Silent. Each may have landed and taken a value of the counter
+	// that no increment was told of. A read that went unanswered cannot have.
+	Unseen int `json:"unseen"`
 	Wrong  int `json:"wrong"`
 
 	// Unfinished counts the increments that ended without a value though nothing cut them off.
@@ -867,11 +871,12 @@ func (s *store) burst(ctx context.Context, r request) answer {
 			runCtx, stop := s.deadline(ctx, r, i)
 			defer stop()
 
-			value, silent, wrong, err := s.increment(runCtx, r.Key, r.Routed)
+			value, cost, err := s.increment(runCtx, r.Key, r.Routed)
 			mu.Lock()
 			defer mu.Unlock()
-			got.Silent += silent
-			got.Wrong += wrong
+			got.Silent += cost.silent
+			got.Unseen += cost.unseen
+			got.Wrong += cost.wrong
 			if err != nil {
 				if runCtx.Err() == nil {
 					got.Unfinished++
@@ -894,11 +899,14 @@ func (s *store) deadline(ctx context.Context, r request, i int) (context.Context
 	return context.WithTimeout(ctx, time.Duration(r.Abort)*time.Millisecond)
 }
 
-// increment claims the next counter value, creating the object when absent. It also counts the
-// requests of its own that were not answered, since a write among them may have consumed a value
-// no increment will report, and those that were answered wrongly (answer.Wrong), which end it: a
-// store that will not do a compare-and-swap is not one to ask again.
-func (s *store) increment(ctx context.Context, key string, routed bool) (value int64, silent, wrong int, err error) {
+// toll is what one increment met on its way: the requests nobody answered, the writes among them,
+// and the wrong answers (answer.Silent, Unseen and Wrong).
+type toll struct{ silent, unseen, wrong int }
+
+// increment claims the next counter value, creating the object when absent, and says what that
+// cost. A wrong answer ends it: a store that will not do a compare-and-swap is not one to ask
+// again.
+func (s *store) increment(ctx context.Context, key string, routed bool) (value int64, cost toll, err error) {
 	for attempt := range casAttempts {
 		if attempt > 0 {
 			time.Sleep(time.Duration(10+attempt*5) * time.Millisecond)
@@ -907,32 +915,37 @@ func (s *store) increment(ctx context.Context, key string, routed bool) (value i
 		read := s.get(ctx, key)
 		if !read.OK && read.Status != http.StatusNotFound {
 			if read.unanswered() {
-				return 0, silent + 1, 0, fmt.Errorf("read counter: %s", read.Err)
+				cost.silent++
+			} else {
+				cost.wrong++
 			}
-			return 0, silent, 1, fmt.Errorf("read counter: %s", read.Err)
+			return 0, cost, fmt.Errorf("read counter: %s", read.Err)
 		}
 
 		claim, next := request{Op: "put-if-absent", Key: key, Body: "1", Routed: routed}, int64(1)
 		if read.OK {
 			last, err := strconv.ParseInt(strings.TrimSpace(read.Body), 10, 64)
-			if err != nil {
-				return 0, silent, 1, fmt.Errorf("counter body %q: %w", read.Body, err)
+			if err != nil || last < 1 {
+				cost.wrong++
+				return 0, cost, fmt.Errorf("the counter reads %q, and it only ever holds a number from 1 up", read.Body)
 			}
 			next = last + 1
 			claim = request{Op: "put-if-match", Key: key, ETag: read.ETag, Body: strconv.FormatInt(next, 10), Routed: routed}
 		}
 		written := s.do(ctx, claim)
 		if written.OK {
-			return next, silent, 0, nil
+			return next, cost, nil
 		}
 		switch {
 		case written.unanswered():
-			silent++
+			cost.silent++
+			cost.unseen++
 		case !refusedOnState(written):
-			return 0, silent, 1, fmt.Errorf("write counter: %s", written.Err)
+			cost.wrong++
+			return 0, cost, fmt.Errorf("write counter: %s", written.Err)
 		}
 	}
-	return 0, silent, 0, fmt.Errorf("counter %s: %d attempts exhausted", key, casAttempts)
+	return 0, cost, fmt.Errorf("counter %s: %d attempts exhausted", key, casAttempts)
 }
 
 // handler answers one operation at a time on behalf of the driver.

@@ -1105,13 +1105,15 @@ func (d *driver) agreeOnWinner(f *findings, round int, key string, a, b side, wo
 
 // judgeCounter judges one counter race. Every acknowledged value must be unique, and the
 // persisted counter must be at least the highest acknowledged one. With no aborts injected every
-// increment must complete and the counter must be dense; with aborts, gaps are expected — a write
-// that landed unseen consumes a value — but both regions must still have got somewhere, or the
-// check has not exercised contention at all.
+// increment must complete; with aborts, both regions must still have got somewhere, or the check
+// has not exercised contention at all.
 //
-// A request nobody answered leaves the same gaps an abort does, so where one happened uninvited
-// neither completeness nor density can be judged. What was acknowledged still can, and is judged
-// on its own: whether the counter could be read back afterwards changes none of it.
+// With aborts or without, the counter is dense but for the writes nobody was told the outcome of.
+// Each of those may have landed and taken one value, and nothing else takes a value unseen, so a
+// counter further ahead of what was acknowledged than there were such writes skipped one. Where a
+// whole burst was never heard from there is no such count, and density cannot be judged. Nor can
+// completeness be where a request went unanswered uninvited. What was acknowledged still can, and
+// is judged on its own: whether the counter could be read back afterwards changes none of it.
 func judgeCounter(ra, rb answer, burst int, aborted bool, final answer) (findings, string) {
 	claimed := slices.Concat(ra.Values, rb.Values)
 	slices.Sort(claimed)
@@ -1151,9 +1153,20 @@ func judgeCounter(ra, rb answer, burst int, aborted bool, final answer) (finding
 		f.fault(counter, "the counter is %d, below the highest acknowledged value %d", last, highest)
 	}
 
+	reached := highest
+	if read {
+		reached = max(reached, last)
+	}
+	unseen, wrong := ra.Unseen+rb.Unseen, ra.Wrong+rb.Wrong
+	heard := !ra.unanswered() && !rb.unanswered()
+	// A wrong answer to a write is already a fault, and that write may have landed too.
+	if skipped := reached - int64(len(claimed)+unseen+wrong); heard && skipped > 0 {
+		f.fault(counter, "the counter reached %d over %d acknowledged increments and %d writes that nobody answered, so %d values were skipped", reached, len(claimed), unseen, skipped)
+	}
+
 	detail := fmt.Sprintf("%d increments from each side, %d acknowledged (%d and %d), counter %q", burst, len(claimed), len(ra.Values), len(rb.Values), body)
 	// Only where the counter and the acknowledged values agree so far: a counter that failed
-	// either test above must not be described as holding to anything.
+	// any test above must not be described as holding to anything.
 	if aborted && read && f.verdict() == passes && len(claimed) > 0 {
 		detail += "; " + surplus(last, len(claimed), highest)
 	}
@@ -1179,17 +1192,9 @@ func judgeCounter(ra, rb answer, burst int, aborted bool, final answer) (finding
 		}
 	case silent && !(complete && dense):
 		f.silence(counter, "%d of %d increments completed, and some requests were not answered, so what is missing says nothing: %s %s", len(claimed), 2*burst, ra.Err, rb.Err)
-	case silent:
-	default:
-		if !complete {
-			f.fault(counter, "%d of %d increments completed with no aborts injected: %s %s", len(claimed), 2*burst, ra.Err, rb.Err)
-		}
-		if highest > int64(len(claimed)) {
-			f.fault(counter, "the acknowledged values reach %d over %d increments, with every request answered and no aborts injected, so a value was skipped", highest, len(claimed))
-		}
-		if read && !dense {
-			f.fault(counter, "the counter is %d after %d increments with no aborts injected, so it is not dense", last, 2*burst)
-		}
+	case silent: // it cost nothing: every increment completed and the counter is dense
+	case !complete:
+		f.fault(counter, "%d of %d increments completed with no aborts injected: %s %s", len(claimed), 2*burst, ra.Err, rb.Err)
 	}
 	return f, detail
 }
@@ -1232,6 +1237,7 @@ func counted(ra, rb answer, burst, abortMs int, final string) map[string]int64 {
 		"increments_sent_each_side": int64(burst),
 		"acknowledged_first_side":   int64(len(ra.Values)),
 		"acknowledged_second_side":  int64(len(rb.Values)),
+		"writes_unanswered":         int64(ra.Unseen + rb.Unseen),
 		"abort_ms":                  int64(abortMs),
 	}
 	if claimed := slices.Concat(ra.Values, rb.Values); len(claimed) > 0 {

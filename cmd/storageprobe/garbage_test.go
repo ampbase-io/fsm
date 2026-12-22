@@ -272,3 +272,26 @@ func TestUninvitedErrorIsNotTakenForAnAbort(t *testing.T) {
 		t.Fatalf("%s, want %s: %s %v", got.verdict, unclear, got.detail, got.notes)
 	}
 }
+
+// TestImpossibleCounterFailsUnderAborts corrupts one read of the counter into another number, so
+// the increments acknowledged are 1, 100, 101 and 102. Every request was answered and no abort
+// fired, so nothing can have consumed the values between.
+func TestImpossibleCounterFailsUnderAborts(t *testing.T) {
+	t.Parallel()
+
+	var changed atomic.Bool
+	s := bentStore(t, func(req *http.Request, resp *http.Response) *http.Response {
+		if req.Method == http.MethodGet && resp.StatusCode == http.StatusOK && changed.CompareAndSwap(false, true) {
+			resp.Body.Close()
+			resp.Body, resp.ContentLength = io.NopCloser(strings.NewReader("99")), 2
+			resp.Header.Set("Content-Length", "2")
+		}
+		return resp
+	})
+	r := request{Op: "burst", Key: "counter", N: 2, Abort: 1000, Routed: true}
+	a, b := s.do(t.Context(), r), s.do(t.Context(), r)
+	f, detail := judgeCounter(a, b, r.N, true, s.do(t.Context(), request{Op: "get", Key: r.Key}))
+	if f.verdict() != fails {
+		t.Fatalf("%s: %s %v %v", f.verdict(), detail, a.Values, b.Values)
+	}
+}
