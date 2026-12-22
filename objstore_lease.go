@@ -11,6 +11,7 @@ import (
 
 	fsmv1 "github.com/ampbase-io/fsm/gen/fsm/v1"
 
+	"github.com/cenkalti/backoff/v4"
 	"github.com/oklog/ulid/v2"
 )
 
@@ -478,9 +479,12 @@ func (s *objectStore) claimManifest(ctx context.Context, version ulid.ULID, seen
 // run that has started belongs to whichever node takes it over, which applies the cancel through
 // its context and runs its finalizers, so a manifest past PENDING is refused with errClaimLost.
 func (s *objectStore) claimPending(ctx context.Context, version ulid.ULID) (*acquisition, error) {
-	r := s.reserveClaim(version)
-	if r == nil {
+	r, err := s.reserve(version)
+	switch {
+	case errors.Is(err, errSlotTaken):
 		return nil, errClaimLost
+	case err != nil:
+		return nil, err
 	}
 	defer s.advance(r, claimAbandoned)
 	if _, err := s.claimReserved(ctx, r, "", unstarted, verdicts{}); err != nil {
@@ -506,11 +510,13 @@ func (s *objectStore) claimReserved(ctx context.Context, r *acquisition, queue s
 			if !s.reserved(r) {
 				return errClaimLost
 			}
-			if err := s.claimable(r.version, m, r.registration, seen); err != nil {
-				return err
-			}
+			// Before the owner is judged: that reads its record and can end it, for a run this
+			// claim would not take.
 			if !may(m) {
 				return errClaimLost
+			}
+			if err := s.claimable(r.version, m, r.registration, seen); err != nil {
+				return err
 			}
 			m.OwnerNode, m.OwnerEpoch = s.node, r.registration.epoch
 			m.LeaseEpoch++
@@ -556,11 +562,11 @@ func (s *objectStore) claimReserved(ctx context.Context, r *acquisition, queue s
 	return manifest, nil
 }
 
-// resolveClaim settles a claim whose write storage did not answer: the manifest says whether it
-// landed, or an earlier one of the same claim did: r has the run's slot, so nothing else here can have
-// written this registration as its owner. One that cannot be read may name this node as an owner that is not running the run, and
-// while this node lives nobody else would take it, so the claim is installed as though it landed
-// and given back. Under the fence that changes nothing if it did not.
+// resolveClaim settles a claim whose write storage did not answer. The manifest says whether it
+// landed, or an earlier one of the same claim did: r has the run's slot, so nothing else here can
+// have written this registration as its owner. If it says neither, or cannot be read, the write may
+// have landed or may yet, and would name a live node that is not running the run: nobody else
+// could take it. So the claim is installed as though it landed and given back (clearOwner).
 func (s *objectStore) resolveClaim(r *acquisition, leaseEpoch int64, queue string, cause error) (*fsmv1.RunManifest, error) {
 	// A shutdown may be what cut the answer off.
 	ctx, cancel := context.WithTimeout(context.Background(), leaseReleaseTimeout)
@@ -572,14 +578,19 @@ func (s *objectStore) resolveClaim(r *acquisition, leaseEpoch int64, queue strin
 		leaseEpoch = manifest.GetLeaseEpoch()
 	}
 	switch {
-	case err == nil && !landed, errors.Is(err, ErrFsmNotFound):
+	case err == nil && manifestTerminal(manifest), errors.Is(err, ErrFsmNotFound):
 		return nil, cause
 	case !s.installLease(r, leaseEpoch, queue):
 		return nil, errClaimLost
 	case landed:
 		return manifest, nil
 	}
-	s.releaseLease(ctx, r, 0)
+	if rel := s.releaseManifest(ctx, r); rel.began {
+		// The manifest may have taken all the time there was.
+		ctx, cancel := context.WithTimeout(context.Background(), leaseReleaseTimeout)
+		defer cancel()
+		s.endRelease(ctx, r, rel, 0)
+	}
 	return nil, cause
 }
 
@@ -760,8 +771,9 @@ func (s *objectStore) releaseManifest(ctx context.Context, token *acquisition) r
 	return s.clearOwner(ctx, token)
 }
 
-// clearOwner makes the run unowned if token still owns it. Nothing is written to a finished one.
-// The lease epoch stays: the next claim raises it, and it is what refuses this owner from then on.
+// clearOwner makes the run unowned if token still owns it, or may yet. Nothing is written to a
+// finished one. The lease epoch stays: the next claim raises it, and it is what refuses this owner
+// from then on.
 func (s *objectStore) clearOwner(ctx context.Context, token *acquisition) release {
 	manifest, err := s.casManifest(ctx, token.version, func(m *fsmv1.RunManifest) error {
 		if manifestTerminal(m) {
@@ -769,8 +781,16 @@ func (s *objectStore) clearOwner(ctx context.Context, token *acquisition) releas
 		}
 		// Token has the run's slot, so a lower lease epoch under its registration is an earlier
 		// write of its own claim, or of an acquisition that has ended.
-		if ownerOf(m) != s.ownerUnder(token) || m.GetLeaseEpoch() > token.leaseEpoch {
+		ours := ownerOf(m) == s.ownerUnder(token) && m.GetLeaseEpoch() <= token.leaseEpoch
+		// A manifest one lease epoch short is the one token's claim was written over, and the
+		// owner it names is dead or none, or it could not have been. The write may still be on its
+		// way. Raising the epoch in its place leaves it an ETag that no longer matches.
+		pending := m.GetLeaseEpoch() == token.leaseEpoch-1
+		if !ours && !pending {
 			return ErrLeaseLost
+		}
+		if pending {
+			m.LeaseEpoch = token.leaseEpoch
 		}
 		m.OwnerNode, m.OwnerEpoch = "", 0
 		return nil
@@ -796,18 +816,26 @@ func (s *objectStore) endRelease(ctx context.Context, token *acquisition, rel re
 			s.logger.ErrorContext(ctx, "failed to release queue slot", "error", err, versionAttr(token.version), "queue", token.queue)
 		}
 	}
-	s.freeSlot(token, rel, time.Now().Add(retryAfter))
+	s.freeSlot(token, rel, time.Now().Add(retryAfter), s.releasePace())
+}
+
+// releasePace spaces the attempts at a release storage does not answer, from a heartbeat period up
+// to the lease timeout. They do not run out: until one is answered the run is stranded.
+func (s *objectStore) releasePace() backoff.BackOff {
+	period := s.cfg.heartbeatPeriod()
+	return expBackoff(period, max(period, s.cfg.leaseTimeout()))
 }
 
 // freeSlot ends the slot of a release at until, once the manifest is known not to name this node.
 // While it may, the run has a live owner that is not running it, which no peer can take it from and
 // which this node claims again only if it runs that FSM, so the release is sent until it is
-// answered.
-func (s *objectStore) freeSlot(token *acquisition, rel release, until time.Time) {
+// answered, on a timer and not in a loop: Close waits for a store operation, not for the pauses
+// between them.
+func (s *objectStore) freeSlot(token *acquisition, rel release, until time.Time, pace backoff.BackOff) {
 	free := func() { s.advance(token, releaseEnded) }
 	switch wait := time.Until(until); {
 	case rel.unconfirmed:
-		time.AfterFunc(s.finishRetryInterval(), func() { s.resendRelease(token, until) })
+		time.AfterFunc(pace.NextBackOff(), func() { s.resendRelease(token, until, pace) })
 	case rel.settled == nil && wait > 0:
 		time.AfterFunc(wait, free)
 	default:
@@ -816,8 +844,9 @@ func (s *objectStore) freeSlot(token *acquisition, rel release, until time.Time)
 }
 
 // resendRelease sends an unanswered release again. One whose registration has ended since needs no
-// release: the manifest names a dead owner, or will once this node is fenced.
-func (s *objectStore) resendRelease(token *acquisition, until time.Time) {
+// release: the manifest names a dead owner, or will once this node is fenced. The queue admission
+// went before the first attempt (endRelease).
+func (s *objectStore) resendRelease(token *acquisition, until time.Time, pace backoff.BackOff) {
 	if s.begin() != nil {
 		return
 	}
@@ -828,7 +857,7 @@ func (s *objectStore) resendRelease(token *acquisition, until time.Time) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), leaseReleaseTimeout)
 	defer cancel()
-	s.freeSlot(token, s.clearOwner(ctx, token), until)
+	s.freeSlot(token, s.clearOwner(ctx, token), until, pace)
 }
 
 // finishRetryInterval is how long a node leaves a run whose FINISH it could not confirm before

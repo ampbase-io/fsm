@@ -364,6 +364,13 @@ func isPreconditionFailed(err error) bool {
 	return hasHTTPStatus(err, http.StatusPreconditionFailed)
 }
 
+// isUpdateRefused reports a write under an ETag that storage refused because the object is no longer
+// the one the ETag was read from. When there is no object any more S3 says 404 and others 412;
+// either way the object has to be read again.
+func isUpdateRefused(err error) bool {
+	return isPreconditionFailed(err) || isNotFound(err)
+}
+
 // isConditionalConflict checks if an S3 error is a 409 Conflict response. S3 returns 409
 // (ConditionalRequestConflict) when concurrent conditional writes race on the same key; the
 // request should be retried, after which the winner's object exists and the retry observes 412.
@@ -470,7 +477,7 @@ func (s *objectStore) putIfMatch(ctx context.Context, key string, body []byte, e
 	switch _, err := s.putConditional(ctx, key, body, ifMatch(etag)); {
 	case err == nil:
 		return nil
-	case isPreconditionFailed(err):
+	case isUpdateRefused(err):
 		return errEtagMismatch
 	default:
 		return fmt.Errorf("put object %s: %w", key, err)

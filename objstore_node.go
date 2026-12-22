@@ -99,13 +99,13 @@ func (s *objectStore) replace(ctx context.Context, key string, message proto.Mes
 	if err != nil {
 		return "", fmt.Errorf("marshal %s: %w", key, err)
 	}
-	condition := ifMatch(etag)
+	condition, refused := ifMatch(etag), isUpdateRefused
 	if etag == "" {
-		condition = ifAbsent
+		condition, refused = ifAbsent, isPreconditionFailed
 	}
 	written, err := s.putConditional(ctx, key, body, condition)
 	switch {
-	case isPreconditionFailed(err):
+	case refused(err):
 		return "", errEtagMismatch
 	case err != nil:
 		return "", fmt.Errorf("put object %s: %w", key, err)
@@ -130,22 +130,36 @@ func (s *objectStore) readCounter(ctx context.Context) (int64, string, error) {
 	return counter.GetLast(), etag, nil
 }
 
+// counterReport reports what is wrong with the counter once, however many attempts one
+// registration makes at it.
+func (s *objectStore) counterReport(ctx context.Context, floor int64) func(msg string, attrs ...any) {
+	reported := false
+	return func(msg string, attrs ...any) {
+		if reported {
+			return
+		}
+		reported = true
+		s.violation(ctx, violationCounter, msg, append(attrs, "node_epoch", floor)...)
+	}
+}
+
 // issueEpoch takes the next epoch, above floor and above every one issued. An epoch belongs to the
 // caller only once its write is acknowledged: one whose answer was lost is abandoned with the
 // attempt, since another node may hold it.
 func (s *objectStore) issueEpoch(ctx context.Context, floor int64) (int64, error) {
 	var issued int64
+	report := s.counterReport(ctx, floor)
 	op := func() error {
 		last, etag, err := s.readCounter(ctx)
 		switch {
 		case errors.Is(err, ErrFsmNotFound):
-			if err := s.counterNeverWritten(ctx, floor); err != nil {
+			if err := s.counterNeverWritten(ctx, floor, report); err != nil {
 				return err
 			}
 		case err != nil:
 			return backoff.Permanent(err)
 		case last < floor:
-			s.violation(ctx, violationCounter, "epoch counter is behind a node's own record", "last", last, "node_epoch", floor)
+			report("epoch counter is behind a node's own record", "last", last)
 		}
 
 		highest := max(last, floor)
@@ -172,9 +186,9 @@ func (s *objectStore) issueEpoch(ctx context.Context, floor int64) (int64, error
 // record survives has its floor. One with neither can tell a new prefix from a lost counter only
 // by whether anyone registered, because the counter is written before any record. It returns a
 // plain error to have the counter read again: a peer may have created both since.
-func (s *objectStore) counterNeverWritten(ctx context.Context, floor int64) error {
+func (s *objectStore) counterNeverWritten(ctx context.Context, floor int64, report func(string, ...any)) error {
 	if floor > 0 {
-		s.violation(ctx, violationCounter, "epoch counter is missing", "node_epoch", floor)
+		report("epoch counter is missing")
 		return nil
 	}
 	first, err := s.firstKey(ctx, s.nodesPrefix())
@@ -186,7 +200,7 @@ func (s *objectStore) counterNeverWritten(ctx context.Context, floor int64) erro
 	}
 	switch _, _, err := s.readCounter(ctx); {
 	case errors.Is(err, ErrFsmNotFound):
-		s.violation(ctx, violationCounter, "epoch counter is missing", "registered", first)
+		report("epoch counter is missing", "registered", first)
 		return backoff.Permanent(errCounterLost)
 	case err != nil:
 		return backoff.Permanent(err)

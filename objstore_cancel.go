@@ -110,7 +110,7 @@ func (s *objectStore) cancelOwnedRun(ctx context.Context, token fenceable, cause
 	// run; once this node dispatches it, the sweep reaches it there. A terminal run has nothing left,
 	// and nothing else would end a lease on one that no goroutine here is running.
 	if manifestTerminal(manifest) {
-		s.advance(acquisitionOf(token), leaseLost)
+		s.endSettled(ctx, acquisitionOf(token))
 		return nil
 	}
 	if manifest.GetStatus() != fsmv1.RunState_RUN_STATE_PENDING {
@@ -144,7 +144,8 @@ func (s *objectStore) cancelOwnedRun(ctx context.Context, token fenceable, cause
 // same lease claim a claim pass takes, minus queue admission, so a cancel and an admission can
 // never both win the run. Losing the claim is not a failure: the run is owned, or has started and
 // belongs to whichever node takes it over, and either way the sentinel reaches it through its
-// context; or it has gone terminal.
+// context; or it has gone terminal. A node that may not claim at all, its registration lost, says
+// so: it has settled nothing, though the sentinel stands for whoever takes the run.
 func (s *objectStore) cancelPending(ctx context.Context, version ulid.ULID, cause error) error {
 	if err := s.begin(); err != nil {
 		return err
@@ -153,7 +154,10 @@ func (s *objectStore) cancelPending(ctx context.Context, version ulid.ULID, caus
 
 	token, err := s.claimPending(ctx, version)
 	switch {
-	case errors.Is(err, errClaimLost), errors.Is(err, ErrFsmNotFound):
+	case errors.Is(err, errClaimLost):
+		// Lost to another node, unless this one lost its registration meanwhile.
+		return s.refusal()
+	case errors.Is(err, ErrFsmNotFound):
 		return nil
 	case err != nil:
 		return err

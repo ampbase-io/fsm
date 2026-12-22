@@ -138,8 +138,9 @@ backend's distributed-execution design is the active work.
   (`stopUnleased`) stops the runs. **A write storage did not answer is settled by reading the
   record**: `(epoch, registrant)` says whether it is this process's. A claim's mutator sends no
   request (`errOwnerUnjudged` asks its caller to), and a pass reads each foreign owner once
-  (`verdicts`). Every store entry point that can write run state is bracketed by `begin`/`end`:
-  Close refuses new ones, waits for those in flight, and fences the node only if no run's goroutine
+  (`verdicts`). A claim that gives up on an unanswered write changes the manifest (`clearOwner`), so
+  the write cannot land later and name a live node that is not running the run. Every store entry
+  point that can write run state is bracketed by `begin`/`end`: Close refuses new ones, waits for those in flight, and fences the node only if no run's goroutine
   is left (`quiet`); otherwise its runs wait out the lease. A new such entry point needs the bracket.
 - `objstore_format.go` — the storage format check, `openFormat`: `newObjectStore` calls it once,
   before the first goroutine and any other write, so a refused store leaves nothing behind (keep

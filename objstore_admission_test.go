@@ -90,8 +90,8 @@ func (h *nodeHarness) queueMetrics() queueMetrics {
 	return got
 }
 
-// TestLateRosterWriteLeavesTheSuccessor holds a release, a claim's compensation and a heartbeat at
-// their roster write while the entry is replaced by another admission of the same run under the
+// TestLateRosterWriteLeavesTheSuccessor holds a release, a claim's compensation, a heartbeat and a
+// shutdown at their roster write while the entry is replaced by another admission of the same run under the
 // same node name. None touches the new one.
 func TestLateRosterWriteLeavesTheSuccessor(t *testing.T) {
 	t.Parallel()
@@ -120,6 +120,13 @@ func TestLateRosterWriteLeavesTheSuccessor(t *testing.T) {
 			run := h.admitted("late")
 			h.next(putRoster, after(func() { successor(run.StartVersion) }))
 			h.self.heartbeatQueues(ctx)
+			return run.StartVersion
+		}},
+		{name: "shutdown", do: func(h *nodeHarness, successor func(ulid.ULID)) ulid.ULID {
+			run := h.admitted("late")
+			h.self.endExecution(run.token)
+			h.next(putRoster, after(func() { successor(run.StartVersion) }))
+			h.self.Close()
 			return run.StartVersion
 		}},
 	} {

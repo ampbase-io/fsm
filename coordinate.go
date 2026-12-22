@@ -2,6 +2,7 @@ package fsm
 
 import (
 	"context"
+	"errors"
 	"maps"
 	"math/rand/v2"
 	"time"
@@ -256,7 +257,11 @@ func (m *Manager) cancelUnleased(f fencer) {
 // claimPass claims and dispatches eligible runs across every registered FSM.
 func (m *Manager) claimPass(ctx context.Context, claimer runClaimer) {
 	claimed, err := claimer.claimRuns(ctx, m.registeredKeys())
-	if err != nil {
+	switch {
+	case err == nil:
+	case mayNotClaim(err):
+		m.logger.DebugContext(ctx, "claim pass skipped", "error", err)
+	default:
 		m.logger.ErrorContext(ctx, "claim pass failed", "error", err)
 	}
 
@@ -280,6 +285,12 @@ func (m *Manager) claimPass(ctx context.Context, claimer runClaimer) {
 			logger.ErrorContext(ctx, "failed to resume claimed run", "error", err)
 		}
 	}
+}
+
+// mayNotClaim reports a store that takes no run for now or for good. Why was logged once, when it
+// happened, and every pass until then finds the same.
+func mayNotClaim(err error) bool {
+	return errors.Is(err, ErrNodeUnregistered) || errors.Is(err, ErrNodeSuperseded) || errors.Is(err, ErrShutdown)
 }
 
 // withJitter spreads periodic work across nodes: d scaled uniformly into [0.75d, 1.25d).

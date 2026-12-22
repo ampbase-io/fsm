@@ -504,7 +504,7 @@ func (s *objectStore) startManifest(ctx context.Context, run Run, event *fsmv1.S
 func (s *objectStore) createRunManifest(ctx context.Context, run Run, lockKey string, manifestBytes []byte, r *acquisition) error {
 	switch err := s.putIfAbsent(ctx, s.manifestKey(run.StartVersion), manifestBytes); {
 	case err == nil:
-		s.leaseStarted(r, startLeaseEpoch, "")
+		s.leaseStarted(ctx, r, startLeaseEpoch, "")
 		return nil
 	case errors.Is(err, errPreconditionFailed):
 		return s.adoptRunManifest(ctx, run, lockKey, r)
@@ -538,7 +538,7 @@ func (s *objectStore) adoptRunManifest(ctx context.Context, run Run, lockKey str
 	case ownerOf(existing) != s.ownerUnder(r), existing.GetLeaseEpoch() != startLeaseEpoch:
 		return ErrLeaseLost
 	}
-	s.leaseStarted(r, startLeaseEpoch, admissionQueue(existing))
+	s.leaseStarted(ctx, r, startLeaseEpoch, admissionQueue(existing))
 	return nil
 }
 
@@ -546,11 +546,11 @@ func (s *objectStore) adoptRunManifest(ctx context.Context, run Run, lockKey str
 // The registration may have been lost while its manifest was being written, and then there is none:
 // the run exists all the same, so the START succeeds, its dispatch here is refused on the token,
 // and a claim takes it.
-func (s *objectStore) leaseStarted(r *acquisition, leaseEpoch int64, queue string) {
+func (s *objectStore) leaseStarted(ctx context.Context, r *acquisition, leaseEpoch int64, queue string) {
 	if r == nil || s.installLease(r, leaseEpoch, queue) {
 		return
 	}
-	s.logger.Warn("run lease lost while its start was being recorded, leaving it to a claim", versionAttr(r.version))
+	s.logger.WarnContext(ctx, "run lease lost while its start was being recorded, leaving it to a claim", versionAttr(r.version))
 }
 
 // linkParent records the parent-child relationship for runs started with a parent.

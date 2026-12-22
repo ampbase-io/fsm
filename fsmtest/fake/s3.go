@@ -55,6 +55,10 @@ type S3 struct {
 	// removal that succeeds server-side while its response is lost.
 	LostDeletes int
 
+	// MissingNotFound answers an If-Match PUT of a key that does not exist with 404, as AWS S3
+	// does, instead of 412. Either way nothing is written.
+	MissingNotFound bool
+
 	// PageSize caps how many keys one listing page returns, whatever max-keys asks for, so a test
 	// can make a handful of objects span several pages. Zero leaves S3's own cap of 1000.
 	PageSize int
@@ -310,6 +314,10 @@ func (f *S3) put(w http.ResponseWriter, r *http.Request, key string) {
 	_, exists := f.objects[key]
 	if ifNoneMatch && exists {
 		w.WriteHeader(http.StatusPreconditionFailed)
+		return
+	}
+	if ifMatch != "" && !exists && f.MissingNotFound {
+		w.WriteHeader(http.StatusNotFound)
 		return
 	}
 	if ifMatch != "" && (!exists || ifMatch != f.etag(key)) {

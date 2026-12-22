@@ -161,7 +161,7 @@ func (s *objectStore) admitQueued(ctx context.Context, name string, token *acqui
 // use: it goes when its holder removes it, or stale. may is asked on every attempt.
 func (s *objectStore) admit(ctx context.Context, name string, version ulid.ULID, id []byte, may func() error) (admission, error) {
 	verdict := admissionFull
-	_, err := s.casQueue(ctx, name, func(q *fsmv1.QueueFile) error {
+	roster, err := s.casQueue(ctx, name, func(q *fsmv1.QueueFile) error {
 		// casQueue re-runs this on every CAS retry, against a freshly read roster, so the verdict
 		// is recomputed from scratch: an attempt that appended a job and then lost the write must
 		// not leave the run admitted when the retry finds the race winner holding the last slot.
@@ -194,6 +194,10 @@ func (s *objectStore) admit(ctx context.Context, name string, version ulid.ULID,
 		}
 		return nil
 	})
+	if roster == nil {
+		// None, and none this node can seed: an attempt before it went was refused.
+		return admissionFull, err
+	}
 	return verdict, err
 }
 
