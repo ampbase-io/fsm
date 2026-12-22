@@ -57,14 +57,39 @@ func invertVersion(version ulid.ULID) ulid.ULID {
 	return version
 }
 
-// checkEntryFits refuses a run whose resource entry storage would not take. Only its FINISH writes
-// the entry, so without this the run would start, do its work, and fail every FINISH.
-func (s *objectStore) checkEntryFits(event *fsmv1.StateEvent, version ulid.ULID) error {
-	key := s.runEntryKey(event.GetResourceType(), event.GetId(), event.GetAction(), version)
-	if len(key) <= maxKeyBytes {
+// runKeys is every key a run writes over its life, from its START to its archival, whichever node
+// writes it and whether or not this run comes to need it. A change that has a run write a new key
+// adds it here. Versions are all of one length, so the run's own stands in for those not minted yet.
+func (s *objectStore) runKeys(run Run) []string {
+	version := run.StartVersion
+	keys := []string{
+		s.lockKey(run),
+		s.eventKey(run.ID, run.Action, version, version),
+		s.manifestKey(version),
+		s.runEntryKey(run.TypeName, run.ID, run.Action, version),
+		s.historyKey(historyDate(version), version),
+		s.archiveDueKey(ulid.Time(version.Time()).Unix(), version),
+		s.cancelKey(version),
+		s.signalKey(version, version.String()),
+	}
+	if run.Parent != (ulid.ULID{}) {
+		keys = append(keys, s.childKey(run.Parent, version), s.completionKey(run.Parent, version))
+	}
+	if run.Queue != "" {
+		keys = append(keys, s.queueKey(run.Queue))
+	}
+	return keys
+}
+
+// checkKeysFit refuses a run with a key storage would not take, before its START writes anything.
+// Most of a run's keys are first written long after it, so without this the run would start, and
+// fail for good at its first claim, its FINISH or its cleanup.
+func (s *objectStore) checkKeysFit(run Run) error {
+	longest := slices.MaxFunc(s.runKeys(run), func(a, b string) int { return cmp.Compare(len(a), len(b)) })
+	if len(longest) <= maxKeyBytes {
 		return nil
 	}
-	return fmt.Errorf("%w: its %d-byte key exceeds storage's limit of %d", ErrIDTooLong, len(key), maxKeyBytes)
+	return fmt.Errorf("%w: the run needs a %d-byte key and storage's limit is %d", ErrIDTooLong, len(longest), maxKeyBytes)
 }
 
 // entryVersion is the run a resource entry's key names. The action after it may be empty, because
@@ -146,33 +171,16 @@ func (s *objectStore) readLock(ctx context.Context, lockKey string) (*heldLock, 
 		return nil, err
 	}
 
-	manifest, _, err := s.getManifest(ctx, hold.version)
-	if aborted, ok := errors.AsType[*startAborted](err); ok {
-		return nil, checkAbortOf(hold, aborted.record)
-	}
+	manifest, err := s.lockHolder(ctx, hold)
 	switch {
+	case errors.Is(err, ErrStartAborted):
+		return nil, nil
 	case errors.Is(err, ErrFsmNotFound):
 		return &heldLock{action: hold.action, version: hold.version}, nil
 	case err != nil:
 		return nil, err
 	}
-	if err := s.checkLockOf(hold, manifest); err != nil {
-		return nil, err
-	}
 	return &heldLock{action: hold.action, version: hold.version, manifest: manifest}, nil
-}
-
-// errLockContradicted reports a lock that names a run whose lock it is not.
-var errLockContradicted = errors.New("resource lock names a run of another")
-
-// checkLockOf refuses a lock that is not the one the manifest it leads to would have taken. Only the
-// run's own lock says anything of the resource, or of the FSM that runs it.
-func (s *objectStore) checkLockOf(hold lockHold, manifest *fsmv1.RunManifest) error {
-	want := s.lockKey(lockedRun(hold.version, manifest))
-	if want == hold.key {
-		return nil
-	}
-	return fmt.Errorf("%w: %s names run %s, whose lock is %s", errLockContradicted, hold.key, hold.version, want)
 }
 
 // lockHold is a resource lock as it was read: what its key says is locked, and the START its body
@@ -193,18 +201,22 @@ type lockHold struct {
 // parseLockKey takes a lock's key apart: locks/<type>/<id>/<action>[/<run_version>].
 func (s *objectStore) parseLockKey(lockKey string) (lockHold, error) {
 	segments := strings.Split(strings.TrimPrefix(lockKey, s.locksPrefix()), "/")
-	if len(segments) < 3 || len(segments) > 4 {
-		return lockHold{}, fmt.Errorf("malformed lock key %s", lockKey)
-	}
 	hold := lockHold{key: lockKey}
+	switch len(segments) {
+	case 3:
+	case 4:
+		hold.suffix = segments[3]
+		if _, err := ulid.ParseStrict(hold.suffix); err != nil {
+			return lockHold{}, fmt.Errorf("%w: key %s: %w", errLockMalformed, lockKey, err)
+		}
+	default:
+		return lockHold{}, fmt.Errorf("%w: key %s", errLockMalformed, lockKey)
+	}
 	for i, part := range []*string{&hold.typeName, &hold.id, &hold.action} {
 		var err error
 		if *part, err = unescapeSegment(segments[i]); err != nil {
-			return lockHold{}, fmt.Errorf("malformed lock key %s: %w", lockKey, err)
+			return lockHold{}, fmt.Errorf("%w: key %s: %w", errLockMalformed, lockKey, err)
 		}
-	}
-	if len(segments) == 4 {
-		hold.suffix = segments[3]
 	}
 	return hold, nil
 }
