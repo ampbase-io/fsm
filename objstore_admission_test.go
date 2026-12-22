@@ -226,7 +226,10 @@ func TestLostAdmissionIsAskedForAgain(t *testing.T) {
 	}
 
 	h.rewriteRoster(evict)
-	h.self.heartbeatQueues(ctx)
+	sent := h.sentBy(func() { h.self.heartbeatQueues(ctx) })
+	if want := []string{getRoster, getRun(run), getRoster, putRoster}; !slices.Equal(sent, want) {
+		t.Errorf("admitting the run again sent %q, want %q", sent, want)
+	}
 	id := h.self.admissionOf(acquisitionFor(run))
 	if jobs := h.roster(); len(jobs) != 1 || string(jobs[0].GetAdmission()) != string(id) || string(id) == string(first) {
 		t.Errorf("the roster is %v, want a new admission of the run", jobs)
@@ -352,5 +355,28 @@ func TestStaleHolderLeavesTheRoster(t *testing.T) {
 	after := h.roster()
 	if len(after) != 1 || string(after[0].GetAdmission()) != string(before[0].GetAdmission()) || after[0].GetHeartbeat() != before[0].GetHeartbeat() {
 		t.Errorf("the roster went from %v to %v", before, after)
+	}
+}
+
+// TestReadmissionAsksTheManifest verifies a run is admitted again only on a manifest that names
+// this node's lease on it: not one a successor has taken, nor one storage did not give.
+func TestReadmissionAsksTheManifest(t *testing.T) {
+	t.Parallel()
+	for name, disturb := range map[string]func(*nodeHarness, Run){
+		"taken":      func(h *nodeHarness, run Run) { h.ownedBy(run.StartVersion, nodeOwner(h.peer)) },
+		"unreadable": func(h *nodeHarness, run Run) { h.spoil("fsm/runs/" + run.StartVersion.String()) },
+		"unanswered": func(h *nodeHarness, run Run) { h.next(getRun(run), answers(unanswered, "")) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			h := newNodeHarness(t)
+			run := h.admitted("doubtful")
+			h.rewriteRoster(evict)
+			disturb(h, run)
+			sent := h.sentBy(func() { h.self.heartbeatQueues(context.Background()) })
+			if slices.Contains(sent, putRoster) || len(h.roster()) != 0 {
+				t.Errorf("the run was admitted again: %q, %v", sent, h.roster())
+			}
+		})
 	}
 }

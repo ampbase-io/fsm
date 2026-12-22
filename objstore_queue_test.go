@@ -45,7 +45,7 @@ func tryAdmit(ctx context.Context, s *objectStore, queue string, v ulid.ULID) (b
 	if token == nil {
 		token = s.reserveClaim(v)
 	}
-	id := s.mintAdmission(token, leaseClaiming, leaseHeld, leaseExecuting)
+	id := s.mintAdmission(token)
 	verdict, err := s.admit(ctx, queue, v, id, func() error { return nil })
 	if verdict != admissionGranted {
 		s.advance(token, claimAbandoned)

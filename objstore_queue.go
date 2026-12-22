@@ -148,11 +148,7 @@ const (
 // Its identity is recorded on token before the roster is written, so an admission whose answer was
 // lost can still be given back.
 func (s *objectStore) admitQueued(ctx context.Context, name string, token *acquisition) (admission, error) {
-	id := s.mintAdmission(token, leaseClaiming)
-	if id == nil {
-		return admissionFull, errClaimLost
-	}
-	return s.admit(ctx, name, token.version, id, func() error { return nil })
+	return s.admit(ctx, name, token.version, s.mintAdmission(token), func() error { return nil })
 }
 
 // admit CAS-adds an entry with identity id for version iff there is room and no entry for the run,
@@ -197,15 +193,11 @@ func (s *objectStore) admit(ctx context.Context, name string, version ulid.ULID,
 	return verdict, err
 }
 
-// mintAdmission records a new admission identity on token and returns it, or nil when token's slot
-// is in none of the given states.
-func (s *objectStore) mintAdmission(token *acquisition, in ...leaseState) []byte {
+// mintAdmission records a new admission identity on token and returns it.
+func (s *objectStore) mintAdmission(token *acquisition) []byte {
 	id := versionBytes(ulid.Make())
 	s.leaseMu.Lock()
 	defer s.leaseMu.Unlock()
-	if l := s.leases[token.version]; l.token != token || !slices.Contains(in, l.state) {
-		return nil
-	}
 	token.admission = id
 	return id
 }
@@ -352,8 +344,8 @@ func (s *objectStore) renewAdmissions(ctx context.Context, name string, tokens [
 
 // readmit asks for a new admission for a run this node holds and has none for. The run may be
 // finishing meanwhile, and its FINISH removes the entry of whatever identity is recorded: so the
-// lease is asked for when the identity is recorded, on every attempt of the write, and once more
-// after it. The last is for a FINISH that read the roster before this entry was on it, found
+// lease is asked for on every attempt of the write, which the identity is recorded before, and once
+// more after it. The last is for a FINISH that read the roster before this entry was on it, found
 // nothing to remove and wrote nothing, which leaves this write to land on the roster it read.
 func (s *objectStore) readmit(ctx context.Context, name string, token *acquisition) {
 	manifest, _, err := s.getManifest(ctx, token.version)
@@ -364,11 +356,7 @@ func (s *objectStore) readmit(ctx context.Context, name string, token *acquisiti
 	case manifestTerminal(manifest), s.checkFence(manifest, token) != nil:
 		return
 	}
-	id := s.mintAdmission(token, leaseHeld, leaseExecuting)
-	if id == nil {
-		return
-	}
-
+	id := s.mintAdmission(token)
 	verdict, err := s.admit(ctx, name, token.version, id, func() error {
 		if !s.holds(token) {
 			return ErrLeaseLost
