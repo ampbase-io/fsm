@@ -91,6 +91,9 @@ backend's distributed-execution design is the active work.
   and drops only an incomplete row. A missing row is never the evidence — `ForgetRun` leaves one
   for a run whose start is still to dispatch it. `Active` holds the index writer across its scan,
   so it cannot seed a row for a run that finished meanwhile.
+  A slice bbolt hands out is valid only inside its transaction: `bytes.Clone` one that leaves it. The
+  archive loop spans two databases, so it deletes a run's records only after the history transaction
+  that holds the run has committed (`runArchive`); a run it could not write stays whole.
 - `objstore_store.go` / `objstore_lease.go` / `objstore_cancel.go` / `objstore.go` — the object
   backend: Append + queries + WaitRun; leases and `lease_epoch` fencing (a run that failed to
   resume keeps a `leaseReleasing` slot, which `reserveClaim` refuses until a timer clears it —
@@ -111,6 +114,11 @@ backend's distributed-execution design is the active work.
   Once a FINISH commits, nothing after it returns an error to the finisher, whose retry would run
   the finalizers again: a failed step of `cleanUpFinished` is logged, counted
   (`fsm.run.cleanup.failures`) and left to what repairs a crash there.
+  An archived run's compact record (`manifestArchived`, status `ARCHIVED`) is a manifest with only
+  the run's identity, `queue` and `exclusive` (they decide its lock key), outcome, end event key and
+  completion time. Nothing writes one yet, and every reader accepts it: it is terminal, never
+  reaped, `checkFence` answers it `errRunSettled` before looking for an owner, it is nobody's win to
+  confirm (`reconcileFinish`), and what it leaves out is in history or nowhere.
 - `objstore_format.go` — the storage format check, `openFormat`: `newObjectStore` calls it once,
   before the first goroutine and any other write, so a refused store leaves nothing behind (keep
   anything that writes or spawns after it). One GET when there is a record; an empty prefix is

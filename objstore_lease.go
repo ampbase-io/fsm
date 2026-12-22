@@ -167,7 +167,13 @@ func (s *objectStore) advanceLocked(token *acquisition, ev leaseEvent) bool {
 // checkFence returns ErrLeaseLost unless the manifest still records this node as owner at the
 // epoch it claimed with. The epoch is the fencing token: a stale owner whose lease was taken
 // over fails this check on every manifest CAS, no matter what its local clock believes.
+//
+// An archived run's compact record has no owner to check, and no caller's write belongs on it: the
+// run finished, and that is the answer.
 func (s *objectStore) checkFence(m *fsmv1.RunManifest, leaseEpoch int64) error {
+	if manifestArchived(m) {
+		return errRunSettled
+	}
 	if m.GetOwnerNode() != s.node || m.GetLeaseEpoch() != leaseEpoch {
 		return ErrLeaseLost
 	}
