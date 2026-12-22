@@ -16,12 +16,17 @@ import (
 	"github.com/ampbase-io/fsm/fsmtest/fake"
 )
 
-// fill sets every string v holds, however deep, to text, and gives every slice, map and pointer
-// something to hold, so that a field added later is filled too.
+// fill sets every string v holds, however deep, to text, every number and flag to something other
+// than its zero, and gives every slice, map and pointer something to hold, so that a field added
+// later is filled too.
 func fill(v reflect.Value, text string) {
 	switch v.Kind() {
 	case reflect.String:
 		v.SetString(text)
+	case reflect.Bool:
+		v.SetBool(true)
+	case reflect.Int, reflect.Int64:
+		v.SetInt(7)
 	case reflect.Pointer:
 		v.Set(reflect.New(v.Type().Elem()))
 		fill(v.Elem(), text)
@@ -71,7 +76,7 @@ func TestEveryFieldOfAnAnswerIsCleaned(t *testing.T) {
 
 	var filled answer
 	fill(reflect.ValueOf(&filled).Elem(), "before "+ownSecret+" after")
-	filled.OK, filled.Now, filled.Values = true, 7, []int64{1, 2}
+	filled.received = true
 
 	cleaned := redactor(nil).with(ownSecret).cleanAnswer(filled)
 	found := map[string]string{}
@@ -84,7 +89,10 @@ func TestEveryFieldOfAnAnswerIsCleaned(t *testing.T) {
 			t.Errorf("%s is %q, want %q", at, strings.ReplaceAll(got, ownSecret, "<the secret>"), want)
 		}
 	}
-	if !cleaned.OK || cleaned.Now != 7 || len(cleaned.Values) != 2 {
+	var want answer
+	fill(reflect.ValueOf(&want).Elem(), "before "+redacted+" after")
+	want.received = true
+	if !reflect.DeepEqual(cleaned, want) || cleaned.Silent*cleaned.Wrong*cleaned.Unfinished == 0 {
 		t.Errorf("cleaning changed what is no text: %+v", cleaned)
 	}
 }
