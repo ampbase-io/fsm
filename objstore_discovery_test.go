@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/xml"
 	"errors"
+	"fmt"
 	"net/http"
 	"slices"
 	"strings"
@@ -691,30 +692,81 @@ func runWithEmptyNames[R any](t *testing.T, b *backend, id string) {
 	}
 }
 
-// TestEntryKeysReadBack: every key runEntryKey can build names its run to entryVersion, and is under
-// its own resource's prefix and no other's.
-func TestEntryKeysReadBack(t *testing.T) {
-	t.Parallel()
-	s := newLeaseHarness(t).store("node-a", 10*time.Second)
-	names := []string{"", ".", "..", "/", "a/", "/a", "a//b", "%2F", "#", " ", "é"}
-	version := ulid.Make()
+// oddNames are names START accepts for a type, an id or an action, and that a key could confuse with
+// its own structure.
+var oddNames = []string{"", ".", "..", "/", "a/", "%2F", "#", "é"}
 
-	seen := map[string]bool{}
-	for _, typeName := range names {
-		for _, id := range names {
-			prefix := s.runEntryPrefix(typeName, id)
-			if seen[prefix] {
-				t.Errorf("type %q and id %q share prefix %s with another resource", typeName, id, prefix)
-			}
-			seen[prefix] = true
-			for _, action := range names {
-				key := s.runEntryKey(typeName, id, action, version)
-				if got, err := entryVersion(key, prefix); !strings.HasPrefix(key, prefix) || err != nil || got != version {
-					t.Errorf("%s reads as %v, %v; want %v", key, got, err, version)
+// TestEveryNameRoundTrips: for every type, id and action START accepts, the entry FINISH writes reads
+// back as its run, and the queries of the resource answer with its own runs and no other's.
+func TestEveryNameRoundTrips(t *testing.T) {
+	t.Parallel()
+	h := newLeaseHarness(t)
+	s := h.store("node-a", 10*time.Second)
+
+	// All of them are in one bucket and finished before any is asked for, so a resource that took
+	// another's run would show.
+	type resource struct{ typeName, id string }
+	var (
+		mu       sync.Mutex
+		finished = map[resource][]ulid.ULID{}
+	)
+	t.Run("finish", func(t *testing.T) {
+		for _, typeName := range oddNames {
+			t.Run(fmt.Sprintf("type %q", typeName), func(t *testing.T) {
+				t.Parallel()
+				for _, id := range oddNames {
+					versions := finishEveryAction(t, s, typeName, id)
+					mu.Lock()
+					finished[resource{typeName, id}] = versions
+					mu.Unlock()
 				}
-			}
+			})
+		}
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	for of, want := range finished {
+		m := &Manager{logger: s.logger, store: s, fsms: map[fsmKey]*fsm{{typeName: of.typeName}: {typeName: of.typeName}}}
+		newest := want[len(want)-1]
+		if got, err := m.Runs(ctx, of.id); err != nil || !slices.Equal(got, want) {
+			t.Errorf("Runs of %q = %v, %v; want %v", of, got, err, want)
+		}
+		if got, err := s.LatestRun(ctx, of.typeName, of.id); err != nil || got != newest {
+			t.Errorf("LatestRun of %q = %v, %v; want %v", of, got, err, newest)
+		}
+		if got, err := m.resolveRun(ctx, of.id); err != nil || got != newest {
+			t.Errorf("WaitByID of %q waits for %v, %v; want %v", of, got, err, newest)
+		}
+		if err := m.WaitByID(ctx, of.id); err != nil {
+			t.Errorf("WaitByID of %q = %v", of, err)
 		}
 	}
+}
+
+// finishEveryAction runs one run of each odd action on the resource to its FINISH, checks the entry
+// it left, and returns the versions, oldest first.
+func finishEveryAction(t *testing.T, s *objectStore, typeName, id string) []ulid.ULID {
+	t.Helper()
+	var versions []ulid.ULID
+	for _, action := range oddNames {
+		run := Run{ID: id, StartVersion: ulid.Make(), Action: action, TypeName: typeName}
+		if err := appendStarted(s, &run); err != nil {
+			t.Fatalf("START of id %q and action %q: %v", id, action, err)
+		}
+		finishRun(t, s, run)
+
+		key := s.runEntryKey(typeName, id, action, run.StartVersion)
+		if objectGone(t, s, key) {
+			t.Errorf("FINISH of id %q and action %q wrote no entry at %s", id, action, key)
+		}
+		if got, err := entryVersion(key, s.runEntryPrefix(typeName, id)); err != nil || got != run.StartVersion {
+			t.Errorf("%s reads as %v, %v; want %v", key, got, err, run.StartVersion)
+		}
+		versions = append(versions, run.StartVersion)
+	}
+	slices.SortFunc(versions, ulid.ULID.Compare)
+	return versions
 }
 
 // TestQueriesRefuseRecordsThatContradict: a listed key that does not parse, or a lock or link that
