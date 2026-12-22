@@ -297,8 +297,8 @@ backends, before and after archival. Nil means it recorded none.** Two changes i
    every one of the five calls can read today, and makes a reconstructed response exact.
 
 Neither costs a request or adds a field. I tried both in a throwaway copy: every bold cell above
-that says nil became `first`, no other cell of the first table changed, and the root test suite
-passed **[T]**. I did not run the last row, the failed COMPLETE, with the change in.
+that says nil became `first`, the last row's bold `first` became `second`, no other cell of the first
+table changed, and the root test suite passed **[T]**.
 
 - **Visible beyond `RunResult`:** `History` of a halted run gains a response, on both backends.
 - **It is not retroactive.** A halted run whose FINISH was written before the change answers nil once
