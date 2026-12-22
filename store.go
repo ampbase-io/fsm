@@ -886,7 +886,7 @@ type startRecord struct {
 	Unowned bool
 }
 
-// delayMillis is the persisted form of DelayUntil: Unix milliseconds, matching lease_expiry, so a
+// delayMillis is the persisted form of DelayUntil: Unix milliseconds, so a
 // delayed run's dispatch is deterministic within the second it was scheduled for. Zero stays zero.
 func delayMillis(until time.Time) int64 {
 	if until.IsZero() {

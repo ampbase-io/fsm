@@ -110,7 +110,7 @@ A transition's context ends for one of three reasons, and `context.Cause(ctx)` n
 |---|---|---|
 | `*fsm.CancelError` | `Manager.Cancel` was called; `Reason` carries its cause. | Stop. The run halts, skips its remaining transitions, and runs its finalizers. |
 | `fsm.ErrShutdown` | This `Manager` is shutting down. | Return promptly and record nothing; the run resumes on the next start or claim. |
-| `fsm.ErrLeaseLost` | Another node now owns the run (object storage backend only). | Return promptly and record nothing; the new owner is already running it. |
+| `fsm.ErrLeaseLost` | This node no longer owns the run (object storage backend only). | Return promptly and record nothing; another node may already be running it. |
 
 ```go
 <-ctx.Done()
@@ -254,6 +254,17 @@ from the check means storage failed or did not answer, and may pass. The record 
 the record, and neither does v0.2.0-alpha.0, so nothing stops either running on a newer version's
 prefix: never let one share it.
 
+Each `Manager` registers its `Config.NodeID` under the prefix and renews that one record for all of
+its runs; peers take them once the record has expired and they have fenced it, or at once after a
+clean `Shutdown`. **No two live processes may share a `NodeID`** — leave it empty for one of the
+process's own. If two do, the later to start takes the id over: the earlier stops its runs, and
+from then on refuses starts with `fsm.ErrNodeSuperseded` until it is restarted under another id. A
+`Start` returns `fsm.ErrNodeUnregistered` in the moments a node declared dead takes to register
+again; it is safe to retry. The records are the objects under `nodes/` and `nodes-epoch`, and no S3
+lifecycle rule may expire them: with `nodes-epoch` gone, a node whose own record is not there does
+not start. `fsm.object_storage.violations` counts objects no version of the library writes, which
+it leaves alone for an operator.
+
 A run whose persisted request no longer decodes with the registered definition cannot be
 resumed. The node that fails it releases the run and leaves it for ten lease timeouts (five
 minutes at the default) before trying again, while peers try on their own schedules; a restart
@@ -376,7 +387,8 @@ come from the global tracer provider.
 | `fsm.transition.duration` (s) | histogram | same |
 | `fsm.object_storage.operation.duration` (s) | histogram | `fsm.storage.op`, `fsm.storage.outcome` |
 | `fsm.object_storage.cas.retries` | counter | `fsm.cas.kind` |
-| `fsm.lease.renewals` | counter | `fsm.lease.result` |
+| `fsm.object_storage.violations` | counter | `fsm.violation` (`ownership`, `lock`, `node_liveness`, `epoch_counter`) |
+| `fsm.lease.renewals` | counter | `fsm.lease.result` (`extended`, `lost`: the node's registration; `claimed`, `claim_lost`: a run) |
 | `fsm.queue.depth` | gauge | `fsm.queue` |
 | `fsm.queue.commits` | counter | `fsm.queue` |
 | `fsm.run.cleanup.failures` | counter | `fsm.cleanup.step` (`lock`, `cancel_sentinel`, `history`, `queue_slot`) |

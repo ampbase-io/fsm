@@ -550,7 +550,7 @@ func (s *objectStore) resolveClaim(r *acquisition, leaseEpoch int64, queue strin
 
 // claimRuns claims every eligible run of the given FSMs and returns them paired with the FSM
 // that will resume each. This is the object backend's work-acquisition path: pending,
-// released, and expired-lease runs are all obtained here, whether through the periodic claim
+// released, and dead nodes' runs are all obtained here, whether through the periodic claim
 // pass or a caller-invoked Resume. One lock scan per distinct resource type serves every
 // action registered on it; failures on individual runs are logged and skipped so one bad
 // manifest cannot block the rest.

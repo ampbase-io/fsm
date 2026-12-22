@@ -27,6 +27,14 @@ backend's distributed-execution design is the active work.
   A start's queueing is resolved once, in `fsm.resolveStart`, against the FSM's `RunsExclusively`
   declaration; both start paths (`Manager.start`, `startOpaque`) call it, so no ingress can
   bypass it. Resume never consults the declaration — a run keeps the options it was started with.
+- **A run is owned through its node's registration, never through a lease of its own**
+  (docs/rfc-addendum-node-liveness.md; objstore_node.go). `nodes/<id>` holds the one expiry, and a
+  manifest names `(owner_node, owner_epoch)`: both set or both zero. A node is dead only once its
+  record is fenced at that epoch or carries a later one, and an expired record is not a death until
+  the claimant's own fencing write lands. A missing, unusable or earlier record, and any ownership
+  the validity table (`invalidOwnership`, `claimable`) does not name, is a violation: reported,
+  counted, claimed by nobody, never written over. Epochs come from `nodes-epoch` alone, whose write
+  must be acknowledged. Neither may be deleted or expired.
 - **The object-storage event log is the source of truth.** The bus is an accelerator: publish
   only after the durable write, never block a transition, tolerate dropped events. `owner_node`
   is a node identity, never a routable address — there is no worker-to-worker RPC in the design.
@@ -93,12 +101,13 @@ backend's distributed-execution design is the active work.
 - `objstore_store.go` / `objstore_lease.go` / `objstore_cancel.go` / `objstore.go` — the object
   backend: Append + queries + WaitRun; leases and `lease_epoch` fencing (a run that failed to
   resume keeps a `leaseReleasing` slot, which `reserveClaim` refuses until a timer clears it —
-  no second map); cancel sentinels, and `cancelPending`, which claims a never-started run's lease
+  no second map; a release storage did not answer keeps the slot too and is sent again, since the
+  run names a live node that is not running it); cancel sentinels, and `cancelPending`, which claims a never-started run's lease
   without queue admission so it can settle it; the S3 client, key helpers, and conditional writes.
   A FINISH has four ends, all decided in `appendFinish`: fenced, winner, loser, and unconfirmed
   (storage failed, so the manifest may or may not have been flipped). **The winner is known only
-  by the manifest naming its event key, never by the slot** — a heartbeat may already have ended
-  the lease of a run it found finished. An unconfirmed FINISH is reconciled against the manifest
+  by the manifest naming its event key, never by the slot** — the node's
+  registration, and every lease with it, may be lost meanwhile. An unconfirmed FINISH is reconciled against the manifest
   (`reconcileFinish`) and re-enters as winner or loser; otherwise **only the run's own goroutine
   gives the lease back** (`releaseManifest`, which hands back a terminal manifest it meets, then
   `endRelease`, held for `finishRetryInterval`) and reports `ErrLeaseLost` so `retry` does not
@@ -110,6 +119,18 @@ backend's distributed-execution design is the active work.
   Once a FINISH commits, nothing after it returns an error to the finisher, whose retry would run
   the finalizers again: a failed step of `cleanUpFinished` is logged, counted
   (`fsm.run.cleanup.failures`) and left to what repairs a crash there.
+- `objstore_node.go` — the node's registration: `register`, the renewal goroutine (`maintain`,
+  apart from the coordination loop, which a claim pass can hold up), `fence`/`judge` for a peer's
+  death, and `handOver` at Close. `registration` and `retired` live under `leaseMu` with the slots:
+  `reserve` pins the current registration on the acquisition, and `loseRegistration` ends it and
+  every claiming or held slot in one critical section, so a slot never outlives it and
+  `installLease` needs no epoch check. It then signals `leasesLost`, whose own Manager goroutine
+  (`stopUnleased`) stops the runs. **A write storage did not answer is settled by reading the
+  record**: `(epoch, registrant)` says whether it is this process's. A claim's mutator sends no
+  request (`errOwnerUnjudged` asks its caller to), and a pass reads each foreign owner once
+  (`verdicts`). Every store entry point that can write run state is bracketed by `begin`/`end`:
+  Close refuses new ones, waits for those in flight, and fences the node only if no run's goroutine
+  is left (`quiet`); otherwise its runs wait out the lease. A new such entry point needs the bracket.
 - `objstore_format.go` — the storage format check, `openFormat`: `newObjectStore` calls it once,
   before the first goroutine and any other write, so a refused store leaves nothing behind (keep
   anything that writes or spawns after it). One GET when there is a record; an empty prefix is
@@ -121,7 +142,7 @@ backend's distributed-execution design is the active work.
   within the check's deadline does not. `testdata/format1.json` is what v0.1.0 wrote:
   never regenerate it with a later build.
 - `coordinate.go` — the lease-coordinated background loop (`leaseCoordinator`): heartbeat
-  (extend leases, sweep for lost leases and cancels), jittered claim pass, event-driven wakeups.
+  (refresh queue rosters, sweep for lost leases and cancels), jittered claim pass, event-driven wakeups.
   The sweep (`cancelUnleased`) stops a run whose own FINISH ended its lease too, being unable to
   tell it from a lost one; `execute` disregards any stop once the finisher (`transition.finishes`)
   returned without error, or the run's outcome would never be observed. So **a FINISH append

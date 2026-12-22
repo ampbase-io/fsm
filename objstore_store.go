@@ -456,7 +456,8 @@ const startLeaseEpoch = 1
 // startManifest materializes a new run's initial manifest. By default it is leased to this node
 // from the start, under the registration r captured — the embedded start executes the run
 // immediately. An unowned START (the RPC ingress' persist-then-ack) has no r and names no owner,
-// so the claim loop distributes the run across the worker pool; its epoch is bumped from zero on the first
+// so the claim loop distributes the run across the worker pool; its epoch is bumped from zero on
+// the first
 // claim.
 func (s *objectStore) startManifest(ctx context.Context, run Run, event *fsmv1.StateEvent, start *startRecord, eventKey string, runVersionBytes []byte, r *acquisition) ([]byte, error) {
 	var (
@@ -517,7 +518,8 @@ func (s *objectStore) createRunManifest(ctx context.Context, run Run, lockKey st
 // adoptRunManifest resumes a START whose earlier attempt already created the manifest; the
 // existing manifest is authoritative. Its lease is adopted if it is the one this START would have
 // written, under the registration it captured: an earlier process of this node id shares its name
-// and not its epoch. But never from a terminal manifest: a START retry arriving after the run finished must not
+// and not its epoch. But never from a terminal manifest: a START retry arriving after the run
+// finished must not
 // re-execute it, and the lock the retry re-acquired is undone so the duplicate leaves no
 // trace. An unowned START has no lease to adopt: the run is persisted, whoever has claimed it.
 func (s *objectStore) adoptRunManifest(ctx context.Context, run Run, lockKey string, r *acquisition) error {
@@ -779,7 +781,8 @@ func (s *objectStore) reconcileFinish(ctx context.Context, run Run, token *acqui
 }
 
 // settledAfter returns the terminal manifest of a run whose FINISH could not be confirmed, as a
-// release's settled, or none when the run is not finished or its manifest cannot be read. Only the run's own goroutine
+// release's settled, or none when the run is not finished or its manifest cannot be read. Only
+// the run's own goroutine
 // gives the lease back on the way, so a peer can finish the run: the release is then the read,
 // and began reports one the caller has to end. A settle only reads: its run never started, and
 // the lease it holds may by now belong to an execution that began under it, which a failure of

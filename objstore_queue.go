@@ -232,9 +232,9 @@ func (s *objectStore) leaveQueues(ctx context.Context, tokens []*acquisition) {
 
 // reclaimStaleJobs drops roster entries whose heartbeat is older than the lease timeout — the slots
 // of nodes that died or lost the run — and reports whether any were removed. Staleness uses the
-// lease timeout so a job and its owner's manifest lease expire together on a crash.
+// lease timeout so a job and its owner's registration expire together on a crash.
 //
-// Staleness is a local-clock liveness heuristic, mirroring lease expiry (claimable): a roster slot
+// Staleness is a local-clock liveness heuristic, as a node's expiry is: a roster slot
 // carries no fencing token, unlike the manifest's lease epoch. So a node whose clock runs far ahead
 // of a peer — or a peer paused longer than the lease timeout — can reclaim a still-live slot and
 // admit another run, briefly exceeding capacity. Capacity is therefore a soft limit under clock

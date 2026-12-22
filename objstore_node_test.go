@@ -435,6 +435,10 @@ func TestEpochsOnlyGrow(t *testing.T) {
 			seed(h.t, h.s3, "fsm/nodes-epoch", nil)
 		},
 		"the node's record unusable": func(h *nodeHarness) { h.spoil("fsm/nodes/self") },
+		"the node's record empty": func(h *nodeHarness) {
+			h.remove("fsm/nodes/self")
+			seed(h.t, h.s3, "fsm/nodes/self", nil)
+		},
 		"no epoch left": func(h *nodeHarness) {
 			h.rewriteNode("self", func(l *fsmv1.NodeLiveness) { l.Epoch = math.MaxInt64 })
 		},
@@ -708,6 +712,27 @@ func TestRegistrationLostUnderAnAcquisition(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// TestFenceIsTheWholeAcquisition verifies a holder's write is refused when any one part of the
+// acquisition its manifest names is not its own.
+func TestFenceIsTheWholeAcquisition(t *testing.T) {
+	t.Parallel()
+	for name, change := range map[string]func(*fsmv1.RunManifest){
+		"node":        func(m *fsmv1.RunManifest) { m.OwnerNode = "other" },
+		"owner epoch": func(m *fsmv1.RunManifest) { m.OwnerEpoch++ },
+		"lease epoch": func(m *fsmv1.RunManifest) { m.LeaseEpoch++ },
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			h := newNodeHarness(t)
+			run := startRun(t, h.self, "fenced")
+			h.rewriteRun(run.StartVersion, change)
+			if err := appendComplete(h.self, run); !errors.Is(err, ErrLeaseLost) {
+				t.Errorf("the write returned %v, want ErrLeaseLost", err)
+			}
+		})
 	}
 }
 
