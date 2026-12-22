@@ -285,8 +285,13 @@ them and their callers; I have not, so this is their account.
 
 So the consumer depends on what the object backend answers before archival. An earlier revision of
 this note recommended that a halted run have no result; that would have made every refused deploy
-read as unfinished, and is withdrawn. The same happens today to a refused deploy first asked about
-after its run was archived.
+read as unfinished, and is withdrawn. **ampbase loses a refusal that way today**, when a refused
+deploy is first asked about after its run was archived.
+
+The lead checked where ampbase records a refusal: the step that meets it returns it as an ordinary
+response (`deploy_run.go:178` to `:183`, called at `:431` to `:433`), and a later transition,
+`refuse` (`:441` to `:457`), reads it and aborts. So a completed transition records it before the
+halt, and the rule below covers it.
 
 **The rule: `RunResult` is the last response the run recorded, whatever its outcome, on both
 backends, before and after archival. Nil means it recorded none.** Two changes in one pull request:
@@ -303,12 +308,15 @@ table changed, and the root test suite passed **[T]**.
 - **Visible beyond `RunResult`:** `History` of a halted run gains a response, on both backends.
 - **It is not retroactive.** A halted run whose FINISH was written before the change answers nil once
   archived, as now.
-- **A response returned together with the error that halts the run is not recorded**, by any version:
+- **A limit that stays: a response returned together with the error that halts the run is not
+  recorded**, by any version:
   the CANCEL event carries none (the third row). The rule keeps that. A transition that means to
   explain a refusal has to do it in an earlier transition's response, or in the error.
 - v0.1.x can take both changes as they are.
 
-**Placement: row 9 fixes it, in a pull request of its own, held until JP rules.**
+**Placement: row 9 fixes it, in a pull request of its own, held until JP rules.** Until then PR 111
+does not archive a run whose manifest holds a response its history lacks. That is a stop-gap: such
+runs are never reclaimed, so PR 111 must not merge before the ruling.
 
 ## 9. Where the reference is ambiguous or wrong
 
@@ -365,7 +373,9 @@ points meet:
 | 5 | The marker-driven pass: compaction, the child step, progress, metrics (defect b) | 3, 4 | +1 |
 | 6 | Reconstruction, the flag, *history unavailable* | 2; edits the same code as 5 | +1 |
 
-Without row 7, pull requests 1, 2 and 3 can be written now, and 6 except for its place in the pass.
+Written so far, all drafts: 1 is PR 97, and PR 98 for v0.1.x; 3 is PR 103; 4 and 5 are together in PR
+111, at generation 1006. 2 waits for question 3, and 6 follows. PR 111 starts its sweeps at the oldest
+marker, as the reference says, until question 5 is ruled on.
 
 ## 11. Tests
 
@@ -421,7 +431,7 @@ Today's tests that assert a missing manifest after archival, and
 
 - A real bucket, for anything here. The design's request counts are arithmetic, and its latency and
   capacity are unknown.
-- The design itself: there is no prototype. §6 was tested with hand-written records.
+- §6 was tested with hand-written records. PR 111 has since built §4 and §7, on the fake only.
 - How often the BoltDB crash happens at the loop's normal pace. The fix (PR 97) ended it under the
   stress test: 60 failures in 60 runs before, none in 60 after.
 - `ampbase-io/ampbase`, by me. What §8 says of its call sites is the lead's reading.
