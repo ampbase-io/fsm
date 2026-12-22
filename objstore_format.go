@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	fsmv1 "github.com/ampbase-io/fsm/gen/fsm/v1"
@@ -133,16 +134,46 @@ func (s *objectStore) firstKey(ctx context.Context) (string, error) {
 		start := time.Now()
 		page, err := paginator.NextPage(ctx, leaderRouted)
 		s.instruments.observeStorage(ctx, "list", start, err)
-		switch {
-		case err != nil:
+		if err != nil {
 			return "", fmt.Errorf("list objects with prefix %s: %w", prefix, err)
-		case len(page.Contents) > 0:
+		}
+		if err := s.usablePage(page, prefix); err != nil {
+			return "", fmt.Errorf("list objects with prefix %s: unusable answer: %w", prefix, err)
+		}
+		if len(page.Contents) > 0 {
 			return aws.ToString(page.Contents[0].Key), nil
-		case aws.ToBool(page.IsTruncated) && aws.ToString(page.NextContinuationToken) == "":
-			return "", fmt.Errorf("list objects with prefix %s: a page with no key says there are more and not where", prefix)
 		}
 	}
 	return "", nil
+}
+
+// usablePage says why an answer cannot be taken as a page of this prefix's listing. The client
+// reads any document it is sent with a 200, and an empty body, as a page with no key, and a prefix
+// is initialized on that reading: so a page must say how many keys it holds and whether there are
+// more, and nothing in it may contradict that or be of another listing. Name and Prefix are held
+// to only when present, because not every S3 implementation is known to echo them.
+func (s *objectStore) usablePage(page *s3.ListObjectsV2Output, prefix string) error {
+	if page.KeyCount == nil || page.IsTruncated == nil {
+		return errors.New("it does not say both how many keys it holds and whether there are more")
+	}
+	if held := len(page.Contents); int(*page.KeyCount) != held || len(page.CommonPrefixes) > 0 {
+		return fmt.Errorf("it counts %d keys and holds %d, with %d common prefixes nobody asked for", *page.KeyCount, held, len(page.CommonPrefixes))
+	}
+	if more, token := *page.IsTruncated, aws.ToString(page.NextContinuationToken); more != (token != "") {
+		return fmt.Errorf("it says there are more: %t, and names where they start: %t", more, token != "")
+	}
+	if name := aws.ToString(page.Name); name != "" && name != s.cfg.Bucket {
+		return fmt.Errorf("it is of bucket %q", name)
+	}
+	if echo := page.Prefix; echo != nil && *echo != prefix {
+		return fmt.Errorf("it is of prefix %q", *echo)
+	}
+	for _, object := range page.Contents {
+		if key := aws.ToString(object.Key); !strings.HasPrefix(key, prefix) {
+			return fmt.Errorf("it holds key %q", key)
+		}
+	}
+	return nil
 }
 
 func (s *objectStore) formatKey() string {

@@ -431,7 +431,7 @@ func TestStorageFormatUnreachable(t *testing.T) {
 		{
 			name:  "a page with no key says there are more and not where",
 			place: func(w *formatWire) { w.on(listPrefix, 1, answers(http.StatusOK, emptyPage(""))) },
-			says:  "a page with no key says there are more and not where",
+			says:  "it says there are more: true, and names where they start: false",
 			sent:  []string{getFormat, listPrefix},
 		},
 		{
@@ -644,6 +644,131 @@ func TestEmptyPagesAreFollowed(t *testing.T) {
 			}
 			if !errors.Is(err, ErrStorageFormat) || !strings.Contains(err.Error(), tc.refusal) {
 				t.Fatalf("got %v, want an ErrStorageFormat saying %q", err, tc.refusal)
+			}
+		})
+	}
+}
+
+// TestUnusableListing: a 200 that is not a complete page of this prefix's listing is a failure of
+// storage. It is never an empty prefix, on the first page or a later one, and never a refusal of
+// what the prefix holds.
+func TestUnusableListing(t *testing.T) {
+	t.Parallel()
+
+	page := func(fields string) string { return "<ListBucketResult>" + fields + "</ListBucketResult>" }
+	const empty = "<IsTruncated>false</IsTruncated><KeyCount>0</KeyCount>"
+	for name, body := range map[string]string{
+		"no body":                 "",
+		"another document":        "<html>unavailable</html>",
+		"an error":                "<Error><Code>SlowDown</Code></Error>",
+		"no fields":               page(""),
+		"no count":                page("<IsTruncated>false</IsTruncated>"),
+		"no word on more":         page("<KeyCount>0</KeyCount>"),
+		"cut short":               "<ListBucketResult>" + empty,
+		"a key uncounted":         page("<IsTruncated>false</IsTruncated><Contents><Size>1</Size></Contents>"),
+		"a count without a key":   page("<IsTruncated>false</IsTruncated><KeyCount>1</KeyCount>"),
+		"an entry without a key":  page("<IsTruncated>false</IsTruncated><KeyCount>1</KeyCount><Contents><Size>1</Size></Contents>"),
+		"a count of none":         page(empty + "<Contents><Key>fsm/runs/v</Key></Contents>"),
+		"a key of another prefix": page("<IsTruncated>false</IsTruncated><KeyCount>1</KeyCount><Contents><Key>other/v</Key></Contents>"),
+		"common prefixes":         page(empty + "<CommonPrefixes><Prefix>fsm/runs/</Prefix></CommonPrefixes>"),
+		"a token at the end":      page(empty + "<NextContinuationToken>a</NextContinuationToken>"),
+		"another bucket":          page(empty + "<Name>other</Name>"),
+		"another prefix":          page(empty + "<Prefix>other/</Prefix>"),
+		"no prefix asked for":     page(empty + "<Prefix></Prefix>"),
+	} {
+		for nth, sent := range map[int][]string{
+			1: {getFormat, listPrefix},
+			2: {getFormat, listPrefix, listPrefix},
+		} {
+			t.Run(fmt.Sprintf("%s on page %d", name, nth), func(t *testing.T) {
+				t.Parallel()
+				f := fake.NewS3(t)
+				seed(t, f, "fsm/runs/legacy", []byte("old"))
+				before := objects(t, f)
+				wire := newFormatWire(f)
+				if nth > 1 {
+					wire.on(listPrefix, 1, answers(http.StatusOK, emptyPage("a")))
+				}
+				wire.on(listPrefix, nth, answers(http.StatusOK, body))
+
+				err := wire.open(t)
+				if err == nil || errors.Is(err, ErrStorageFormat) {
+					t.Errorf("got %v, want a failure of storage", err)
+				}
+				if got := wire.requests(); !slices.Equal(got, sent) {
+					t.Errorf("sent %q, want %q", got, sent)
+				}
+				if !sameObjects(before, objects(t, f)) {
+					t.Error("an unusable listing changed the bucket")
+				}
+			})
+		}
+	}
+}
+
+// TestUnusableRecord: a 200 for the record whose body is not a whole record is neither a missing
+// record, which would go on to list and create, nor one to start on.
+func TestUnusableRecord(t *testing.T) {
+	t.Parallel()
+
+	bodies := map[string]string{
+		"another document": "<html>unavailable</html>",
+		"leading newlines": "\n\n<!DOCTYPE html><html>unavailable</html>",
+		"an error":         "<Error><Code>NoSuchKey</Code></Error>",
+		"json":             `{"generation":1001,"state":2}`,
+	}
+	whole := string(formatRecord(t, storageGeneration, formatMigrating))
+	for cut := range len(whole) {
+		bodies[fmt.Sprintf("the first %d bytes of a record", cut)] = whole[:cut]
+	}
+	for name, body := range bodies {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			f := fake.NewS3(t)
+			wire := newFormatWire(f)
+			wire.on(getFormat, 1, answers(http.StatusOK, body))
+
+			if err := wire.open(t); !errors.Is(err, ErrStorageFormat) {
+				t.Errorf("got %v, want a refusal", err)
+			}
+			if want, got := []string{getFormat}, wire.requests(); !slices.Equal(got, want) {
+				t.Errorf("sent %q, want %q", got, want)
+			}
+		})
+	}
+}
+
+// TestStoreKeepsTheConfigItChecked: the caller's config is its own to change once New returns. The
+// store goes on using the bucket and prefix it checked, and never one it did not.
+func TestStoreKeepsTheConfigItChecked(t *testing.T) {
+	t.Parallel()
+
+	for name, change := range map[string]func(*ObjectStorageConfig){
+		"prefix": func(cfg *ObjectStorageConfig) { cfg.Prefix = "other/" },
+		"bucket": func(cfg *ObjectStorageConfig) { cfg.Bucket = "other" },
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			f := fake.NewS3(t)
+			seed(t, f, "other/format", formatRecord(t, storageGeneration, formatMigrating))
+			wire := newFormatWire(f)
+			cfg := wire.config()
+			quietLeases(cfg)
+			m, err := New(Config{ObjectStorage: cfg, NodeID: "node", Logger: slog.New(slog.DiscardHandler)})
+			if err != nil {
+				t.Fatalf("the manager did not start: %v", err)
+			}
+			defer m.Shutdown(5 * time.Second)
+
+			change(cfg)
+			run := startRun(t, m.store.(*objectStore), "id")
+			if _, ok := objects(t, f)["fsm/runs/"+run.StartVersion.String()]; !ok {
+				t.Error("the run was not stored under the prefix that was checked")
+			}
+			for _, request := range wire.requests() {
+				if _, target, _ := strings.Cut(request, " "); !strings.HasPrefix(target, "fsm/") {
+					t.Errorf("sent %q, outside the prefix that was checked", request)
+				}
 			}
 		})
 	}

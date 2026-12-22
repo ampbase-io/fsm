@@ -185,6 +185,11 @@ type objectStore struct {
 }
 
 func newObjectStore(ctx context.Context, logger *slog.Logger, instruments *instruments, cfg *ObjectStorageConfig, nodeID string, bus EventBus, queues map[string]int) (*objectStore, error) {
+	// The store reads its own copy: the format check below is of one bucket and prefix, and a caller
+	// that changed its config later would otherwise move the store to one nobody checked.
+	own := *cfg
+	cfg = &own
+
 	if cfg.Bucket == "" {
 		return nil, errors.New("object storage bucket is required")
 	}
