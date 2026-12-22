@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/aws/aws-sdk-go-v2/aws"
+	awsretry "github.com/aws/aws-sdk-go-v2/aws/retry"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/cenkalti/backoff/v4"
 )
@@ -45,12 +45,10 @@ func (s *objectStore) refuseNewerFormat(ctx context.Context) error {
 	return nil
 }
 
-// objectExists asks storage once whether it holds an object at key, without reading it. The SDK's
-// own retries are off: they would wait inside the caller's, long enough to reach its deadline and
-// report that in place of what storage answered.
+// objectExists asks storage whether it holds an object at key, without reading it.
 func (s *objectStore) objectExists(ctx context.Context, key string) (bool, error) {
 	start := time.Now()
-	resp, err := s.client.GetObject(ctx, &s3.GetObjectInput{Bucket: &s.cfg.Bucket, Key: &key}, leaderRouted, sdkRetriesOff)
+	resp, err := s.client.GetObject(ctx, &s3.GetObjectInput{Bucket: &s.cfg.Bucket, Key: &key}, leaderRouted, quickRetries)
 	s.instruments.observeStorage(ctx, "get", start, err)
 	if isNotFound(err) {
 		return false, nil
@@ -62,4 +60,14 @@ func (s *objectStore) objectExists(ctx context.Context, key string) (bool, error
 	return true, nil
 }
 
-func sdkRetriesOff(o *s3.Options) { o.Retryer = aws.NopRetryer{} }
+// quickRetries has the SDK make its attempts at once and leave any wait to the caller's own
+// retries: the SDK's waits would reach the caller's deadline and report that in place of what
+// storage answered. It keeps all three because the SDK corrects a wrong clock within one call, and
+// only by its third attempt. With fewer, such a worker is refused every time and never learns what
+// the prefix holds.
+func quickRetries(o *s3.Options) {
+	o.Retryer = awsretry.NewStandard(func(o *awsretry.StandardOptions) {
+		o.MaxAttempts = 3
+		o.Backoff = awsretry.BackoffDelayerFunc(func(int, error) (time.Duration, error) { return 0, nil })
+	})
+}
