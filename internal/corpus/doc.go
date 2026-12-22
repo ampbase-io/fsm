@@ -1,0 +1,15 @@
+// Package corpus is the regression corpus: defects this repository has had, each as the smallest
+// edit that puts it back and the tests that have to fail when it is there.
+//
+// It is the measure of the verification system in docs/notes/verification-system.md, whose rows R1
+// to R24 these are. Nothing in the library knows of it: an edit is compiled over the source with the
+// go command's -overlay flag, so no build tag, hook or copy of the tree is needed.
+//
+//	go test ./internal/corpus                         // every edit still applies, every test exists
+//	go test ./internal/corpus -reintroduce            // and every defect is caught
+//	go test ./internal/corpus -reintroduce -run '/R7$'
+//
+// An edit replaces text that must occur in its file exactly once. When a change to the library moves
+// that text the first command fails, and the row is updated with the change: put the defect back in
+// the new code, never delete the row.
+package corpus
