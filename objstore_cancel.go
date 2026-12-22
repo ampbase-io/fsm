@@ -125,6 +125,9 @@ func (s *objectStore) cancelOwnedRun(ctx context.Context, token fenceable, cause
 	case errors.Is(err, errRunStarted):
 		// The sentinel stays, and the next sweep cancels the run through its context.
 		return nil
+	case errors.Is(err, errRunSettled):
+		// Finished since the read above, and the append has ended the lease.
+		return nil
 	default:
 		return err
 	}

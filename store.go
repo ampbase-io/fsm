@@ -733,9 +733,10 @@ func (s *boltStore) ListActive(ctx context.Context) ([]runSnapshot, error) {
 	return active, err
 }
 
-// errRunSettled reports that the run is not one this node may begin executing: it reached its
-// outcome first — a cancel that arrived while it waited for a runner settled it, or it finished
-// under an earlier dispatch.
+// errRunSettled reports that the run reached its outcome without the caller. To a dispatch it
+// means the run may not begin: a cancel that arrived while it waited for a runner settled it, or
+// it finished under an earlier dispatch. To an append it means the event records nothing, and to
+// a FINISH that it is not the run's outcome.
 var errRunSettled = errors.New("run settled before it started")
 
 // errRunUnverified reports that the backend could not establish whether the run is one this node
@@ -819,8 +820,10 @@ func (s *boltStore) cancelPending(ctx context.Context, version ulid.ULID, cause 
 	if err != nil {
 		s.logger.WarnContext(ctx, "failed to list unread signals at cancel", "error", err, versionAttr(version))
 	}
-	_, err = s.Append(ctx, run, event)
-	return err
+	if _, err := s.Append(ctx, run, event); !errors.Is(err, errRunSettled) {
+		return err
+	}
+	return ErrFsmNotFound
 }
 
 // takePending records the outcome of a run still waiting to start and returns the run it took,
@@ -1113,7 +1116,10 @@ func (s *boltStore) record(ctx context.Context, run Run, event *fsmv1.StateEvent
 	}
 	if stale {
 		s.logger.WarnContext(ctx, "run is not the active one, its finish records nothing", "key", string(aeEventKey), versionAttr(run.StartVersion))
-		return ulid.ULID{}, dropIncompleteRow(txn, run)
+		if err := dropIncompleteRow(txn, run); err != nil {
+			return ulid.ULID{}, err
+		}
+		return ulid.ULID{}, errRunSettled
 	}
 	txn.Commit()
 

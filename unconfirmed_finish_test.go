@@ -86,23 +86,29 @@ func (f *manifestFault) client(h *leaseHarness) *s3.Client {
 }
 
 func (f *manifestFault) do(req *http.Request) (*http.Response, error) {
+	manifest, err := putManifest(req)
+	if err != nil {
+		return nil, err
+	}
 	match := f.match.Load()
-	if match == nil || req.Method != http.MethodPut || path.Base(path.Dir(req.URL.Path)) != "runs" {
+	if manifest == nil || match == nil || !(*match)(manifest) || !f.match.CompareAndSwap(match, nil) {
 		return http.DefaultClient.Do(req)
+	}
+	return forbidden(req), nil
+}
+
+// putManifest is the run manifest req writes, or nil when it writes none. req can still be sent.
+func putManifest(req *http.Request) (*fsmv1.RunManifest, error) {
+	if req.Method != http.MethodPut || path.Base(path.Dir(req.URL.Path)) != "runs" {
+		return nil, nil
 	}
 	body, err := io.ReadAll(req.Body)
 	if err != nil {
 		return nil, err
 	}
 	req.Body = io.NopCloser(bytes.NewReader(body))
-	var manifest fsmv1.RunManifest
-	if err := proto.Unmarshal(body, &manifest); err != nil {
-		return nil, err
-	}
-	if !(*match)(&manifest) || !f.match.CompareAndSwap(match, nil) {
-		return http.DefaultClient.Do(req)
-	}
-	return forbidden(req), nil
+	manifest := &fsmv1.RunManifest{}
+	return manifest, proto.Unmarshal(body, manifest)
 }
 
 // recordsHalt matches the manifest write that records a halted transition's CANCEL.
