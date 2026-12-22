@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"iter"
 	"log/slog"
 	"path/filepath"
 	"slices"
@@ -89,11 +90,20 @@ var fsmSchema = &memdb.DBSchema{
 // rebuilt with its type, and no record at all as the History error — the backend does not know
 // the run, and a caller must be able to tell that from a success.
 func historyOutcome(ctx context.Context, s Store, version ulid.ULID) error {
-	he, err := s.History(ctx, version)
+	outcome, err := historyRunErr(ctx, s, version)
 	if err != nil {
 		return err
 	}
-	return recordedRunErr(he.GetLastEvent()).Err
+	return outcome.Err
+}
+
+// historyRunErr is a completed run's outcome, the state it halted in included, from its history.
+func historyRunErr(ctx context.Context, s Store, version ulid.ULID) (RunErr, error) {
+	he, err := s.History(ctx, version)
+	if err != nil {
+		return RunErr{}, err
+	}
+	return recordedRunErr(he.GetLastEvent()), nil
 }
 
 // resumeAt is the index in transitions a run executes next, and resumes at: the one after the
@@ -224,175 +234,19 @@ func (s *boltStore) Close() error {
 	return err
 }
 
+// archiveEvent is one finished run on its way from the state database to history. It outlives the
+// transaction it was read in, so it holds no memory of bbolt's.
 type archiveEvent struct {
 	archiveKey []byte
+
+	// entry is the run's ARCHIVE entry: what is deleted is what it names, not what a record does.
+	entry *fsmv1.ActiveEvent
 
 	historyEvent *fsmv1.HistoryEvent
 }
 
+// archive runs a pass every minute until ctx is canceled (Close).
 func (s *boltStore) archive(ctx context.Context) {
-	// TODO: clear out date buckets older than X days
-	runArchive := func(ctx context.Context) {
-		ctx, rootSpan := s.tracer.Start(ctx, "store.archive")
-		defer rootSpan.End()
-
-		archiveEvents := map[string][]*archiveEvent{}
-
-		_, gatherSpan := s.tracer.Start(ctx, "store.archive.gather")
-		s.db.View(func(tx *bbolt.Tx) error {
-			return tx.Bucket(archiveBucket).ForEach(func(k, v []byte) error {
-				var ae fsmv1.ActiveEvent
-				if err := proto.Unmarshal(v, &ae); err != nil {
-					s.logger.ErrorContext(ctx, "failed to unmarshal active event", "error", err)
-					gatherSpan.RecordError(err)
-					return nil
-				}
-
-				var version ulid.ULID
-				if err := version.UnmarshalText(ae.StartVersion); err != nil {
-					s.logger.ErrorContext(ctx, "failed to unmarshal version", "error", err)
-					gatherSpan.RecordError(err)
-					// TODO: delete active event
-					return nil
-				}
-
-				var se fsmv1.StateEvent
-				err := proto.Unmarshal(tx.Bucket(eventsBucket).Get(ae.EndEvent), &se)
-				if err != nil {
-					s.logger.ErrorContext(ctx, "failed to unmarshal end event", "error", err)
-					gatherSpan.RecordError(err)
-					// TODO: delete archive event
-					return nil
-				}
-
-				startTime := ulid.Time(version.Time())
-				startDate := startTime.Format(time.DateOnly)
-
-				toArchive, ok := archiveEvents[startDate]
-				if !ok {
-					toArchive = []*archiveEvent{}
-				}
-				archiveEvents[startDate] = append(toArchive, &archiveEvent{
-					archiveKey: k,
-					historyEvent: &fsmv1.HistoryEvent{
-						ActiveEvent: &ae,
-						LastEvent:   &se,
-					},
-				})
-				return nil
-			})
-		})
-		gatherSpan.End()
-		switch {
-		case ctx.Err() != nil:
-			s.logger.DebugContext(ctx, "context canceled, exiting archive loop")
-			return
-		case len(archiveEvents) == 0:
-			s.logger.DebugContext(ctx, "no active events to archive")
-			return
-		default:
-		}
-
-		_, processSpan := s.tracer.Start(ctx, "store.archive.process",
-			trace.WithAttributes(attribute.Int("archive_events", len(archiveEvents))),
-		)
-		defer processSpan.End()
-		for date, events := range archiveEvents {
-			if ctx.Err() != nil {
-				s.logger.DebugContext(ctx, "context canceled, exiting archive loop")
-				return
-			}
-
-			todayBucket := bytes.Join([][]byte{historyBucket, []byte(date)}, keySeparator)
-			s.logger.DebugContext(ctx, "archiving events", "date", date, "count", len(events))
-
-			// NOTE: we don't care about the error here
-			s.history.Update(func(tx *bbolt.Tx) error {
-				historyB, err := tx.CreateBucketIfNotExists(todayBucket)
-				if err != nil {
-					s.logger.ErrorContext(ctx, "failed to create history bucket", "error", err)
-					return err
-				}
-
-				for _, event := range events {
-					historyEvent := event.historyEvent
-					historyBytes, err := proto.Marshal(historyEvent)
-					if err != nil {
-						s.logger.ErrorContext(ctx, "failed to marshal history event", "error", err)
-						processSpan.RecordError(err)
-						continue
-					}
-					// Keyed by run version to match the archive bucket and History lookups.
-					historyB.Put(event.archiveKey, historyBytes)
-				}
-				return nil
-			})
-
-			for _, event := range events {
-				if ctx.Err() != nil {
-					s.logger.DebugContext(ctx, "context canceled, exiting archive loop")
-					return
-				}
-
-				childrenToDelete := [][]byte{}
-				parentPrefix := bytes.Join([][]byte{event.archiveKey, emptyPrefix}, keySeparator)
-				s.db.View(func(tx *bbolt.Tx) error {
-					childrenC := tx.Bucket(childrenBucket).Cursor()
-					for k, _ := childrenC.Seek(parentPrefix); k != nil && bytes.HasPrefix(k, parentPrefix); k, _ = childrenC.Next() {
-						childrenToDelete = append(childrenToDelete, k)
-					}
-					return nil
-				})
-
-				if ctx.Err() != nil {
-					s.logger.DebugContext(ctx, "context canceled, exiting archive loop")
-					return
-				}
-
-				eventsToDelete := [][]byte{}
-				s.db.View(func(tx *bbolt.Tx) error {
-					startEvent := event.historyEvent.GetActiveEvent().GetStartEvent()
-					endEvent := event.historyEvent.GetActiveEvent().GetEndEvent()
-					eventB := tx.Bucket(eventsBucket)
-					eventC := eventB.Cursor()
-					for k, _ := eventC.Seek(startEvent); k != nil && bytes.Compare(k, endEvent) <= 0; k, _ = eventC.Next() {
-						eventsToDelete = append(eventsToDelete, k)
-					}
-					return nil
-				})
-
-				if ctx.Err() != nil {
-					s.logger.DebugContext(ctx, "context canceled, exiting archive loop")
-					return
-				}
-				s.db.Update(func(tx *bbolt.Tx) error {
-					eventsB := tx.Bucket(eventsBucket)
-					for _, k := range eventsToDelete {
-						if err := eventsB.Delete(k); err != nil {
-							s.logger.ErrorContext(ctx, "failed to delete event", "error", err)
-							processSpan.RecordError(err)
-						}
-					}
-
-					childrenB := tx.Bucket(childrenBucket)
-					for _, k := range childrenToDelete {
-						if err := childrenB.Delete(k); err != nil {
-							s.logger.ErrorContext(ctx, "failed to delete child", "error", err)
-							processSpan.RecordError(err)
-						}
-					}
-
-					if err := tx.Bucket(archiveBucket).Delete(event.archiveKey); err != nil {
-						s.logger.ErrorContext(ctx, "failed to delete archive event", "error", err)
-						processSpan.RecordError(err)
-					}
-
-					return nil
-				})
-			}
-		}
-	}
-
 	defer close(s.archiveCh)
 
 	for {
@@ -405,7 +259,317 @@ func (s *boltStore) archive(ctx context.Context) {
 		case <-time.After(1 * time.Minute):
 			s.logger.DebugContext(ctx, "running event archive")
 		}
-		runArchive(ctx)
+		s.runArchive(ctx)
+	}
+}
+
+// runArchive moves every finished run to history. History is another database, so no transaction
+// covers the move: a run's records are deleted only once its history has committed, and a run
+// whose history did not is left whole for the next pass. A pass that stops in between leaves a run
+// in both, and the next one finds the record it would write. A run whose entry, FINISH event or
+// record is another's is left whole too, and nothing is written over.
+func (s *boltStore) runArchive(ctx context.Context) {
+	// TODO: clear out date buckets older than X days
+	ctx, rootSpan := s.tracer.Start(ctx, "store.archive")
+	defer rootSpan.End()
+
+	archiveEvents := s.gatherArchive(ctx)
+	switch {
+	case ctx.Err() != nil:
+		s.logger.DebugContext(ctx, "context canceled, exiting archive loop")
+		return
+	case len(archiveEvents) == 0:
+		s.logger.DebugContext(ctx, "no active events to archive")
+		return
+	}
+
+	ctx, processSpan := s.tracer.Start(ctx, "store.archive.process",
+		trace.WithAttributes(attribute.Int("archive_events", len(archiveEvents))),
+	)
+	defer processSpan.End()
+	for date, events := range archiveEvents {
+		if ctx.Err() != nil {
+			s.logger.DebugContext(ctx, "context canceled, exiting archive loop")
+			return
+		}
+
+		s.logger.DebugContext(ctx, "archiving events", "date", date, "count", len(events))
+		written, err := s.writeHistory(ctx, date, events)
+		if err != nil {
+			s.logger.ErrorContext(ctx, "failed to write history, keeping its runs for the next pass", "error", err, "date", date, "count", len(events))
+			processSpan.RecordError(err)
+			continue
+		}
+
+		for _, event := range written {
+			if ctx.Err() != nil {
+				s.logger.DebugContext(ctx, "context canceled, exiting archive loop")
+				return
+			}
+			if err := s.dropArchived(event); err != nil {
+				s.logger.ErrorContext(ctx, "failed to delete an archived run's records, keeping them for the next pass", "error", err, "key", string(event.archiveKey))
+				processSpan.RecordError(err)
+			}
+		}
+	}
+}
+
+// gatherArchive reads the finished runs, by the date of their history bucket. One that cannot be
+// read whole is logged and left where it is.
+func (s *boltStore) gatherArchive(ctx context.Context) map[string][]*archiveEvent {
+	_, span := s.tracer.Start(ctx, "store.archive.gather")
+	defer span.End()
+
+	archiveEvents := map[string][]*archiveEvent{}
+	err := s.db.View(func(tx *bbolt.Tx) error {
+		return tx.Bucket(archiveBucket).ForEach(func(k, v []byte) error {
+			var ae fsmv1.ActiveEvent
+			if err := proto.Unmarshal(v, &ae); err != nil {
+				s.logger.ErrorContext(ctx, "failed to unmarshal active event", "error", err)
+				span.RecordError(err)
+				return nil
+			}
+
+			var version ulid.ULID
+			if err := version.UnmarshalText(k); err != nil {
+				s.logger.ErrorContext(ctx, "failed to unmarshal version", "error", err)
+				span.RecordError(err)
+				// TODO: delete active event
+				return nil
+			}
+
+			history, err := s.archivedRun(tx, version, &ae)
+			if err != nil {
+				s.logger.ErrorContext(ctx, "failed to read finished run", "error", err, versionAttr(version))
+				span.RecordError(err)
+				// TODO: delete archive event
+				return nil
+			}
+
+			startDate := ulid.Time(version.Time()).Format(time.DateOnly)
+			archiveEvents[startDate] = append(archiveEvents[startDate], &archiveEvent{
+				// bbolt's key is valid only for the life of this transaction.
+				archiveKey:   bytes.Clone(k),
+				entry:        &ae,
+				historyEvent: history,
+			})
+			return nil
+		})
+	})
+	if err != nil {
+		s.logger.ErrorContext(ctx, "failed to read the runs to archive", "error", err)
+		span.RecordError(err)
+	}
+	return archiveEvents
+}
+
+// archivedRun builds the history record of a run that has an ARCHIVE entry from that entry and the
+// FINISH event it names. An event that is not there is never taken for an empty one, which would
+// read as a run that succeeded: the answer is then the record history already holds, or that the
+// run is not found. Earlier versions could delete a run's events, its history written, and leave
+// its entry behind. An entry, event or record that is another run's is an errRecordMismatch.
+func (s *boltStore) archivedRun(tx *bbolt.Tx, version ulid.ULID, ae *fsmv1.ActiveEvent) (*fsmv1.HistoryEvent, error) {
+	// The run's events between these two keys are what the archive deletes.
+	prefix := eventPrefix(ae.GetResourceId(), ae.GetAction(), versionBytes(version))
+	if !isEventUnder(prefix, ae.GetStartEvent()) || !isEventUnder(prefix, ae.GetEndEvent()) {
+		return nil, fmt.Errorf("%w: archive entry of %s names the events %q to %q", errRecordMismatch, version, ae.GetStartEvent(), ae.GetEndEvent())
+	}
+
+	v := tx.Bucket(eventsBucket).Get(ae.GetEndEvent())
+	if v == nil {
+		history, err := s.recordedHistory(version)
+		if err != nil {
+			return nil, fmt.Errorf("no end event %q: %w", ae.GetEndEvent(), err)
+		}
+		// A run's record holds its entry as it was.
+		if !proto.Equal(history.GetActiveEvent(), ae) {
+			return nil, fmt.Errorf("%w: history of %s does not hold its archive entry", errRecordMismatch, version)
+		}
+		return history, nil
+	}
+	var event fsmv1.StateEvent
+	if err := proto.Unmarshal(v, &event); err != nil {
+		return nil, fmt.Errorf("unmarshal end event %q: %w", ae.GetEndEvent(), err)
+	}
+	history := &fsmv1.HistoryEvent{ActiveEvent: ae, LastEvent: &event}
+	if err := checkHistory(version, history); err != nil {
+		return nil, err
+	}
+	return history, nil
+}
+
+// errRecordMismatch reports a history record or FINISH event that is not the one of the run it was
+// read for.
+var errRecordMismatch = errors.New("record is not of its run")
+
+// checkHistory refuses a history record that is not version's own: another run's, or one put together
+// from two. Every read of a record asks it.
+func checkHistory(version ulid.ULID, he *fsmv1.HistoryEvent) error {
+	start, finish := he.GetActiveEvent(), he.GetLastEvent()
+	switch {
+	case finish.GetType() != fsmv1.EventType_EVENT_TYPE_FINISH:
+		return fmt.Errorf("%w: history of %s holds no finish event", errRecordMismatch, version)
+	case string(start.GetStartVersion()) != version.String(), string(finish.GetRunVersion()) != version.String():
+		return fmt.Errorf("%w: history of %s is of %q and %q", errRecordMismatch, version, start.GetStartVersion(), finish.GetRunVersion())
+	case start.GetResourceId() != finish.GetId(), start.GetAction() != finish.GetAction():
+		return fmt.Errorf("%w: history of %s holds the finish of another resource or action", errRecordMismatch, version)
+	}
+	return nil
+}
+
+// recordedHistory reads a run's record from the history database.
+func (s *boltStore) recordedHistory(version ulid.ULID) (*fsmv1.HistoryEvent, error) {
+	date := ulid.Time(version.Time()).Format(time.DateOnly)
+	var history fsmv1.HistoryEvent
+	err := s.history.View(func(tx *bbolt.Tx) error {
+		historyB := tx.Bucket(historyDateBucket(date))
+		if historyB == nil {
+			return fmt.Errorf("history bucket not found, %s, %w", date, ErrFsmNotFound)
+		}
+		v := historyB.Get([]byte(version.String()))
+		if v == nil {
+			return fmt.Errorf("history event not found, %s, %w", version, ErrFsmNotFound)
+		}
+		if err := proto.Unmarshal(v, &history); err != nil {
+			return fmt.Errorf("unmarshal history event: %w", err)
+		}
+		return checkHistory(version, &history)
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &history, nil
+}
+
+func historyDateBucket(date string) []byte {
+	return bytes.Join([][]byte{historyBucket, []byte(date)}, keySeparator)
+}
+
+// writeHistory records the runs of one date in one transaction, and returns those it recorded once
+// that has committed. A run that cannot be written is logged and left out, so it does not hold back
+// the others.
+func (s *boltStore) writeHistory(ctx context.Context, date string, events []*archiveEvent) ([]*archiveEvent, error) {
+	written := make([]*archiveEvent, 0, len(events))
+	err := s.history.Update(func(tx *bbolt.Tx) error {
+		historyB, err := tx.CreateBucketIfNotExists(historyDateBucket(date))
+		if err != nil {
+			return fmt.Errorf("create history bucket: %w", err)
+		}
+
+		for _, event := range events {
+			// Keyed by run version to match the archive bucket and History lookups.
+			if err := putHistory(historyB, event); err != nil {
+				s.logger.ErrorContext(ctx, "failed to write history event", "error", err, "key", string(event.archiveKey))
+				trace.SpanFromContext(ctx).RecordError(err)
+				continue
+			}
+			written = append(written, event)
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return written, nil
+}
+
+// putHistory records a run. A record already there stays if it is the same one, which a pass that
+// stopped before its deletes wrote, and is refused if it is any other: whose it is cannot be known.
+func putHistory(b *bbolt.Bucket, event *archiveEvent) error {
+	v := b.Get(event.archiveKey)
+	if v == nil {
+		return putProto(b, event.archiveKey, event.historyEvent)
+	}
+	var recorded fsmv1.HistoryEvent
+	if err := proto.Unmarshal(v, &recorded); err != nil {
+		return fmt.Errorf("unmarshal the record already there: %w", err)
+	}
+	if !proto.Equal(&recorded, event.historyEvent) {
+		return fmt.Errorf("%w: another record is there", errRecordMismatch)
+	}
+	return nil
+}
+
+func putProto(b *bbolt.Bucket, key []byte, m proto.Message) error {
+	v, err := proto.Marshal(m)
+	if err != nil {
+		return err
+	}
+	return b.Put(key, v)
+}
+
+// dropArchived deletes the events, child links and archive entry of a run whose history is
+// durable, all or none.
+func (s *boltStore) dropArchived(event *archiveEvent) error {
+	return s.db.Update(func(tx *bbolt.Tx) error {
+		// Keys are collected before any is deleted, because a write can invalidate the cursor, and
+		// copied, so that nothing here depends on what a delete does to the memory they came from.
+		var events, children [][]byte
+		eventB := tx.Bucket(eventsBucket)
+		for k := range runEvents(eventB, event.entry) {
+			if bytes.Compare(k, event.entry.GetEndEvent()) > 0 {
+				break
+			}
+			events = append(events, bytes.Clone(k))
+		}
+		if err := deleteKeys(eventB, events); err != nil {
+			return fmt.Errorf("delete events: %w", err)
+		}
+
+		// <parent_run_version>#<child_run_version>, both of one length: no other run's begins so.
+		links := bytes.Join([][]byte{event.archiveKey, emptyPrefix}, keySeparator)
+		childrenB := tx.Bucket(childrenBucket)
+		c := childrenB.Cursor()
+		for k, _ := c.Seek(links); k != nil && bytes.HasPrefix(k, links); k, _ = c.Next() {
+			children = append(children, bytes.Clone(k))
+		}
+		if err := deleteKeys(childrenB, children); err != nil {
+			return fmt.Errorf("delete child links: %w", err)
+		}
+		if err := tx.Bucket(archiveBucket).Delete(event.archiveKey); err != nil {
+			return fmt.Errorf("delete archive entry: %w", err)
+		}
+		return nil
+	})
+}
+
+func deleteKeys(b *bbolt.Bucket, keys [][]byte) error {
+	for _, k := range keys {
+		if err := b.Delete(k); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// eventPrefix begins the key of every event of a run: <resource_id>#<action>#<run_version>#
+func eventPrefix(id, action string, version []byte) []byte {
+	return bytes.Join([][]byte{[]byte(id), []byte(action), version, emptyPrefix}, keySeparator)
+}
+
+// isEventUnder reports whether k is prefix and one event version, which makes it an event of the run
+// prefix is of. The prefix alone does not: an id may hold the separator, and another run's id may
+// begin with this run's prefix, or with a whole key of one of its events.
+func isEventUnder(prefix, k []byte) bool {
+	eventVersion, ok := bytes.CutPrefix(k, prefix)
+	if !ok {
+		return false
+	}
+	_, err := ulid.ParseStrict(string(eventVersion))
+	return err == nil
+}
+
+// runEvents walks the events of ae's run in order, from its START, passing over those of other runs
+// that sort among them. What it yields is valid only until the transaction ends or writes.
+func runEvents(b *bbolt.Bucket, ae *fsmv1.ActiveEvent) iter.Seq2[[]byte, []byte] {
+	prefix := eventPrefix(ae.GetResourceId(), ae.GetAction(), ae.GetStartVersion())
+	return func(yield func(k, v []byte) bool) {
+		c := b.Cursor()
+		for k, v := c.Seek(ae.GetStartEvent()); k != nil && bytes.HasPrefix(k, prefix); k, v = c.Next() {
+			if isEventUnder(prefix, k) && !yield(k, v) {
+				return
+			}
+		}
 	}
 }
 
@@ -557,14 +721,10 @@ func (s *boltStore) Active(ctx context.Context, key fsmKey) ([]*activeResource, 
 // foldEvents walks a run's recorded events from its START and returns what resume needs from
 // them: the transitions completed, the latest response, the retry count and any halt.
 func (s *boltStore) foldEvents(ctx context.Context, eventB *bbolt.Bucket, ae *fsmv1.ActiveEvent) activeResource {
-	// EVENT Bucket
-	// <resource_id>#<action>#<run_version>
-	eventPrefix := bytes.Join([][]byte{[]byte(ae.GetResourceId()), []byte(ae.GetAction()), ae.StartVersion, emptyPrefix}, keySeparator)
-	s.logger.DebugContext(ctx, "iterating events", "start_event", string(ae.StartEvent), "event_prefix", string(eventPrefix))
+	s.logger.DebugContext(ctx, "iterating events", "start_event", string(ae.StartEvent))
 
 	folded := activeResource{active: ae}
-	cursor := eventB.Cursor()
-	for eventKey, eventValue := cursor.Seek(ae.StartEvent); eventKey != nil && bytes.HasPrefix(eventKey, eventPrefix); eventKey, eventValue = cursor.Next() {
+	for eventKey, eventValue := range runEvents(eventB, ae) {
 		var event fsmv1.StateEvent
 		if err := proto.Unmarshal(eventValue, &event); err != nil {
 			s.logger.ErrorContext(ctx, "failed to unmarshal event", "error", err, "key", string(eventKey))
@@ -1145,81 +1305,114 @@ func dropIncompleteRow(txn *memdb.Txn, run Run) error {
 	return nil
 }
 
+// History answers from the run's ARCHIVE entry until the archive loop has moved the run, and from
+// the history database after.
 func (s *boltStore) History(ctx context.Context, runVersion ulid.ULID) (*fsmv1.HistoryEvent, error) {
-	runVersionBytes, err := runVersion.MarshalText()
-	if err != nil {
-		return nil, err
-	}
-
-	var historyEvent fsmv1.HistoryEvent
-	err = s.db.View(func(tx *bbolt.Tx) error {
-		archive := tx.Bucket(archiveBucket)
-
-		aeBytes := archive.Get(runVersionBytes)
-		if aeBytes == nil {
-			// Lookup in History
-			date := ulid.Time(runVersion.Time()).Format(time.DateOnly)
-			historyBucket := bytes.Join([][]byte{historyBucket, []byte(date)}, keySeparator)
-			return s.history.View(func(tx *bbolt.Tx) error {
-				historyB := tx.Bucket(historyBucket)
-				if historyB == nil {
-					return fmt.Errorf("history bucket not found, %s, %w", date, ErrFsmNotFound)
-				}
-
-				historyBytes := historyB.Get(runVersionBytes)
-				if historyBytes == nil {
-					return fmt.Errorf("history event not found, %s, %w", runVersion, ErrFsmNotFound)
-				}
-
-				if err := proto.Unmarshal(historyBytes, &historyEvent); err != nil {
-					s.logger.ErrorContext(ctx, "failed to unmarshal history event", "error", err)
-					return err
-				}
-
-				return nil
-			})
+	var history *fsmv1.HistoryEvent
+	err := s.db.View(func(tx *bbolt.Tx) (err error) {
+		v := tx.Bucket(archiveBucket).Get([]byte(runVersion.String()))
+		if v == nil {
+			history, err = s.recordedHistory(runVersion)
+			return err
 		}
 
 		var ae fsmv1.ActiveEvent
-		if err := proto.Unmarshal(aeBytes, &ae); err != nil {
-			s.logger.ErrorContext(ctx, "failed to unmarshal active event", "error", err)
-			return err
+		if err := proto.Unmarshal(v, &ae); err != nil {
+			return fmt.Errorf("unmarshal archived run: %w", err)
 		}
-		historyEvent.ActiveEvent = &ae
-
-		var se fsmv1.StateEvent
-		err := proto.Unmarshal(tx.Bucket(eventsBucket).Get(ae.EndEvent), &se)
-		if err != nil {
-			s.logger.ErrorContext(ctx, "failed to unmarshal end event", "error", err)
-			return err
-		}
-		historyEvent.LastEvent = &se
-
-		return nil
-
+		history, err = s.archivedRun(tx, runVersion, &ae)
+		return err
 	})
-	return &historyEvent, err
+	switch {
+	case errors.Is(err, ErrFsmNotFound):
+		return nil, err
+	case err != nil:
+		s.logger.ErrorContext(ctx, "failed to read history", "error", err, versionAttr(runVersion))
+		return nil, err
+	}
+	return history, nil
+}
+
+// recordedOutcome reads a finished run's outcome off its row, as WaitRun does: the row can outlive
+// the history, and has a cancel before the run's FINISH does. A run without one is left to its history.
+func (s *boltStore) recordedOutcome(ctx context.Context, runVersion ulid.ULID) (RunErr, error) {
+	txn := s.memDB.Txn(false)
+	defer txn.Abort()
+	switch row, err := runRow(txn, runVersion); {
+	case err != nil:
+		return RunErr{}, err
+	case row.State == fsmv1.RunState_RUN_STATE_COMPLETE:
+		return row.Error, nil
+	}
+	return historyRunErr(ctx, s, runVersion)
 }
 
 // RunResult returns the run's marshaled response from the FINISH record, written into the
-// archive at completion so it is available as soon as WaitRun returns. A run with no recorded
-// history yields nil.
+// archive at completion so it is available as soon as WaitRun returns.
 func (s *boltStore) RunResult(ctx context.Context, runVersion ulid.ULID) ([]byte, error) {
-	return responseFromHistory(s.History(ctx, runVersion))
+	result, err := responseFromHistory(s.History(ctx, runVersion))
+	if !errors.Is(err, ErrFsmNotFound) {
+		return result, err
+	}
+
+	// A run without a record may be unfinished: still going, waiting to be resumed, or canceled before
+	// it began, when cancelPending releases its waiters ahead of its FINISH.
+	unfinished, scanErr := s.unfinished(runVersion)
+	if unfinished {
+		return nil, nil
+	}
+
+	// It may have finished since the first read. FINISH writes the record as it drops the run's ACTIVE
+	// entry, so a record found now is the answer, whatever kept the entries from being read.
+	result, err = responseFromHistory(s.History(ctx, runVersion))
+	if scanErr != nil && errors.Is(err, ErrFsmNotFound) {
+		return nil, scanErr
+	}
+	return result, err
 }
 
-// responseFromHistory extracts a run's marshaled response from its history record, mapping a
-// missing record to nil. It takes History's return pair directly so callers pipe straight
-// through.
-func responseFromHistory(he *fsmv1.HistoryEvent, err error) ([]byte, error) {
-	switch {
-	case errors.Is(err, ErrFsmNotFound):
-		return nil, nil
+// unfinished reports whether an ACTIVE entry names the run. The index tells where the entry of a run
+// it holds would be. For any other, such as one waiting to be resumed, every entry is read, their keys
+// being by resource; one that cannot be read may be the run's, so without a readable one that is, the
+// answer is an error.
+func (s *boltStore) unfinished(version ulid.ULID) (bool, error) {
+	txn := s.memDB.Txn(false)
+	defer txn.Abort()
+	switch row, err := runRow(txn, version); {
 	case err != nil:
-		return nil, err
-	default:
-		return he.GetLastEvent().GetResponse(), nil
+		return false, err
+	case row.StartVersion == version:
+		return s.active(row.Run)
 	}
+
+	found := false
+	var unread error
+	err := s.db.View(func(tx *bbolt.Tx) error {
+		cursor := tx.Bucket(activeBucket).Cursor()
+		for k, v := cursor.First(); k != nil && !found; k, v = cursor.Next() {
+			var active fsmv1.ActiveEvent
+			var named ulid.ULID
+			if err := errors.Join(proto.Unmarshal(v, &active), named.UnmarshalText(active.GetStartVersion())); err != nil {
+				unread = fmt.Errorf("read active event %s: %w", k, err)
+				continue
+			}
+			found = named == version
+		}
+		return nil
+	})
+	if err != nil || found {
+		return found, err
+	}
+	return false, unread
+}
+
+// responseFromHistory extracts a run's marshaled response from its history record. It takes
+// History's return pair directly so callers pipe straight through.
+func responseFromHistory(he *fsmv1.HistoryEvent, err error) ([]byte, error) {
+	if err != nil {
+		return nil, err
+	}
+	return he.GetLastEvent().GetResponse(), nil
 }
 
 // Runs returns the versions of runs recorded for the resource by scanning the events bucket,
@@ -1258,6 +1451,15 @@ func (s *boltStore) Runs(ctx context.Context, resourceType, resourceID string) (
 
 	slices.SortFunc(runs, func(a, b ulid.ULID) int { return a.Compare(b) })
 	return runs, nil
+}
+
+// LatestRun is the last of Runs, so of the runs whose events are not yet archived.
+func (s *boltStore) LatestRun(ctx context.Context, resourceType, resourceID string) (ulid.ULID, error) {
+	runs, err := s.Runs(ctx, resourceType, resourceID)
+	if err != nil || len(runs) == 0 {
+		return ulid.ULID{}, err
+	}
+	return runs[len(runs)-1], nil
 }
 
 func (s *boltStore) Children(ctx context.Context, parent ulid.ULID) ([]ulid.ULID, error) {

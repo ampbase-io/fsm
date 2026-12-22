@@ -406,8 +406,9 @@ type StateEvent struct {
 	// response is the transition's marshaled response. It carries presence because an absent
 	// response and an empty one differ: a transition that supplies none leaves the run's earlier
 	// response standing, while one that supplies a response marshaling to no bytes (an empty
-	// protobuf message) replaces it. Records written before the field carried presence stored an
-	// empty response as absent and read as none supplied.
+	// protobuf message) replaces it. A FINISH carries the run's last response, whether the run
+	// succeeded or halted; one written by v0.1.x carries none for a halted run. Records written
+	// before the field carried presence stored an empty response as absent and read as none supplied.
 	Response   []byte `protobuf:"bytes,7,opt,name=response,proto3,oneof" json:"response,omitempty"`
 	RetryCount uint64 `protobuf:"varint,8,opt,name=retry_count,json=retryCount,proto3" json:"retry_count,omitempty"`
 	RunVersion []byte `protobuf:"bytes,9,opt,name=run_version,json=runVersion,proto3" json:"run_version,omitempty"`

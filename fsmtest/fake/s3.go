@@ -257,6 +257,9 @@ func (f *S3) Handler(bucket string) http.Handler {
 	})
 }
 
+// MaxKeyBytes is the longest key S3 takes. A write of a longer one is refused.
+const MaxKeyBytes = 1024
+
 // PermanentPrefixes is what storage format 2 never deletes from, relative to a store's key prefix.
 // The source is the object layout in docs/rfc-object-storage-commit-and-discovery-reference.md;
 // this list and cmd/storageprobe's are two copies of it, because neither package may import the
@@ -297,6 +300,10 @@ func (f *S3) put(w http.ResponseWriter, r *http.Request, key string) {
 		return
 	}
 	f.puts++
+	if len(key) > MaxKeyBytes {
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
 	if f.failPut != "" && key == f.failPut {
 		w.WriteHeader(http.StatusForbidden) // a client error: the SDK's retryer does not stretch the test
 		return

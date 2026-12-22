@@ -25,14 +25,20 @@ const (
 	attrLeaseResult    = attribute.Key("fsm.lease.result")
 	attrQueue          = attribute.Key("fsm.queue")
 	attrCleanupStep    = attribute.Key("fsm.cleanup.step")
+	attrViolation      = attribute.Key("fsm.violation")
 )
+
+// What a record that breaks the object storage protocol is about, as fsm.violation reports it.
+const violationLock = "lock"
 
 // The steps of a finished run's cleanup, as fsm.cleanup.step reports the one that failed.
 const (
-	cleanupLock           = "lock"
-	cleanupCancelSentinel = "cancel_sentinel"
-	cleanupHistory        = "history"
-	cleanupQueueSlot      = "queue_slot"
+	cleanupLock            = "lock"
+	cleanupCancelSentinel  = "cancel_sentinel"
+	cleanupHistory         = "history"
+	cleanupCompletionEntry = "completion_entry"
+	cleanupChildLink       = "child_link"
+	cleanupQueueSlot       = "queue_slot"
 )
 
 // Bucket advice for a consumer whose SDK has no View for these histograms. A transition can run
@@ -57,6 +63,7 @@ type instruments struct {
 	depth           metric.Int64Gauge
 	queueCommits    metric.Int64Counter
 	cleanupFailures metric.Int64Counter
+	violations      metric.Int64Counter
 }
 
 func newInstruments(meter metric.Meter) (*instruments, error) {
@@ -85,6 +92,7 @@ func newInstruments(meter metric.Meter) (*instruments, error) {
 		depth:              depth,
 		queueCommits:       counter("fsm.queue.commits", "{commit}", "Successful queue-roster CAS writes, by queue."),
 		cleanupFailures:    counter("fsm.run.cleanup.failures", "{failure}", "Cleanup steps that failed after a run finished, by step."),
+		violations:         counter("fsm.object_storage.violations", "{violation}", "Objects found that break the storage protocol, by what they are about. Each needs an operator."),
 	}
 	return i, errors.Join(errs...)
 }
@@ -169,6 +177,11 @@ func (i *instruments) queueCommit(ctx context.Context, queue string) {
 // cleanupFailure counts a step of a finished run's cleanup that failed and was left to repair.
 func (i *instruments) cleanupFailure(ctx context.Context, step string) {
 	i.cleanupFailures.Add(ctx, 1, metric.WithAttributes(attrCleanupStep.String(step)))
+}
+
+// violation counts an object found to break the storage protocol, each time it is found.
+func (i *instruments) violation(ctx context.Context, kind string) {
+	i.violations.Add(ctx, 1, metric.WithAttributes(attrViolation.String(kind)))
 }
 
 // storageOutcome classifies a raw object storage error into the operation histogram's outcome

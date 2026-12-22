@@ -20,6 +20,18 @@ var (
 	// run records nothing and resumes where it left off on the next start or claim.
 	ErrShutdown = errors.New("manager shutting down")
 
+	// ErrStorageFormat reports that New refused an object storage prefix: it is on a storage format
+	// this version does not run, part way through a migration, or holds objects and no format record.
+	// Trying again finds the same, where an error from New that is not this one may be storage that
+	// was unreachable.
+	ErrStorageFormat = errors.New("unsupported storage format")
+
+	// ErrIDTooLong reports that a Start was refused because the object storage backend could never
+	// finish the run: a key it would come to write, built from the bucket prefix and the run's type,
+	// id, action or queue, would be longer than storage allows. Nothing was written, and trying again
+	// with the same id is refused again.
+	ErrIDTooLong = errors.New("resource id is too long")
+
 	// errFSMNotRegistered reports that no FSM matches the (type, action) an opaque Start named.
 	errFSMNotRegistered = errors.New("no FSM registered")
 
