@@ -89,7 +89,8 @@ var errManifestNoChange = errors.New("manifest unchanged")
 
 // casManifest retries mutate against fresh state on an If-Match conflict.
 // Returning errManifestNoChange accepts the current manifest without a write.
-// Any other mutation error aborts the CAS.
+// Any other mutation error aborts the CAS, and one that says the manifest's ownership is invalid is
+// reported here, for every writer.
 func (s *objectStore) casManifest(ctx context.Context, runVersion ulid.ULID, mutate func(*fsmv1.RunManifest) error) (*fsmv1.RunManifest, error) {
 	key := s.manifestKey(runVersion)
 	var updated *fsmv1.RunManifest
@@ -126,6 +127,7 @@ func (s *objectStore) casManifest(ctx context.Context, runVersion ulid.ULID, mut
 		}
 	}
 	if err := backoff.Retry(op, retryBackoff(ctx, maxManifestCASRetries)); err != nil {
+		s.reportOwnership(ctx, err)
 		return nil, err
 	}
 	return updated, nil
@@ -519,7 +521,8 @@ func (s *objectStore) createRunManifest(ctx context.Context, run Run, lockKey st
 // and not its epoch. But never from a terminal manifest: a START retry arriving after the run
 // finished must not
 // re-execute it, and the lock the retry re-acquired is undone so the duplicate leaves no
-// trace. An unowned START has no lease to adopt: the run is persisted, whoever has claimed it.
+// trace. An unowned START has no lease to adopt: the run is persisted, whoever has claimed it, and
+// even if its manifest has since become one that nobody may.
 func (s *objectStore) adoptRunManifest(ctx context.Context, run Run, lockKey string, r *acquisition) error {
 	existing, _, err := s.getManifest(ctx, run.StartVersion)
 	if err != nil {
@@ -532,9 +535,13 @@ func (s *objectStore) adoptRunManifest(ctx context.Context, run Run, lockKey str
 		}
 		return &AlreadyRunningError{Version: run.StartVersion}
 	}
+	invalid := checkOwnership(run.StartVersion, existing)
+	s.reportOwnership(ctx, invalid)
 	switch {
 	case r == nil:
 		return nil
+	case invalid != nil:
+		return fmt.Errorf("%w: %w", ErrLeaseLost, invalid)
 	case ownerOf(existing) != s.ownerUnder(r), existing.GetLeaseEpoch() != startLeaseEpoch:
 		return ErrLeaseLost
 	}
@@ -611,7 +618,7 @@ func (s *objectStore) appendMidRun(ctx context.Context, run Run, event *fsmv1.St
 		return nil
 	})
 	if errors.Is(err, ErrLeaseLost) || errors.Is(err, errRunSettled) {
-		s.advance(token, leaseLost)
+		s.endFenced(ctx, token, err)
 	}
 	if err != nil {
 		return err
@@ -655,7 +662,8 @@ func (s *objectStore) appendFinish(ctx context.Context, run Run, event *fsmv1.St
 		s.endSettled(ctx, token)
 		return errRunSettled
 	case errors.Is(err, ErrLeaseLost):
-		s.advance(token, leaseLost)
+		decided()
+		s.endFenced(ctx, token, err)
 		return err
 	case errors.Is(err, errRunSettled):
 		decided()
@@ -1265,7 +1273,10 @@ func (s *objectStore) SetRunning(ctx context.Context, run Run) error {
 		// The lease can change while a successful CAS response is in flight.
 		return ErrLeaseLost
 	case errors.Is(err, ErrLeaseLost), errors.Is(err, errRunSettled):
-		s.advance(token, leaseLost)
+		// The run's own context may be ending, and nothing would ask for its queue slot again.
+		endCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), leaseReleaseTimeout)
+		defer cancel()
+		s.endFenced(endCtx, token, err)
 		return err
 	case err == nil:
 		return nil

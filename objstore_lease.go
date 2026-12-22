@@ -196,8 +196,16 @@ func (s *objectStore) advanceLocked(token *acquisition, ev leaseEvent) bool {
 
 // checkFence returns ErrLeaseLost unless the manifest still records token's acquisition: this
 // node, the registration it was made under, and its lease epoch. A stale owner whose run was taken
-// over fails this check on every manifest CAS, no matter what its local clock believes.
+// over fails this check on every manifest CAS, no matter what its local clock believes. So does one
+// whose manifest is no longer valid, of another storage generation say: its owner may not write over
+// it any more than a claim may, and gives the run up. No node takes it until an operator repairs it.
+// A finished run is not asked: nobody writes over one, and what it records of its end stands.
 func (s *objectStore) checkFence(m *fsmv1.RunManifest, token *acquisition) error {
+	if !manifestTerminal(m) {
+		if err := checkOwnership(token.version, m); err != nil {
+			return fmt.Errorf("%w: %w", ErrLeaseLost, err)
+		}
+	}
 	if ownerOf(m) != s.ownerUnder(token) || m.GetLeaseEpoch() != token.leaseEpoch {
 		return ErrLeaseLost
 	}
@@ -336,6 +344,16 @@ func (s *objectStore) coordinationIntervals() (heartbeatEvery, claimEvery time.D
 	return s.cfg.heartbeatPeriod(), s.cfg.claimInterval()
 }
 
+// endFenced ends the lease of a run whose manifest refused this node's write with err. Its queue slot
+// is the next owner's, except that a run no node can take has none: this node gives it back.
+func (s *objectStore) endFenced(ctx context.Context, token *acquisition, err error) {
+	if _, invalid := errors.AsType[*errOwnershipInvalid](err); invalid {
+		s.endSettled(ctx, token)
+		return
+	}
+	s.advance(token, leaseLost)
+}
+
 // invalidOwnership says what is wrong with a manifest's ownership, or nothing. The owner's two
 // fields are one value, and a run of another generation is not this store's to read.
 func invalidOwnership(m *fsmv1.RunManifest) string {
@@ -354,6 +372,16 @@ func invalidOwnership(m *fsmv1.RunManifest) string {
 	return ""
 }
 
+// checkOwnership is an *errOwnershipInvalid if the manifest's ownership is not one the protocol
+// writes. Whoever meets one leaves the manifest as it is.
+func checkOwnership(version ulid.ULID, m *fsmv1.RunManifest) error {
+	reason := invalidOwnership(m)
+	if reason == "" {
+		return nil
+	}
+	return &errOwnershipInvalid{run: lockedRun(version, m), reason: reason}
+}
+
 // claimable reports whether reg may take the run its manifest records, as an error when not: a run
 // that is unowned, that reg itself owns with no slot here (reserveClaim's to refuse), or whose
 // owner is dead. It sends no request, so it can be asked on every attempt of the claim's CAS: a
@@ -364,8 +392,8 @@ func (s *objectStore) claimable(version ulid.ULID, m *fsmv1.RunManifest, reg *re
 	if manifestTerminal(m) {
 		return errClaimLost
 	}
-	if reason := invalidOwnership(m); reason != "" {
-		return &errOwnershipInvalid{run: lockedRun(version, m), reason: reason}
+	if err := checkOwnership(version, m); err != nil {
+		return err
 	}
 
 	o := ownerOf(m)
@@ -542,7 +570,6 @@ func (s *objectStore) claimReserved(ctx context.Context, r *acquisition, queue s
 
 	switch _, invalid := errors.AsType[*errOwnershipInvalid](err); {
 	case invalid:
-		s.reportOwnership(ctx, err)
 		err = errClaimLost
 	case err == nil:
 		if !s.installLease(r, manifest.GetLeaseEpoch(), queue) {
@@ -573,7 +600,7 @@ func (s *objectStore) resolveClaim(r *acquisition, leaseEpoch int64, queue strin
 	defer cancel()
 
 	manifest, _, err := s.getManifest(ctx, r.version)
-	landed := err == nil && !manifestTerminal(manifest) && ownerOf(manifest) == s.ownerUnder(r)
+	landed := err == nil && !manifestTerminal(manifest) && invalidOwnership(manifest) == "" && ownerOf(manifest) == s.ownerUnder(r)
 	if landed {
 		leaseEpoch = manifest.GetLeaseEpoch()
 	}
@@ -783,13 +810,16 @@ func (s *objectStore) clearOwner(ctx context.Context, token *acquisition) releas
 		if string(m.GetRunVersion()) != token.version.String() {
 			return errors.New("manifest does not name its run")
 		}
+		if err := checkOwnership(token.version, m); err != nil {
+			return fmt.Errorf("%w: %w", ErrLeaseLost, err)
+		}
 		// Token has the run's slot, so a lower lease epoch under its registration is an earlier
 		// write of its own claim, or of an acquisition that has ended.
 		ours := ownerOf(m) == s.ownerUnder(token) && m.GetLeaseEpoch() <= token.leaseEpoch
 		// A manifest one lease epoch short is the one token's claim was written over, and the
 		// owner it names is dead or none, or it could not have been. The write may still be on its
 		// way. Raising the epoch in its place leaves it an ETag that no longer matches.
-		pending := invalidOwnership(m) == "" && m.GetLeaseEpoch() == token.leaseEpoch-1
+		pending := m.GetLeaseEpoch() == token.leaseEpoch-1
 		if !ours && !pending {
 			return ErrLeaseLost
 		}
