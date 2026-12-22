@@ -515,7 +515,7 @@ type ObjectStorageConfig struct {
     Client   *s3.Client // Optional: a consumer-built client used as is; Endpoint/Region ignored
 
     LeaseTimeout    time.Duration // Default 30s
-    HeartbeatPeriod time.Duration // Default 10s
+    HeartbeatPeriod time.Duration // Default 10s, or a third of LeaseTimeout if that is less
 }
 ```
 

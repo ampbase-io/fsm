@@ -40,8 +40,12 @@ type ObjectStorageConfig struct {
 	// default credential chain and retryer.
 	Client *s3.Client
 
+	// LeaseTimeout is how long a node's registration stands without a renewal, after which a peer
+	// may take its runs. The node stops them itself a tenth earlier. HeartbeatPeriod is how often it
+	// renews: at most a third of LeaseTimeout, so that one renewal may fail. From nine tenths up, no
+	// renewal is in time and the node stops its runs again and again; New warns of that.
 	LeaseTimeout    time.Duration // Default 30s
-	HeartbeatPeriod time.Duration // Default 10s
+	HeartbeatPeriod time.Duration // Default 10s, or a third of LeaseTimeout if that is less
 
 	// ClaimInterval is how often the claim loop scans for runs this node can take over.
 	ClaimInterval time.Duration // Default LeaseTimeout / 2
@@ -108,8 +112,14 @@ func (c *ObjectStorageConfig) leaseTimeout() time.Duration {
 	return orDefault(c.LeaseTimeout, 30*time.Second)
 }
 
+// skewAllowance is how much of its lease a node leaves unused: how far a peer's clock may run ahead
+// of its own, and the stopping of its runs lag, before a peer has a run it is still executing.
+func (c *ObjectStorageConfig) skewAllowance() time.Duration {
+	return c.leaseTimeout() / 10
+}
+
 func (c *ObjectStorageConfig) heartbeatPeriod() time.Duration {
-	return orDefault(c.HeartbeatPeriod, 10*time.Second)
+	return orDefault(c.HeartbeatPeriod, min(10*time.Second, c.leaseTimeout()/3))
 }
 
 func (c *ObjectStorageConfig) claimInterval() time.Duration {
@@ -257,6 +267,7 @@ func newObjectStore(ctx context.Context, logger *slog.Logger, instruments *instr
 		return nil, err
 	}
 	s.warnUnreleasedFormat(ctx)
+	s.warnLateHeartbeat(ctx)
 
 	// Before any run is started or claimed: each names the registration it was taken under.
 	registering, cancel := context.WithTimeout(ctx, s.nodeTimeout())

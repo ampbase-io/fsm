@@ -211,17 +211,32 @@ This is defence in depth, not a substitute. Without consistent reads a claimant 
 
 ## Lost detection
 
-Under per-run leases a node learned it had lost a run when that run's heartbeat CAS failed. With one lease per node there are three ways to lose a run, and each is detected where it happens:
+Under per-run leases a node learned it had lost a run when that run's heartbeat CAS failed. With one lease per node there are four ways to lose a run, and each is detected where it happens:
 
 | How the run was lost | Detected by | Reaction |
 |---|---|---|
 | The node was fenced or superseded | conditional renewal and reconciliation | invalidate local authority and cancel affected executions promptly, even during a blocked claim pass |
+| The registration went unrenewed until its time was up | the node's own timer | as for a fenced node; it registers again once storage answers |
 | The node released the run itself | it is the one doing it | the lease is dropped at the release, as today |
 | The fence tripped inside an append | that append | the lease is dropped and the append returns `ErrLeaseLost`, as today |
 
 A run held under an epoch cannot be taken from a live, unfenced, unsuperseded node: the claim rules admit no such claim. So a node that renews successfully still owns every such run it believes it owns, which is the property the per-run heartbeat was buying.
 
 A lease records both the run's `lease_epoch` and the registration epoch it was taken under, and registering again drops every lease. An operation already in flight across that moment is governed by *Operations are scoped to an epoch* below — not by the manifest fence, which cannot see it.
+
+### Unrenewed registrations
+
+A renewal that fails says nothing about the record: a peer may have fenced it, or nobody may have. So a node cut off from storage would go on executing runs that a peer, reading an expired record, has taken. It stops them itself.
+
+- **When.** `LeaseTimeout` less an allowance of a tenth of it, 27 s of 30 at the defaults, after the sending of the last renewal that storage acknowledged. It is measured on the process's own monotonic clock, so a correction of the wall clock does not move it. The allowance covers how far a peer's clock may run ahead and the time the runs take to stop. A renewal whose answer was lost is not counted on, though it may have landed.
+- **What a run sees.** What it sees on any lost lease: its context ends with `ErrLeaseLost`, nothing more is recorded, and neither its finalizers nor its FINISH run here. Whoever takes the run next continues from its last recorded transition.
+- **Work that is not executing.** Every lease ends with the registration, so a delayed or queued run that was claimed here and has not begun never does. The node refuses starts (`ErrNodeUnregistered`) and claims nothing. Unowned runs are not affected. A queue entry it cannot give back goes stale.
+- **If a renewal then succeeds.** It gives nothing back, since the leases have ended. The node registers at a new epoch and may claim its former runs like any other node, each once its goroutine has returned.
+- **When it registers again.** At its next heartbeat at which every run the lapsed registration began has returned, or its record has expired or been fenced, and in any case a lease after the lapse. A peer takes a later epoch for the death of the earlier one without waiting for any expiry, so registering sooner would let it run a transition whose handler is still returning. A record found missing or rewritten is replaced at once all the same: peers never take that for a death, so if this process ended first, nothing would free its runs.
+
+An outage longer than that therefore stops every run of every node, where they used to go on and record what they had done once storage returned. A transition that was under way runs again. That is the price of not executing it in two places.
+
+A node that takes up a registration it was not told had landed does not know when it was sent. It counts on what its wall clock says the record has left, less the allowance, and never on more than a new write would give. With nothing left it takes a new epoch.
 
 ### Operations are scoped to an epoch
 
@@ -231,7 +246,7 @@ Every operation that can end with this node owning a run — a start, a claim, a
 
 Two states have to be told apart, which the earlier drafts ran together:
 
-- **Fenced but unnoticed.** The node still believes its epoch is current. Its writes are indistinguishable from a healthy node's, and they are safe: each is a conditional write, so a takeover either precedes it and refuses it, or follows it and reads what it wrote. This is the overlap window of assumption 3, bounded by one heartbeat period, and nothing here narrows it.
+- **Fenced but unnoticed.** The node still believes its epoch is current. Its writes are indistinguishable from a healthy node's, and they are safe: each is a conditional write, so a takeover either precedes it and refuses it, or follows it and reads what it wrote. This is the overlap window of assumption 3, bounded by one heartbeat period.
 - **Fenced and detected.** The node has seen a refused renewal and invalidated its epoch locally. From that instant peers may act on its death, so nothing that began under the invalidated epoch may install a lease or dispatch execution, whatever its storage round trip returns.
 
 The protocol:
@@ -383,8 +398,8 @@ The current backend still uses per-run leases. These changes belong to the share
 
 1. **Leader routing is required.** Revalidate cross-region conditional writes when changing bucket type.
 2. **A node is declared dead on another node's clock, and it dies whole.** A claimant with a fast clock fences a live node, which loses every run it owns at once and re-registers. Each run is re-executed by its new owner from its last recorded transition; run state is not corrupted. Clock skew is accepted, not mitigated. Lease-timeout tuning is out of scope.
-3. **External side effects can overlap during a takeover**, as in the base RFC. A fenced or superseded node keeps executing transitions until its next renewal is refused — up to one heartbeat period, and for as long as it cannot reach storage at all. The fence protects fsm state only; systems that need protection use the sequencer.
-4. **No self-fencing by clock.** A node that cannot reach storage does not stop its runs when its own clock says its liveness has expired. Deferred.
+3. **External side effects can overlap during a takeover**, as in the base RFC. A fenced or superseded node keeps executing transitions until its next renewal is refused, up to one heartbeat period. The fence protects fsm state only; systems that need protection use the sequencer.
+4. **A node that cannot reach storage stops its runs before its liveness expires** (*Unrenewed registrations*). The overlap that remains is a peer's clock more than the allowance ahead, a handler that does not return when its context ends, and a machine suspended whole, whose monotonic clock may not count the time.
 5. **Out-of-protocol deletion of a dead node's liveness object strands its runs**, accepted: nothing recovers them automatically, by design, since the alternative was shown to break epoch order. The controls are access-key policy denying the delete, an alert on the reported violation, and the gravestone procedure above.
 6. **Liveness objects accumulate**, one per node id ever registered.
 7. **Duplicate execution across nodes remains at-least-once**, as in the base RFC. What *Operations are scoped to an epoch* rules out is duplicate execution of one run inside one process, where no fence can tell the two apart.
