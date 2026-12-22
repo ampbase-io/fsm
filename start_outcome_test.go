@@ -559,6 +559,23 @@ func TestRefusedStartWritesNothingMore(t *testing.T) {
 	}
 }
 
+// TestMalformedLockIsNotOurs verifies a START refused by a lock that was read and names no run leaves
+// nothing: the lock is not its own, and a START sent again and again would store a record each time.
+func TestMalformedLockIsNotOurs(t *testing.T) {
+	t.Parallel()
+	h := newNodeHarness(t)
+	run := deployRun("malformed")
+	seed(t, h.s3, h.self.lockKey(run), []byte("not a lock"))
+	var err error
+	sent := h.sentBy(func() { err = startOutcome(h.self, &run, false) })
+	if _, running := errors.AsType[*AlreadyRunningError](err); err == nil || running || errors.Is(err, ErrStartAborted) {
+		t.Errorf("the START = %v, want the lock's error", err)
+	}
+	if n := countRequests(sent); n.puts != 1 || n.gets != 1 || n.deletes != 0 {
+		t.Errorf("the START sent %q, want the lock's create and its read", sent)
+	}
+}
+
 // TestUnreadableLockMayBeOurs verifies a START whose lock is taken and cannot be read uses its version
 // up: the lock may be its own, sent twice by the client.
 func TestUnreadableLockMayBeOurs(t *testing.T) {

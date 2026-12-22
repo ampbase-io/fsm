@@ -294,6 +294,9 @@ func (s *objectStore) publishTransition(run Run, event *fsmv1.StateEvent, eventV
 	})
 }
 
+// errLockMalformed reports a resource lock that was read and names no run, or two.
+var errLockMalformed = errors.New("resource lock has invalid owner")
+
 // lockOwner reads a resource lock: who holds it, and the ETag a delete of that holder's lock is
 // conditioned on. The holder is the one its body names. A key that names a version as well has to
 // name the same one, or the lock says nothing of either.
@@ -313,7 +316,7 @@ func (s *objectStore) lockOwner(ctx context.Context, lockKey string) (lockHold, 
 	}
 	if err != nil {
 		s.violation(ctx, violationLock, "resource lock is unreadable, leaving it", "error", err, "key", lockKey)
-		return lockHold{}, fmt.Errorf("resource lock %s has invalid owner: %w", lockKey, err)
+		return lockHold{}, fmt.Errorf("%w: %s: %w", errLockMalformed, lockKey, err)
 	}
 	return hold, nil
 }
@@ -424,7 +427,7 @@ func (s *objectStore) takeLock(ctx context.Context, a *startAttempt, body []byte
 		return nil
 	}
 	missing := errors.Is(err, ErrFsmNotFound)
-	a.loose = a.loose || !refused || err != nil && !missing
+	a.loose = a.loose || !refused || err != nil && !missing && !errors.Is(err, errLockMalformed)
 	switch {
 	case missing && refused:
 		return errLockFreed
