@@ -1450,8 +1450,9 @@ tool and the runbook. The liveness workstream proposes the lock message, the man
 reviewed together before row 6.
 
 **Two lines.** v0.1.0 is tagged at `8a8dac6`, after rows 1 to 3 apart from #84. `release/v0.1`
-starts there, for fixes to format 1; no further v0.1 release is planned. `main` is tagged v0.2.0-alpha.0 just after, so
-that a module update does not move a user of `main` to v0.1.x, and from row 4 on it is format 2.
+starts there, for fixes to format 1; no further v0.1 release is planned. `main` is tagged
+v0.2.0-alpha.0 just after, so that a module update does not move a user of `main` to v0.1.x, and
+from row 4 on it is format 2.
 
 **How development stays safe without a compatibility path.** Format 2 is built in the existing
 object store, one row at a time, and reached through `New` like any other version. What keeps it
