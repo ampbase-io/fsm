@@ -150,3 +150,55 @@ func testRunResultIsTheLastResponse(t *testing.T, b *backend) {
 		})
 	}
 }
+
+// TestRunResultOfAReusedRequest verifies a run that records no response has none, though the request
+// it was started with had carried an earlier run's.
+func TestRunResultOfAReusedRequest(t *testing.T) { runBackends(t, testRunResultOfAReusedRequest) }
+
+func testRunResultOfAReusedRequest(t *testing.T, b *backend) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	m, _ := b.newManager(nil)
+
+	boom := Abort(errors.New("boom"))
+	start, _, err := m.Register[orderReq, orderResp]("reused").
+		Start("one", func(_ context.Context, req *Request[orderReq, orderResp]) (*Response[orderResp], error) {
+			switch req.Run().ID {
+			case "responds":
+				return NewResponse(&orderResp{Status: "ok"}), nil
+			case "halts":
+				return nil, boom
+			}
+			return nil, nil
+		}).
+		End("done").
+		Build(ctx)
+	if err != nil {
+		t.Fatalf("failed to build FSM: %v", err)
+	}
+
+	request := NewRequest(&orderReq{}, &orderResp{})
+	for _, tc := range []struct {
+		id      string
+		outcome error
+		want    []byte
+	}{
+		{id: "responds", want: []byte(`{"Status":"ok"}`)},
+		{id: "halts", outcome: boom},
+		{id: "says nothing"},
+	} {
+		version, err := start(ctx, tc.id, request)
+		if err != nil {
+			t.Fatalf("failed to start %q: %v", tc.id, err)
+		}
+		if err := m.Wait(ctx, version); !errors.Is(err, tc.outcome) {
+			t.Fatalf("Wait for %q = %v, want %v", tc.id, err, tc.outcome)
+		}
+		// The next start writes to the request this run's goroutine reads.
+		eventually(t, 5*time.Second, func() bool { _, running := m.executing(version); return !running },
+			"the finished run's goroutine did not return")
+		if result, err := m.RunResult(ctx, version); err != nil || !sameResponse(result, tc.want) {
+			t.Errorf("RunResult of %q = %q, %v; want %q", tc.id, result, err, tc.want)
+		}
+	}
+}
