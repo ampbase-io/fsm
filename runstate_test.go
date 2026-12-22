@@ -37,9 +37,8 @@ func completingStart(t *testing.T, m *Manager, action string) (Start[orderReq, o
 	return start, resume
 }
 
-// crossManagerTimings lets the first manager's lease run out and suppresses the periodic claim pass,
-// so a second manager's explicit Resume is the deterministic takeover path. Later managers renew
-// theirs, or a slow one would stop the run it took over.
+// crossManagerTimings suppresses the periodic claim pass, so a second manager's explicit Resume is
+// the deterministic takeover path. The first never renews, for the test to end its lease.
 func crossManagerTimings() func(*ObjectStorageConfig) {
 	nodes := 0
 	return func(cfg *ObjectStorageConfig) {
@@ -48,7 +47,7 @@ func crossManagerTimings() func(*ObjectStorageConfig) {
 		cfg.ClaimInterval = time.Hour
 		cfg.HeartbeatPeriod = 50 * time.Millisecond
 		if nodes == 1 {
-			cfg.HeartbeatPeriod = time.Hour
+			cfg.LeaseTimeout, cfg.HeartbeatPeriod = 2*time.Hour, time.Hour
 		}
 	}
 }
@@ -73,8 +72,7 @@ func takeOver(t *testing.T, b *backend, action, id string) (m1 *Manager, version
 	}
 	<-entered
 
-	// Once the lease expires the run is claimable; the owner's heartbeat is suppressed.
-	time.Sleep(2 * 250 * time.Millisecond)
+	expireRecord(t, m1.store.(*objectStore))
 
 	m2, _ := b.newManager(nil)
 	resume := completingFSM(t, m2, action)
