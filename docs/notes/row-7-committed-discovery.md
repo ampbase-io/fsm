@@ -250,7 +250,7 @@ pass the version on would get:
 | On the version of an unresolved START | Answer |
 |---|---|
 | `Wait` | `ErrFsmNotFound`, at once. It does not wait for the START to create the run |
-| `RunResult` | Nil and no error, as for any version it does not know. It cannot be told from a run with no response, so ask `Wait` first |
+| `RunResult` | `ErrFsmNotFound` as well, since #120. Before it the answer was nil and no error, which could not be told from a run with no response |
 | Either, once the START has created the run | The run's own answer |
 
 **Where the reference is silent or loose**
