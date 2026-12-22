@@ -80,10 +80,49 @@ read the lifecycle configuration**. Rerun this test with such a key to settle it
 
 ## Not checked
 
-- **Two regions**, and any claim about consistency between them. That is `storageprobe`'s, and
-  **`storageprobe` was not run**: it has no single-process form, since with no peer it only serves one.
+- **Two regions**, and any claim about consistency between them. That is `storageprobe`'s, which this
+  machine could not run: it has no single-process form, since with no peer it only serves one. The
+  lead ran it separately (below).
 - Other location types, and the answers under load, concurrency or a provider fault.
-- Latency.
+- Latency, which the lead measured separately (below).
+
+## Run by the lead, 2026-12-22
+
+These are the lead's runs on Fly machines, since destroyed, recorded here as reported. They are not
+from the test above and were not repeated for this note.
+
+**`storageprobe` from two regions.** Verify mode, built clean from #100's head, 31276a6, with
+go1.27rc1. Driver in `iad`, peer in `fra`.
+
+| | `fsm-probe-sr-1038` | `fsm-probe-mr-1038` |
+|---|---|---|
+| Tigris lists regions | `["iad"]` | `["usa"]` |
+| `LocationConstraint` | `iad` | `usa` |
+| Location type | PASS | PASS |
+| Leader-routed checks | 32 of 32 PASS | 32 of 32 PASS |
+| Counter under aborts | 17 acknowledged, counter 17, 5 writes unanswered | 16 acknowledged, counter 18 |
+| Successor with the same bytes, deletable under the old ETag | 10 of 10 | 10 of 10 |
+| Cleanup | 586 objects deleted, 0 left | 586 objects deleted, 0 left |
+| Approved for | Cross-region deployment only | Cross-region deployment only |
+
+The first run's id is 01MAF4GTA2P5D0ZWS8VG5RBF5X. Neither approves storage format 2, because the
+protections were not checked. The same-bytes row is why `deleteUnchanged` is kept off keys whose body
+can repeat (CLAUDE.md). The probe called `usa` "a single location"; #119 corrects the sentence, and
+the verdict stands.
+
+**Benchmark, the "before" for rows 5, 7 and 9.** `main` at 6435a1a, `-benchtime 50x`, from a
+shared-cpu-2x machine in `iad` against the `iad` bucket.
+
+| Operation | p50, ms | p90, ms | Reads | Writes |
+|---|---|---|---|---|
+| Start | 117.4 | 131.2 | 0 | 4 |
+| Set running | 42.96 | 47.60 | 1 | 1 |
+| Transition | 72.87 | 84.33 | 1 | 2 |
+| Finish | 149.5 | 193.7 | 2 | 4 |
+| Finish visible to a waiter | 85.14 | 106.7 | | |
+
+Idle for one minute with 4 runs held: 6.00 writes a run a minute, 56.00 GETs and 10.00 LISTs a node a
+minute.
 
 ## Asking again
 
