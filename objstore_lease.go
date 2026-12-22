@@ -192,10 +192,15 @@ func (s *objectStore) advanceLocked(token *acquisition, ev leaseEvent) bool {
 // node, the registration it was made under, and its lease epoch. A stale owner whose run was taken
 // over fails this check on every manifest CAS, no matter what its local clock believes.
 func (s *objectStore) checkFence(m *fsmv1.RunManifest, token *acquisition) error {
-	if ownerOf(m) != (owner{node: s.node, epoch: token.registration.epoch}) || m.GetLeaseEpoch() != token.leaseEpoch {
+	if ownerOf(m) != s.ownerUnder(token) || m.GetLeaseEpoch() != token.leaseEpoch {
 		return ErrLeaseLost
 	}
 	return nil
+}
+
+// ownerUnder is the owner a manifest names for a run token acquired.
+func (s *objectStore) ownerUnder(token *acquisition) owner {
+	return owner{node: s.node, epoch: token.registration.epoch}
 }
 
 func ownerOf(m *fsmv1.RunManifest) owner {
@@ -526,7 +531,8 @@ func (s *objectStore) claimReserved(ctx context.Context, r *acquisition, queue s
 }
 
 // resolveClaim settles a claim whose write storage did not answer: the manifest says whether it
-// landed. One that cannot be read may name this node as an owner that is not running the run, and
+// landed, or an earlier one of the same claim did: r has the run's slot, so nothing else here can have
+// written this registration as its owner. One that cannot be read may name this node as an owner that is not running the run, and
 // while this node lives nobody else would take it, so the claim is installed as though it landed
 // and given back. Under the fence that changes nothing if it did not.
 func (s *objectStore) resolveClaim(r *acquisition, leaseEpoch int64, queue string, cause error) (*fsmv1.RunManifest, error) {
@@ -535,7 +541,10 @@ func (s *objectStore) resolveClaim(r *acquisition, leaseEpoch int64, queue strin
 	defer cancel()
 
 	manifest, _, err := s.getManifest(ctx, r.version)
-	landed := err == nil && !manifestTerminal(manifest) && s.checkFence(manifest, &acquisition{registration: r.registration, leaseEpoch: leaseEpoch}) == nil
+	landed := err == nil && !manifestTerminal(manifest) && ownerOf(manifest) == s.ownerUnder(r)
+	if landed {
+		leaseEpoch = manifest.GetLeaseEpoch()
+	}
 	switch {
 	case err == nil && !landed, errors.Is(err, ErrFsmNotFound):
 		return nil, cause
@@ -723,8 +732,10 @@ func (s *objectStore) clearOwner(ctx context.Context, token *acquisition) releas
 		if manifestTerminal(m) {
 			return errManifestNoChange
 		}
-		if err := s.checkFence(m, token); err != nil {
-			return err
+		// Token has the run's slot, so a lower lease epoch under its registration is an earlier
+		// write of its own claim, or of an acquisition that has ended.
+		if ownerOf(m) != s.ownerUnder(token) || m.GetLeaseEpoch() > token.leaseEpoch {
+			return ErrLeaseLost
 		}
 		m.OwnerNode, m.OwnerEpoch = "", 0
 		return nil

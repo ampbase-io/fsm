@@ -370,7 +370,7 @@ func (s *objectStore) startRenewing() {
 // maintain is one tick: renew the registration, or replace one that was lost.
 func (s *objectStore) maintain(ctx context.Context) {
 	if s.currentRegistration() != nil {
-		err := s.renewWithin(ctx, s.cfg.leaseTimeout())
+		err := s.renewOnce(ctx)
 		switch {
 		case err == nil:
 			s.instruments.leaseRenewal(ctx, "extended")
@@ -408,10 +408,10 @@ func (s *objectStore) standDown(ctx context.Context, err error) {
 	s.logger.ErrorContext(ctx, "another process registered this node id, standing down for good", "error", err, "leases", len(leases))
 }
 
-// renewWithin bounds a renewal, retries included: one that outlives the lease it asks for extends
-// nothing.
-func (s *objectStore) renewWithin(ctx context.Context, d time.Duration) error {
-	ctx, cancel := context.WithTimeout(ctx, d)
+// renewOnce bounds a tick's renewal, retries included, to a part of the lease: a request that hangs
+// is given up for the next tick's while the record has yet to expire.
+func (s *objectStore) renewOnce(ctx context.Context) error {
+	ctx, cancel := context.WithTimeout(ctx, min(s.cfg.heartbeatPeriod(), s.cfg.leaseTimeout()/2))
 	defer cancel()
 	return s.renew(ctx)
 }

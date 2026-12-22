@@ -465,7 +465,7 @@ func (s *objectStore) startManifest(ctx context.Context, run Run, event *fsmv1.S
 		leaseEpoch int64
 	)
 	if r != nil {
-		by = owner{node: s.node, epoch: r.registration.epoch}
+		by = s.ownerUnder(r)
 		leaseEpoch = startLeaseEpoch
 	}
 
@@ -504,9 +504,7 @@ func (s *objectStore) startManifest(ctx context.Context, run Run, event *fsmv1.S
 func (s *objectStore) createRunManifest(ctx context.Context, run Run, lockKey string, manifestBytes []byte, r *acquisition) error {
 	switch err := s.putIfAbsent(ctx, s.manifestKey(run.StartVersion), manifestBytes); {
 	case err == nil:
-		if r != nil && !s.installLease(r, startLeaseEpoch, "") {
-			return ErrLeaseLost
-		}
+		s.leaseStarted(r, startLeaseEpoch, "")
 		return nil
 	case errors.Is(err, errPreconditionFailed):
 		return s.adoptRunManifest(ctx, run, lockKey, r)
@@ -537,12 +535,22 @@ func (s *objectStore) adoptRunManifest(ctx context.Context, run Run, lockKey str
 	switch {
 	case r == nil:
 		return nil
-	case ownerOf(existing) != owner{node: s.node, epoch: r.registration.epoch}, existing.GetLeaseEpoch() != startLeaseEpoch:
-		return ErrLeaseLost
-	case !s.installLease(r, existing.GetLeaseEpoch(), admissionQueue(existing)):
+	case ownerOf(existing) != s.ownerUnder(r), existing.GetLeaseEpoch() != startLeaseEpoch:
 		return ErrLeaseLost
 	}
+	s.leaseStarted(r, startLeaseEpoch, admissionQueue(existing))
 	return nil
+}
+
+// leaseStarted installs the lease of a run whose START is durable, if the START was an owned one.
+// The registration may have been lost while its manifest was being written, and then there is none:
+// the run exists all the same, so the START succeeds, its dispatch here is refused on the token,
+// and a claim takes it.
+func (s *objectStore) leaseStarted(r *acquisition, leaseEpoch int64, queue string) {
+	if r == nil || s.installLease(r, leaseEpoch, queue) {
+		return
+	}
+	s.logger.Warn("run lease lost while its start was being recorded, leaving it to a claim", versionAttr(r.version))
 }
 
 // linkParent records the parent-child relationship for runs started with a parent.
@@ -602,7 +610,7 @@ func (s *objectStore) appendMidRun(ctx context.Context, run Run, event *fsmv1.St
 		}
 		return nil
 	})
-	if errors.Is(err, ErrLeaseLost) {
+	if errors.Is(err, ErrLeaseLost) || errors.Is(err, errRunSettled) {
 		s.advance(token, leaseLost)
 	}
 	if err != nil {
@@ -1256,11 +1264,11 @@ func (s *objectStore) SetRunning(ctx context.Context, run Run) error {
 	case err == nil && !s.holds(token):
 		// The lease can change while a successful CAS response is in flight.
 		return ErrLeaseLost
-	case errors.Is(err, ErrLeaseLost):
+	case errors.Is(err, ErrLeaseLost), errors.Is(err, errRunSettled):
 		s.advance(token, leaseLost)
 		return err
-	case err == nil, errors.Is(err, errRunSettled):
-		return err
+	case err == nil:
+		return nil
 	}
 	// A run must not execute while its manifest says it never started — a cancel takes that as
 	// leave to settle it without finalizers — so hand it back to be claimed again instead.

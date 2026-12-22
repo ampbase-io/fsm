@@ -612,6 +612,50 @@ func TestRenewal(t *testing.T) {
 	}
 }
 
+// TestHungRenewalIsGivenUp verifies a renewal storage never answers is abandoned with the lease
+// still to run, so that the next one can save it.
+func TestHungRenewalIsGivenUp(t *testing.T) {
+	t.Parallel()
+	h := newNodeHarness(t)
+	h.self = h.open(func(cfg *ObjectStorageConfig) { cfg.LeaseTimeout = 2 * time.Second })
+	expiry := h.node("self").live.GetExpiry()
+	h.next(putSelf, neverAnswers)
+	h.self.maintain(context.Background())
+	if left := time.Until(time.UnixMilli(expiry)); left < 500*time.Millisecond {
+		t.Errorf("the hung renewal was given up with %v of the lease left", left)
+	}
+	h.self.maintain(context.Background())
+	if got := h.node("self").live.GetExpiry(); got <= expiry {
+		t.Error("the next renewal did not extend the record")
+	}
+}
+
+// TestFinishedRunEndsItsLease verifies each path that finds a run it holds finished ends the lease,
+// which nothing else would for as long as the process lives.
+func TestFinishedRunEndsItsLease(t *testing.T) {
+	t.Parallel()
+	for name, find := range map[string]func(*objectStore, Run) error{
+		"its cancel": func(s *objectStore, r Run) error {
+			return s.cancelOwnedRun(context.Background(), r.token, errors.New("stop"))
+		},
+		"its start":      func(s *objectStore, r Run) error { return s.SetRunning(context.Background(), r) },
+		"its transition": appendComplete,
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			h := newNodeHarness(t)
+			run := startRun(t, h.self, "finished")
+			h.rewriteRun(run.StartVersion, func(m *fsmv1.RunManifest) { m.Status = fsmv1.RunState_RUN_STATE_COMPLETE })
+			if err := find(h.self, run); err != nil && !errors.Is(err, errRunSettled) {
+				t.Errorf("got %v", err)
+			}
+			if got := slot(h.self, run.StartVersion); got != leaseFree {
+				t.Errorf("slot is %v, want free", got)
+			}
+		})
+	}
+}
+
 // TestRenewalExtends verifies a renewal is done only once the record expires as late as it asked:
 // one refused because an earlier renewal had landed unnoticed is sent again.
 func TestRenewalExtends(t *testing.T) {
@@ -678,8 +722,12 @@ func TestRegistrationLostUnderAnAcquisition(t *testing.T) {
 
 				switch op {
 				case "start":
-					if err := appendStarted(h.self, &run); !errors.Is(err, ErrLeaseLost) {
-						t.Errorf("START returned %v, want ErrLeaseLost", err)
+					// The run exists, so its caller is told so; this dispatch of it is refused.
+					if err := appendStarted(h.self, &run); err != nil {
+						t.Errorf("START returned %v for a run that exists", err)
+					}
+					if h.self.beginExecution(run.token) {
+						t.Error("the START's own dispatch began without a lease")
 					}
 				case "claim":
 					if claimed := h.claim(); len(claimed) != 0 {
@@ -753,6 +801,33 @@ func TestUnansweredClaim(t *testing.T) {
 			t.Errorf("lease epoch %d, want 1", got)
 		}
 	})
+	// The client sends an unanswered write again, is refused by its own first one, and reads itself as
+	// the owner: the claim's next write is a second one, at the next lease epoch.
+	for _, read := range []string{"read back", "unreadable"} {
+		t.Run("an earlier write landed and the last did not, "+read, func(t *testing.T) {
+			t.Parallel()
+			h := newNodeHarness(t)
+			run := h.unowned("claimed")
+			h.next(putRun(run), losesAnswer(http.StatusInternalServerError))
+			h.nth(putRun(run), 3, func(req *http.Request, _ sender) (*http.Response, error) {
+				if read == "unreadable" {
+					h.next(getRun(run), answers(unanswered, ""))
+				}
+				return reply(req, unanswered, ""), nil
+			})
+			claimed := h.claim()
+			m := mustManifest(t, h.peer, run.StartVersion)
+			if read == "unreadable" {
+				if len(claimed) != 0 || ownerOf(m) != (owner{}) {
+					t.Errorf("claimed %v, and the run is left to %v, who is not running it", claimed, ownerOf(m))
+				}
+				return
+			}
+			if epoch, held := h.self.ownedEpoch(run.StartVersion); len(claimed) != 1 || !held || epoch != m.GetLeaseEpoch() {
+				t.Errorf("claimed %v, held=%v at %d, want the run at %d", claimed, held, epoch, m.GetLeaseEpoch())
+			}
+		})
+	}
 	t.Run("not landed", func(t *testing.T) {
 		t.Parallel()
 		h := newNodeHarness(t)
