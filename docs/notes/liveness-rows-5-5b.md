@@ -157,8 +157,8 @@ message QueueJob {
   its own START after a failed create.
 - **Manifest field numbers.** Row 5 ends at 33. Row 9's completion stamp (PR 94) can take 34.
 - **Generations.** PR 93 takes 1002 on another branch over the same base. Two open branches must not
-  use one number for two layouts, so **row 5 takes 1003 and row 5b 1004**. Whichever merges after a
-  higher number takes the next free one.
+  use one number for two layouts, so **row 5 takes 1003 and row 5b 1004**. What each becomes on
+  merging is in the shared schema review, `docs/notes/shared-schema.md`.
 
 ## 5. Row 5: the validity table
 
