@@ -5,7 +5,7 @@ only by our own choice. These are the answers of a real bucket, measured on 2026
 
 | | |
 |---|---|
-| **Bucket** | Single-region, by the owner's statement. The API agrees: `GetBucketLocation` answers the one region `iad` |
+| **Bucket** | Single-region, by the owner's statement. Two APIs agree. S3's `GetBucketLocation` answers the one region `iad`, as measured here. Tigris's management API lists the bucket with regions `["iad"]`, type Regular, private, as read by the lead through the owner's Tigris connector on 2026-12-22, not by this test |
 | **Endpoint** | `https://t3.storage.dev`, path-style, from one machine outside the bucket's region and through its HTTPS proxy |
 | **How** | `TestBucketAnswers` (`objstore_answers_test.go`), which records the response before the SDK interprets it. Retries are off |
 | **Volume** | Each question 3 times with the leader-routing header and 3 times without; each read-back 50 times with and 50 without |
