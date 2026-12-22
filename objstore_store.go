@@ -670,9 +670,11 @@ func (s *objectStore) commitFinish(ctx context.Context, run Run, token *acquisit
 		if m.CompletedAt == 0 {
 			m.CompletedAt = time.Now().Unix()
 		}
-		// LatestResponse is not set here: the last transition's COMPLETE already materialized it
-		// (appendMidRun), so RunResult reads it from the terminal manifest, race-free and
-		// cross-node. The FINISH event still carries that same response for the history record.
+		// The last COMPLETE may have failed to record its response here, which a run survives, so
+		// the FINISH has the last word on what RunResult answers.
+		if event.GetResponse() != nil {
+			m.LatestResponse = event.GetResponse()
+		}
 		if run.fsmErr.Err != nil {
 			recordOutcome(m, event)
 		}
@@ -1376,8 +1378,8 @@ func (s *objectStore) terminalHistory(ctx context.Context, runVersion ulid.ULID)
 }
 
 // RunResult returns the run's marshaled response. It reads the terminal manifest, whose
-// LatestResponse the last completed transition materialized — durable and cross-node the moment
-// WaitRun returns. An archived run's is in its history record.
+// LatestResponse the FINISH settled — durable and cross-node the moment WaitRun returns. An
+// archived run's is in its history record.
 func (s *objectStore) RunResult(ctx context.Context, runVersion ulid.ULID) ([]byte, error) {
 	switch manifest, _, err := s.getManifest(ctx, runVersion); {
 	case errors.Is(err, ErrFsmNotFound):
