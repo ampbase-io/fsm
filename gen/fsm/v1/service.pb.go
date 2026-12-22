@@ -434,7 +434,8 @@ type WaitResponse struct {
 	Result []byte `protobuf:"bytes,2,opt,name=result,proto3" json:"result,omitempty"`
 	// halt_kind classifies error, as recorded: what a client switches on instead of the text.
 	HaltKind HaltKind `protobuf:"varint,3,opt,name=halt_kind,json=haltKind,proto3,enum=fsm.v1.HaltKind" json:"halt_kind,omitempty"`
-	// error_state is the transition the run halted in; empty on success.
+	// error_state is the transition the run halted in; empty on success, and if the run was forgotten
+	// while the reply was made.
 	ErrorState    string `protobuf:"bytes,4,opt,name=error_state,json=errorState,proto3" json:"error_state,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache

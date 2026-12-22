@@ -334,6 +334,13 @@ func TestRunResultBeforeTheFinish(t *testing.T) {
 	}
 }
 
+// forgetful is a store that forgets a run once it has told a waiter how it ended.
+type forgetful struct{ Store }
+
+func (forgetful) recordedOutcome(context.Context, ulid.ULID) (RunErr, error) {
+	return RunErr{}, ErrFsmNotFound
+}
+
 // TestRPCWaitAfterHistoryExpires verifies the RPC Wait answers how a run ended, the state it halted in
 // included, for as long as Wait itself does, though its history has expired; and that both answer
 // not-found once a restart has taken what the process knew.
@@ -376,6 +383,15 @@ func testRPCWaitAfterHistoryExpires(t *testing.T, b *backend) {
 		versions[id] = version
 	}
 
+	// Another run's entry that cannot be read is no reason to withhold what is known of these.
+	if s, ok := m.store.(*boltStore); ok {
+		if err := s.db.Update(func(tx *bbolt.Tx) error {
+			return tx.Bucket(activeBucket).Put([]byte("a"), []byte("\xff"))
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
 	rpcWait := func(m *Manager, version ulid.ULID) (*fsmv1.WaitResponse, error) {
 		resp, err := (&adminServer{m: m}).Wait(ctx, connect.NewRequest(&fsmv1.WaitRequest{Version: version.String()}))
 		if err != nil {
@@ -387,6 +403,12 @@ func testRPCWaitAfterHistoryExpires(t *testing.T, b *backend) {
 		if got, err := rpcWait(m, version); err != nil || !proto.Equal(got, want[id]) {
 			t.Errorf("the RPC Wait of the run that %s = %v, %v; want %v", id, got, err, want[id])
 		}
+	}
+
+	forgot := &Manager{logger: m.logger, store: forgetful{m.store}}
+	stateless := &fsmv1.WaitResponse{Error: "boom", HaltKind: fsmv1.HaltKind_HALT_KIND_ABORT}
+	if got, err := rpcWait(forgot, versions["halted"]); err != nil || !proto.Equal(got, stateless) {
+		t.Errorf("the RPC Wait of a run forgotten meanwhile = %v, %v; want %v", got, err, stateless)
 	}
 
 	stop()

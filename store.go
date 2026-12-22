@@ -1339,10 +1339,20 @@ func (s *boltStore) RunResult(ctx context.Context, runVersion ulid.ULID) ([]byte
 	return result, err
 }
 
-// unfinished reports whether an ACTIVE entry names the run. It reads them all, their keys being by
-// resource, and asks the database because a run waiting to be resumed is not in the index. An entry
-// that cannot be read may be the run's, so without a readable one that is, the answer is an error.
+// unfinished reports whether an ACTIVE entry names the run. The index tells where the entry of a run
+// it holds would be. For any other, such as one waiting to be resumed, every entry is read, their keys
+// being by resource; one that cannot be read may be the run's, so without a readable one that is, the
+// answer is an error.
 func (s *boltStore) unfinished(version ulid.ULID) (bool, error) {
+	txn := s.memDB.Txn(false)
+	defer txn.Abort()
+	switch row, err := runRow(txn, version); {
+	case err != nil:
+		return false, err
+	case row.StartVersion == version:
+		return s.active(row.Run)
+	}
+
 	found := false
 	var unread error
 	err := s.db.View(func(tx *bbolt.Tx) error {
