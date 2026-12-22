@@ -225,6 +225,11 @@ func (s *objectStore) archiveRun(ctx context.Context, m archiveMarker) (archiveR
 		return archiveUnknown, err
 	case err != nil:
 		return archiveFailed, err
+	case manifest.GetGeneration() != storageGeneration:
+		// Compaction writes over a finished manifest, which nothing else does and no fence guards, and
+		// would drop what this version does not know.
+		s.violation(ctx, violationOwnership, "a marked run is of another storage generation, leaving it", "generation", manifest.GetGeneration(), versionAttr(m.version))
+		return archiveUnknown, fmt.Errorf("run %s is of storage generation %d", m.version, manifest.GetGeneration())
 	}
 
 	switch status := manifest.GetStatus(); status {

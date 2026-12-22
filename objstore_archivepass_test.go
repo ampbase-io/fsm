@@ -198,6 +198,16 @@ func TestArchiveMarkerDecisions(t *testing.T) {
 			setManifest(t, s, run.StartVersion, func(m *fsmv1.RunManifest) { m.Status = 99 })
 			return key
 		}, archiveUnknown, false, true},
+		{"finished under another generation", func(t *testing.T, s *objectStore) string {
+			run, key := finished(t, s)
+			setManifest(t, s, run.StartVersion, func(m *fsmv1.RunManifest) { m.Generation = storageGeneration + 1 })
+			return key
+		}, archiveUnknown, false, true},
+		{"finished under another marker and generation", func(t *testing.T, s *objectStore) string {
+			run, _ := finished(t, s)
+			setManifest(t, s, run.StartVersion, func(m *fsmv1.RunManifest) { m.Generation = 0 })
+			return put(t, s, s.archiveDueKey(stamp-60, run.StartVersion))
+		}, archiveUnknown, false, true},
 		{"no stamp in its key", func(t *testing.T, s *objectStore) string {
 			return put(t, s, s.archiveDuePrefix()+"0/x/"+ulid.Make().String())
 		}, archiveUnknown, false, true},

@@ -144,8 +144,8 @@ backend's distributed-execution design is the active work.
   outside the CAS's retries. **What replaces a thing is durable before the thing is deleted**:
   history before the events, the completion entry before the link, the compact record before the
   marker, which goes last and is what brings the next pass back. A marker is deleted only over a run
-  that is archived or finished under another stamp; over anything else (`archiveResult`) it is kept
-  and counted. **Nothing of a run is deleted until its history record is shown to be its own**: a
+  that is archived or finished under another stamp; over anything else (`archiveResult`), a run of
+  another storage generation included, it is kept and counted. **Nothing of a run is deleted until its history record is shown to be its own**: a
   record or a FINISH event that names another run, end event, outcome or response than the manifest
   (`checkHistory` in `readHistory`, `checkHistoryOf`, `checkFinishOf`) is `errRecordMismatch`, which
   leaves the run whole and is never written over, nor served by `History` or `RunResult`. Read a
