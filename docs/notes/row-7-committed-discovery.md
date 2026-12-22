@@ -137,6 +137,13 @@ every FINISH, running its finalizers on each retry without end. START therefore 
 over 1,024 bytes before its first request, with the exported `ErrIDTooLong`: permanent, so a caller
 can tell it from storage that failed. Over RPC it is `InvalidArgument`.
 
+**Empty names.** An FSM may be registered under an empty action, and v0.1.0 runs one on both
+backends. Its entry's key then ends in a slash. The code first refused such a key, and one such run
+failed every query of its resource for good. The key names its run without the action, so the reader
+takes an empty one. Refusing it at registration would break FSMs that work today, and would not help
+with the runs a format 1 bucket already holds. An empty id or type, which the object backend also
+accepts, leaves an empty segment earlier in the key and is read as any other.
+
 ### Interrupted
 
 | The finisher stops | Left | Seen as | Repaired by |
