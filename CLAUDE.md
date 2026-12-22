@@ -85,6 +85,9 @@ backend's distributed-execution design is the active work.
   resume keeps a `leaseReleasing` slot, which `reserveClaim` refuses until a timer clears it —
   no second map); cancel sentinels, and `cancelPending`, which claims a never-started run's lease
   without queue admission so it can settle it; the S3 client, key helpers, and conditional writes.
+  Once a FINISH commits, nothing after it returns an error to the finisher, whose retry would run
+  the finalizers again: a failed step of `cleanUpFinished` is logged, counted
+  (`fsm.run.cleanup.failures`) and left to what repairs a crash there.
 - `coordinate.go` — the lease-coordinated background loop (`leaseCoordinator`): heartbeat
   (extend leases, sweep for lost leases and cancels), jittered claim pass, event-driven wakeups.
 - `eventbus.go` — `EventPublisher`/`EventSubscriber`/`EventBus`, the protobuf `fsmv1.RunEvent`
@@ -107,6 +110,10 @@ backend's distributed-execution design is the active work.
   standing. Nil means none supplied: `marshalResponse` is the one place a response is encoded and
   never returns nil. Test a response for nil, never for length, and in a test never with
   `bytes.Equal` alone (`sameResponse`).
+  An append that finds the run finished under another event (`errRunSettled`) stops the run like a
+  lost lease does, in `retry`, `canceller` and `execute`: no retry, no outcome, no run metric. On
+  the object backend the losing FINISH also gives up its lease and roster entry (`endSettled`,
+  objstore_lease.go).
 - `repeat.go` — `RepeatWhile`: a repeated transition's predicate is a gate inside retry and
   outside the caller's interceptors; the run loop iterates it (`iterate`), each
   iteration's COMPLETE carries `iterations_completed`, a RepeatDone records a COMPLETE with zero

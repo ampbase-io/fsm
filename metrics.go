@@ -24,6 +24,15 @@ const (
 	attrCASKind        = attribute.Key("fsm.cas.kind")
 	attrLeaseResult    = attribute.Key("fsm.lease.result")
 	attrQueue          = attribute.Key("fsm.queue")
+	attrCleanupStep    = attribute.Key("fsm.cleanup.step")
+)
+
+// The steps of a finished run's cleanup, as fsm.cleanup.step reports the one that failed.
+const (
+	cleanupLock           = "lock"
+	cleanupCancelSentinel = "cancel_sentinel"
+	cleanupHistory        = "history"
+	cleanupQueueSlot      = "queue_slot"
 )
 
 // Bucket advice for a consumer whose SDK has no View for these histograms. A transition can run
@@ -47,6 +56,7 @@ type instruments struct {
 	leaseRenewals   metric.Int64Counter
 	depth           metric.Int64Gauge
 	queueCommits    metric.Int64Counter
+	cleanupFailures metric.Int64Counter
 }
 
 func newInstruments(meter metric.Meter) (*instruments, error) {
@@ -74,6 +84,7 @@ func newInstruments(meter metric.Meter) (*instruments, error) {
 		leaseRenewals:      counter("fsm.lease.renewals", "{renewal}", "Lease renewal outcomes, by result."),
 		depth:              depth,
 		queueCommits:       counter("fsm.queue.commits", "{commit}", "Successful queue-roster CAS writes, by queue."),
+		cleanupFailures:    counter("fsm.run.cleanup.failures", "{failure}", "Cleanup steps that failed after a run finished, by step."),
 	}
 	return i, errors.Join(errs...)
 }
@@ -153,6 +164,11 @@ func (i *instruments) queueDepth(ctx context.Context, queue string, n int) {
 
 func (i *instruments) queueCommit(ctx context.Context, queue string) {
 	i.queueCommits.Add(ctx, 1, metric.WithAttributes(attrQueue.String(queue)))
+}
+
+// cleanupFailure counts a step of a finished run's cleanup that failed and was left to repair.
+func (i *instruments) cleanupFailure(ctx context.Context, step string) {
+	i.cleanupFailures.Add(ctx, 1, metric.WithAttributes(attrCleanupStep.String(step)))
 }
 
 // storageOutcome classifies a raw object storage error into the operation histogram's outcome
