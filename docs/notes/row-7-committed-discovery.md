@@ -83,6 +83,7 @@ Both have empty bodies. Everything a reader needs is in the key.
 | Answer | Query | Claim scan |
 |---|---|---|
 | Listing fails | Error | Error |
+| A 200 that is not a page of this listing, by PR 92's `usablePage` | **Error**, now for every listing | Error |
 | Page marked truncated with no continuation token, or with the token it was asked with | **Error.** The SDK's paginator ends the listing silently on the first and loops on the second | Error |
 | A listed key that does not parse | **Error**, naming the key | Log, skip |
 | Lock gone since the listing | Skip: its run finished, and its entry is in the listing that follows | Skip |
