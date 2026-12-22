@@ -177,7 +177,9 @@ func TestAbortedStartIsNoRun(t *testing.T) {
 						t.Errorf("%s = %v, %v; want nothing", q.name, got, err)
 					}
 				}
-				if err := h.self.WaitRun(ctx, run.StartVersion); !errors.Is(err, ErrStartAborted) || errors.Is(err, ErrFsmNotFound) {
+				waitCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+				defer cancel()
+				if err := h.self.WaitRun(waitCtx, run.StartVersion); !errors.Is(err, ErrStartAborted) || errors.Is(err, ErrFsmNotFound) {
 					t.Errorf("WaitRun = %v, want ErrStartAborted", err)
 				}
 				for name, ask := range map[string]func() error{
@@ -615,7 +617,9 @@ func TestArchivePassCollectsAnAbort(t *testing.T) {
 			if len(h.markers()) != 0 {
 				t.Errorf("the markers are %q", h.markers())
 			}
-			if err := h.self.WaitRun(ctx, run.StartVersion); !errors.Is(err, ErrStartAborted) {
+			waitCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			defer cancel()
+			if err := h.self.WaitRun(waitCtx, run.StartVersion); !errors.Is(err, ErrStartAborted) {
 				t.Errorf("WaitRun = %v once collected, want ErrStartAborted", err)
 			}
 		})
@@ -702,7 +706,9 @@ func TestAbortedStartOverRPC(t *testing.T) {
 	h.storeRecord(run, abortRecordOf(run))
 	m := h.manager("rpc", func(cfg *ObjectStorageConfig) {})
 
-	_, err := (&adminServer{m: m}).Wait(context.Background(), connect.NewRequest(&fsmv1.WaitRequest{Version: run.StartVersion.String()}))
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_, err := (&adminServer{m: m}).Wait(ctx, connect.NewRequest(&fsmv1.WaitRequest{Version: run.StartVersion.String()}))
 	if connect.CodeOf(err) != connect.CodeAborted {
 		t.Errorf("Wait = %v, want aborted", err)
 	}
