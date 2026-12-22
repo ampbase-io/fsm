@@ -90,6 +90,14 @@ backend's distributed-execution design is the active work.
   and drops only an incomplete row. A missing row is never the evidence — `ForgetRun` leaves one
   for a run whose start is still to dispatch it. `Active` holds the index writer across its scan,
   so it cannot seed a row for a run that finished meanwhile.
+  A slice bbolt hands out is valid only inside its transaction: `bytes.Clone` one that leaves it. The
+  archive loop spans two databases, so it deletes a run's records only after the history transaction
+  that holds the run has committed (`runArchive`); a run it could not write stays whole. So does one
+  whose ARCHIVE entry, FINISH event or record is another run's (`archivedRun`, `checkHistory`,
+  `errRecordMismatch`): what is deleted is what the run's own entry names, no record is written over,
+  and `History` and `RunResult` answer the error. Read a record only through `recordedHistory`.
+  An id or action may hold the key separator, so another run's events can sort among a run's own and share its
+  prefix: walk a run's events only through `runEvents`, which yields the prefix and one event version, nothing longer.
 - `objstore_store.go` / `objstore_lease.go` / `objstore_cancel.go` / `objstore.go` — the object
   backend: Append + queries + WaitRun; leases and `lease_epoch` fencing (a run that failed to
   resume keeps a `leaseReleasing` slot, which `reserveClaim` refuses until a timer clears it —
@@ -110,6 +118,11 @@ backend's distributed-execution design is the active work.
   Once a FINISH commits, nothing after it returns an error to the finisher, whose retry would run
   the finalizers again: a failed step of `cleanUpFinished` is logged, counted
   (`fsm.run.cleanup.failures`) and left to what repairs a crash there.
+  An archived run's compact record (`manifestArchived`, status `ARCHIVED`) is a manifest with only
+  the run's identity, `queue` and `exclusive` (they decide its lock key), outcome, end event key and
+  completion time. Nothing writes one yet, and every reader accepts it: it is terminal, never
+  reaped, `checkFence` answers it `errRunSettled` before looking for an owner, it is nobody's win to
+  confirm (`reconcileFinish`), and what it leaves out is in history or nowhere.
 - `objstore_format.go` — the storage format check, `openFormat`: `newObjectStore` calls it once,
   before the first goroutine and any other write, so a refused store leaves nothing behind (keep
   anything that writes or spawns after it). One GET when there is a record; an empty prefix is
@@ -146,7 +159,9 @@ backend's distributed-execution design is the active work.
   A run's response is the last one a transition supplied: the COMPLETE event's `response` carries
   presence (`optional bytes`), as does the manifest's `latest_response`, so a response that
   marshals to no bytes replaces an earlier one and a transition that supplies none leaves it
-  standing. Nil means none supplied: `marshalResponse` is the one place a response is encoded and
+  standing. The finisher puts it on every FINISH, a halted run's included, and the FINISH CAS copies
+  it to the manifest, so `RunResult` and `History` answer the same before and after archival; a
+  response returned together with the halting error is not recorded. Nil means none supplied: `marshalResponse` is the one place a response is encoded and
   never returns nil. Test a response for nil, never for length, and in a test never with
   `bytes.Equal` alone (`sameResponse`).
   An append that finds the run finished under another event (`errRunSettled`) stops the run like a
