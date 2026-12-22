@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -423,5 +425,86 @@ func TestArchiveDisabledStartsNoLoop(t *testing.T) {
 	// Close must not block waiting on a loop that never started.
 	if err := s.Close(); err != nil {
 		t.Fatalf("Close failed: %v", err)
+	}
+}
+
+// TestHistoryDuringArchival verifies History finds a run whose record the archive loop writes
+// between History's reads: the first read is before the repair, and what the fallback then looks
+// for has already been reaped.
+func TestHistoryDuringArchival(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// parked is the fallback read held until the archive pass has finished.
+		parked func(s *objectStore, manifest *fsmv1.RunManifest, version ulid.ULID) string
+	}{
+		{name: "manifest already reaped", parked: func(s *objectStore, _ *fsmv1.RunManifest, version ulid.ULID) string {
+			return s.manifestKey(version)
+		}},
+		{name: "finish event already reaped", parked: func(_ *objectStore, manifest *fsmv1.RunManifest, _ ulid.ULID) string {
+			return string(manifest.GetEndEventKey())
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newLeaseHarness(t)
+			s := h.store("node-a", 10*time.Second)
+			ctx := context.Background()
+
+			// A run past retention whose finish never wrote its history record.
+			run := startRun(t, s, "arch-history-race")
+			finishRun(t, s, run)
+			ageRun(t, s, run.StartVersion, pastRetention)
+			date := ulid.Time(run.StartVersion.Time()).Format(time.DateOnly)
+			if err := s.deleteObject(ctx, s.historyKey(date, run.StartVersion)); err != nil {
+				t.Fatalf("failed to delete the history record: %v", err)
+			}
+
+			// Only the reader's request parks: the pass that follows reads the same key.
+			key := tc.parked(s, mustManifest(t, s, run.StartVersion), run.StartVersion)
+			var parked atomic.Bool
+			held := h.s3.Hold(func(r *http.Request) bool {
+				return r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, key) && parked.CompareAndSwap(false, true)
+			})
+			defer held.Release()
+
+			type answer struct {
+				history *fsmv1.HistoryEvent
+				err     error
+			}
+			answered := make(chan answer, 1)
+			go func() {
+				he, err := s.History(ctx, run.StartVersion)
+				answered <- answer{he, err}
+			}()
+			within(t, held.Arrived(), 5*time.Second, "the fallback read")
+
+			s.runArchive(ctx)
+			if !objectGone(t, s, s.manifestKey(run.StartVersion)) {
+				t.Fatal("expected the pass to reap the run")
+			}
+			held.Release()
+
+			got := <-answered
+			if got.err != nil {
+				t.Fatalf("History = %v, want the record the pass wrote", got.err)
+			}
+			if typ := got.history.GetLastEvent().GetType(); typ != fsmv1.EventType_EVENT_TYPE_FINISH {
+				t.Fatalf("the record ends in %v, want the run's FINISH", typ)
+			}
+		})
+	}
+}
+
+// TestHistoryOfUnknownRun verifies a run no record of which exists is still not found, and what
+// that answer costs.
+func TestHistoryOfUnknownRun(t *testing.T) {
+	h := newLeaseHarness(t)
+	s := h.store("node-a", 10*time.Second)
+
+	before := h.s3.ConsistentReads() + h.s3.NonConsistentReads()
+	if _, err := s.History(context.Background(), ulid.Make()); !errors.Is(err, ErrFsmNotFound) {
+		t.Fatalf("History = %v, want ErrFsmNotFound", err)
+	}
+	if got := h.s3.ConsistentReads() + h.s3.NonConsistentReads() - before; got != 3 {
+		t.Fatalf("the answer took %d reads, want 3: the record, the manifest, the record again", got)
 	}
 }

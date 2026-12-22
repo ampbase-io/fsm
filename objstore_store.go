@@ -1218,13 +1218,23 @@ func (s *objectStore) localFinish(version ulid.ULID) (RunErr, finishState) {
 // terminal manifest.
 func (s *objectStore) History(ctx context.Context, runVersion ulid.ULID) (*fsmv1.HistoryEvent, error) {
 	history, err := s.readHistory(ctx, runVersion)
-	switch {
-	case errors.Is(err, ErrFsmNotFound):
-		return s.terminalHistory(ctx, runVersion)
-	case err != nil:
-		return nil, err
+	if !errors.Is(err, ErrFsmNotFound) {
+		return history, err
 	}
-	return history, nil
+
+	history, notFound := s.terminalHistory(ctx, runVersion)
+	if !errors.Is(notFound, ErrFsmNotFound) {
+		return history, notFound
+	}
+
+	// The archive loop writes a missing record before it deletes what the record is rebuilt from,
+	// so a run the fallback did not find may have been archived since the first read. Its record
+	// is durable by then, which makes this read conclusive.
+	history, err = s.readHistory(ctx, runVersion)
+	if errors.Is(err, ErrFsmNotFound) {
+		return nil, notFound
+	}
+	return history, err
 }
 
 // terminalHistory builds a run's history record from its terminal manifest and the FINISH event
