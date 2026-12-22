@@ -73,8 +73,8 @@ func (s *objectStore) lockResourcePrefix(resourceType, resourceID string) string
 	return s.key("locks", escapeSegment(resourceType), escapeSegment(resourceID)) + "/"
 }
 
-// errManifestUnusable reports an object under a run's version that is no record of it: it names
-// another run or none, or is in a state this version does not know. Reading it again finds the same,
+// errManifestUnusable reports an object under a run's version that is no record of it: it does not
+// parse, names another run or none, or is in a state this version does not know. Reading it again finds the same,
 // so it is told apart from a storage error.
 var errManifestUnusable = errors.New("unusable manifest")
 
@@ -89,7 +89,7 @@ func (s *objectStore) getManifest(ctx context.Context, runVersion ulid.ULID) (*f
 
 	var manifest fsmv1.RunManifest
 	if err := proto.Unmarshal(body, &manifest); err != nil {
-		return nil, "", fmt.Errorf("unmarshal manifest %s: %w", runVersion, err)
+		return nil, "", fmt.Errorf("%w: unmarshal %s: %w", errManifestUnusable, runVersion, err)
 	}
 	// An empty body parses, as a run in no state.
 	if recorded := string(manifest.GetRunVersion()); recorded != runVersion.String() {
@@ -1050,6 +1050,8 @@ func (s *objectStore) resolveLock(ctx context.Context, lockKey string) (*lockEnt
 		// Reading it again finds the same, so it must not keep the other runs from being claimed.
 		s.reportUnusableManifest(ctx, err, "key", lockKey)
 		return nil, nil
+	case errors.Is(err, errLockContradicted):
+		return nil, nil // reported
 	case errors.Is(err, errAbortUnfinished):
 		logger.ErrorContext(ctx, "failed to abort a start that never made its run", "error", err)
 		return nil, nil

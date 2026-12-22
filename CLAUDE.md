@@ -181,7 +181,8 @@ backend's distributed-execution design is the active work.
   START the lock is in the way of: past two lease timeouts with nothing under the version it aborts,
   **record, then marker, then the lock**, and whoever meets a lock over a record does the last two
   again. The marker is at the record's `completion_stamp`, never at the clock, so there is one.
-  Age is why an abort is tried and never the verdict: a refused create goes by what is stored.
+  It hands on a manifest only under the run's own lock (`checkLockOf`), since the scan takes the FSM
+  from the key: any other is a violation. Age is why an abort is tried and never the verdict: a refused create goes by what is stored.
   An abort that fails is logged by the scan and returned to the START. The archive pass deletes the
   START's events and link (`archiveAbort`); the record stays. `claimable` names the states a claim
   takes a run in (`runnable`): never write that as the states it does not.

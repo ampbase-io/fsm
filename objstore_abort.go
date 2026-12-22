@@ -77,7 +77,8 @@ func (s *objectStore) startOverdue(version ulid.ULID) bool {
 // settleHolder resolves the run a lock names, for the two that act on a lock they did not take: the
 // claim scan, and a START the lock is in the way of. A START that never committed is aborted once
 // overdue, and an abort found under the lock is finished, so nil with no error means the lock is
-// free. ErrFsmNotFound is a START that may still commit.
+// free. ErrFsmNotFound is a START that may still commit. A lock that is not the run's own resolves
+// nothing, whatever became of the run.
 func (s *objectStore) settleHolder(ctx context.Context, hold lockHold) (*fsmv1.RunManifest, error) {
 	manifest, _, err := s.getManifest(ctx, hold.version)
 	if errors.Is(err, ErrFsmNotFound) && s.startOverdue(hold.version) {
@@ -86,7 +87,14 @@ func (s *objectStore) settleHolder(ctx context.Context, hold lockHold) (*fsmv1.R
 	if aborted, ok := errors.AsType[*startAborted](err); ok {
 		return nil, s.finishAbort(ctx, hold, aborted.record)
 	}
-	return manifest, err
+	if err != nil {
+		return nil, err
+	}
+	if err := s.checkLockOf(hold, manifest); err != nil {
+		s.violation(ctx, violationLock, "resource lock is another run's, leaving it", "error", err, "key", hold.key)
+		return nil, err
+	}
+	return manifest, nil
 }
 
 // abortStart aborts the version of an overdue START nothing is stored under. It returns what the key

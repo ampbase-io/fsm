@@ -723,3 +723,105 @@ func TestAbortedStartOverRPC(t *testing.T) {
 		t.Errorf("a run set to follow the aborted one started: %t; it logged %s", ran, logs.String())
 	}
 }
+
+// TestLockOfAnotherResource covers a lock that names a run of another resource, action or queueing.
+// It is not that run's lock: a scan that went by it would run the FSM the key names over the other's
+// request, or free a resource because some other run has finished. It is reported and left, and costs
+// the scan no other run.
+func TestLockOfAnotherResource(t *testing.T) {
+	t.Parallel()
+	for name, change := range map[string]func(*Run){
+		"id":       func(r *Run) { r.ID = "victim" },
+		"action":   func(r *Run) { r.Action = "destroy" },
+		"queueing": func(r *Run) { r.Queue = "deploys" },
+	} {
+		for _, finished := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/finished=%t", name, finished), func(t *testing.T) {
+				t.Parallel()
+				h := newNodeHarness(t)
+				ctx := context.Background()
+				run := startRun(t, h.peer, "named")
+				if finished {
+					finishRun(t, h.peer, run)
+				}
+				other := run
+				change(&other)
+				key := h.peer.lockKey(other)
+				putLock(t, h.peer, key, run.StartVersion)
+				h.rewriteNode("peer", func(l *fsmv1.NodeLiveness) { l.Fenced = true })
+				if !finished { // so that nothing leads to the run but the wrong lock
+					if err := h.peer.deleteObject(ctx, h.peer.lockKey(run)); err != nil {
+						t.Fatal(err)
+					}
+				}
+				h.unowned("bystander")
+
+				claimed, err := h.self.claimRuns(ctx, []fsmKey{deployKey, {typeName: deployKey.typeName, action: "destroy"}})
+				if err != nil || len(claimed) != 1 || claimed[0].resource.active.GetResourceId() != "bystander" {
+					t.Errorf("claimed %v (%v), want the bystander alone", claimed, err)
+				}
+				if h.violations(violationLock) != 1 {
+					t.Errorf("%d violations reported, want 1", h.violations(violationLock))
+				}
+				if other.Queue == "" { // a queued START has a lock of its own
+					next := Run{ID: other.ID, StartVersion: ulid.Make(), Action: other.Action, TypeName: other.TypeName}
+					err := appendStartedWith(h.self, &next, unownedStart())
+					if _, running := errors.AsType[*AlreadyRunningError](err); err == nil || running || errors.Is(err, ErrStartAborted) {
+						t.Errorf("a START over it = %v, want an error that names no run", err)
+					}
+				}
+				if objectGone(t, h.peer, key) {
+					t.Error("the lock was deleted")
+				}
+			})
+		}
+	}
+}
+
+// TestUndecodableRecordCostsOnlyItsRuns puts bytes that do not parse in each record a claim pass
+// reads. The runs that depend on it are left, and every other is claimed.
+func TestUndecodableRecordCostsOnlyItsRuns(t *testing.T) {
+	t.Parallel()
+	for name, tc := range map[string]struct {
+		run func(t *testing.T, h *nodeHarness) (run Run, record string)
+	}{
+		"manifest": {func(_ *testing.T, h *nodeHarness) (Run, string) {
+			run := h.unowned("subject")
+			return run, h.peer.manifestKey(run.StartVersion)
+		}},
+		"lock": {func(_ *testing.T, h *nodeHarness) (Run, string) {
+			run := h.unowned("subject")
+			return run, h.peer.lockKey(run)
+		}},
+		"registration": {func(t *testing.T, h *nodeHarness) (Run, string) {
+			return startRun(t, h.peer, "subject"), h.peer.nodeKey("peer")
+		}},
+		"roster": {func(t *testing.T, h *nodeHarness) (Run, string) {
+			return startQueuedRun(t, h.peer, "subject", "deploys"), h.peer.queueKey("deploys")
+		}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			h := newNodeHarness(t)
+			run, record := tc.run(t, h)
+			h.unowned("bystander")
+			garbage := []byte("\xff\xff\xff")
+			if name == "roster" {
+				seed(t, h.s3, record, garbage)
+			} else {
+				h.replace(record, garbage)
+			}
+
+			claimed, err := h.self.claimRuns(context.Background(), []fsmKey{deployKey})
+			if err != nil || len(claimed) != 1 || claimed[0].resource.active.GetResourceId() != "bystander" {
+				t.Errorf("claimed %v (%v), want the bystander alone", claimed, err)
+			}
+			if owns(h.self, run.StartVersion) {
+				t.Error("the run was claimed")
+			}
+			if !slices.Equal(objectAt(t, h.s3, record), garbage) {
+				t.Error("the record was written over")
+			}
+		})
+	}
+}

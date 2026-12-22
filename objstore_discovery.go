@@ -156,10 +156,23 @@ func (s *objectStore) readLock(ctx context.Context, lockKey string) (*heldLock, 
 	case err != nil:
 		return nil, err
 	}
-	if want := s.lockKey(lockedRun(hold.version, manifest)); want != lockKey {
-		return nil, fmt.Errorf("resource lock %s names run %s, whose lock is %s", lockKey, hold.version, want)
+	if err := s.checkLockOf(hold, manifest); err != nil {
+		return nil, err
 	}
 	return &heldLock{action: hold.action, version: hold.version, manifest: manifest}, nil
+}
+
+// errLockContradicted reports a lock that names a run whose lock it is not.
+var errLockContradicted = errors.New("resource lock names a run of another")
+
+// checkLockOf refuses a lock that is not the one the manifest it leads to would have taken. Only the
+// run's own lock says anything of the resource, or of the FSM that runs it.
+func (s *objectStore) checkLockOf(hold lockHold, manifest *fsmv1.RunManifest) error {
+	want := s.lockKey(lockedRun(hold.version, manifest))
+	if want == hold.key {
+		return nil
+	}
+	return fmt.Errorf("%w: %s names run %s, whose lock is %s", errLockContradicted, hold.key, hold.version, want)
 }
 
 // lockHold is a resource lock as it was read: what its key says is locked, and the START its body
