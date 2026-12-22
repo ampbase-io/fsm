@@ -1224,21 +1224,27 @@ func (s *boltStore) RunResult(ctx context.Context, runVersion ulid.ULID) ([]byte
 }
 
 // unfinished reports whether an ACTIVE entry names the run. It reads them all, their keys being by
-// resource, and asks the database because a run waiting to be resumed is not in the index.
+// resource, and asks the database because a run waiting to be resumed is not in the index. An entry
+// that cannot be read may be the run's, so without a readable one that is, the answer is an error.
 func (s *boltStore) unfinished(version ulid.ULID) (bool, error) {
 	found := false
+	var unread error
 	err := s.db.View(func(tx *bbolt.Tx) error {
 		cursor := tx.Bucket(activeBucket).Cursor()
 		for k, v := cursor.First(); k != nil && !found; k, v = cursor.Next() {
 			var active fsmv1.ActiveEvent
 			if err := proto.Unmarshal(v, &active); err != nil {
-				return fmt.Errorf("unmarshal active event %s: %w", k, err)
+				unread = fmt.Errorf("unmarshal active event %s: %w", k, err)
+				continue
 			}
 			found = string(active.GetStartVersion()) == version.String()
 		}
 		return nil
 	})
-	return found, err
+	if err != nil || found {
+		return found, err
+	}
+	return false, unread
 }
 
 // responseFromHistory extracts a run's marshaled response from its history record. It takes

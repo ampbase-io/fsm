@@ -280,14 +280,10 @@ func testRunResultNotFound(t *testing.T, b *backend) {
 	}
 }
 
-// forgetful is a store whose runs' history expires between their outcome and their result.
+// forgetful is a store that knows how its runs ended and can no longer tell their results.
 type forgetful struct{ Store }
 
 func (forgetful) RunResult(context.Context, ulid.ULID) ([]byte, error) { return nil, ErrFsmNotFound }
-
-func (forgetful) History(context.Context, ulid.ULID) (*fsmv1.HistoryEvent, error) {
-	return nil, ErrFsmNotFound
-}
 
 // TestRPCWaitOutlivesTheResult verifies the RPC Wait still answers how a run ended when its result can
 // no longer be told.
@@ -321,7 +317,7 @@ func testRPCWaitOutlivesTheResult(t *testing.T, b *backend) {
 	if err != nil {
 		t.Fatalf("the RPC Wait: %v", err)
 	}
-	if resp.Msg.GetError() != "boom" || resp.Msg.GetHaltKind() != fsmv1.HaltKind_HALT_KIND_ABORT || resp.Msg.GetResult() != nil {
+	if resp.Msg.GetError() != "boom" || resp.Msg.GetErrorState() != "one" || resp.Msg.GetResult() != nil {
 		t.Errorf("the RPC Wait answered %v, want the halt and no result", resp.Msg)
 	}
 }
@@ -348,6 +344,19 @@ func TestRunResultBeforeTheFinish(t *testing.T) {
 	}
 	if result, err := s.RunResult(ctx, run.StartVersion); err != nil || result != nil {
 		t.Errorf("RunResult = %q, %v; want none and no error", result, err)
+	}
+
+	// Nor does another run's entry that cannot be read hide it, though it leaves an unknown run unsettled.
+	if err := s.db.Update(func(tx *bbolt.Tx) error {
+		return tx.Bucket(activeBucket).Put([]byte("a"), []byte("\xff"))
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if result, err := s.RunResult(ctx, run.StartVersion); err != nil || result != nil {
+		t.Errorf("beside a damaged entry RunResult = %q, %v; want none and no error", result, err)
+	}
+	if result, err := s.RunResult(ctx, ulid.Make()); err == nil || errors.Is(err, ErrFsmNotFound) {
+		t.Errorf("RunResult of an unknown run beside a damaged entry = %q, %v; want the failure to read it", result, err)
 	}
 
 	// Nor is one a restart, or a resume that failed, left out of the index.

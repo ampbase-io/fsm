@@ -125,7 +125,7 @@ func (s *adminServer) Wait(ctx context.Context, req *connect.Request[fsmv1.WaitR
 	}
 	// The halting state is on the record, not the error; only a halted run pays the read.
 	history, err := s.m.History(ctx, version)
-	if err != nil && !errors.Is(err, ErrFsmNotFound) {
+	if err != nil {
 		return nil, connect.NewError(connect.CodeInternal, err)
 	}
 	resp.Error = errorText(waitErr)
