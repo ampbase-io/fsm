@@ -181,7 +181,9 @@ backend's distributed-execution design is the active work.
   A run's response is the last one a transition supplied: the COMPLETE event's `response` carries
   presence (`optional bytes`), as does the manifest's `latest_response`, so a response that
   marshals to no bytes replaces an earlier one and a transition that supplies none leaves it
-  standing. Nil means none supplied: `marshalResponse` is the one place a response is encoded and
+  standing. The finisher puts it on every FINISH, a halted run's included, and the FINISH CAS copies
+  it to the manifest, so `RunResult` and `History` answer the same before and after archival; a
+  response returned together with the halting error is not recorded. Nil means none supplied: `marshalResponse` is the one place a response is encoded and
   never returns nil. Test a response for nil, never for length, and in a test never with
   `bytes.Equal` alone (`sameResponse`).
   An append that finds the run finished under another event (`errRunSettled`) stops the run like a

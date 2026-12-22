@@ -278,7 +278,7 @@ func TestArchiveKeepsWhatRunResultAnswers(t *testing.T) {
 		{"halted with none", nil, nil, boom, archiveCompacted},
 		{"halted after a response", []byte("w"), nil, boom, archiveWithheld},
 		{"halted after an empty response", []byte{}, nil, boom, archiveWithheld},
-		{"its manifest behind its FINISH", nil, []byte("w"), nil, archiveWithheld},
+		{"its manifest behind its FINISH", nil, []byte("w"), nil, archiveCompacted},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()

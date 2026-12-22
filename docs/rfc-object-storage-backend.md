@@ -271,7 +271,7 @@ For any node to resume a run mid-flight, the manifest must contain sufficient st
 
 - The serialized request resource (`resource` field from `ActiveEvent`)
 - The list of all transitions and which have completed (`transitions`, `completed_states`)
-- The latest response bytes (written into COMPLETE events, also cached in manifest)
+- The latest response bytes (written into COMPLETE events and the FINISH, also cached in manifest)
 - The retry count for the current transition
 - The error state if the run was halted
 
