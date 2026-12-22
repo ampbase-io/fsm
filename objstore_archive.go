@@ -221,7 +221,8 @@ func (s *objectStore) archiveRun(ctx context.Context, m archiveMarker) (archiveR
 	switch {
 	case errors.Is(err, ErrFsmNotFound):
 		return archiveMissing, fmt.Errorf("run %s has a marker and no manifest", m.version)
-	case errors.Is(err, errManifestMismatch):
+	case errors.Is(err, errManifestUnusable):
+		s.violation(ctx, violationOwnership, "a marked run's manifest is unusable, leaving it", "error", err, versionAttr(m.version))
 		return archiveUnknown, err
 	case err != nil:
 		return archiveFailed, err
