@@ -80,6 +80,9 @@ backend's distributed-execution design is the active work.
   and drops only an incomplete row. A missing row is never the evidence — `ForgetRun` leaves one
   for a run whose start is still to dispatch it. `Active` holds the index writer across its scan,
   so it cannot seed a row for a run that finished meanwhile.
+  A slice bbolt hands out is valid only inside its transaction: `bytes.Clone` one that leaves it. The
+  archive loop spans two databases, so it deletes a run's records only after the history transaction
+  that holds the run has committed (`runArchive`); a run it could not write stays whole.
 - `objstore_store.go` / `objstore_lease.go` / `objstore_cancel.go` / `objstore.go` — the object
   backend: Append + queries + WaitRun; leases and `lease_epoch` fencing (a run that failed to
   resume keeps a `leaseReleasing` slot, which `reserveClaim` refuses until a timer clears it —
