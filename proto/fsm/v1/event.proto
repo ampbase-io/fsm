@@ -52,8 +52,9 @@ message StateEvent {
   // response is the transition's marshaled response. It carries presence because an absent
   // response and an empty one differ: a transition that supplies none leaves the run's earlier
   // response standing, while one that supplies a response marshaling to no bytes (an empty
-  // protobuf message) replaces it. Records written before the field carried presence stored an
-  // empty response as absent and read as none supplied.
+  // protobuf message) replaces it. A FINISH carries the run's last response, whether the run
+  // succeeded or halted; one written by v0.1.x carries none for a halted run. Records written
+  // before the field carried presence stored an empty response as absent and read as none supplied.
   optional bytes response = 7;
 
   uint64 retry_count = 8;
@@ -125,6 +126,11 @@ message HistoryEvent {
   ActiveEvent active_event = 1;
 
   StateEvent last_event = 2;
+
+  // reconstructed is a record rebuilt from the run's manifest alone, because its FINISH event was
+  // gone before the record was written. It is the record that was lost, but for the signals the run
+  // left unread, which last_event does not have.
+  bool reconstructed = 3;
 }
 
 // RunEventKind is the bus-level category of a RunEvent. It classifies what the event is at the

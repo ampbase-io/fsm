@@ -272,7 +272,10 @@ cancel is not applied, and a run that holds its id goes on holding it.
 
 An id's finished runs, and a parent's finished children, are listed from the objects under
 `runs-by-resource/` and `runs-by-parent/`. The library never deletes them, and no S3 lifecycle rule
-may expire them. An id whose key there would exceed S3's 1,024 bytes is refused by `Start` with
+may expire them. The same goes for `runs/`, where an archived run leaves a compact record of how it
+ended, and for `archive-due/` and `events/`, which the archive pass empties itself: at least one node
+must run it (`ArchiveDisabled` unset). A rule on `history/` must keep objects for longer than
+`ArchiveRetention`. An id whose key under `runs-by-resource/` would exceed S3's 1,024 bytes is refused by `Start` with
 `fsm.ErrIDTooLong`; trying again with the same id is refused again.
 
 A run whose persisted request no longer decodes with the registered definition cannot be
@@ -402,6 +405,9 @@ come from the global tracer provider.
 | `fsm.lease.renewals` | counter | `fsm.lease.result` (`extended`, `lost`: the node's registration; `claimed`, `claim_lost`: a run) |
 | `fsm.queue.depth` | gauge | `fsm.queue` |
 | `fsm.queue.commits` | counter | `fsm.queue` |
+| `fsm.archive.markers` | counter | `fsm.archive.result` (`compacted`, `redundant`, `live`, `contended`, `missing`, `unknown`, `failed`) |
+| `fsm.archive.oldest_due` (s) | gauge | |
+| `fsm.archive.reconstructed` | counter | |
 | `fsm.queue.unadmitted` | gauge | `fsm.queue` |
 | `fsm.queue.admissions.lost` | counter | `fsm.queue` |
 | `fsm.queue.readmissions.refused` | counter | `fsm.queue` |
@@ -415,6 +421,19 @@ On the object backend a run is finished once its manifest says so. What follows 
 lock and cancel sentinel, writing its history record, freeing its queue slot — cannot fail the
 run: a step that fails is logged, counted in `fsm.run.cleanup.failures`, and repaired later by the
 same passes that repair a crash at that point.
+
+The object backend's archive pass counts every marker of a finished run that is past
+`ArchiveRetention` by what it made of it. `compacted` is a run archived; `redundant` a marker that
+was no longer needed. The rest stay and are visited again: `live` and `contended` settle by
+themselves, and `missing`, `unknown` and `failed` are logged as errors. `fsm.archive.oldest_due` is how long the
+oldest marker has been due; one that keeps growing means the pass is behind, or cannot process it.
+
+A finished run that lost both its history record and its FINISH event answers `History` with
+`fsm.ErrHistoryUnavailable` (`FailedPrecondition` over the RPC); `Wait` and `RunResult` still answer.
+Once the run is past `ArchiveRetention` the pass rebuilds the record from the manifest, marks it
+`reconstructed`, and counts it in `fsm.archive.reconstructed`. How the run ended, and its response,
+are exact in it; the list of signals the run left unread is lost. Nothing in the library loses an
+event early, so a count here points at a lifecycle rule or a delete from outside.
 
 A transition can run for hours, so the duration histograms carry explicit bucket advice up to
 4 h for an SDK with no View. The recommended configuration is a base-2 exponential histogram,

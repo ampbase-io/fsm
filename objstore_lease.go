@@ -199,8 +199,12 @@ func (s *objectStore) advanceLocked(token *acquisition, ev leaseEvent) bool {
 // over fails this check on every manifest CAS, no matter what its local clock believes. So does one
 // whose manifest is no longer valid, of another storage generation say: its owner may not write over
 // it any more than a claim may, and gives the run up. No node takes it until an operator repairs it.
-// A finished run is not asked: nobody writes over one, and what it records of its end stands.
+// A finished run is not asked: nobody writes over one, and what it records of its end stands. An
+// archived run's compact record has no owner to compare either, and that the run finished is the answer.
 func (s *objectStore) checkFence(m *fsmv1.RunManifest, token *acquisition) error {
+	if manifestArchived(m) {
+		return errRunSettled
+	}
 	if !manifestTerminal(m) {
 		if err := checkOwnership(token.version, m); err != nil {
 			return fmt.Errorf("%w: %w", ErrLeaseLost, err)

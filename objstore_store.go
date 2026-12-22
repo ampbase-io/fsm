@@ -1,6 +1,7 @@
 package fsm
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -30,7 +31,7 @@ func (s *objectStore) manifestKey(runVersion ulid.ULID) string {
 	return s.key("runs", runVersion.String())
 }
 
-// runsPrefix lists every run manifest; the archive loop scans it for completed runs to reclaim.
+// runsPrefix is where every run manifest and compact record is.
 func (s *objectStore) runsPrefix() string {
 	return s.key("runs") + "/"
 }
@@ -692,8 +693,8 @@ func (s *objectStore) appendFinish(ctx context.Context, run Run, event *fsmv1.St
 	}
 	switch {
 	case errors.Is(err, ErrFsmNotFound):
-		// Only a finished run's manifest is ever deleted, by the archive loop, and this FINISH is
-		// not known to be the one that finished it.
+		// Nothing here deletes a manifest: the loop leaves a compact record in its place. Whatever
+		// removed this one, the FINISH is not known to have ended the run.
 		s.logger.WarnContext(ctx, "manifest not found for finish event", versionAttr(run.StartVersion))
 		decided()
 		s.endSettled(ctx, token)
@@ -741,18 +742,22 @@ func (s *objectStore) unrecordable(ctx context.Context, run Run, event *fsmv1.St
 	return fmt.Errorf("%w: finish not recordable: %w", ErrLeaseLost, cause)
 }
 
-// commitFinish writes the FINISH event and the run's resource entry, then flips the manifest to
-// terminal under the fence. Both writes are acknowledged before the flip, so a finished run always
-// has its entry; if either fails, the flip is not sent. An entry whose FINISH is then refused names
-// a run that is still live, which a reader finds by its lock as well.
+// commitFinish writes the FINISH event, the run's resource entry and its archive marker, then flips
+// the manifest to terminal under the fence. All three are acknowledged before the flip, so a
+// finished run always has them; if any fails, the flip is not sent. An entry whose FINISH is then
+// refused names a run that is still live, which a reader finds by its lock as well, and a marker
+// whose FINISH is refused is dropped by the archive pass once the run finishes another way.
 //
 // It returns the terminal manifest when this event is the one that settled the run, whether this
 // call's write did it or an earlier send of the same write.
 func (s *objectStore) commitFinish(ctx context.Context, run Run, token *acquisition, event *fsmv1.StateEvent, eventKey string, eventBytes []byte) (*fsmv1.RunManifest, error) {
 	entryKey := s.runEntryKey(event.GetResourceType(), event.GetId(), event.GetAction(), run.StartVersion)
+	// Taken once, outside the CAS's retries: the marker and the manifest must name the same second.
+	stamp := time.Now().Unix()
 	if err := together(
 		func() error { return s.putIdempotent(ctx, eventKey, eventBytes) },
 		func() error { return s.putIdempotent(ctx, entryKey, nil) },
+		func() error { return s.putIdempotent(ctx, s.archiveDueKey(stamp, run.StartVersion), nil) },
 	); err != nil {
 		return nil, err
 	}
@@ -776,14 +781,13 @@ func (s *objectStore) commitFinish(ctx context.Context, run Run, token *acquisit
 		m.EndEventKey = []byte(eventKey)
 		m.LatestEventKey = []byte(eventKey)
 		m.EventCount++
-		// The retention clock the archive loop reads. Set once at the flip to terminal, never
-		// moved by a later CAS (see completed_at in manifest.proto).
-		if m.CompletedAt == 0 {
-			m.CompletedAt = time.Now().Unix()
+		m.CompletionStamp = stamp
+		m.FinalState = event.GetState()
+		// The last COMPLETE may have failed to record its response here, which a run survives, so
+		// the FINISH has the last word on what RunResult answers.
+		if event.GetResponse() != nil {
+			m.LatestResponse = event.GetResponse()
 		}
-		// LatestResponse is not set here: the last transition's COMPLETE already materialized it
-		// (appendMidRun), so RunResult reads it from the terminal manifest, race-free and
-		// cross-node. The FINISH event still carries that same response for the history record.
 		if run.fsmErr.Err != nil {
 			recordOutcome(m, event)
 		}
@@ -834,7 +838,9 @@ func (s *objectStore) reconcileFinish(ctx context.Context, run Run, token *acqui
 
 	rel := s.settledAfter(ctx, run, token)
 	settled := rel.settled
-	won := settled != nil && string(settled.GetEndEventKey()) == eventKey
+	// A compact record names the winning event too, but the winner's cleanup is long done by then
+	// and cannot be repeated from a record without the run's resource, options and transitions.
+	won := settled != nil && !manifestArchived(settled) && string(settled.GetEndEventKey()) == eventKey
 	switch {
 	case rel.began && won:
 		s.advance(token, releaseEnded)
@@ -978,10 +984,56 @@ func historyFromManifest(m *fsmv1.RunManifest, finishEvent *fsmv1.StateEvent) *f
 	}
 }
 
+// checkHistoryOf refuses a history record that checkHistory passed and that does not tell what the
+// finished run's manifest, or its compact record, tells.
+func checkHistoryOf(m *fsmv1.RunManifest, he *fsmv1.HistoryEvent) error {
+	if !bytes.Equal(he.GetActiveEvent().GetEndEvent(), m.GetEndEventKey()) {
+		return fmt.Errorf("%w: history of %s is of the finish %q", errRecordMismatch, m.GetRunVersion(), he.GetActiveEvent().GetEndEvent())
+	}
+	return checkFinishOf(m, he.GetLastEvent())
+}
+
+// checkFinishOf refuses an event that is not the FINISH of the manifest's run, ending as it did.
+func checkFinishOf(m *fsmv1.RunManifest, event *fsmv1.StateEvent) error {
+	switch {
+	case event.GetType() != fsmv1.EventType_EVENT_TYPE_FINISH:
+		return fmt.Errorf("%w: event of %s is of type %s", errRecordMismatch, m.GetRunVersion(), event.GetType())
+	case !bytes.Equal(event.GetRunVersion(), m.GetRunVersion()),
+		event.GetResourceType() != m.GetResourceType(),
+		event.GetId() != m.GetResourceId(),
+		event.GetAction() != m.GetAction():
+		return fmt.Errorf("%w: finish event of %s names another run", errRecordMismatch, m.GetRunVersion())
+	case event.GetError() != m.GetError(),
+		event.GetHaltKind() != m.GetHaltKind(),
+		event.GetErrorState() != m.GetErrorState():
+		return fmt.Errorf("%w: finish event of %s records another outcome", errRecordMismatch, m.GetRunVersion())
+	case !manifestArchived(m) && event.GetState() != m.GetFinalState():
+		// As with the response below, the compact record keeps none.
+		return fmt.Errorf("%w: finish event of %s records another final state", errRecordMismatch, m.GetRunVersion())
+	case !manifestArchived(m) && !sameResponse(event.GetResponse(), m.GetLatestResponse()):
+		// A FINISH leaves its response in the manifest; the compact record keeps none.
+		return fmt.Errorf("%w: finish event of %s records another response", errRecordMismatch, m.GetRunVersion())
+	}
+	return nil
+}
+
+// sameResponse reports whether two recorded responses are the same, telling an empty response from
+// none, which bytes.Equal does not.
+func sameResponse(got, want []byte) bool {
+	return (got == nil) == (want == nil) && bytes.Equal(got, want)
+}
+
 // manifestTerminal reports whether the manifest records a run that will make no further
 // progress.
 func manifestTerminal(m *fsmv1.RunManifest) bool {
 	return m.GetStatus() == fsmv1.RunState_RUN_STATE_COMPLETE || m.GetStatus() == fsmv1.RunState_RUN_STATE_ARCHIVED
+}
+
+// manifestArchived reports whether the manifest is an archived run's compact record: its identity,
+// lock options, outcome and end event key, and nothing else. The record is written once the run's
+// history is durable, so whatever it leaves out is in history or nowhere.
+func manifestArchived(m *fsmv1.RunManifest) bool {
+	return m.GetStatus() == fsmv1.RunState_RUN_STATE_ARCHIVED
 }
 
 // admissionQueue returns the queue whose cluster-wide capacity gates this run, or "" when the run
@@ -1416,16 +1468,17 @@ func (s *objectStore) localFinish(version ulid.ULID) (RunErr, finishState) {
 // History returns the terminal record for a completed run, on any node, from the moment the run
 // is observably terminal. The history object is written after the manifest flip every waiter is
 // released at, so a run without one is not yet archived, not unknown, and is answered from its
-// terminal manifest.
+// terminal manifest. If the event it is answered with is gone as well, the error is
+// ErrHistoryUnavailable until the archive pass rebuilds the record.
 func (s *objectStore) History(ctx context.Context, runVersion ulid.ULID) (*fsmv1.HistoryEvent, error) {
 	history, err := s.readHistory(ctx, runVersion)
 	if !errors.Is(err, ErrFsmNotFound) {
 		return history, err
 	}
 
-	history, notFound := s.terminalHistory(ctx, runVersion)
-	if !errors.Is(notFound, ErrFsmNotFound) {
-		return history, notFound
+	history, missing := s.terminalHistory(ctx, runVersion)
+	if !errors.Is(missing, ErrFsmNotFound) && !errors.Is(missing, ErrHistoryUnavailable) {
+		return history, missing
 	}
 
 	// The archive loop writes a missing record before it deletes what the record is rebuilt from,
@@ -1433,7 +1486,7 @@ func (s *objectStore) History(ctx context.Context, runVersion ulid.ULID) (*fsmv1
 	// is durable by then, which makes this read conclusive.
 	history, err = s.readHistory(ctx, runVersion)
 	if errors.Is(err, ErrFsmNotFound) {
-		return nil, notFound
+		return nil, missing
 	}
 	return history, err
 }
@@ -1451,29 +1504,52 @@ func (s *objectStore) terminalHistory(ctx context.Context, runVersion ulid.ULID)
 	case err != nil:
 		return nil, err
 	}
-	if !manifestTerminal(manifest) {
+	if !manifestTerminal(manifest) || manifestArchived(manifest) {
 		return nil, notFound
 	}
 
 	finishEvent, err := s.finishEventFromManifest(ctx, manifest)
-	if err != nil {
+	switch {
+	case errors.Is(err, errKeyAbsent):
+		return nil, fmt.Errorf("%w: run %s has neither a history record nor its finish event", ErrHistoryUnavailable, runVersion)
+	case err != nil:
 		return nil, err
 	}
 	return historyFromManifest(manifest, finishEvent), nil
 }
 
 // RunResult returns the run's marshaled response. It reads the terminal manifest, whose
-// LatestResponse the last completed transition materialized — durable and cross-node the moment
-// WaitRun returns. A manifest already archived away falls back to the history record.
+// LatestResponse the FINISH settled — durable and cross-node the moment WaitRun returns. An
+// archived run's is in its history record.
 func (s *objectStore) RunResult(ctx context.Context, runVersion ulid.ULID) ([]byte, error) {
 	switch manifest, _, err := s.getManifest(ctx, runVersion); {
 	case errors.Is(err, ErrFsmNotFound):
-		// Manifest archived away: the history record holds the same finish response.
+		// No manifest: the run's history record, if there is one, is all there is of it.
 		return responseFromHistory(s.History(ctx, runVersion))
 	case err != nil:
 		return nil, err
+	case manifestArchived(manifest):
+		return responseFromHistory(s.readHistoryOf(ctx, runVersion, manifest))
 	default:
 		return manifest.GetLatestResponse(), nil
+	}
+}
+
+// recordedOutcome reads a finished run's outcome off its manifest, which holds it for as long as
+// the manifest or its compact record is there; history is the operator's to expire.
+func (s *objectStore) recordedOutcome(ctx context.Context, runVersion ulid.ULID) (RunErr, error) {
+	// What this process finished itself it knows for longer than storage may, as WaitRun does.
+	if runErr, state := s.localFinish(runVersion); state == finishDone {
+		return runErr, nil
+	}
+
+	switch manifest, _, err := s.getManifest(ctx, runVersion); {
+	case errors.Is(err, ErrFsmNotFound):
+		return historyRunErr(ctx, s, runVersion)
+	case err != nil:
+		return RunErr{}, err
+	default:
+		return recordedRunErr(manifest), nil
 	}
 }
 

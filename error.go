@@ -20,6 +20,12 @@ var (
 	// run records nothing and resumes where it left off on the next start or claim.
 	ErrShutdown = errors.New("manager shutting down")
 
+	// ErrHistoryUnavailable reports a finished run whose history cannot be read yet: neither its
+	// history record nor the event the record is written from exists. The archive pass rebuilds the
+	// record from what is left once the run is past ArchiveRetention. The run is known, and Wait and
+	// RunResult answer for it meanwhile.
+	ErrHistoryUnavailable = errors.New("history unavailable")
+
 	// ErrStorageFormat reports that New refused an object storage prefix: it is on a storage format
 	// this version does not run, part way through a migration, or holds objects and no format record.
 	// Trying again finds the same, where an error from New that is not this one may be storage that

@@ -310,7 +310,7 @@ func (s *objectStore) newestEntries(ctx context.Context, resourceType, resourceI
 
 		unusable error
 	)
-	err := s.listPages(ctx, prefix, pageSize, func(page []s3types.Object) bool {
+	err := s.listPages(ctx, prefix, "", pageSize, func(page []s3types.Object) bool {
 		for _, object := range page {
 			key := aws.ToString(object.Key)
 			if key <= last {
