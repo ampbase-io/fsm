@@ -226,7 +226,8 @@ State is persisted through a `Store` interface with two implementations, selecte
 (exactly one must be set):
 
 - **BoltDB** (`DBPath`): local on-disk persistence, the default choice for single-node
-  deployments.
+  deployments. An FSM whose action or request type name holds a `#` does not build on it, because
+  its keys could not tell that FSM's runs from another's. Run ids may hold one.
 - **Object storage** (`ObjectStorage`): S3-compatible persistence (e.g.
   [Tigris](https://www.tigrisdata.com)) with no local disk dependency, using conditional writes
   for coordination. See `docs/rfc-object-storage-backend.md` for the design; cluster

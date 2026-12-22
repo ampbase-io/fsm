@@ -3,8 +3,9 @@ package fsm
 import (
 	"context"
 	"errors"
-	"maps"
+	"fmt"
 	"slices"
+	"strings"
 	"testing"
 
 	fsmv1 "github.com/ampbase-io/fsm/gen/fsm/v1"
@@ -103,34 +104,133 @@ func TestBoltResume_FoldsItsOwnEventsAlone(t *testing.T) {
 	}
 }
 
-// TestBoltActiveKey_SharedBySeparator pins a known gap: the ACTIVE key joins type, id and action, so
-// id "a#b" with action "c" and id "a" with action "b#c" have one key. The second start is refused as
-// if the first were its own; nothing of the first run changes.
-func TestBoltActiveKey_SharedBySeparator(t *testing.T) {
-	ctx := context.Background()
-	s := boltStoreOf(t)
-	start := func(id, action string) (Run, error) {
-		run := Run{ID: id, StartVersion: ulid.Make(), Action: action, TypeName: "orderReq"}
-		_, err := s.Start(ctx, run, &fsmv1.StateEvent{
-			Type: fsmv1.EventType_EVENT_TYPE_START, Id: id, ResourceType: run.TypeName, Action: action, State: "created",
-		}, &startRecord{Transitions: []string{"created", "done"}})
-		return run, err
+// TestBoltKeys_TellRunsApart builds the keys of every combination of awkward names. While no type or
+// action holds the separator, no two runs share an ACTIVE key or an event prefix, whatever their ids.
+func TestBoltKeys_TellRunsApart(t *testing.T) {
+	versions := []ulid.ULID{ulid.Make(), ulid.Make()}
+	zero := ulid.ULID{}.String()
+	names := []string{"", "a", versions[0].String(), zero}
+	ids := []string{""}
+	for _, part := range []string{"#", "a", versions[0].String(), zero} {
+		for _, id := range slices.Clone(ids) {
+			ids = append(ids, id+part, part+id, "#"+id+part, id+part+"#", part+"#"+id)
+		}
+		slices.Sort(ids)
+		ids = slices.Compact(ids)
 	}
-	first, err := start("a#b", "c")
+
+	// shared returns the names of two runs that have a key in common, if any two do.
+	shared := func(types, actions, ids []string) (one, other string) {
+		owners := map[string]string{}
+		claim := func(key []byte, owner string) {
+			if held, ok := owners[string(key)]; ok && held != owner {
+				one, other = held, owner
+			}
+			owners[string(key)] = owner
+		}
+		for _, id := range ids {
+			for _, action := range actions {
+				for _, version := range versions {
+					claim(eventPrefix(id, action, versionBytes(version)), fmt.Sprintf("events of %q %q %s", id, action, version))
+				}
+				for _, typeName := range types {
+					for _, run := range []Run{{}, {StartVersion: versions[0], Queue: "q"}, {StartVersion: versions[1], Queue: "q"}} {
+						run.TypeName, run.ID, run.Action = typeName, id, action
+						key, err := activeKey(run)
+						if err != nil {
+							t.Fatal(err)
+						}
+						claim(append([]byte("ACTIVE/"), key...), fmt.Sprintf("active %q %q %q %s", typeName, id, action, run.StartVersion))
+					}
+				}
+			}
+		}
+		return one, other
+	}
+
+	if one, other := shared(names, names, ids); one != "" {
+		t.Errorf("one key for %s and %s", one, other)
+	}
+	// The search does find the collisions a separator makes.
+	few := []string{"a", "b", "a#b", "b#a"}
+	if one, _ := shared([]string{"a"}, few, few); one == "" {
+		t.Error("no shared key found with a separator in an action")
+	}
+	if one, _ := shared(few, []string{"a"}, few); one == "" {
+		t.Error("no shared key found with a separator in a type")
+	}
+}
+
+type labeled[T any] struct{ Value T }
+
+// TestSeparatorInAnFSMsName: BoltDB refuses an FSM it could not tell from another, and the object
+// backend, which escapes every part of its keys, takes it.
+func TestSeparatorInAnFSMsName(t *testing.T) { runBackends(t, testSeparatorInAnFSMsName) }
+
+func testSeparatorInAnFSMsName(t *testing.T, b *backend) {
+	m, _ := b.newManager(nil)
+	ctx := context.Background()
+	_, bolt := m.store.(*boltStore)
+	pass := func(context.Context, *Request[orderReq, orderResp]) (*Response[orderResp], error) { return nil, nil }
+
+	_, _, action := m.Register[orderReq, orderResp]("b#c").
+		Start("one", pass).End("done").Build(ctx)
+	// A type's name holds the tags of a struct it was instantiated with.
+	type tagged = labeled[struct {
+		A int `json:"a#b"`
+	}]
+	_, _, typeName := m.Register[tagged, orderResp]("deploy").
+		Start("one", func(context.Context, *Request[tagged, orderResp]) (*Response[orderResp], error) { return nil, nil }).
+		End("done").Build(ctx)
+	start, _, err := m.Register[orderReq, orderResp]("c").
+		Start("one", pass).End("done").Build(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
-	before := contents(t, s.db)
 
-	_, err = start("a", "b#c")
+	for of, err := range map[string]error{"action": action, "type name": typeName} {
+		if refused := err != nil && strings.Contains(err.Error(), "the "+of+` holds "#"`); refused != bolt {
+			t.Errorf("a separator in the %s: %v, want it refused: %t", of, err, bolt)
+		}
+	}
+	version, err := start(ctx, "a#b#", NewRequest(&orderReq{}, &orderResp{}))
+	if err != nil {
+		t.Fatalf("an id may hold the separator: %v", err)
+	}
+	if err := m.Wait(ctx, version); err != nil {
+		t.Error(err)
+	}
+}
+
+// TestBoltActiveKey_OfARefusedFSM: an unfinished run an earlier version stored, of an FSM that is now
+// refused, stays where it is, and holds the one id whose key it has.
+func TestBoltActiveKey_OfARefusedFSM(t *testing.T) {
+	ctx := context.Background()
+	b := newBoltBackend(t)
+	m, stop := b.newManager(nil)
+	old := Run{ID: "a", StartVersion: ulid.Make(), Action: "b#c", TypeName: "orderReq"}
+	if _, err := m.store.Start(ctx, old, &fsmv1.StateEvent{
+		Type: fsmv1.EventType_EVENT_TYPE_START, Id: old.ID, ResourceType: old.TypeName, Action: old.Action, State: "one",
+	}, &startRecord{Transitions: []string{"one", "done"}}); err != nil {
+		t.Fatal(err)
+	}
+	stop()
+
+	m, _ = b.newManager(nil)
+	pass := func(context.Context, *Request[orderReq, orderResp]) (*Response[orderResp], error) { return nil, nil }
+	start, resume, err := m.Register[orderReq, orderResp]("c").
+		Start("one", pass).End("done").Build(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := resume(ctx); err != nil {
+		t.Fatal(err)
+	}
 	var running *AlreadyRunningError
-	if !errors.As(err, &running) || running.Version != first.StartVersion {
-		t.Fatalf("start: %v, want it refused for run %s", err, first.StartVersion)
+	if _, err := start(ctx, "a#b", NewRequest(&orderReq{}, &orderResp{})); !errors.As(err, &running) || running.Version != old.StartVersion {
+		t.Errorf("start of the id whose key it has: %v, want it refused for run %s", err, old.StartVersion)
 	}
-	if after := contents(t, s.db); !maps.Equal(before, after) {
-		t.Error("the refused start changed what is stored")
-	}
-	if active, err := s.Active(ctx, fsmKey{typeName: "orderReq", action: "b#c"}); err != nil || len(active) != 0 {
-		t.Errorf("active under the refused run's action: %d, %v, want none", len(active), err)
+	if _, err := start(ctx, "a", NewRequest(&orderReq{}, &orderResp{})); err != nil {
+		t.Errorf("start of its own id under another action: %v", err)
 	}
 }

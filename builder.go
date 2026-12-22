@@ -325,6 +325,11 @@ func repeatGate[R, W any](predicate func(context.Context, *Request[R, W]) (Repea
 	return []TransitionInterceptorFunc{repeater(predicate)}
 }
 
+// fsmChecker is a backend that cannot tell the runs of every FSM apart. End refuses one it cannot.
+type fsmChecker interface {
+	checkFSM(key fsmKey) error
+}
+
 // End sets the final state of the FSM and applies any options as a global option for the FSM.
 // The registry lock covers the whole registration so concurrent End calls cannot both pass the
 // duplicate check; the claim loop reads the registry concurrently.
@@ -338,6 +343,14 @@ func (s *fsmTransition[R, W]) End(name string, opts ...EndOption[R, W]) *fsmEnd[
 		s.m.logger.Error("fsm already registered", "fsm", s.f.typeName)
 		s.buildError = errors.Join(s.buildError, fmt.Errorf("fsm %s:%s already registered", s.f.typeName, s.f.action))
 		return &fsmEnd[R, W]{s.transitionStep}
+	}
+
+	if checker, ok := s.m.store.(fsmChecker); ok {
+		if err := checker.checkFSM(fk); err != nil {
+			s.m.logger.Error("fsm cannot be stored", "fsm", s.f.typeName, "error", err)
+			s.buildError = errors.Join(s.buildError, err)
+			return &fsmEnd[R, W]{s.transitionStep}
+		}
 	}
 
 	if s.f.declares(name) {

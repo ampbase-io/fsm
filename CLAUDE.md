@@ -71,7 +71,7 @@ backend's distributed-execution design is the active work.
   finalizers run. A backend may also
   satisfy narrow capability views, each declared at its own call site: `appender`
   (interceptor.go), `runClaimer`, `fencer`, `cancelSweeper` (coordinate.go), `cancelRecorder`
-  (manager.go), `nodeIdentified` (fsm.go). BoltDB implements none of the lease-shaped ones, so it
+  (manager.go), `nodeIdentified` (fsm.go), `fsmChecker` (builder.go). BoltDB implements none of the lease-shaped ones, so it
   is excluded structurally rather than by a nil check.
 - `store.go` — the BoltDB implementation. `boltStore` is memdb-backed and private; the object
   impl is `objectStore`. A dispatch can be stale — a Resume's scan outlived the run — so `SetRunning`
@@ -86,7 +86,8 @@ backend's distributed-execution design is the active work.
   whose ARCHIVE entry, FINISH event or record is another run's (`archivedRun`, `checkHistory`,
   `errRecordMismatch`): what is deleted is what the run's own entry names, no record is written over,
   and `History` and `RunResult` answer the error. Read a record only through `recordedHistory`.
-  An id or action may hold the key separator, so another run's events can sort among a run's own and share its
+  A type name or action that holds the key separator is refused at registration (`checkFSM`), so an ACTIVE key or an
+  event prefix is one run's alone. An id may hold it, so another run's events can sort among a run's own and share its
   prefix: walk a run's events only through `runEvents`, which yields the prefix and one event version, nothing longer.
 - `objstore_store.go` / `objstore_lease.go` / `objstore_cancel.go` / `objstore.go` — the object
   backend: Append + queries + WaitRun; leases and `lease_epoch` fencing (a run that failed to

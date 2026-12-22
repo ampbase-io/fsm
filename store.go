@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"path/filepath"
 	"slices"
+	"strings"
 	"time"
 
 	fsmv1 "github.com/ampbase-io/fsm/gen/fsm/v1"
@@ -537,6 +538,19 @@ func deleteKeys(b *bbolt.Bucket, keys [][]byte) error {
 	for _, k := range keys {
 		if err := b.Delete(k); err != nil {
 			return err
+		}
+	}
+	return nil
+}
+
+// checkFSM refuses an FSM whose type name or action holds the key separator. An ACTIVE key is
+// <type>#<id>#<action>#<version>, and an id may hold any number of separators: the key still reads one
+// way only, because the type ends at its first separator and the action lies between its last two.
+// With a separator in either, id "a#b" under action "c" and id "a" under action "b#c" have one key.
+func (s *boltStore) checkFSM(key fsmKey) error {
+	for _, name := range []struct{ of, value string }{{"type name", key.typeName}, {"action", key.action}} {
+		if strings.Contains(name.value, string(keySeparator)) {
+			return fmt.Errorf("fsm %s:%s: the %s holds %q, which separates the parts of a BoltDB key", key.typeName, key.action, name.of, keySeparator)
 		}
 	}
 	return nil
