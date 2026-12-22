@@ -183,3 +183,43 @@ func TestChangedRunFreesItsSlotWhenStopped(t *testing.T) {
 		t.Errorf("the roster keeps %v (err=%v)", q.GetJobs(), err)
 	}
 }
+
+// TestMisnamedManifestIsAViolation verifies a claim pass that finds a manifest naming no run, or
+// another, counts it and leaves it, and goes on to the runs it can take.
+func TestMisnamedManifestIsAViolation(t *testing.T) {
+	t.Parallel()
+	for name, body := range map[string]func(*testing.T, *nodeHarness) []byte{
+		"empty": func(*testing.T, *nodeHarness) []byte { return nil },
+		"another run's": func(t *testing.T, h *nodeHarness) []byte {
+			b, err := proto.Marshal(mustManifest(t, h.peer, h.unowned("other").StartVersion))
+			if err != nil {
+				t.Fatal(err)
+			}
+			return b
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			h := newNodeHarness(t)
+			run, want := h.unowned("misnamed"), body(t, h)
+			key := "fsm/runs/" + run.StartVersion.String()
+			h.remove(key)
+			seed(t, h.s3, key, want)
+			fine := h.unowned("fine")
+
+			taken := false
+			for _, c := range h.claim() {
+				taken = taken || c.resource.version == fine.StartVersion
+			}
+			if !taken {
+				t.Error("the pass did not claim the other run")
+			}
+			if counted := h.violations(violationOwnership); counted != 1 {
+				t.Errorf("%d violations counted, want 1", counted)
+			}
+			if got := objects(t, h.s3)[key]; string(got) != string(want) {
+				t.Errorf("the manifest was written over with %q", got)
+			}
+		})
+	}
+}

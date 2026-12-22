@@ -34,10 +34,10 @@ fsm already exposes a Connect-RPC admin service (`ListRegistered`, `ListActive`,
 
 | Method | Behavior |
 |--------|----------|
-|`Start(action, id, resource, opts)`|Worker persists the pending run (manifest + START event + index) to object storage, **then** returns the run version. The ack means *durably submitted*.|
+|`Start(action, id, resource, opts)`|Worker persists the pending run (manifest + START event) to object storage, **then** returns the run version. The ack means *durably submitted*.|
 |`Wait(version)`|Server-side blocks against object storage (poll floor, with the event stream as a fast path) until the run completes; returns the terminal state/error.|
 |`Cancel(version, cause)`|Writes the durable cancel sentinel, then publishes the cancel subject on the bus; the owning worker reacts immediately or on its next lease heartbeat (see Part 2).|
-|`Runs(id)`|Lists the versions of runs recorded for a resource (see base RFC `index/` prefix).|
+|`Runs(id, newest)`|Lists the versions of runs recorded for a resource, all or the newest so many (see base RFC, `locks/` and `runs-by-resource/`).|
 |`History(version)`|Returns the archived record for a completed run.|
 |`Signal(version, name, payload)`|Records a signal for the run; see the [signals addendum](rfc-addendum-signals.md).|
 
@@ -169,7 +169,7 @@ This revises — for the multi-worker case only — the base RFC's "Replacing me
 Push the five reads above behind the `Store` interface so each backend answers appropriately:
 
 - **Bolt backend** answers from memdb, with `WatchSet` for `Wait`. memdb becomes its private implementation detail — invisible above the `Store` boundary.
-- **Object backend** answers from object storage: `Active`/`ListActive` from the `locks/` prefix, `WaitByID` and id→version resolution from `locks/` + `index/`, `ActiveChildren` from `children/` + manifests, and `Wait` from the event bus (fast path) with a manifest poll floor (correctness).
+- **Object backend** answers from object storage: `Active`/`ListActive` from the `locks/` prefix, `WaitByID` and id→version resolution from `locks/` + `runs-by-resource/`, `ActiveChildren` from `children/` + manifests, `Children` from those + `runs-by-parent/`, and `Wait` from the event bus (fast path) with a manifest poll floor (correctness).
 
 memdb thus gains no "multi-worker off switch"; it simply stops being part of the object backend's answer. The decision is **backend-typed, not worker-count-typed** — the object backend answers from object storage whether it runs on one node or fifty, so there is no runtime single/multi mode to detect or misconfigure. A single-node object deployment pays a rare poll-floor cost in place of memdb-instant waits, which the event bus makes negligible (see below).
 

@@ -1224,30 +1224,24 @@ func responseFromHistory(he *fsmv1.HistoryEvent, err error) ([]byte, error) {
 
 // Runs returns the versions of runs recorded for the resource by scanning the events bucket,
 // oldest first. Events for archived runs have been deleted, so only unarchived runs appear;
-// resourceType is unused because BoltDB event keys are already scoped by resource id.
-func (s *boltStore) Runs(ctx context.Context, resourceType, resourceID string) ([]ulid.ULID, error) {
+// resourceType is unused because BoltDB event keys do not carry it. Keys sort by action before
+// version, so newest limits the answer and not the scan.
+func (s *boltStore) Runs(ctx context.Context, resourceType, resourceID string, newest int) ([]ulid.ULID, error) {
 	// EVENT bucket keys: <resource_id>#<action>#<run_version>#<event_version>
 	prefix := bytes.Join([][]byte{[]byte(resourceID), emptyPrefix}, keySeparator)
 
-	seen := map[ulid.ULID]struct{}{}
 	runs := []ulid.ULID{}
 	err := s.db.View(func(tx *bbolt.Tx) error {
 		cursor := tx.Bucket(eventsBucket).Cursor()
-		for k, _ := cursor.Seek(prefix); k != nil && bytes.HasPrefix(k, prefix); k, _ = cursor.Next() {
-			parts := bytes.Split(k, keySeparator)
-			if len(parts) < 4 {
+		for k, v := cursor.Seek(prefix); k != nil && bytes.HasPrefix(k, prefix); k, v = cursor.Next() {
+			version, id, err := eventRun(k, v)
+			if err != nil {
+				return err
+			}
+			// A run's events are together, so this drops all but a few repeats.
+			if id != resourceID || (len(runs) > 0 && runs[len(runs)-1] == version) {
 				continue
 			}
-
-			var version ulid.ULID
-			if err := version.UnmarshalText(parts[len(parts)-2]); err != nil {
-				s.logger.ErrorContext(ctx, "failed to parse run version from event key", "error", err, "key", string(k))
-				continue
-			}
-			if _, ok := seen[version]; ok {
-				continue
-			}
-			seen[version] = struct{}{}
 			runs = append(runs, version)
 		}
 		return nil
@@ -1255,9 +1249,39 @@ func (s *boltStore) Runs(ctx context.Context, resourceType, resourceID string) (
 	if err != nil {
 		return nil, err
 	}
+	return newestVersions(runs, newest), nil
+}
 
-	slices.SortFunc(runs, func(a, b ulid.ULID) int { return a.Compare(b) })
-	return runs, nil
+// eventRun is the run an EVENT entry belongs to and the resource id it is of. An id or an action
+// may hold the separator, so a key with more of them than its form has does not say where the id
+// ends, and the event does.
+func eventRun(k, v []byte) (ulid.ULID, string, error) {
+	parts := bytes.Split(k, keySeparator)
+	if len(parts) < 4 {
+		return ulid.ULID{}, "", fmt.Errorf("malformed event key %q", k)
+	}
+	version, err := ulid.ParseStrict(string(parts[len(parts)-2]))
+	if err != nil {
+		return ulid.ULID{}, "", fmt.Errorf("malformed event key %q: %w", k, err)
+	}
+	if len(parts) == 4 {
+		return version, string(parts[0]), nil
+	}
+
+	var event fsmv1.StateEvent
+	if err := proto.Unmarshal(v, &event); err != nil {
+		return ulid.ULID{}, "", fmt.Errorf("unmarshal event %q: %w", k, err)
+	}
+	return version, event.GetId(), nil
+}
+
+// LatestRun is the last of Runs, so of the runs whose events are not yet archived.
+func (s *boltStore) LatestRun(ctx context.Context, resourceType, resourceID string) (ulid.ULID, error) {
+	runs, err := s.Runs(ctx, resourceType, resourceID, 1)
+	if err != nil || len(runs) == 0 {
+		return ulid.ULID{}, err
+	}
+	return runs[0], nil
 }
 
 func (s *boltStore) Children(ctx context.Context, parent ulid.ULID) ([]ulid.ULID, error) {

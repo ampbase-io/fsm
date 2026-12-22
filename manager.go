@@ -52,14 +52,19 @@ type Store interface {
 	Children(ctx context.Context, parent ulid.ULID) ([]ulid.ULID, error)
 	// Runs returns the versions of runs recorded for the resource, oldest first, including
 	// completed runs. Backends differ in retention: BoltDB serves runs whose events have not
-	// yet been archived, while the object storage backend indexes runs durably.
-	Runs(ctx context.Context, resourceType, resourceID string) ([]ulid.ULID, error)
+	// yet been archived, while the object storage backend records finished runs durably. A newest
+	// above zero limits the answer to that many of the newest; zero is all.
+	Runs(ctx context.Context, resourceType, resourceID string, newest int) ([]ulid.ULID, error)
+	// LatestRun returns the version of the resource's newest finished run, or zero when none is
+	// recorded. It is for a resource with nothing active, and may name a run that is.
+	LatestRun(ctx context.Context, resourceType, resourceID string) (ulid.ULID, error)
 
 	// Run-state queries. The BoltDB backend answers from its private in-memory index; the
-	// object storage backend answers from object storage (locks/, index/, children/, and run
-	// manifests), so the answers hold across nodes sharing a bucket.
+	// object storage backend answers from object storage (locks/, runs-by-resource/, children/,
+	// runs-by-parent/, and run manifests), so the answers hold across nodes sharing a bucket.
 
-	// ActiveRuns returns the incomplete runs recorded for the resource.
+	// ActiveRuns returns the incomplete runs recorded for the resource. One in state
+	// RUN_STATE_UNSPECIFIED is a start that holds the resource and has not created its run.
 	ActiveRuns(ctx context.Context, resourceType, resourceID string) (ActiveSet, error)
 	// ActiveChildren returns the incomplete runs started from the given parent.
 	ActiveChildren(ctx context.Context, parent ulid.ULID) ([]Run, error)
@@ -404,6 +409,11 @@ type ActiveSet map[ActiveKey]fsmv1.RunState
 
 // Active returns a map of active runs for the given id. The map keys are the run type and the
 // values are the run version which can be used to wait for the run to complete.
+//
+// On the object storage backend a state of RUN_STATE_UNSPECIFIED is a start under way, or one that
+// failed part way. It holds the resource, so another start is refused, but there is no run to wait
+// for and there may never be: until there is, Wait on its version returns ErrFsmNotFound at once, and
+// RunResult nil, as for any version not known.
 func (m *Manager) Active(ctx context.Context, id string) (ActiveSet, error) {
 	active := ActiveSet{}
 	for _, typeName := range m.registeredTypes() {
@@ -470,28 +480,67 @@ func (m *Manager) Children(ctx context.Context, parent ulid.ULID) ([]ulid.ULID, 
 // types registered with this manager, oldest first, including completed runs. Details for a
 // version can be fetched with History, or waited on with Wait. Retention follows the backend:
 // BoltDB serves runs whose events have not yet been archived, while the object storage backend
-// indexes runs durably.
-func (m *Manager) Runs(ctx context.Context, id string) ([]ulid.ULID, error) {
-	// Dedup the merged result on run version: the Bolt backend keys events by id alone and
-	// returns every run regardless of type, so multiple types would repeat runs.
-	seen := map[ulid.ULID]struct{}{}
+// records finished runs durably. A start that failed before it created its run is not one.
+//
+// WithNewest limits the answer.
+func (m *Manager) Runs(ctx context.Context, id string, opts ...RunsOptionsFn) ([]ulid.ULID, error) {
+	var opt runsOptions
+	for _, fn := range opts {
+		fn(&opt)
+	}
+	if opt.limited && opt.newest < 1 {
+		return nil, fmt.Errorf("cannot list the newest %d runs: want at least 1", opt.newest)
+	}
+
+	// Each type's newest n hold every run that is among the newest n of all.
 	var runs []ulid.ULID
 	for _, typeName := range m.registeredTypes() {
-		typeRuns, err := m.store.Runs(ctx, typeName, id)
+		typeRuns, err := m.store.Runs(ctx, typeName, id, opt.newest)
 		if err != nil {
 			return nil, err
 		}
-		for _, v := range typeRuns {
-			if _, ok := seen[v]; ok {
-				continue
-			}
-			seen[v] = struct{}{}
-			runs = append(runs, v)
-		}
+		runs = append(runs, typeRuns...)
 	}
+	// The BoltDB backend keys events by id alone and returns every run regardless of type, so
+	// several types repeat runs.
+	return newestVersions(runs, opt.newest), nil
+}
 
-	slices.SortFunc(runs, func(a, b ulid.ULID) int { return a.Compare(b) })
-	return runs, nil
+// RunsOptionsFn is an option of Manager.Runs.
+type RunsOptionsFn func(*runsOptions)
+
+type runsOptions struct {
+	newest int
+
+	// limited records that WithNewest was applied, so a limit of zero can be told from none.
+	limited bool
+}
+
+// WithNewest limits Runs to the n newest runs, by when they were started, still oldest first. An n
+// below one is an error, zero included: leave the option out for every run. In the RPC's request
+// zero does mean every run.
+//
+// An unfinished run counts like any other, so one older than the n newest is left out: Active lists
+// those. Fewer than n versions are all there are; to learn whether n are, ask for one more. The
+// object storage backend reads no more of the finished runs than it has to. BoltDB reads them all.
+func WithNewest(n int) RunsOptionsFn {
+	return func(o *runsOptions) { o.newest, o.limited = n, true }
+}
+
+// newestVersions is versions without repeats, oldest first, and only the newest of them when newest
+// is above zero.
+func newestVersions(versions []ulid.ULID, newest int) []ulid.ULID {
+	versions = distinctVersions(versions)
+	if newest < 1 || len(versions) <= newest {
+		return versions
+	}
+	return versions[len(versions)-newest:]
+}
+
+// distinctVersions sorts versions oldest first and drops repeats.
+func distinctVersions(versions []ulid.ULID) []ulid.ULID {
+	slices.SortFunc(versions, ulid.ULID.Compare)
+	return slices.Compact(versions)
 }
 
 // ActiveChildren returns a list of FSMs that were started from the given parent and are still
@@ -638,7 +687,8 @@ func (m *Manager) Wait(ctx context.Context, version ulid.ULID) error {
 	return m.store.WaitRun(ctx, version)
 }
 
-// WaitByID blocks until the run with the given ID completes.
+// WaitByID blocks until the run with the given ID completes: the oldest active run of the id under
+// any registered type or, when none is active, the most recently started one.
 func (m *Manager) WaitByID(ctx context.Context, id string) error {
 	logger := m.logger.With(slog.Group("fsm", "id", id))
 
@@ -657,36 +707,44 @@ func (m *Manager) WaitByID(ctx context.Context, id string) error {
 	return m.store.WaitRun(ctx, version)
 }
 
-// resolveRun resolves an id to its run version across the registered types, preferring an active
-// run and falling back to the most recently recorded one. Composed here so both backends resolve
-// by one rule rather than each implementing the preference.
+// resolveRun resolves an id to its run version: the oldest active run of any registered type, or
+// the newest finished one of any when nothing is active. Every type is asked for its active runs
+// before any is asked for a finished one, so an old run of one type does not hide a live run of
+// another. Composed here so both backends resolve by one rule.
 func (m *Manager) resolveRun(ctx context.Context, id string) (ulid.ULID, error) {
-	for _, typeName := range m.registeredTypes() {
-		// The oldest active run: a caller waiting by id follows the one that started first.
+	types := m.registeredTypes()
+
+	var oldest ulid.ULID
+	for _, typeName := range types {
 		active, err := m.store.ActiveRuns(ctx, typeName, id)
 		if err != nil {
 			return ulid.ULID{}, err
 		}
-		var oldest ulid.ULID
-		for key := range active {
-			if oldest.Compare(ulid.ULID{}) == 0 || key.Version.Compare(oldest) < 0 {
+		for key, state := range active {
+			// A start that has not created its run: there is nothing to wait for yet, or ever.
+			if state == fsmv1.RunState_RUN_STATE_UNSPECIFIED {
+				continue
+			}
+			if oldest == (ulid.ULID{}) || key.Version.Compare(oldest) < 0 {
 				oldest = key.Version
 			}
 		}
-		if oldest.Compare(ulid.ULID{}) != 0 {
-			return oldest, nil
-		}
+	}
+	if oldest != (ulid.ULID{}) {
+		return oldest, nil
+	}
 
-		// Nothing active: the most recently recorded run, which Runs returns oldest first.
-		runs, err := m.store.Runs(ctx, typeName, id)
+	var newest ulid.ULID
+	for _, typeName := range types {
+		latest, err := m.store.LatestRun(ctx, typeName, id)
 		if err != nil {
 			return ulid.ULID{}, err
 		}
-		if len(runs) > 0 {
-			return runs[len(runs)-1], nil
+		if latest.Compare(newest) > 0 {
+			newest = latest
 		}
 	}
-	return ulid.ULID{}, nil
+	return newest, nil
 }
 
 // History returns the archived terminal record for a completed run.

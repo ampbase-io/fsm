@@ -48,11 +48,13 @@ const (
 type formatWire struct {
 	fake *fake.S3
 
-	mu     sync.Mutex
-	sent   []string
-	sends  map[string]int
-	plain  []string
-	faults map[string]func(*http.Request, sender) (*http.Response, error)
+	mu    sync.Mutex
+	sent  []string
+	sends map[string]int
+	plain []string
+	// refused is the starts of the names of requests answered 403 however often they are sent.
+	refused []string
+	faults  map[string]func(*http.Request, sender) (*http.Response, error)
 }
 
 // sender delivers a request to the fake.
@@ -95,6 +97,9 @@ func (w *formatWire) do(req *http.Request) (*http.Response, error) {
 		w.plain = append(w.plain, name)
 	}
 	fault := w.faults[nthSend(name, w.sends[name])]
+	if slices.ContainsFunc(w.refused, func(prefix string) bool { return strings.HasPrefix(name, prefix) }) {
+		fault = answers(http.StatusForbidden, "")
+	}
 	w.mu.Unlock()
 
 	if fault == nil {

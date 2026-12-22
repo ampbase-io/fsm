@@ -22,7 +22,7 @@ service FSMService {
   // Signal records a signal for the run once its name and payload match the run's FSM; the
   // owning worker delivers it.
   rpc Signal(SignalRequest) returns (SignalResponse) {}
-  // Runs lists the versions of every run recorded for a resource id, oldest first.
+  // Runs lists the versions of the runs recorded for a resource id, oldest first.
   rpc Runs(RunsRequest) returns (RunsResponse) {}
   // History returns the archived terminal record for a completed run.
   rpc History(HistoryRequest) returns (HistoryEvent) {}
@@ -99,6 +99,8 @@ message SignalResponse {
 
 message RunsRequest {
   string id = 1;
+  // newest limits the answer to that many of the newest runs, still oldest first. Zero is all.
+  uint32 newest = 2;
 }
 
 message RunsResponse {

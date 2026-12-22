@@ -807,7 +807,7 @@ func TestStartRefusesLockOfAnotherRun(t *testing.T) {
 	}
 }
 
-// TestStartSurvivesEveryResentCreate lands every create of a START — lock, event, index,
+// TestStartSurvivesEveryResentCreate lands every create of a START — lock, event,
 // manifest — behind an error, so each re-send meets its own object. A leased start adopts its
 // own manifest's lease; an unowned one has no lease to adopt.
 func TestStartSurvivesEveryResentCreate(t *testing.T) {
@@ -817,7 +817,7 @@ func TestStartSurvivesEveryResentCreate(t *testing.T) {
 			s := h.resendingStore("node-a")
 
 			run := Run{ID: "resent-all", StartVersion: ulid.Make(), Action: "deploy", TypeName: "orderReq"}
-			h.s3.ErroredPuts = 4
+			h.s3.ErroredPuts = 3
 			start := &startRecord{Resource: []byte("{}"), Transitions: []string{"created", "done"}, Unowned: unowned}
 			if err := appendStartedWith(s, &run, start); err != nil {
 				t.Fatalf("failed to start: %v", err)

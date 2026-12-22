@@ -771,10 +771,6 @@ func (s *objectStore) clearOwner(ctx context.Context, token *acquisition) releas
 		if manifestTerminal(m) {
 			return errManifestNoChange
 		}
-		// An empty answer parses, as a run at no lease epoch, and says nothing about this one.
-		if string(m.GetRunVersion()) != token.version.String() {
-			return errors.New("manifest does not name its run")
-		}
 		if err := checkOwnership(token.version, m); err != nil {
 			return fmt.Errorf("%w: %w", ErrLeaseLost, err)
 		}

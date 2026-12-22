@@ -12,6 +12,7 @@ import (
 	"github.com/ampbase-io/fsm/fsmtest/fake"
 	fsmv1 "github.com/ampbase-io/fsm/gen/fsm/v1"
 
+	"github.com/oklog/ulid/v2"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	"google.golang.org/protobuf/proto"
 )
@@ -185,7 +186,16 @@ func TestFailedCleanupDoesNotRepeatFinalizers(t *testing.T) {
 // TestEveryFailedCleanupStepLeavesTheFinish verifies a FINISH succeeds with every step after its
 // commit failing, that each failed step is counted under its own name, and that one failure does
 // not skip the steps after it.
+//
+// A child's link is deleted only once its completion entry is written, so the two cannot fail in
+// one run.
 func TestEveryFailedCleanupStepLeavesTheFinish(t *testing.T) {
+	for _, childStep := range []string{cleanupCompletionEntry, cleanupChildLink} {
+		t.Run(childStep, func(t *testing.T) { testFailedCleanupSteps(t, childStep) })
+	}
+}
+
+func testFailedCleanupSteps(t *testing.T, childStep string) {
 	ctx := context.Background()
 	s3 := fake.NewS3(t)
 	reader := sdkmetric.NewManualReader()
@@ -204,7 +214,7 @@ func TestEveryFailedCleanupStepLeavesTheFinish(t *testing.T) {
 	}
 	t.Cleanup(func() { s.Close() })
 
-	run := startQueuedRun(t, s, "cleanup-all", "q")
+	run := startQueuedChild(t, s, "cleanup-all", "q", ulid.Make())
 	claimed, won := s.claimEntry(ctx, deployKey, scanOne(t, s), verdicts{})
 	if !won {
 		t.Fatal("the queued run was not claimed")
@@ -214,10 +224,12 @@ func TestEveryFailedCleanupStepLeavesTheFinish(t *testing.T) {
 		t.Fatalf("SetRunning: %v", err)
 	}
 
-	// The lock and the sentinel are deletes; the history record and the roster are writes.
-	s3.DenyDeletes(key, s.key("locks")+"/", s.key("cancel")+"/")
+	// The lock, the sentinel and the link are deletes; the history record, the completion entry and
+	// the roster are writes.
+	completion := s.completionKey(run.Parent, run.StartVersion)
+	s3.DenyDeletes(key, s.key("locks")+"/", s.key("cancel")+"/", s.key("children")+"/")
 	s3.SetPrePut(func(key string) {
-		if strings.Contains(key, "/history/") || key == s.queueKey("q") {
+		if strings.Contains(key, "/history/") || key == s.queueKey("q") || key == completion && childStep == cleanupCompletionEntry {
 			s3.SetFailPut(key)
 			return
 		}
@@ -232,7 +244,7 @@ func TestEveryFailedCleanupStepLeavesTheFinish(t *testing.T) {
 		t.Fatalf("the run's status is %v, want it finished", m.GetStatus())
 	}
 	metrics := collect(t, reader)
-	for _, step := range []string{cleanupLock, cleanupCancelSentinel, cleanupHistory, cleanupQueueSlot} {
+	for _, step := range []string{cleanupLock, cleanupCancelSentinel, cleanupHistory, childStep, cleanupQueueSlot} {
 		if got := counterValue(t, metrics, "fsm.run.cleanup.failures", attrCleanupStep, step); got != 1 {
 			t.Errorf("fsm.run.cleanup.failures{%s} = %d, want 1", step, got)
 		}
