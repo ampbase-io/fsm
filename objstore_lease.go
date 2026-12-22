@@ -779,6 +779,11 @@ func (s *objectStore) clearOwner(ctx context.Context, token *acquisition) releas
 		if manifestTerminal(m) {
 			return errManifestNoChange
 		}
+		// No claim was written over one of these, and nothing else may be: an empty answer parses
+		// as a run at no lease epoch.
+		if reason := invalidOwnership(m); reason != "" {
+			return &errOwnershipInvalid{run: lockedRun(token.version, m), reason: reason}
+		}
 		// Token has the run's slot, so a lower lease epoch under its registration is an earlier
 		// write of its own claim, or of an acquisition that has ended.
 		ours := ownerOf(m) == s.ownerUnder(token) && m.GetLeaseEpoch() <= token.leaseEpoch

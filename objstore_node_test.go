@@ -1478,3 +1478,31 @@ func TestReleaseLeavesASuccessor(t *testing.T) {
 		})
 	}
 }
+
+// TestReleaseLeavesAnUnusableManifest verifies a release writes nothing over a manifest that was
+// read as empty. It parses as a run at no lease epoch, one short of a started run's first, which
+// would pass for the one its claim was written over.
+func TestReleaseLeavesAnUnusableManifest(t *testing.T) {
+	t.Parallel()
+	h := newNodeHarness(t)
+	h.self.cfg.HeartbeatPeriod = 20 * time.Millisecond
+	run := startRun(t, h.self, "misread")
+	before := mustManifest(t, h.peer, run.StartVersion)
+	h.next(getRun(run), func(req *http.Request, send sender) (*http.Response, error) {
+		resp, err := send(req)
+		if err != nil {
+			return nil, err
+		}
+		resp.Body.Close()
+		resp.Body, resp.ContentLength = io.NopCloser(strings.NewReader("")), 0
+		return resp, nil
+	})
+	h.self.releaseLease(context.Background(), acquisitionFor(run), 0)
+	if after := mustManifest(t, h.peer, run.StartVersion); !proto.Equal(before, after) {
+		t.Fatalf("the release changed %v to %v", before, after)
+	}
+	// An answer that could not be used is none: the run still names this node, so it is sent again.
+	eventually(t, 5*time.Second, func() bool {
+		return ownerOf(mustManifest(t, h.peer, run.StartVersion)) == owner{}
+	}, "the release was not sent again")
+}
