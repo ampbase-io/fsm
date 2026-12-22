@@ -269,6 +269,32 @@ func TestFormatIsReadAgainAfterAFailure(t *testing.T) {
 	}
 }
 
+// TestFormatIsReadWithAWrongClock: storage refuses a request signed far from its own time. The
+// worker still learns that the prefix holds a record.
+func TestFormatIsReadWithAWrongClock(t *testing.T) {
+	const ahead = 20 * time.Minute
+	f := fake.NewS3(t)
+	synctest.Test(t, func(t *testing.T) {
+		wire := &formatWire{fake: f, answer: func(req *http.Request) (*http.Response, error) {
+			now := time.Now().Add(-ahead)
+			signed, err := time.Parse("20060102T150405Z", req.Header.Get("X-Amz-Date"))
+			if err != nil {
+				return nil, err
+			}
+			answer := answered(http.StatusOK, "")
+			if signed.Sub(now).Abs() > 15*time.Minute {
+				answer = answered(http.StatusForbidden, "<Error><Code>RequestTimeTooSkewed</Code></Error>")
+			}
+			resp, err := answer(req)
+			resp.Header.Set("Date", now.UTC().Format(http.TimeFormat))
+			return resp, err
+		}}
+		if err := openStoreOn(t, wire); err == nil || !strings.Contains(err.Error(), "holds an object at") {
+			t.Errorf("got %v, want a refusal", err)
+		}
+	})
+}
+
 // inTurn answers each request with the next of answers, and with the last from then on.
 func inTurn(answers ...func(*http.Request) (*http.Response, error)) func(*http.Request) (*http.Response, error) {
 	var n atomic.Int32
