@@ -1421,3 +1421,34 @@ func TestReleasePace(t *testing.T) {
 		t.Errorf("the attempts wait from %v to %v, want about 1s to about 10s", first, last)
 	}
 }
+
+// TestAbandonedClaimLeavesItsQueue verifies a claim that gives up on its write frees its queue slot
+// however long storage took over the manifest.
+func TestAbandonedClaimLeavesItsQueue(t *testing.T) {
+	t.Parallel()
+	h := newNodeHarness(t)
+	run := startQueuedRun(t, h.peer, "abandoned", "deploys")
+	h.next(putRun(run), answers(unanswered, ""))
+	h.nth(putRun(run), 2, neverAnswers)
+	if claimed := h.claim(); len(claimed) != 0 {
+		t.Fatalf("claimed %v", claimed)
+	}
+	q, _, err := h.peer.getQueue(context.Background(), "deploys")
+	if err != nil || len(q.GetJobs()) != 0 {
+		t.Errorf("the roster keeps %v (err=%v)", q.GetJobs(), err)
+	}
+}
+
+// TestAdmissionNeedsItsRoster verifies a run is not taken for admitted by a write that was refused
+// because the roster is gone, on a node that cannot make another.
+func TestAdmissionNeedsItsRoster(t *testing.T) {
+	t.Parallel()
+	h := newNodeHarness(t)
+	h.self.queues = nil
+	mustAdmit(t, h.queueStore("configured", time.Minute, map[string]int{"deploys": 4}), "deploys", ulid.Make(), true)
+	startQueuedRun(t, h.peer, "ungated", "deploys")
+	h.next("PUT fsm/queues/deploys", after(func() { h.remove("fsm/queues/deploys") }))
+	if claimed := h.claim(); len(claimed) != 0 {
+		t.Errorf("claimed %v with no roster to admit it", claimed)
+	}
+}

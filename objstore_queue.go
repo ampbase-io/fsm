@@ -141,7 +141,7 @@ func (s *objectStore) putRoster(ctx context.Context, key string, body []byte, et
 // pending for a configured node rather than running it ungated (casQueue).
 func (s *objectStore) admitQueued(ctx context.Context, name string, version ulid.ULID) (bool, error) {
 	admitted := false
-	_, err := s.casQueue(ctx, name, func(q *fsmv1.QueueFile) error {
+	roster, err := s.casQueue(ctx, name, func(q *fsmv1.QueueFile) error {
 		// casQueue re-runs this on every CAS retry, against a freshly read roster, so the verdict
 		// is recomputed from scratch: an attempt that appended a job and then lost the write must
 		// not leave admitted set when the retry finds the race winner holding the last slot.
@@ -169,7 +169,8 @@ func (s *objectStore) admitQueued(ctx context.Context, name string, version ulid
 		}
 		return nil
 	})
-	return admitted, err
+	// No roster, and none this node can seed: an attempt before it went was refused.
+	return admitted && roster != nil, err
 }
 
 // releaseQueued removes this node's job for version from the queue roster, freeing its slot.

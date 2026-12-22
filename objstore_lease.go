@@ -559,7 +559,12 @@ func (s *objectStore) resolveClaim(r *acquisition, leaseEpoch int64, queue strin
 	case landed:
 		return manifest, nil
 	}
-	s.releaseLease(ctx, r, 0)
+	if rel := s.releaseManifest(ctx, r); rel.began {
+		// The manifest may have taken all the time there was.
+		ctx, cancel := context.WithTimeout(context.Background(), leaseReleaseTimeout)
+		defer cancel()
+		s.endRelease(ctx, r, rel, 0)
+	}
 	return nil, cause
 }
 
