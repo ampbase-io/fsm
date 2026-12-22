@@ -246,6 +246,14 @@ A consumer that already operates an S3 client — with its own credentials, retr
 middleware — passes it as `ObjectStorageConfig.Client` and the library uses it as is; `Endpoint`
 and `Region` are then the client's. The client must address the bucket path-style.
 
+`New` reads the prefix's format record before it starts, and gives an empty prefix one. It returns
+an error matching `fsm.ErrStorageFormat` for a prefix on another storage format, one being
+converted, and one that holds objects and no record; trying again finds the same. Any other error
+from the check means storage failed, did not answer or gave an answer that cannot be used, and may
+pass. The record is the object `format` under the prefix, written once: no S3 lifecycle rule may
+expire it. v0.1.x does not read the record, and neither does v0.2.0-alpha.0, so nothing stops
+either running on a newer version's prefix: never let one share it.
+
 A run whose persisted request no longer decodes with the registered definition cannot be
 resumed. The node that fails it releases the run and leaves it for ten lease timeouts (five
 minutes at the default) before trying again, while peers try on their own schedules; a restart

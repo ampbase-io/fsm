@@ -56,7 +56,8 @@ type ObjectStorageConfig struct {
 	ArchiveRetention time.Duration // Default 7 days
 
 	// ArchiveDisabled opts out of the archive loop entirely: no goroutine is started and nothing
-	// is reclaimed, for operators who bound growth with S3 lifecycle rules alone.
+	// is reclaimed, for operators who bound growth with S3 lifecycle rules alone. No rule may
+	// expire the format record, at format under Prefix: New refuses a prefix that has lost it.
 	ArchiveDisabled bool
 
 	// ArchiveInterval is how often the archive pass runs, jittered per node. Default 10m.
@@ -184,6 +185,11 @@ type objectStore struct {
 }
 
 func newObjectStore(ctx context.Context, logger *slog.Logger, instruments *instruments, cfg *ObjectStorageConfig, nodeID string, bus EventBus, queues map[string]int) (*objectStore, error) {
+	// The store reads its own copy: the format check below is of one bucket and prefix, and a caller
+	// that changed its config later would otherwise move the store to one nobody checked.
+	own := *cfg
+	cfg = &own
+
 	if cfg.Bucket == "" {
 		return nil, errors.New("object storage bucket is required")
 	}
@@ -208,6 +214,12 @@ func newObjectStore(ctx context.Context, logger *slog.Logger, instruments *instr
 		leases:      map[ulid.ULID]lease{},
 		finishes:    map[ulid.ULID]*runFinish{},
 	}
+
+	// Before the first goroutine and the first write: a refused store leaves nothing behind.
+	if err := s.openFormat(ctx); err != nil {
+		return nil, err
+	}
+	s.warnUnreleasedFormat(ctx)
 
 	// The archive loop reclaims completed runs past retention. It is store-scoped (it only
 	// touches store objects) with its own context so Close can stop it independently of any run.
