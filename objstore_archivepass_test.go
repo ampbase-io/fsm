@@ -15,6 +15,7 @@ import (
 	"github.com/ampbase-io/fsm/fsmtest/fake"
 	fsmv1 "github.com/ampbase-io/fsm/gen/fsm/v1"
 
+	"connectrpc.com/connect"
 	"github.com/oklog/ulid/v2"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
@@ -811,4 +812,44 @@ func TestNoRunIsAnsweredWithAnothers(t *testing.T) {
 	if got, err := s.RunResult(ctx, run.StartVersion); !errors.Is(err, errRecordMismatch) {
 		t.Errorf("RunResult over a record of another finish = %q, %v; want %v", got, err, errRecordMismatch)
 	}
+}
+
+// TestRPCReportsARecordOfAnotherRun: a client is told that the record is damaged, not that storage
+// failed, which it would retry, nor another run's outcome.
+func TestRPCReportsARecordOfAnotherRun(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	b := newObjectBackendWith(t, quietLeases)
+	m, _ := b.newManager(nil)
+	s := m.store.(*objectStore)
+	admin := &adminServer{m: m}
+
+	run, other := dueRun(t, s, "run-a", 0), dueRun(t, s, "run-b", 0)
+	if got, err := visit(s, markerOf(t, s, run.StartVersion)); got != archiveCompacted || err != nil {
+		t.Fatalf("the pass made %q of the marker, %v", got, err)
+	}
+	record, err := s.readHistory(ctx, other.StartVersion)
+	if err != nil {
+		t.Fatal(err)
+	}
+	deleteHistory(t, s, run.StartVersion)
+	if err := s.createHistory(ctx, run.StartVersion, record); err != nil {
+		t.Fatal(err)
+	}
+
+	check := func(when string) {
+		t.Helper()
+		version := run.StartVersion.String()
+		if _, err := admin.Wait(ctx, connect.NewRequest(&fsmv1.WaitRequest{Version: version})); connect.CodeOf(err) != connect.CodeDataLoss {
+			t.Errorf("%s Wait answered %v, want CodeDataLoss", when, err)
+		}
+		if _, err := admin.History(ctx, connect.NewRequest(&fsmv1.HistoryRequest{RunVersion: version})); connect.CodeOf(err) != connect.CodeDataLoss {
+			t.Errorf("%s History answered %v, want CodeDataLoss", when, err)
+		}
+	}
+	check("with the compact record,")
+	if err := s.deleteObject(ctx, s.manifestKey(run.StartVersion)); err != nil {
+		t.Fatal(err)
+	}
+	check("without it,")
 }
