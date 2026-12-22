@@ -157,6 +157,14 @@ func (o outcome) kind() string {
 	}
 }
 
+// name tells an outcome from the same check's at the other routing mode.
+func (o outcome) name() string {
+	if !o.routed {
+		return o.check + " (plain)"
+	}
+	return o.check
+}
+
 // side is one end of the pair, reached the same way whichever end it is.
 type side struct {
 	name string
@@ -189,6 +197,9 @@ type driver struct {
 	sides   [2]identity
 	now     func() time.Time
 	started time.Time
+
+	// far follows which process answers for the far side.
+	far tenure
 
 	// out is where the run says what it finds.
 	out io.Writer
@@ -227,16 +238,19 @@ func newDriver(ctx context.Context, s *store, cfg settings) *driver {
 // had a driver leaves a report, including one that could not begin.
 func (d *driver) drive() error {
 	here := side{name: d.cfg.region, do: func(r request) answer { return d.store.do(d.ctx, r) }}
-	there := side{name: d.cfg.peerRegion, do: func(r request) answer { return d.peer.do(d.ctx, r) }}
+	there := d.far.follow(side{name: d.cfg.peerRegion, do: func(r request) answer { return d.peer.do(d.ctx, r) }})
 
 	d.say("bucket=%s mode=%s rounds=%d burst=%d prefix=%s", d.store.bucket, d.cfg.mode, d.cfg.rounds, d.cfg.burst, d.prefix)
 	if err := d.await(there); err != nil {
+		d.far.settle("the wait for it to be ready")
 		d.stopped = d.cfg.secrets.clean(err.Error())
 		d.sides = [2]identity{identified(here, here.do(request{Op: "where"})), unidentifiedSide(there.name)}
 		return d.conclude()
 	}
 	d.checkLocation(here, there)
+	d.far.settle("the reading of the location type")
 	d.measureSkew(there)
+	d.far.settle("the measuring of the clock skew")
 
 	switch d.cfg.mode {
 	case "compare", "control":
@@ -353,6 +367,7 @@ func (d *driver) key(format string, args ...any) string {
 // record keeps one check's outcome and prints it. Whatever it carries is cleaned of credentials
 // first, so neither the line nor the report can hold one.
 func (d *driver) record(o outcome) {
+	d.far.settle(o.name())
 	o.detail = d.cfg.secrets.clean(o.detail)
 	o.notes = d.cfg.secrets.cleanAll(o.notes)
 	for _, found := range [][]finding{o.found.broken, o.found.misconfigured, o.found.unanswered} {
@@ -495,7 +510,7 @@ func (d *driver) refusals() []string {
 	routed, _ := d.tallies()
 	var why []string
 	if d.stopped != "" {
-		why = append(why, fmt.Sprintf("%s, %s — the run stopped before its checks: %s", unclear, unclear.meaning(), d.stopped))
+		why = append(why, inconclusive("the run stopped before its checks: %s", d.stopped))
 	}
 	if v := d.eligibility.verdict; v != passes {
 		why = append(why, fmt.Sprintf("the bucket's location type is %s, %s — %s", v, v.meaning(), d.eligibility.detail))
@@ -505,7 +520,7 @@ func (d *driver) refusals() []string {
 			why = append(why, fmt.Sprintf("%d of %d leader-routed checks are %s, %s", n, checks(routed), v, v.meaning()))
 		}
 	}
-	return slices.Concat(why, d.unproven(), unidentified(d.sides))
+	return slices.Concat(why, d.unproven(), unidentified(d.sides), d.far.refusals())
 }
 
 // approval says what a passing run approved. Without the protection checks that is today's format

@@ -33,6 +33,11 @@
 // format 2. No access key id or secret is printed or written; the report identifies each key by the
 // start of its id's SHA-256, and both sides must sign with the same keys.
 //
+// Each side retrieves its credentials once, when it starts, and signs with those until it exits:
+// start both processes with credentials that will outlast the run, since they are not refreshed.
+// Neither may be restarted during a run. Every answer names the process that gave it, and a run
+// answered by more than one on the far side is reported in full and approves nothing.
+//
 // A check that does not pass says which of three things went wrong, and none of them approves a
 // bucket: FAIL, the provider does not do it; NOT-CONFIGURED, the provider can and this bucket is
 // not set up so; INCONCLUSIVE, the probe could not tell.
@@ -327,6 +332,11 @@ type answer struct {
 
 	// Identity is what the answering side is, on the operation that asks where it runs.
 	Identity *identity `json:"identity,omitempty"`
+
+	// Instance is the process that answered, on every answer. received is whether one did: an
+	// answer the driver made up for a request that got none names no process because there is none.
+	Instance string `json:"instance"`
+	received bool
 }
 
 // lifecycleRule is one lifecycle rule, reduced to what decides whether it can delete an object.
@@ -354,7 +364,12 @@ func routing(routed bool) []func(*s3.Options) {
 	return []func(*s3.Options){leaderRouted}
 }
 
+// statusOf is the status storage answered with, or 0 for no answer. A credential that expired is
+// no answer about the operation it signed: storage never got as far as considering it.
 func statusOf(err error) int {
+	if expired(err) {
+		return 0
+	}
 	var httpErr interface {
 		error
 		HTTPStatusCode() int
@@ -363,6 +378,11 @@ func statusOf(err error) int {
 		return httpErr.HTTPStatusCode()
 	}
 	return 0
+}
+
+func expired(err error) bool {
+	apiErr, ok := errors.AsType[smithy.APIError](err)
+	return ok && (apiErr.ErrorCode() == "ExpiredToken" || apiErr.ErrorCode() == "ExpiredTokenException")
 }
 
 func errText(err error) string {
@@ -406,6 +426,13 @@ func newStore(ctx context.Context, bucket string, keys map[string]keyPair) (*sto
 	if err != nil {
 		return nil, err
 	}
+	return storeFrom(ctx, cfg, bucket, keys), nil
+}
+
+// storeFrom builds every client from cfg with its credentials pinned first, so none is left on a
+// provider that may later give another key.
+func storeFrom(ctx context.Context, cfg aws.Config, bucket string, keys map[string]keyPair) *store {
+	cfg.Credentials = pinned(ctx, cfg.Credentials)
 	pathStyle := func(o *s3.Options) { o.UsePathStyle = true }
 	s := &store{client: s3.NewFromConfig(cfg, pathStyle), bucket: bucket, keys: map[string]*s3.Client{}}
 	for who, pair := range keys {
@@ -416,7 +443,34 @@ func newStore(ctx context.Context, bucket string, keys map[string]keyPair) (*sto
 			o.Credentials = credentials.NewStaticCredentialsProvider(pair.id, pair.secret, "")
 		})
 	}
-	return s, nil
+	return s
+}
+
+// pinned retrieves once from a provider and gives that for the whole run, so the key a report
+// fingerprints is the key that signs every request. Refreshing would switch keys unseen part-way.
+// Credentials that expire during the run therefore stay expired and its requests are refused. A
+// provider that gives nothing is not asked again either: a later key would be one nobody
+// fingerprinted.
+func pinned(ctx context.Context, from aws.CredentialsProvider) aws.CredentialsProvider {
+	held, err := from.Retrieve(ctx)
+	if err != nil {
+		return aws.CredentialsProviderFunc(func(context.Context) (aws.Credentials, error) {
+			return aws.Credentials{}, fmt.Errorf("the probe had no credentials when it started: %w", err)
+		})
+	}
+	return credentials.NewStaticCredentialsProvider(held.AccessKeyID, held.SecretAccessKey, held.SessionToken)
+}
+
+// introduce works out what this side is, from the credentials its clients hold, and what it keeps
+// out of all it says. It returns the settings holding those credentials too.
+func (s *store) introduce(ctx context.Context, cfg settings, endpoint string, b build) settings {
+	signing := s.credentials(ctx)
+	for _, c := range signing {
+		cfg.secrets = cfg.secrets.with(c.AccessKeyID, c.SecretAccessKey, c.SessionToken)
+	}
+	s.secrets = cfg.secrets
+	s.self = identityOf(cfg, newInstance(), s.bucket, cfg.secrets.clean(endpoint), b, accessKeyIDs(signing))
+	return cfg
 }
 
 // credentials is what each of this side's clients signs with, by role. It asks the clients and not
@@ -444,10 +498,11 @@ func accessKeyIDs(signing map[string]aws.Credentials) map[string]string {
 }
 
 // do performs one operation. No answer leaves a side carrying one of its credentials: what an
-// error says is the SDK's to choose.
+// error says is the SDK's to choose. Every answer names the process that gave it.
 func (s *store) do(ctx context.Context, r request) answer {
 	a := s.perform(ctx, r)
 	a.Err = s.secrets.clean(a.Err)
+	a.Instance = s.self.Instance
 	return a
 }
 
@@ -775,6 +830,7 @@ func (p *peer) do(ctx context.Context, r request) answer {
 	if err := json.NewDecoder(resp.Body).Decode(&a); err != nil {
 		return answer{Err: err.Error()}
 	}
+	a.received = true
 	return a
 }
 
@@ -801,12 +857,7 @@ func run(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	signing := s.credentials(ctx)
-	for _, c := range signing {
-		cfg.secrets = cfg.secrets.with(c.AccessKeyID, c.SecretAccessKey, c.SessionToken)
-	}
-	s.secrets = cfg.secrets
-	s.self = identityOf(cfg, s.bucket, cfg.secrets.clean(env("AWS_ENDPOINT_URL_S3", "(default)")), buildInfo(), accessKeyIDs(signing))
+	cfg = s.introduce(ctx, cfg, env("AWS_ENDPOINT_URL_S3", "(default)"), buildInfo())
 	if cfg.peer == "" {
 		say(os.Stdout, "serving in %s on %s", cfg.region, cfg.listen)
 		return http.ListenAndServe(cfg.listen, handler(s))

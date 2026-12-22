@@ -1,0 +1,428 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/aws/aws-sdk-go-v2/aws"
+
+	"github.com/ampbase-io/fsm/fsmtest/fake"
+)
+
+// swapping serves the far side from more than one process: next is asked, a request at a time,
+// which of them answers it.
+func swapping(t *testing.T, next func(r request) http.Handler) *httptest.Server {
+	t.Helper()
+
+	var mu sync.Mutex
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		var asked request
+		if err = errors.Join(err, json.Unmarshal(body, &asked)); err != nil {
+			t.Errorf("the driver sent something that is no request: %v", err)
+		}
+		r.Body = io.NopCloser(bytes.NewReader(body))
+		mu.Lock()
+		serving := next(asked)
+		mu.Unlock()
+		serving.ServeHTTP(w, r)
+	}))
+	t.Cleanup(server.Close)
+	return server
+}
+
+// nameless is a peer built before answers named their process: it sends no such field at all.
+func nameless(serving http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		kept := httptest.NewRecorder()
+		serving.ServeHTTP(kept, r)
+		_, _ = w.Write(regexp.MustCompile(`,"instance":"[^"]*"`).ReplaceAll(kept.Body.Bytes(), nil))
+	})
+}
+
+// driven runs the whole driver against a far side and returns the report it left.
+func driven(t *testing.T, near *store, server *httptest.Server) runReport {
+	t.Helper()
+
+	cfg := settingsFrom(func(name string) string {
+		return map[string]string{
+			"FSM_PROBE_REGION":      "one",
+			"FSM_PROBE_PEER_REGION": "two",
+			"FSM_PROBE_PEER":        strings.TrimPrefix(server.URL, "http://"),
+			"FSM_PROBE_ROUNDS":      "1",
+			"FSM_PROBE_BURST":       "2",
+			"FSM_PROBE_REPORT":      filepath.Join(t.TempDir(), "report.json"),
+		}[name]
+	})
+	d := newDriver(t.Context(), near, cfg)
+	d.cfg.lead = 10 * time.Millisecond
+	d.out = t.Output()
+	err := d.drive()
+
+	data, readErr := os.ReadFile(cfg.reportPath)
+	if readErr != nil {
+		t.Fatalf("the run left no report (it returned %v): %v", err, readErr)
+	}
+	var report runReport
+	if err := json.Unmarshal(data, &report); err != nil {
+		t.Fatalf("the report does not parse: %v", err)
+	}
+	if (err == nil) != report.ApprovesDeployment {
+		t.Fatalf("the run returned %v and its report says approves_deployment=%t", err, report.ApprovesDeployment)
+	}
+	return report
+}
+
+// aboutTheProcess is the refusals that concern which process answered.
+func aboutTheProcess(report runReport) []string {
+	return slices.DeleteFunc(slices.Clone(report.Refusals), func(why string) bool {
+		return !strings.Contains(why, "was replaced during") && !strings.Contains(why, "which process answers")
+	})
+}
+
+// TestReplacedPeerIsRefused: the far side's identity describes the process that gave it. When any
+// later answer comes from another, the run is refused once, naming the check it was seen in,
+// every check is still reported, and so is what took over. The first row is the control.
+func TestReplacedPeerIsRefused(t *testing.T) {
+	t.Parallel()
+
+	const during = "list order, max-keys=1 one->two"
+	at := func(r request) bool { return strings.Contains(r.Key, "/order-one-true/") }
+
+	for _, tc := range []struct {
+		name string
+		// next picks who answers, given the two processes and whether the check has been reached.
+		next func(first, second http.Handler, reached bool) http.Handler
+
+		refusal  string
+		replaced *replacement
+	}{
+		{
+			name: "one process throughout",
+			next: func(first, _ http.Handler, _ bool) http.Handler { return first },
+		},
+		{
+			name: "replaced under another build and key",
+			next: func(first, second http.Handler, reached bool) http.Handler {
+				if reached {
+					return second
+				}
+				return first
+			},
+			refusal:  "the probe on two was replaced during " + during + ": process first answered before and second after",
+			replaced: &replacement{Region: "two", During: during, Before: "first", After: "second"},
+		},
+		{
+			name: "two processes behind one address",
+			next: func() func(first, second http.Handler, reached bool) http.Handler {
+				turn := 0
+				return func(first, second http.Handler, reached bool) http.Handler {
+					if !reached {
+						return first
+					}
+					turn++
+					if turn%2 == 1 {
+						return second
+					}
+					return first
+				}
+			}(),
+			refusal:  "the probe on two was replaced during " + during,
+			replaced: &replacement{Region: "two", During: during, Before: "first", After: "second"},
+		},
+		{
+			name: "replaced by a build that names no process",
+			next: func(first, second http.Handler, reached bool) http.Handler {
+				if reached {
+					return nameless(second)
+				}
+				return first
+			},
+			refusal:  "process first answered before and one that does not name itself after",
+			replaced: &replacement{Region: "two", During: during, Before: "first"},
+		},
+		{
+			name:    "a build that names no process from the start",
+			next:    func(first, _ http.Handler, _ bool) http.Handler { return nameless(first) },
+			refusal: "the probe on two does not say which process answers",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			s3 := fake.NewS3(t)
+			near, first, second := storeOn(s3, http.DefaultTransport), storeOn(s3, http.DefaultTransport), storeOn(s3, http.DefaultTransport)
+			near.self, first.self, second.self = builtIn("one"), builtIn("two"), builtIn("two")
+			first.self.Instance, second.self.Instance = "first", "second"
+			second.self.Revision = strings.Repeat("f", 40)
+			second.self.Keys[probeKey] = identifyKey("another")
+
+			reached := false
+			report := driven(t, near, swapping(t, func(r request) http.Handler {
+				reached = reached || at(r)
+				return tc.next(handler(first), handler(second), reached)
+			}))
+
+			got := aboutTheProcess(report)
+			if tc.refusal == "" {
+				if len(got) != 0 || len(report.Replaced) != 0 {
+					t.Fatalf("one process answered and the run says %q, %+v", got, report.Replaced)
+				}
+				return
+			}
+			if len(got) != 1 || !strings.Contains(got[0], tc.refusal) || !strings.HasPrefix(got[0], string(unclear)+", "+unclear.meaning()) {
+				t.Errorf("the refusals about the process are %q, want one inconclusive one saying %q", got, tc.refusal)
+			}
+			if !slices.ContainsFunc(report.Checks, func(c reportCheck) bool { return strings.HasPrefix(c.Name, "counter") }) {
+				t.Error("the checks after the change were not run and reported")
+			}
+			if report.Sides[1].Revision != testRevision {
+				t.Errorf("the far side is reported as %+v, want the process that answered first", report.Sides[1])
+			}
+			if tc.replaced == nil {
+				if len(report.Replaced) != 0 {
+					t.Errorf("a peer that was never replaced is reported as %+v", report.Replaced)
+				}
+				return
+			}
+			if len(report.Replaced) != 1 {
+				t.Fatalf("the replacements are %+v, want one", report.Replaced)
+			}
+			by := report.Replaced[0].By
+			if !by.Identified || by.Revision != second.self.Revision || by.Keys[probeKey] != second.self.Keys[probeKey] {
+				t.Errorf("what took over is reported as %+v", by)
+			}
+			seen := report.Replaced[0]
+			seen.By = identity{}
+			if fmt.Sprint(seen) != fmt.Sprint(*tc.replaced) {
+				t.Errorf("the replacement is %+v, want %+v", seen, *tc.replaced)
+			}
+		})
+	}
+}
+
+// answering is a far side that gives the answers it is told to, each by the process named.
+func answering(answers ...answer) side {
+	i := -1
+	return side{name: "two", do: func(request) answer {
+		i = min(i+1, len(answers)-1)
+		return answers[i]
+	}}
+}
+
+// TestReplacementAloneWithholdsApproval: with nothing else against a run, a change of process is
+// enough to refuse it, and one that only met silence is not a change.
+func TestReplacementAloneWithholdsApproval(t *testing.T) {
+	t.Parallel()
+
+	by := func(instance string) answer { return answer{Instance: instance, received: true} }
+	silence := answer{Err: "connection refused"}
+
+	for _, tc := range []struct {
+		name    string
+		answers []answer
+		refused bool
+		by      string // the instance the report says took over
+	}{
+		{name: "one process", answers: []answer{by("a"), by("a"), by("a")}},
+		{name: "one process and a request that got no answer", answers: []answer{by("a"), silence, by("a")}},
+		{name: "another process, which then says nothing more", answers: []answer{by("a"), by("b"), silence}, refused: true, by: "b"},
+		{name: "another, and then the first again", answers: []answer{by("a"), by("b"), by("a")}, refused: true, by: "b"},
+		{name: "an answer that names no process", answers: []answer{by("a"), by("")}, refused: true},
+	} {
+		d := approvable(t)
+		far := d.far.follow(answering(tc.answers...))
+		for range tc.answers {
+			far.do(request{Op: "get"})
+		}
+		d.record(outcome{check: "b", routed: true, verdict: passes})
+		d.record(outcome{check: "c", routed: true, verdict: passes})
+
+		report := d.document()
+		if report.ApprovesDeployment == tc.refused || len(report.Refusals) != len(report.Replaced) {
+			t.Errorf("%s: approves_deployment=%t, refusals %q, replaced %+v", tc.name, report.ApprovesDeployment, report.Refusals, report.Replaced)
+		}
+		if !tc.refused {
+			continue
+		}
+		if len(report.Replaced) != 1 || report.Replaced[0].During != "b" {
+			t.Errorf("%s: replaced %+v, want one, during b", tc.name, report.Replaced)
+			continue
+		}
+		if took := report.Replaced[0].By; took.Identified || took.Region != "two" || took.Instance != tc.by || took.Revision != unknown {
+			t.Errorf("%s: a process that never said what it is is reported as %+v", tc.name, took)
+		}
+	}
+}
+
+// TestInstanceIsOnEveryAnswer: whatever a process is asked, the answer names it, and no two
+// processes share a name.
+func TestInstanceIsOnEveryAnswer(t *testing.T) {
+	t.Parallel()
+
+	s3 := fake.NewS3(t)
+	stores := []*store{storeOn(s3, http.DefaultTransport), storeOn(s3, http.DefaultTransport)}
+	for _, s := range stores {
+		s.introduce(t.Context(), settingsFrom(credentialed), "endpoint", build{revision: testRevision})
+	}
+	if a, b := stores[0].self.Instance, stores[1].self.Instance; a == b || len(a) < 20 {
+		t.Fatalf("two processes are named %q and %q", a, b)
+	}
+
+	server := httptest.NewServer(handler(stores[0]))
+	t.Cleanup(server.Close)
+	far := &peer{addr: strings.TrimPrefix(server.URL, "http://"), client: server.Client()}
+	for _, op := range []string{"get", "put", "put-if-match", "put-if-absent", "delete", "delete-if-match", "delete-batch", "list", "lifecycle", "burst", "where", "no such op"} {
+		for _, as := range []string{"", workerKey, "nobody"} {
+			if got := far.do(t.Context(), request{Op: op, Key: "k", N: 1, As: as}); !got.received || got.Instance != stores[0].self.Instance {
+				t.Errorf("%s as %q is answered by %q, received %t", op, as, got.Instance, got.received)
+			}
+		}
+	}
+	server.Close()
+	if got := far.do(t.Context(), request{Op: "get", Key: "k"}); got.received || got.Instance != "" {
+		t.Errorf("a request nobody answered is put down to %q, received %t", got.Instance, got.received)
+	}
+}
+
+// rotating is a provider whose key is another one each time it is asked, as a refresh gives.
+type rotating struct{ asked atomic.Int64 }
+
+func (r *rotating) Retrieve(context.Context) (aws.Credentials, error) {
+	n := r.asked.Add(1)
+	return aws.Credentials{
+		AccessKeyID:     fmt.Sprintf("tid_rotating%d", n),
+		SecretAccessKey: fmt.Sprintf("tsec_rotating%d", n),
+		SessionToken:    fmt.Sprintf("token_rotating%d", n),
+		CanExpire:       true,
+		Expires:         time.Now().Add(-time.Minute), // so a cache in front of it always asks again
+	}, nil
+}
+
+// signatures is a transport that notes which key and session token each request was signed with.
+type signatures struct {
+	mu   sync.Mutex
+	seen map[string]int
+}
+
+func (s *signatures) RoundTrip(req *http.Request) (*http.Response, error) {
+	_, credential, _ := strings.Cut(req.Header.Get("Authorization"), "Credential=")
+	id, _, _ := strings.Cut(credential, "/")
+	s.mu.Lock()
+	s.seen[id+" "+req.Header.Get("X-Amz-Security-Token")]++
+	s.mu.Unlock()
+	return http.DefaultTransport.RoundTrip(req)
+}
+
+// TestReportedKeySignsEveryRequest: credentials that would refresh to another key during the run
+// do not. On both sides every request is signed with the key the report fingerprints, or the
+// worker's or revoked key it was given, and no answer or report can carry the pinned token.
+func TestReportedKeySignsEveryRequest(t *testing.T) {
+	t.Parallel()
+
+	s3 := fake.NewS3(t)
+	signed := [2]*signatures{{seen: map[string]int{}}, {seen: map[string]int{}}}
+	keys := map[string]keyPair{workerKey: {id: workerID, secret: workerSecret}, revokedKey: {id: "tid_gone", secret: "tsec_gone"}}
+
+	var stores [2]*store
+	var cfg settings
+	for i, region := range []string{"one", "two"} {
+		stores[i] = storeFrom(t.Context(), aws.Config{
+			Region:       "auto",
+			BaseEndpoint: s3.Client().Options().BaseEndpoint,
+			HTTPClient:   &http.Client{Transport: signed[i]},
+			Credentials:  aws.NewCredentialsCache(&rotating{}),
+		}, s3.Bucket(), keys)
+		cfg = settingsFrom(credentialed)
+		cfg.region = region
+		cfg = stores[i].introduce(t.Context(), cfg, "endpoint", build{revision: testRevision})
+	}
+	report := driven(t, stores[0], swapping(t, func(request) http.Handler { return handler(stores[1]) }))
+	for _, s := range stores {
+		for _, who := range []string{workerKey, revokedKey} {
+			s.do(t.Context(), request{Op: "get", Key: "k", As: who})
+		}
+	}
+
+	const pinnedID, pinnedToken = "tid_rotating1", "token_rotating1"
+	for i, side := range report.Sides {
+		if got := side.Keys[probeKey]; got != identifyKey(pinnedID) {
+			t.Errorf("%s: the probe's key is reported as %+v, want that of %s", side.Region, got, pinnedID)
+		}
+		want := map[string]bool{pinnedID + " " + pinnedToken: true, workerID + " ": true, "tid_gone ": true}
+		for signer, n := range signed[i].seen {
+			if !want[signer] {
+				t.Errorf("%s: %d requests were signed by %q, which the report does not name", side.Region, n, signer)
+			}
+			delete(want, signer)
+		}
+		if len(want) != 0 {
+			t.Errorf("%s: nothing was signed by %v, so this shows nothing of it", side.Region, want)
+		}
+	}
+	for _, secret := range []string{pinnedID, "tsec_rotating1", pinnedToken} {
+		if got := cfg.secrets.clean("before " + secret + " after"); strings.Contains(got, secret) {
+			t.Errorf("the redactor does not hold a pinned credential: %q", got)
+		}
+	}
+}
+
+// failingOnce is a provider that gives nothing the first time it is asked, and a key after that.
+type failingOnce struct{ rotating }
+
+func (f *failingOnce) Retrieve(ctx context.Context) (aws.Credentials, error) {
+	held, err := f.rotating.Retrieve(ctx)
+	if held.AccessKeyID == "tid_rotating1" {
+		return aws.Credentials{}, errors.New("not yet")
+	}
+	return held, err
+}
+
+// TestNoCredentialsAtTheStartIsNoneThroughout: a provider that had no key when the probe started
+// is not asked again, since the key it gave later would be one the report does not name.
+func TestNoCredentialsAtTheStartIsNoneThroughout(t *testing.T) {
+	t.Parallel()
+
+	s3 := fake.NewS3(t)
+	s := storeFrom(t.Context(), aws.Config{Region: "auto", BaseEndpoint: s3.Client().Options().BaseEndpoint, Credentials: &failingOnce{}}, s3.Bucket(), nil)
+	s.introduce(t.Context(), settingsFrom(func(string) string { return "" }), "endpoint", build{revision: testRevision})
+
+	if got := s.do(t.Context(), request{Op: "get", Key: "k"}); got.OK || got.Status != 0 || !strings.Contains(got.Err, "no credentials when it started") {
+		t.Errorf("a request without credentials got %+v", got)
+	}
+	if got := s.self.Keys[probeKey]; got.Given {
+		t.Errorf("the probe's key is reported as %+v", got)
+	}
+}
+
+// TestExpiredCredentialIsNoAnswer: pinned credentials may expire, and the refusal that follows is
+// about them and not about the operation. Any other refusal keeps its status.
+func TestExpiredCredentialIsNoAnswer(t *testing.T) {
+	t.Parallel()
+
+	for code, want := range map[string]int{"ExpiredToken": 0, "AccessDenied": http.StatusForbidden} {
+		s := bentStore(t, func(*http.Request, *http.Response) *http.Response {
+			refused := answered(http.StatusForbidden, "")
+			refused.Body = io.NopCloser(strings.NewReader("<Error><Code>" + code + "</Code></Error>"))
+			return refused
+		})
+		if got := s.do(t.Context(), request{Op: "put", Key: "k"}); got.OK || got.Status != want {
+			t.Errorf("a %s refusal is status %d, want %d: %s", code, got.Status, want, got.Err)
+		}
+	}
+}

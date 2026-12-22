@@ -1298,6 +1298,22 @@ different buckets, key prefixes or permanent prefixes, sign with different keys 
 or carry one region label. The checks still run and are reported in full. No access key id or secret is written: each side replaces every credential it holds
 with `[redacted]` in whatever it prints, answers or writes.
 
+What a side says of itself is asked once, and describes one process. Each process of the probe
+mints a random instance id when it starts and puts it on every answer, and the driver compares
+every answer from the far side to the first. If another process answers, because the peer was
+restarted or replaced or because two machines share its address, the run is refused once as
+`INCONCLUSIVE`, naming the step it was seen in; the checks still run and are reported, and
+`replaced` records what took over, as that process describes itself. That is for the reader and
+approves nothing, and a first process that answers again does not undo it. A peer built before
+instance ids existed names no process, and its run is refused the same way. A request that got no
+answer names no process and is judged as silence, not as a replacement.
+
+Each side retrieves its credentials once, when it starts, and signs every request with those, so
+the key a report fingerprints is the key that was used. They are pinned rather than watched for a
+change because a watch would have to cover every request, and the SDK refreshes between requests
+unseen. Credentials that expire during a run are not refreshed: its requests are refused, and it
+is not approved. Start both processes with credentials that will outlast the run.
+
 A key is identified by a fingerprint: the first 16 hex digits of the SHA-256 of its access key id,
 taken from the credential the probe signs with. 64 bits is far more than it takes to tell apart
 every key that will ever be issued, and short enough to compare by eye. Nothing is derived from a
@@ -1320,7 +1336,8 @@ Schema `fsm.storageprobe.report/v1`. Verdicts are the printed strings: `PASS`, `
 | `refusals` | Every reason the run is not approved, one line each, naming its verdict. Empty when approved |
 | `does_not_establish` | What the report must not be read as showing, by what it approves |
 | `run` | The run: `id`; `label`, the operator's `FSM_PROBE_LABEL`, one line of at most 200 bytes; `started` and `finished`, UTC, from the driver's clock; `mode`; `rounds`; `burst`; `lead_ms`; `abort_ms`; `protections`; `key_prefix`; `permanent_prefixes`; `run_prefix`, where the probe's own objects went |
-| `sides` | The two sides, the driver first, each as it described itself: `identified`, false for a side that never did, whose region is then all that is known: its other text fields read `unknown`, and `modified`, `permanent_prefixes` and `keys` are null; `region`; `bucket`; `endpoint`; `location_constraint`; `key_prefix`; `permanent_prefixes`; `revision`, `revision_time` and `modified` from the build, with `go` the toolchain; `keys`, by role (`probe`, `worker`, `revoked`), each with whether it was `given` and its fingerprint, `access_key_id_sha256_prefix` |
+| `sides` | The two sides, the driver first, each as it described itself: `identified`, false for a side that never did, whose region is then all that is known: its other text fields read `unknown`, and `modified`, `permanent_prefixes` and `keys` are null; `instance`, the process that said it; `region`; `bucket`; `endpoint`; `location_constraint`; `key_prefix`; `permanent_prefixes`; `revision`, `revision_time` and `modified` from the build, with `go` the toolchain; `keys`, by role (`probe`, `worker`, `revoked`), each with whether it was `given` and its fingerprint, `access_key_id_sha256_prefix` |
+| `replaced` | Empty, or the first change of the far side's process, which is also a refusal: `region`; `during`, the check or step it was seen in; `instance_before` and `instance_after`, the latter empty for a process that names none; and `replaced_by`, the process that took over, in the shape of a side, with `identified` false if it never said |
 | `location_type` | The eligibility check, in the shape of a check |
 | `checks` | Every check in the order it ran. `name`; `kind`: `verification`, `protection`, `control` (an unrouted run, which decides nothing) or `eligibility`; `counted`, whether it decides the result; `verdict` and its `meaning`; `detail`; `findings`, each with a `class` of `broken`, `misconfigured` or `unanswered`, what it is `about` and its `text`; `notes`, for a check that does not sort its observations; `controls`; `measures` |
 | `controls` | What a protection check established before trusting a refusal, each with a `name`, whether it `held` and what it `saw`. One that held is recorded too. The revocation check has none |

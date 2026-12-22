@@ -43,6 +43,7 @@ const testRevision = "0123456789abcdef0123456789abcdef01234567"
 func builtIn(region string) identity {
 	return identity{
 		Identified: true,
+		Instance:   "instance-" + region,
 		Region:     region,
 		Bucket:     "bucket",
 		Endpoint:   "https://storage.example",
@@ -785,7 +786,7 @@ func TestReportFingerprintsEachKey(t *testing.T) {
 	d.cfg.secrets = cfg.secrets
 	for i, region := range []string{"one", "two"} {
 		cfg.region = region
-		d.sides[i] = identityOf(cfg, "bucket", "endpoint", build{revision: testRevision}, ids)
+		d.sides[i] = identityOf(cfg, "instance", "bucket", "endpoint", build{revision: testRevision}, ids)
 	}
 	if err := d.conclude(); err != nil {
 		t.Fatalf("two sides with the same keys were refused: %v", err)

@@ -81,9 +81,10 @@ func buildInfo() build {
 // identity is what one side of a run is: where it runs, what it was pointed at and what built it.
 // The driver asks the far side for its own, so a report never states for one side what only the
 // other knows. Identified is false for a side that never said, and then only its region, which
-// the driver was told, is a value.
+// the driver was told, is a value. Instance is the one process that said it.
 type identity struct {
 	Identified   bool                   `json:"identified"`
+	Instance     string                 `json:"instance"`
 	Region       string                 `json:"region"`
 	Bucket       string                 `json:"bucket"`
 	Endpoint     string                 `json:"endpoint"`
@@ -152,13 +153,14 @@ func keyRoles() []string {
 }
 
 // identityOf describes this side. ids is the access key id it signs with in each role.
-func identityOf(cfg settings, bucket, endpoint string, b build, ids map[string]string) identity {
+func identityOf(cfg settings, instance, bucket, endpoint string, b build, ids map[string]string) identity {
 	keys := map[string]keyIdentity{}
 	for _, role := range keyRoles() {
 		keys[role] = identifyKey(ids[role])
 	}
 	return identity{
 		Identified:   true,
+		Instance:     instance,
 		Region:       cfg.region,
 		Bucket:       bucket,
 		Endpoint:     endpoint,
@@ -180,7 +182,7 @@ func identityOf(cfg settings, bucket, endpoint string, b build, ids map[string]s
 func unidentified(sides [2]identity) []string {
 	var why []string
 	refuse := func(format string, args ...any) {
-		why = append(why, fmt.Sprintf("%s, %s — %s", unclear, unclear.meaning(), fmt.Sprintf(format, args...)))
+		why = append(why, inconclusive(format, args...))
 	}
 	for _, side := range sides {
 		switch {
@@ -307,6 +309,7 @@ type runReport struct {
 	DoesNotEstablish   []string      `json:"does_not_establish"`
 	Run                reportRun     `json:"run"`
 	Sides              []identity    `json:"sides"`
+	Replaced           []replacement `json:"replaced"`
 	LocationType       reportCheck   `json:"location_type"`
 	Checks             []reportCheck `json:"checks"`
 	Summary            reportSummary `json:"summary"`
@@ -434,6 +437,7 @@ func (d *driver) document() runReport {
 			RunPrefix:   d.prefix,
 		},
 		Sides:        d.sides[:],
+		Replaced:     d.far.replacements(),
 		LocationType: reported(d.eligibility, kindEligibility),
 		Checks:       []reportCheck{},
 		Summary:      reportSummary{Counted: routed, Uncounted: plain, Unproven: append([]string{}, d.unproven()...)},

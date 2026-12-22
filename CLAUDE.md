@@ -207,7 +207,10 @@ backend's distributed-execution design is the active work.
   run; keep the report of the run an activation rests on. **Build the probe with `go build` from a
   clean commit on both machines**: the report records the commit from the build info, and
   `go run`, an uncommitted change or two different builds refuse the approval as `INCONCLUSIVE`,
-  as do two sides naming different buckets, key prefixes, permanent prefixes or keys. Every way out
+  as do two sides naming different buckets, key prefixes, permanent prefixes or keys, and a far side
+  answered by more than one process (`tenure`, instance.go: every answer carries its process's
+  random id). Credentials are retrieved once per process and pinned (`storeFrom`), so what is
+  fingerprinted is what signs; build no client on the default chain. Every way out
   of `drive` is through `conclude`, so a run that began always leaves a report, and `conclude`
   stores it before printing anything that reads as an approval (`d.say`, never `fmt`). Only
   `approves_format_2: true` permits activation; a deployment approval says so in its result, its
