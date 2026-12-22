@@ -205,7 +205,7 @@ func TestEveryFailedCleanupStepLeavesTheFinish(t *testing.T) {
 	t.Cleanup(func() { s.Close() })
 
 	run := startQueuedRun(t, s, "cleanup-all", "q")
-	claimed, won := s.claimEntry(ctx, deployKey, scanOne(t, s))
+	claimed, won := s.claimEntry(ctx, deployKey, scanOne(t, s), verdicts{})
 	if !won {
 		t.Fatal("the queued run was not claimed")
 	}

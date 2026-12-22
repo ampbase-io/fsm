@@ -14,9 +14,12 @@ type leaseCoordinator interface {
 	runClaimer    // claimPass
 	fencer        // cancelUnleased
 	cancelSweeper // sweepCancellations
-	// extendLeases performs one heartbeat pass over every held lease, dropping any found
-	// lost; the caller sweeps for executing runs left without a lease.
-	extendLeases(ctx context.Context)
+	// heartbeatQueues refreshes the roster entries of the admitted runs this node holds. The
+	// node's own liveness is not the loop's to renew, since a claim pass can hold it up.
+	heartbeatQueues(ctx context.Context)
+	// leasesLost signals that this node lost its registration and every lease with it; the
+	// caller sweeps for executing runs left without a lease.
+	leasesLost() <-chan struct{}
 	// coordinationIntervals returns the heartbeat and claim cadence for the coordinate loop.
 	coordinationIntervals() (heartbeatEvery, claimEvery time.Duration)
 }
@@ -87,7 +90,20 @@ func (m *Manager) resumable(ctx context.Context, f *fsm) ([]*activeResource, err
 	return resources, err
 }
 
-// coordinate is the lease-coordinated backend's background loop: it heartbeats owned leases,
+// stopUnleased stops this node's runs as soon as it loses its registration, apart from the
+// coordination loop: a claim pass there would hold the stop up while a peer runs them too.
+func (m *Manager) stopUnleased(lc leaseCoordinator) {
+	for {
+		select {
+		case <-m.done:
+			return
+		case <-lc.leasesLost():
+			m.cancelUnleased(lc)
+		}
+	}
+}
+
+// coordinate is the lease-coordinated backend's background loop: it heartbeats queue admissions,
 // cancels local runs whose lease was lost, and periodically claims eligible runs for every
 // registered FSM — the claim pass is the object backend's primary work-distribution
 // mechanism, not merely failover. A fsm.run.pending event pulls a claim pass forward so an
@@ -156,7 +172,7 @@ func (m *Manager) coordinate(lc leaseCoordinator) {
 		case <-m.done:
 			return
 		case <-heartbeat.C:
-			lc.extendLeases(ctx)
+			lc.heartbeatQueues(ctx)
 			m.cancelUnleased(lc)
 			m.sweepCancellations(ctx, lc)
 			m.sweepSignals(ctx)
@@ -218,7 +234,7 @@ func stoppedTimer() *time.Timer {
 }
 
 // cancelUnleased enforces the invariant that an executing run holds its lease: any locally
-// running run whose lease is gone — fenced in Append, stolen at heartbeat, released — is
+// running run whose lease is gone — fenced in Append, lost with the node's registration, released — is
 // canceled with ErrLeaseLost. Runs not yet executing are covered by the same ownership check
 // at execute-start; fencing remains the correctness backstop either way, cancellation is a
 // latency courtesy. A run in its finish tail, whose own FINISH ended its lease and whose

@@ -26,6 +26,15 @@ var (
 	// was unreachable.
 	ErrStorageFormat = errors.New("unsupported storage format")
 
+	// ErrNodeSuperseded reports that another process has registered this Manager's NodeID in the
+	// object storage backend. This one has stopped its runs and takes no more: it has to be
+	// restarted, under an id no other process uses.
+	ErrNodeSuperseded = errors.New("node superseded by another process with its id")
+
+	// ErrNodeUnregistered refuses a Start while this node has no registration in the object storage
+	// backend: a peer declared it dead, and it is registering again. A later Start can succeed.
+	ErrNodeUnregistered = errors.New("node is not registered")
+
 	// errFSMNotRegistered reports that no FSM matches the (type, action) an opaque Start named.
 	errFSMNotRegistered = errors.New("no FSM registered")
 

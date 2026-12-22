@@ -275,7 +275,7 @@ func TestCancelPendingLeavesStartedRunToTakeover(t *testing.T) {
 		t.Fatalf("SetRunning: %v", err)
 	}
 	eventually(t, 5*time.Second, func() bool {
-		return peer.claimable(mustManifest(t, peer, run.StartVersion), time.Now())
+		return peer.mayTake(ctx, run.StartVersion, mustManifest(t, peer, run.StartVersion), verdicts{})
 	}, "the owner's lease to expire")
 
 	if err := peer.cancelPending(ctx, run.StartVersion, &CancelError{Reason: "too late"}); err != nil {
@@ -287,7 +287,7 @@ func TestCancelPendingLeavesStartedRunToTakeover(t *testing.T) {
 	if owns(peer, run.StartVersion) {
 		t.Fatal("the cancel kept a lease on a run it did not settle")
 	}
-	if _, err := peer.claimManifest(ctx, run.StartVersion); err != nil {
+	if _, err := peer.claimManifest(ctx, run.StartVersion, verdicts{}); err != nil {
 		t.Fatalf("expected the takeover to claim the run, got %v", err)
 	}
 }

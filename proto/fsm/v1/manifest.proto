@@ -59,14 +59,17 @@ message RunManifest {
 
   string error_state = 21;
 
-  // Cluster coordination (used from Phase 4 onward). owner_node is a node identity, never a
-  // network address.
+  // Cluster coordination. owner_node and owner_epoch are one value: both set for a run some
+  // registration of a node owns, both zero for one nobody does. Any other pair is a protocol
+  // violation, and no claim takes the run. owner_node is a node identity, never an address.
   string owner_node = 22;
 
-  // lease_expiry is Unix milliseconds: lease timeouts are fractions of a minute, where
-  // second granularity would cost up to a second of takeover latency per comparison.
-  int64 lease_expiry = 23;
+  // lease_expiry leased each run by its own heartbeat, before node liveness.
+  reserved 23;
+  reserved "lease_expiry";
 
+  // lease_epoch is the run's fencing token: raised by every acquisition and by nothing else, and
+  // never reset.
   int64 lease_epoch = 24;
 
   int64 created_at = 25;
@@ -96,4 +99,11 @@ message RunManifest {
   // The finish builds the lock key to delete from here; without it the finish would delete a key
   // nothing holds and leave the run's own lock for the next start to reap as a terminal one.
   bool exclusive = 31;
+
+  // owner_epoch is the registration of owner_node (NodeLiveness.epoch) the run was acquired under.
+  int64 owner_epoch = 32;
+
+  // generation is the storage generation (StorageFormat.generation) that created the manifest. A
+  // worker claims only a run of its own.
+  int32 generation = 33;
 }

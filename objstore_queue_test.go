@@ -376,11 +376,11 @@ func TestClaimQueuedSkipsHeldRun(t *testing.T) {
 	startQueuedRun(t, a, "app-1", "deploys")
 	e := scanOne(t, a)
 
-	if _, won := a.claimEntry(ctx, deployKey, e); !won {
+	if _, won := a.claimEntry(ctx, deployKey, e, verdicts{}); !won {
 		t.Fatal("expected node-a to win the first queued claim")
 	}
 	// A second claim of the same run on the same store falls out at reserveClaim without re-admitting.
-	if _, won := a.claimEntry(ctx, deployKey, e); won {
+	if _, won := a.claimEntry(ctx, deployKey, e, verdicts{}); won {
 		t.Fatal("expected the repeat claim of a held run to be skipped")
 	}
 
@@ -406,7 +406,7 @@ func TestClaimQueuedReleasesSlotOnLostRace(t *testing.T) {
 	e := scanOne(t, a) // a's claimable snapshot, captured before b takes the manifest
 
 	// b wins the manifest first, so a's later claimReserved loses the race.
-	if _, err := b.claimManifest(ctx, run.StartVersion); err != nil {
+	if _, err := b.claimManifest(ctx, run.StartVersion, verdicts{}); err != nil {
 		t.Fatalf("node-b claim: %v", err)
 	}
 
@@ -418,12 +418,12 @@ func TestClaimQueuedReleasesSlotOnLostRace(t *testing.T) {
 			return
 		}
 		h.s3.SetPrePut(nil)
-		b.releaseLeases(ctx)
-		if _, won := a.claimEntry(ctx, deployKey, e); won {
+		releaseAll(ctx, b)
+		if _, won := a.claimEntry(ctx, deployKey, e, verdicts{}); won {
 			t.Error("successor claimed during roster release")
 		}
 	})
-	if _, won := a.claimEntry(ctx, deployKey, e); won {
+	if _, won := a.claimEntry(ctx, deployKey, e, verdicts{}); won {
 		t.Fatal("expected node-a to lose the queued claim after b took the manifest")
 	}
 
@@ -434,7 +434,7 @@ func TestClaimQueuedReleasesSlotOnLostRace(t *testing.T) {
 	if findJob(q, run.StartVersion) != nil {
 		t.Fatalf("expected node-a's admitted slot released after losing the claim, got %+v", q.GetJobs())
 	}
-	if _, won := a.claimEntry(ctx, deployKey, e); !won {
+	if _, won := a.claimEntry(ctx, deployKey, e, verdicts{}); !won {
 		t.Fatal("successor could not claim after roster release")
 	}
 }
@@ -449,7 +449,7 @@ func TestReleaseLeaseFreesQueueSlot(t *testing.T) {
 
 	run := startQueuedRun(t, a, "app-1", "deploys")
 	entry := scanOne(t, a)
-	claimed, won := a.claimEntry(ctx, deployKey, entry)
+	claimed, won := a.claimEntry(ctx, deployKey, entry, verdicts{})
 	if !won {
 		t.Fatal("expected node-a to claim the queued run")
 	}
@@ -461,7 +461,7 @@ func TestReleaseLeaseFreesQueueSlot(t *testing.T) {
 			return
 		}
 		h.s3.SetPrePut(nil)
-		if _, won := a.claimEntry(ctx, deployKey, entry); won {
+		if _, won := a.claimEntry(ctx, deployKey, entry, verdicts{}); won {
 			t.Error("claimed before roster release completed")
 		}
 	})

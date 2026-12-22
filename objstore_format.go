@@ -19,7 +19,7 @@ import (
 // building it must never pass as a finished one. Every pull request that changes what is stored
 // raises it by one, so two builds with different layouts refuse each other's buckets. 2 is
 // reserved for the release, which sets it here.
-const storageGeneration int32 = 1001
+const storageGeneration int32 = 1003
 
 // firstDevelopmentGeneration is where the generations no release runs begin.
 const firstDevelopmentGeneration int32 = 1001
@@ -43,7 +43,7 @@ func (s *objectStore) openFormat(ctx context.Context) error {
 		return err
 	}
 
-	switch first, err := s.firstKey(ctx); {
+	switch first, err := s.firstKey(ctx, s.key("")); {
 	case err != nil:
 		return s.formatUnknown(err)
 	case first != "":
@@ -116,14 +116,13 @@ func (s *objectStore) createFormat(ctx context.Context) error {
 	return nil
 }
 
-// firstKey is the first key under the store's prefix, or empty when there is none. The prefix it
-// lists ends in a slash, so a neighbour that merely starts with the same letters is not in it.
+// firstKey is the first key under prefix, or empty when there is none. The prefix ends in a slash,
+// so a neighbour that merely starts with the same letters is not in it.
 //
 // A page with no key is not the end while it says there are more: a versioned prefix that was
 // emptied can answer with pages of nothing but delete markers. The page size is left at storage's
 // own for the same reason: a page of one could cost a round trip for each marker.
-func (s *objectStore) firstKey(ctx context.Context) (string, error) {
-	prefix := s.key("")
+func (s *objectStore) firstKey(ctx context.Context, prefix string) (string, error) {
 	paginator := s3.NewListObjectsV2Paginator(s.client, &s3.ListObjectsV2Input{
 		Bucket: &s.cfg.Bucket,
 		Prefix: &prefix,

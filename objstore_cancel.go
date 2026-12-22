@@ -101,6 +101,7 @@ func (s *objectStore) cancelOwnedRun(ctx context.Context, token fenceable, cause
 	manifest, _, err := s.getManifest(ctx, version)
 	switch {
 	case errors.Is(err, ErrFsmNotFound):
+		s.endSettled(ctx, acquisitionOf(token))
 		return nil
 	case err != nil:
 		return err
@@ -140,6 +141,11 @@ func (s *objectStore) cancelOwnedRun(ctx context.Context, token fenceable, cause
 // belongs to whichever node takes it over, and either way the sentinel reaches it through its
 // context; or it has gone terminal.
 func (s *objectStore) cancelPending(ctx context.Context, version ulid.ULID, cause error) error {
+	if err := s.begin(); err != nil {
+		return err
+	}
+	defer s.end()
+
 	token, err := s.claimPending(ctx, version)
 	switch {
 	case errors.Is(err, errClaimLost), errors.Is(err, ErrFsmNotFound):
@@ -149,8 +155,8 @@ func (s *objectStore) cancelPending(ctx context.Context, version ulid.ULID, caus
 	}
 
 	if err := s.cancelOwnedRun(ctx, token, cause); err != nil {
-		// The lease was taken to settle the run, not to execute it: held, the heartbeat would
-		// extend it for as long as this node lives and no other node could take the run over.
+		// The lease was taken to settle the run, not to execute it: held, it would
+		// keep every other node from the run for as long as this one lives.
 		s.releaseLease(ctx, token, 0)
 		return err
 	}

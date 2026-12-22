@@ -5,6 +5,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
 	"time"
 
 	fsmv1 "github.com/ampbase-io/fsm/gen/fsm/v1"
@@ -188,7 +190,11 @@ func (s *objectStore) releaseQueued(ctx context.Context, name string, version ul
 // missing is re-added — so a rare roster/lease miscount from a takeover race self-heals: it only
 // asserts jobs whose captured acquisition is still held at the time of the CAS attempt.
 func (s *objectStore) heartbeatQueues(ctx context.Context) {
-	for name, tokens := range s.ownedByQueue() {
+	if s.begin() != nil {
+		return
+	}
+	defer s.end()
+	for name, tokens := range byQueue(maps.Values(s.snapshotOwned())) {
 		// A heartbeat always rewrites now into this node's entries, so the CAS always writes; it
 		// reclaims any stale entries it passes over on the way.
 		_, err := s.casQueue(ctx, name, func(q *fsmv1.QueueFile) error {
@@ -200,6 +206,26 @@ func (s *objectStore) heartbeatQueues(ctx context.Context) {
 		case err == nil, errors.Is(err, context.Canceled):
 		default:
 			s.logger.ErrorContext(ctx, "failed to heartbeat queue roster", "error", err, "queue", name)
+		}
+	}
+}
+
+// leaveQueues removes the roster entries that went with tokens, one CAS per queue, so a run this
+// node gives up at shutdown is admitted elsewhere at once instead of once its entry is stale.
+func (s *objectStore) leaveQueues(ctx context.Context, tokens []*acquisition) {
+	for name, tokens := range byQueue(slices.Values(tokens)) {
+		_, err := s.casQueue(ctx, name, func(q *fsmv1.QueueFile) error {
+			removed := false
+			for _, token := range tokens {
+				removed = removeOwnedJob(q, token.version, s.node) || removed
+			}
+			if !removed {
+				return errQueueNoChange
+			}
+			return nil
+		})
+		if err != nil {
+			s.logger.ErrorContext(ctx, "failed to leave queue roster", "error", err, "queue", name)
 		}
 	}
 }

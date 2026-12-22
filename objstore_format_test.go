@@ -112,7 +112,14 @@ func (w *formatWire) deliver(req *http.Request) (*http.Response, error) {
 	return recorder.Result(), nil
 }
 
+// requests is everything sent but the node's registration, which follows the format check.
 func (w *formatWire) requests() []string {
+	return slices.DeleteFunc(w.all(), aboutNodes)
+}
+
+func aboutNodes(request string) bool { return strings.Contains(request, "fsm/nodes") }
+
+func (w *formatWire) all() []string {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	return slices.Clone(w.sent)
@@ -249,11 +256,12 @@ func objectAt(t *testing.T, f *fake.S3, key string) []byte {
 
 func sameObjects(a, b map[string][]byte) bool { return maps.EqualFunc(a, b, bytes.Equal) }
 
-// wantInitialized fails unless the bucket holds exactly one object, the record a fresh prefix is
-// given.
+// wantInitialized fails unless the bucket holds exactly the record a fresh prefix is given, besides
+// what registering the node wrote.
 func wantInitialized(t *testing.T, f *fake.S3) {
 	t.Helper()
 	held := objects(t, f)
+	maps.DeleteFunc(held, func(key string, _ []byte) bool { return aboutNodes(key) })
 	if len(held) != 1 {
 		t.Fatalf("the bucket holds %q, want only the format record", slices.Sorted(maps.Keys(held)))
 	}
