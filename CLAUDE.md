@@ -111,7 +111,9 @@ backend's distributed-execution design is the active work.
 - `objstore_format.go` — the storage format check, `openFormat`: `newObjectStore` calls it once,
   before the first goroutine and any other write, so a refused store leaves nothing behind (keep
   anything that writes or spawns after it). One GET when there is a record; an empty prefix is
-  given one by a conditional create. A create that did not succeed settles nothing — the record,
+  given one by a conditional create, and a listing page with no key is not empty while it says
+  there are more. Any object refuses a prefix with no record, `storageprobe`'s leftovers and a
+  console's folder marker included: never skip a key by name. A create that did not succeed settles nothing — the record,
   read again, says who won — and neither does a listing with objects in it, which may be a peer's
   record. Only a permanent refusal wraps `ErrStorageFormat`; storage that failed or did not answer
   within the check's deadline does not. `testdata/format1.json` is what v0.1.0 wrote:

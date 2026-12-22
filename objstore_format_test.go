@@ -11,6 +11,7 @@ import (
 	"maps"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"slices"
 	"strings"
@@ -173,6 +174,14 @@ func after(do func()) func(*http.Request, sender) (*http.Response, error) {
 	}
 }
 
+// emptyPage is a listing page that holds no key and says there are more, at token when it has one.
+func emptyPage(token string) string {
+	if token != "" {
+		token = "<NextContinuationToken>" + token + "</NextContinuationToken>"
+	}
+	return "<ListBucketResult><IsTruncated>true</IsTruncated><KeyCount>0</KeyCount>" + token + "</ListBucketResult>"
+}
+
 func neverAnswers(req *http.Request, _ sender) (*http.Response, error) {
 	<-req.Context().Done()
 	return nil, req.Context().Err()
@@ -284,6 +293,13 @@ func TestStorageFormatAtStart(t *testing.T) {
 			sent:    []string{getFormat, listPrefix, getFormat},
 		},
 		{
+			// What a console leaves when someone creates the folder.
+			name:    "a folder marker and no record",
+			held:    func(t *testing.T, f *fake.S3) { seed(t, f, "fsm/", nil) },
+			refusal: "holds objects (first: fsm/) and no format record",
+			sent:    []string{getFormat, listPrefix, getFormat},
+		},
+		{
 			name: "active",
 			held: record(storageGeneration, formatActive),
 			sent: []string{getFormat},
@@ -380,7 +396,6 @@ func TestStorageFormatAtStart(t *testing.T) {
 func TestStorageFormatUnreachable(t *testing.T) {
 	t.Parallel()
 
-	const truncated = `<ListBucketResult><IsTruncated>true</IsTruncated><KeyCount>0</KeyCount><NextContinuationToken>more</NextContinuationToken></ListBucketResult>`
 	for _, tc := range []struct {
 		name  string
 		place func(*formatWire)
@@ -410,10 +425,19 @@ func TestStorageFormatUnreachable(t *testing.T) {
 			sent: []string{getFormat, listPrefix},
 		},
 		{
-			name:  "a page with no key says there are more",
-			place: func(w *formatWire) { w.on(listPrefix, 1, answers(http.StatusOK, truncated)) },
-			says:  "a page with no key says there are more",
+			name:  "a page with no key says there are more and not where",
+			place: func(w *formatWire) { w.on(listPrefix, 1, answers(http.StatusOK, emptyPage(""))) },
+			says:  "a page with no key says there are more and not where",
 			sent:  []string{getFormat, listPrefix},
+		},
+		{
+			name: "a later page cannot be listed",
+			place: func(w *formatWire) {
+				w.on(listPrefix, 1, answers(http.StatusOK, emptyPage("a")))
+				w.on(listPrefix, 2, answers(http.StatusForbidden, ""))
+			},
+			says: "list objects with prefix fsm/",
+			sent: []string{getFormat, listPrefix, listPrefix},
 		},
 		{
 			name:  "the create fails and there is no record",
@@ -454,11 +478,19 @@ func TestStorageFormatDeadline(t *testing.T) {
 	t.Parallel()
 
 	f := fake.NewS3(t)
-	for _, name := range []string{getFormat, listPrefix, putFormat} {
-		t.Run(name, func(t *testing.T) {
+	for silent, place := range map[string]func(*formatWire){
+		"the read":   func(w *formatWire) { w.on(getFormat, 1, neverAnswers) },
+		"the list":   func(w *formatWire) { w.on(listPrefix, 1, neverAnswers) },
+		"the create": func(w *formatWire) { w.on(putFormat, 1, neverAnswers) },
+		"a later page": func(w *formatWire) {
+			w.on(listPrefix, 1, answers(http.StatusOK, emptyPage("a")))
+			w.on(listPrefix, 2, neverAnswers)
+		},
+	} {
+		t.Run(silent, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				wire := newFormatWire(f)
-				wire.on(name, 1, neverAnswers)
+				place(wire)
 				began := time.Now()
 				opened := make(chan error, 1)
 				go func() {
@@ -542,6 +574,77 @@ func TestPeerInitializesBeforeTheListing(t *testing.T) {
 	wantInitialized(t, f)
 }
 
+// TestEmptyPagesAreFollowed: a versioned prefix that was emptied answers with pages that hold no
+// key and say there are more. Only the last page, or a key, says what the prefix holds.
+func TestEmptyPagesAreFollowed(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name    string
+		held    func(*testing.T, *fake.S3)
+		refusal string
+		sent    []string
+	}{
+		{
+			name: "to an empty end",
+			held: func(*testing.T, *fake.S3) {},
+			sent: []string{getFormat, listPrefix, listPrefix, listPrefix, putFormat},
+		},
+		{
+			name:    "to a key",
+			held:    func(t *testing.T, f *fake.S3) { seed(t, f, "fsm/runs/v", []byte("v")) },
+			refusal: "first: fsm/runs/v)",
+			sent:    []string{getFormat, listPrefix, listPrefix, listPrefix, getFormat},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			f := fake.NewS3(t)
+			tc.held(t, f)
+			wire := newFormatWire(f)
+			var tokens []string
+			resumed := func(req *http.Request) url.Values {
+				query := req.URL.Query()
+				tokens = append(tokens, query.Get("continuation-token"))
+				return query
+			}
+			wire.on(listPrefix, 1, answers(http.StatusOK, emptyPage("a")))
+			wire.on(listPrefix, 2, func(req *http.Request, _ sender) (*http.Response, error) {
+				resumed(req)
+				return reply(req, http.StatusOK, emptyPage("b")), nil
+			})
+			// The fake did not issue the token, so the last page is its answer without one.
+			wire.on(listPrefix, 3, func(req *http.Request, send sender) (*http.Response, error) {
+				query := resumed(req)
+				query.Del("continuation-token")
+				req.URL.RawQuery = query.Encode()
+				return send(req)
+			})
+
+			err := wire.open(t)
+			if got := wire.requests(); !slices.Equal(got, tc.sent) {
+				t.Errorf("sent %q, want %q", got, tc.sent)
+			}
+			if want := []string{"a", "b"}; !slices.Equal(tokens, want) {
+				t.Errorf("the later pages were asked for at %q, want %q", tokens, want)
+			}
+			if plain := wire.unrouted(); len(plain) != 0 {
+				t.Errorf("not leader-routed: %q", plain)
+			}
+			if tc.refusal == "" {
+				if err != nil {
+					t.Fatalf("an emptied prefix was refused: %v", err)
+				}
+				wantInitialized(t, f)
+				return
+			}
+			if !errors.Is(err, ErrStorageFormat) || !strings.Contains(err.Error(), tc.refusal) {
+				t.Fatalf("got %v, want an ErrStorageFormat saying %q", err, tc.refusal)
+			}
+		})
+	}
+}
+
 // TestInitializationLosesToAMigration: the create is refused because a migration's record is
 // there. A refused create is not a start.
 func TestInitializationLosesToAMigration(t *testing.T) {
@@ -620,6 +723,11 @@ func TestPrefixHoldingOneObjectIsNeverInitialized(t *testing.T) {
 			err := newFormatWire(f).open(t)
 			if !errors.Is(err, ErrStorageFormat) || !strings.Contains(err.Error(), "first: "+key+")") {
 				t.Fatalf("got %v, want a refusal naming %s", err, key)
+			}
+			for _, cause := range []string{"a v0.1.x store", "lost its record", "control objects (fsm/fsm-probe/)", "folder marker (fsm/)"} {
+				if !strings.Contains(err.Error(), cause) {
+					t.Errorf("the refusal does not name %q as a possibility: %v", cause, err)
+				}
 			}
 			if !sameObjects(before, objects(t, f)) {
 				t.Error("a refused store changed the bucket")
@@ -727,7 +835,7 @@ func TestFormat1StoreIsRefused(t *testing.T) {
 	if err == nil {
 		m.Shutdown(5 * time.Second)
 	}
-	if !errors.Is(err, ErrStorageFormat) || !strings.Contains(err.Error(), "it is a format 1 store") {
+	if !errors.Is(err, ErrStorageFormat) || !strings.Contains(err.Error(), "it may be a v0.1.x store") {
 		t.Fatalf("got %v, want a refusal of the format 1 store", err)
 	}
 	if !sameObjects(stored, objects(t, f)) {

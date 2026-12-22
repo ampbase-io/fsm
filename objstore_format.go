@@ -26,8 +26,8 @@ const firstDevelopmentGeneration int32 = 1001
 
 // openFormat decides whether this store may run on its prefix, before it starts a goroutine or
 // writes anything else. A prefix with a format record is judged by it; an empty one is given a
-// record. One that holds objects and no record is refused: it is a format 1 store, or its record
-// was lost.
+// record. One that holds objects and no record is refused, whatever the objects are: a prefix with
+// something in it is not this store's to initialize, and none is skipped by name.
 //
 // The record is read here and never again, so a node does not notice one that changes under it.
 // Nor can this see a format 1 process that has yet to write: a prefix is safe to initialize only
@@ -49,7 +49,7 @@ func (s *objectStore) openFormat(ctx context.Context) error {
 	case first != "":
 		// A peer may have initialized the prefix since the read, and the key be its own. It wrote
 		// its record first, so a second read finds it.
-		return s.readFormatOr(ctx, s.refuseFormat("holds objects (first: %s) and no format record: it is a format 1 store, which this version cannot run, or its record was lost; convert it with the fsm migration tool, or use an empty prefix", first))
+		return s.readFormatOr(ctx, s.refuseUnrecorded(first))
 	}
 	return s.createFormat(ctx)
 }
@@ -118,22 +118,29 @@ func (s *objectStore) createFormat(ctx context.Context) error {
 
 // firstKey is the first key under the store's prefix, or empty when there is none. The prefix it
 // lists ends in a slash, so a neighbour that merely starts with the same letters is not in it.
+//
+// A page with no key is not the end while it says there are more: a versioned prefix that was
+// emptied can answer with pages of nothing but delete markers.
 func (s *objectStore) firstKey(ctx context.Context) (string, error) {
 	prefix := s.key("")
-	start := time.Now()
-	page, err := s.client.ListObjectsV2(ctx, &s3.ListObjectsV2Input{
+	paginator := s3.NewListObjectsV2Paginator(s.client, &s3.ListObjectsV2Input{
 		Bucket:  &s.cfg.Bucket,
 		Prefix:  &prefix,
 		MaxKeys: aws.Int32(1),
-	}, leaderRouted)
-	s.instruments.observeStorage(ctx, "list", start, err)
-	switch {
-	case err != nil:
-		return "", fmt.Errorf("list objects with prefix %s: %w", prefix, err)
-	case len(page.Contents) > 0:
-		return aws.ToString(page.Contents[0].Key), nil
-	case aws.ToBool(page.IsTruncated):
-		return "", fmt.Errorf("list objects with prefix %s: a page with no key says there are more", prefix)
+	})
+
+	for paginator.HasMorePages() {
+		start := time.Now()
+		page, err := paginator.NextPage(ctx, leaderRouted)
+		s.instruments.observeStorage(ctx, "list", start, err)
+		switch {
+		case err != nil:
+			return "", fmt.Errorf("list objects with prefix %s: %w", prefix, err)
+		case len(page.Contents) > 0:
+			return aws.ToString(page.Contents[0].Key), nil
+		case aws.ToBool(page.IsTruncated) && aws.ToString(page.NextContinuationToken) == "":
+			return "", fmt.Errorf("list objects with prefix %s: a page with no key says there are more and not where", prefix)
+		}
 	}
 	return "", nil
 }
@@ -145,6 +152,15 @@ func (s *objectStore) formatKey() string {
 // refuseFormat is a permanent refusal: starting again finds the same.
 func (s *objectStore) refuseFormat(format string, args ...any) error {
 	return fmt.Errorf("%w: %s/%s %w", ErrStorageFormat, s.cfg.Bucket, s.key(""), fmt.Errorf(format, args...))
+}
+
+// refuseUnrecorded refuses a prefix that holds objects and no record. The check cannot tell whose
+// they are, so it names the first and what they may be.
+func (s *objectStore) refuseUnrecorded(first string) error {
+	return s.refuseFormat("holds objects (first: %s) and no format record, so this version will not initialize it: "+
+		"it may be a v0.1.x store, which this version cannot run, or have lost its record, "+
+		"or hold what something else left there, such as storageprobe's control objects (%s) or a console's folder marker (%s)",
+		first, s.key("fsm-probe", ""), s.key(""))
 }
 
 // formatUnknown is a check storage did not let finish, which says nothing about the prefix.
