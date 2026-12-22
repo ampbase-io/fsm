@@ -197,9 +197,14 @@ func (s *adminServer) Signal(ctx context.Context, req *connect.Request[fsmv1.Sig
 	return connect.NewResponse(&fsmv1.SignalResponse{Id: id.String()}), nil
 }
 
-// Runs lists the versions of every run recorded for a resource id, oldest first.
+// Runs lists the versions of the runs recorded for a resource id, oldest first: every one, or the
+// newest when the request says how many.
 func (s *adminServer) Runs(ctx context.Context, req *connect.Request[fsmv1.RunsRequest]) (*connect.Response[fsmv1.RunsResponse], error) {
-	runs, err := s.m.Runs(ctx, req.Msg.GetId())
+	var opts []RunsOptionsFn
+	if newest := req.Msg.GetNewest(); newest > 0 {
+		opts = append(opts, WithNewest(int(newest)))
+	}
+	runs, err := s.m.Runs(ctx, req.Msg.GetId(), opts...)
 	if err != nil {
 		return nil, connect.NewError(connect.CodeInternal, err)
 	}

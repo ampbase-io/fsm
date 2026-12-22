@@ -37,7 +37,7 @@ fsm already exposes a Connect-RPC admin service (`ListRegistered`, `ListActive`,
 |`Start(action, id, resource, opts)`|Worker persists the pending run (manifest + START event) to object storage, **then** returns the run version. The ack means *durably submitted*.|
 |`Wait(version)`|Server-side blocks against object storage (poll floor, with the event stream as a fast path) until the run completes; returns the terminal state/error.|
 |`Cancel(version, cause)`|Writes the durable cancel sentinel, then publishes the cancel subject on the bus; the owning worker reacts immediately or on its next lease heartbeat (see Part 2).|
-|`Runs(id)`|Lists the versions of runs recorded for a resource (see base RFC, `locks/` and `runs-by-resource/`).|
+|`Runs(id, newest)`|Lists the versions of runs recorded for a resource, all or the newest so many (see base RFC, `locks/` and `runs-by-resource/`).|
 |`History(version)`|Returns the archived record for a completed run.|
 |`Signal(version, name, payload)`|Records a signal for the run; see the [signals addendum](rfc-addendum-signals.md).|
 
