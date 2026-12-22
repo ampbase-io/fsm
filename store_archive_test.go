@@ -14,6 +14,7 @@ import (
 
 	fsmv1 "github.com/ampbase-io/fsm/gen/fsm/v1"
 
+	"connectrpc.com/connect"
 	"github.com/oklog/ulid/v2"
 	"go.etcd.io/bbolt"
 	"google.golang.org/protobuf/proto"
@@ -483,6 +484,24 @@ func TestBoltHistory_IsNotAnotherRuns(t *testing.T) {
 	if err := historyOutcome(ctx, s, run.StartVersion); !errors.Is(err, errRecordMismatch) {
 		t.Errorf("the outcome = %v, want %v", err, errRecordMismatch)
 	}
+
+	// Over the RPC a client is told not to ask again, whether the outcome is still in the index or, as
+	// after a restart, is not.
+	admin, version := &adminServer{m: &Manager{logger: s.logger, store: s}}, run.StartVersion.String()
+	check := func(when string) {
+		t.Helper()
+		if _, err := admin.Wait(ctx, connect.NewRequest(&fsmv1.WaitRequest{Version: version})); connect.CodeOf(err) != connect.CodeDataLoss {
+			t.Errorf("%s the RPC Wait = %v, want DataLoss", when, err)
+		}
+		if _, err := admin.History(ctx, connect.NewRequest(&fsmv1.HistoryRequest{RunVersion: version})); connect.CodeOf(err) != connect.CodeDataLoss {
+			t.Errorf("%s the RPC History = %v, want DataLoss", when, err)
+		}
+	}
+	check("with the run's row")
+	if err := s.ForgetRun(run); err != nil {
+		t.Fatal(err)
+	}
+	check("without it")
 }
 
 // contents reads every key of the databases, with its value.
