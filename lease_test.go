@@ -609,10 +609,11 @@ func TestForgetRunDefersReclaim(t *testing.T) {
 	}
 }
 
-// TestAdoptRunManifest exercises what a START makes of a manifest its run already has: the one it
-// would have written, under the registration it captured, is an earlier attempt of its own and is
-// adopted. Any other is somebody else's, an earlier process of the same node id included.
-func TestAdoptRunManifest(t *testing.T) {
+// TestStartOfACommittedRun exercises what a START makes of a manifest its run already has. The START
+// did commit, whoever has the run. The lease is taken with the manifest it would have written, under
+// the registration it captured. Any other lease is somebody else's, an earlier process of the same
+// node id included.
+func TestStartOfACommittedRun(t *testing.T) {
 	h := newLeaseHarness(t)
 	a := h.store("node-a", 10*time.Second)
 	run := startRun(t, a, "adopt-1")
@@ -627,18 +628,18 @@ func TestAdoptRunManifest(t *testing.T) {
 		t.Fatalf("expected the lease adopted at epoch %d, got %d (tracked=%v)", startLeaseEpoch, epoch, ok)
 	}
 
-	refused := func(who string, s *objectStore) {
+	unleased := func(who string, s *objectStore) {
 		t.Helper()
 		again := run
-		if err := appendStarted(s, &again); !errors.Is(err, ErrLeaseLost) {
-			t.Errorf("%s: expected ErrLeaseLost, got %v", who, err)
+		if err := appendStarted(s, &again); err != nil {
+			t.Errorf("%s: the run exists, and its START returned %v", who, err)
 		}
 		if owns(s, run.StartVersion) {
-			t.Errorf("%s: the refused START left a lease", who)
+			t.Errorf("%s: the START took a lease that is not its own", who)
 		}
 	}
-	refused("another node", h.store("node-b", 10*time.Second))
-	refused("a later process of the node", h.store("node-a", 10*time.Second))
+	unleased("another node", h.store("node-b", 10*time.Second))
+	unleased("a later process of the node", h.store("node-a", 10*time.Second))
 
 	if _, err := a.casManifest(t.Context(), run.StartVersion, func(m *fsmv1.RunManifest) error {
 		m.LeaseEpoch = 7
@@ -647,7 +648,54 @@ func TestAdoptRunManifest(t *testing.T) {
 		t.Fatalf("failed to raise the lease epoch: %v", err)
 	}
 	forget()
-	refused("a later acquisition of the same registration", a)
+	unleased("a later acquisition of the same registration", a)
+}
+
+// TestCommittedStartOutlivesItsOwner has a START's create land unanswered, and its node fenced and a
+// peer take the run before the client sends the create again. The run exists and executes, so the
+// START has succeeded; what it has lost is the right to run it here.
+func TestCommittedStartOutlivesItsOwner(t *testing.T) {
+	t.Parallel()
+	for _, finished := range []bool{false, true} {
+		t.Run(fmt.Sprintf("finished=%t", finished), func(t *testing.T) {
+			t.Parallel()
+			h := newNodeHarness(t)
+			run := Run{ID: "taken", StartVersion: ulid.Make(), Action: "deploy", TypeName: "orderReq"}
+			var taken Run
+			h.next(putRun(run), func(req *http.Request, send sender) (*http.Response, error) {
+				if resp, err := send(req); err != nil || resp.StatusCode != http.StatusOK {
+					t.Errorf("the create: %v %v", resp, err)
+				}
+				declareDead(t, h.self)
+				claimed, err := h.peer.claimRuns(context.Background(), []fsmKey{deployKey})
+				if err != nil || len(claimed) != 1 {
+					t.Errorf("the peer claimed %v: %v", claimed, err)
+					return reply(req, http.StatusInternalServerError, ""), nil
+				}
+				taken = run
+				taken.token = claimed[0].resource.token
+				if finished {
+					finishRun(t, h.peer, taken)
+				}
+				return reply(req, http.StatusInternalServerError, ""), nil
+			})
+			if err := appendStarted(h.self, &run); err != nil {
+				t.Fatalf("the committed START: %v", err)
+			}
+			if owns(h.self, run.StartVersion) || h.self.beginExecution(run.token) {
+				t.Error("the START took the run back")
+			}
+			if finished {
+				if !objectGone(t, h.peer, h.peer.lockKey(run)) {
+					t.Error("the finished run's lock is back")
+				}
+				return
+			}
+			if err := appendComplete(h.peer, taken); err != nil {
+				t.Errorf("the successor's write: %v", err)
+			}
+		})
+	}
 }
 
 // TestStartLinksParentBeforeManifest pins the START order for a child run: the parent link is
@@ -701,9 +749,9 @@ func TestStartLinksParentBeforeManifest(t *testing.T) {
 	}
 }
 
-// TestStartRetryAfterFinishRejected covers the manifest-adopt path: a crash-retry of a START
-// whose run already completed must not re-execute the run, and must leave no lock behind.
-func TestStartRetryAfterFinishRejected(t *testing.T) {
+// TestStartRetryAfterFinish covers a START sent again whose run already completed: it did commit, and
+// must not re-execute the run or leave a lock behind.
+func TestStartRetryAfterFinish(t *testing.T) {
 	h := newLeaseHarness(t)
 	ctx := context.Background()
 	a := h.store("node-a", 10*time.Second)
@@ -711,8 +759,8 @@ func TestStartRetryAfterFinishRejected(t *testing.T) {
 	run := startRun(t, a, "replay-1")
 	finishRun(t, a, run)
 
-	if _, ok := errors.AsType[*AlreadyRunningError](appendStarted(a, &run)); !ok {
-		t.Fatal("expected AlreadyRunningError for a finished run's START retry")
+	if err := appendStarted(a, &run); err != nil {
+		t.Fatalf("a finished run's START sent again = %v, want it committed", err)
 	}
 
 	if _, tracked := a.ownedEpoch(run.StartVersion); tracked {
