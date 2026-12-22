@@ -327,6 +327,7 @@ func (s *objectStore) extendLeases(ctx context.Context) {
 			s.advance(token, leaseLost)
 		case errors.Is(err, ErrLeaseLost), errors.Is(err, ErrFsmNotFound):
 			s.instruments.leaseRenewal(ctx, "lost")
+			s.logger.WarnContext(ctx, "run lease lost", "error", err, versionAttr(version))
 			s.advance(token, leaseLost)
 		case errors.Is(err, context.Canceled):
 			// Shutdown mid-pass; Close releases the leases.

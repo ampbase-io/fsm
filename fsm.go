@@ -385,6 +385,10 @@ type transition struct {
 	// repeats is set for a RepeatWhile transition: the run loop iterates it until its gate
 	// answers RepeatDone.
 	repeats bool
+
+	// finishes is set for the finisher, always the last transition, on a fresh start and on a
+	// resume alike: once it returns without error the run's FINISH is recorded.
+	finishes bool
 }
 
 type TransitionFunc func(context.Context, AnyRequest) (AnyResponse, error)
@@ -941,18 +945,15 @@ func run(ctx context.Context, request AnyRequest, m *Manager, r runner, ri *runI
 		finalizerCtx, release := finalizerContext(ctx, runCtx)
 		defer release()
 
-		// The finisher is always the last transition, on a fresh start and on a resume alike.
-		finisher := ri.transitions.Len() - 1
-
 		iter := ri.transitions.Iterator()
 		for !iter.Done() {
-			idx, t := iter.Next()
-			if idx != finisher && request.Run().fsmErr.Err != nil {
+			_, t := iter.Next()
+			if !t.finishes && request.Run().fsmErr.Err != nil {
 				// A halted run goes straight to its finisher.
 				continue
 			}
 			transitionCtx := ctx
-			if idx == finisher {
+			if t.finishes {
 				transitionCtx = finalizerCtx
 			}
 			if !iterate(runCtx, transitionCtx, request, t, int(ri.iterations[t.name])) {
@@ -1039,6 +1040,12 @@ func execute(runCtx, ctx context.Context, req AnyRequest, t *transition, iterati
 
 	logger.DebugContext(ctx, "running transition")
 	_, err := t.impl(ctx, req)
+
+	if t.finishes && err == nil {
+		// The run has its outcome. A stop that arrived behind its FINISH, from a sweep that
+		// found the lease the FINISH ended or from a shutdown, has nothing left to stop.
+		return stepNext
+	}
 
 	if stopped(runCtx, logger) {
 		return stepStop
