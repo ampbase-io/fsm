@@ -269,7 +269,9 @@ does not start.
   repairs the record. At start-up it does not start.
 - A record of its own that a peer has fenced is not adopted: the next renewal would clear `fenced`.
 
-**Renewal**, each heartbeat period: cPUT with a new expiry under the ETag last held.
+**Renewal**, each heartbeat period: cPUT with a new expiry under the ETag last held. A tick's
+attempt lasts at most a heartbeat period and at most half the lease, so one storage never answers is
+given up while the record still stands.
 
 | Answer | The node |
 |---|---|
@@ -291,8 +293,8 @@ does not start.
 | 3. cPUT manifest: `generation`, owner tuple, `lease_epoch` 1. **The commit** | A run owned by this epoch, no slot | This node's next claim pass, or the node's death |
 | 4. Install the lease | — | — |
 
-A START whose registration ends during step 3 installs nothing and returns `ErrLeaseLost`, as a lost
-lease does today. The run exists and a claim takes it. Reporting it as committed is row 6's.
+A START whose registration ends during step 3 installs nothing and succeeds: the run exists, its
+dispatch here is refused, and a claim takes it. Its other outcomes stay row 6's.
 
 A START that would own its run is refused while the node has no registration. One persisted unowned
 (the RPC ingress, a queued run) needs none, and is refused only by a store that has retired.
