@@ -137,8 +137,9 @@ fault in a branch. *Row 6 should also make `claimable` refuse any status it does
 from its record and fails if it is not the key it read. Whether the key carries the version depends
 on `queue` and `exclusive`, and a lock states neither. For an abort under a version-qualified key,
 `ActiveRuns` and `Runs` return an error for the whole resource. *Row 6 should answer an abort record
-before that check, comparing type, id, action and version, which the lock's key does hold. No new
-lock field is needed.*
+before that check. It compares type, id and action with the lock's key, and the version with the
+lock's body (`ResourceLock.run_version`), because the key of an unqualified lock does not hold it.
+Where the key does carry a version, that has to agree as well. No new lock field is needed.*
 
 **5. An abort record has to name its marker.** The reference lets a later reader of the lock create
 the marker "if it is absent", but its list of what an abort record holds has no time in it. A second
@@ -173,7 +174,7 @@ it, and an owner that meets one stops the run.*
 |---|---|---|
 | 4 | The next generation number | Yes |
 | 5 | The lock's `parent`, to write the abort's parent and delete its link | Stored. `parseLock` checks it and returns only the version, so it has to return both |
-| 5 | The owner tuple, to know its own START after a failed create | Yes (`adoptRunManifest`). An unowned START, as the RPC makes, has none: for it any manifest at the version is the commit |
+| 5 | A START that lost its create's answer told apart from one that did not commit | **Not fully.** The owner tuple is there, but `adoptRunManifest` uses it to decide whether the START succeeded, when it only decides whether the lease is this node's to install. A START whose run a peer has since claimed gets `ErrLeaseLost`, and one whose run has since finished gets `AlreadyRunningError`, though both committed. Row 6 has to answer *committed* to both, whoever owns the run now, and to recognize an abort record before an unowned START takes any manifest at its version for its commit |
 | 5 | `claimable` refusing an abort | No (§3, 3) |
 | 5b | Nothing. Admission follows reading a manifest, so an aborted START never has an entry | — |
 | 7 | The link's key; readers that leave an abort out; `readLock` accepting one | The key only (§3, 3 and 4) |
