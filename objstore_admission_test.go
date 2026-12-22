@@ -57,7 +57,13 @@ func (h *nodeHarness) rewriteRoster(change func(*fsmv1.QueueFile)) {
 // evict takes every entry off the roster, as a peer that found them stale would.
 func evict(q *fsmv1.QueueFile) { q.Jobs = nil }
 
-// replace puts another admission of the same run, by the same node, in the place of the one there.
+// fill gives the queue's only slot to another run.
+func fill(q *fsmv1.QueueFile) {
+	replaceEntry(ulid.Make(), versionBytes(ulid.Make()))(q)
+	q.Capacity = 1
+}
+
+// replaceEntry puts another admission of the same run, by the same node, in the place of the one there.
 func replaceEntry(version ulid.ULID, id []byte) func(*fsmv1.QueueFile) {
 	return func(q *fsmv1.QueueFile) {
 		q.Jobs = []*fsmv1.QueueJob{{RunVersion: versionBytes(version), OwnerNode: "self", Heartbeat: time.Now().UnixMilli(), Admission: id}}
@@ -207,10 +213,7 @@ func TestLostAdmissionIsAskedForAgain(t *testing.T) {
 	h := newNodeHarness(t)
 	run := h.admitted("evicted")
 	first := h.self.admissionOf(acquisitionFor(run))
-	h.rewriteRoster(func(q *fsmv1.QueueFile) {
-		replaceEntry(ulid.Make(), versionBytes(ulid.Make()))(q)
-		q.Capacity = 1
-	})
+	h.rewriteRoster(fill)
 
 	for tick := range 2 {
 		h.self.heartbeatQueues(ctx)
@@ -246,7 +249,7 @@ func TestUnadmittedGaugeEnds(t *testing.T) {
 	ctx := context.Background()
 	h := newNodeHarness(t)
 	run := h.admitted("evicted")
-	h.rewriteRoster(func(q *fsmv1.QueueFile) { evict(q); q.Capacity = 0 })
+	h.rewriteRoster(fill)
 	h.self.heartbeatQueues(ctx)
 	if got := h.queueMetrics().unadmitted; got != 1 {
 		t.Fatalf("the gauge says %d, want 1", got)
@@ -452,7 +455,7 @@ func TestFullQueueIsAskedOnce(t *testing.T) {
 	h := newNodeHarness(t)
 	h.admitted("evicted-1")
 	h.admitted("evicted-2")
-	h.rewriteRoster(func(q *fsmv1.QueueFile) { evict(q); q.Capacity = 0 })
+	h.rewriteRoster(fill)
 	sent := h.sentBy(func() { h.self.heartbeatQueues(context.Background()) })
 	if len(sent) != 3 || sent[0] != getRoster || sent[2] != getRoster {
 		t.Errorf("the heartbeat sent %q, want one renewal and one run asked about", sent)
@@ -512,5 +515,31 @@ func TestStoppedPassClaimsNoMore(t *testing.T) {
 	}
 	if rosters > 2 {
 		t.Errorf("the stopped pass read the roster %d times: %q", rosters, sent)
+	}
+}
+
+// TestUnusableRosterSaysNothing verifies an answer that is no roster, an empty one included, is a
+// failure of storage: no admission is taken for lost on it and nothing is written.
+func TestUnusableRosterSaysNothing(t *testing.T) {
+	t.Parallel()
+	for name, answer := range map[string]func(*http.Request, sender) (*http.Response, error){
+		"empty":   answers(http.StatusOK, ""),
+		"garbage": answers(http.StatusOK, "<html>"),
+		"refused": answers(unanswered, ""),
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			h := newNodeHarness(t)
+			run := h.admitted("kept")
+			id := h.self.admissionOf(acquisitionFor(run))
+			h.next(getRoster, answer)
+			sent := h.sentBy(func() { h.self.heartbeatQueues(context.Background()) })
+			if !slices.Equal(sent, []string{getRoster}) {
+				t.Errorf("the heartbeat sent %q", sent)
+			}
+			if string(h.self.admissionOf(acquisitionFor(run))) != string(id) || h.queueMetrics() != (queueMetrics{}) {
+				t.Errorf("the admission was taken for lost: %+v", h.queueMetrics())
+			}
+		})
 	}
 }

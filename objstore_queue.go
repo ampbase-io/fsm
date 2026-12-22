@@ -46,6 +46,10 @@ func (s *objectStore) getQueue(ctx context.Context, name string) (*fsmv1.QueueFi
 	if err != nil {
 		return nil, "", err
 	}
+	// Never written so: it would parse as a queue with no room and nobody admitted.
+	if len(body) == 0 {
+		return nil, "", fmt.Errorf("queue %s is empty", name)
+	}
 	var q fsmv1.QueueFile
 	if err := proto.Unmarshal(body, &q); err != nil {
 		return nil, "", fmt.Errorf("unmarshal queue %s: %w", name, err)
