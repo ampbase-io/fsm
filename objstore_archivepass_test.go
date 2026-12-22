@@ -325,6 +325,46 @@ func TestArchiveKeepsWhatRunResultAnswers(t *testing.T) {
 	}
 }
 
+// TestArchiveRepairsWhatItWithholds: a run that is not archived still gets what its own cleanup left
+// to the pass.
+func TestArchiveRepairsWhatItWithholds(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	s, wire := newLeaseHarness(t).wiredStore("node-a")
+	run := startChild(t, s, "child-1", ulid.Make())
+	if _, err := s.Append(ctx, run, &fsmv1.StateEvent{
+		Type: fsmv1.EventType_EVENT_TYPE_COMPLETE, Id: run.ID, ResourceType: run.TypeName,
+		Action: run.Action, State: "created", Response: []byte("w"),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	recordTestSignal(t, s, run, "pause")
+	plantSentinel(t, s, run.StartVersion, "operator")
+	wire.refuse("PUT " + s.completionPrefix(run.Parent))
+	wire.refuse("DELETE " + s.cancelKey(run.StartVersion))
+	if err := finishWith(s, run, &CancelError{Reason: "operator"}); err != nil {
+		t.Fatal(err)
+	}
+	wire.allow()
+	ageRun(t, s, run.StartVersion, pastRetention)
+	events := listed(t, s, s.eventPrefix(run.ID, run.Action, run.StartVersion))
+
+	if got, err := visit(s, markerOf(t, s, run.StartVersion)); got != archiveWithheld || err != nil {
+		t.Fatalf("the pass made %q of the marker, %v; want %q", got, err, archiveWithheld)
+	}
+	for _, prefix := range []string{s.cancelKey(run.StartVersion), s.signalPrefix(run.StartVersion), s.childPrefix(run.Parent)} {
+		if left := listed(t, s, prefix); len(left) != 0 {
+			t.Errorf("the pass left %q", left)
+		}
+	}
+	if objectGone(t, s, s.completionKey(run.Parent, run.StartVersion)) {
+		t.Error("the pass did not record the child under its parent")
+	}
+	if left := listed(t, s, s.eventPrefix(run.ID, run.Action, run.StartVersion)); !slices.Equal(left, events) {
+		t.Errorf("the events of a run it keeps went from %q to %q", events, left)
+	}
+}
+
 // TestArchiveKeepsUnusableHistory: a history object that is not a record is neither taken for one,
 // which would delete the events it could be rebuilt from, nor written over.
 func TestArchiveKeepsUnusableHistory(t *testing.T) {

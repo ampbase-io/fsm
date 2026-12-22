@@ -65,7 +65,7 @@ const (
 	// The manifest changed under the pass, which is a peer archiving the same run. Kept for the
 	// next visit to delete.
 	archiveContended archiveResult = "contended"
-	// Archiving the run would change what RunResult answers. Kept, and nothing deleted.
+	// Archiving the run would change what RunResult answers. Kept, with its manifest and events.
 	archiveWithheld archiveResult = "withheld"
 	// No manifest under the run's version, a marker or a manifest this version cannot make sense
 	// of, and a step that failed. Kept, and logged at Error.
@@ -268,9 +268,6 @@ func (s *objectStore) compactRun(ctx context.Context, m archiveMarker, manifest 
 	if err != nil {
 		return archiveFailed, err
 	}
-	if losesResult(manifest, history) {
-		return archiveWithheld, nil
-	}
 
 	// The links under children/<version>/ are not this run's to delete: each belongs to the child it
 	// names, which may still be running.
@@ -278,16 +275,22 @@ func (s *objectStore) compactRun(ctx context.Context, m archiveMarker, manifest 
 		return archiveFailed, fmt.Errorf("record %s under its parent: %w", m.version, err)
 	}
 
-	// TODO(scale): deletePrefix deletes one key per round trip; a very event-heavy run could use an
-	// S3 batch delete (up to 1000 keys) or a bounded fan-out.
-	if err := s.deletePrefix(ctx, s.eventPrefix(manifest.GetResourceId(), manifest.GetAction(), m.version)); err != nil {
-		return archiveFailed, err
-	}
 	// Signals the run never read, and a sentinel whose cancel lost the race with FINISH.
 	if err := s.deletePrefix(ctx, s.signalPrefix(m.version)); err != nil {
 		return archiveFailed, err
 	}
 	if err := s.deleteObject(ctx, s.cancelKey(m.version)); err != nil {
+		return archiveFailed, err
+	}
+
+	// After the repairs above, which are owed to a run whether or not it can be archived.
+	if losesResult(manifest, history) {
+		return archiveWithheld, nil
+	}
+
+	// TODO(scale): deletePrefix deletes one key per round trip; a very event-heavy run could use an
+	// S3 batch delete (up to 1000 keys) or a bounded fan-out.
+	if err := s.deletePrefix(ctx, s.eventPrefix(manifest.GetResourceId(), manifest.GetAction(), m.version)); err != nil {
 		return archiveFailed, err
 	}
 
