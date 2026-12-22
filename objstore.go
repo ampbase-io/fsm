@@ -252,6 +252,11 @@ func newObjectStore(ctx context.Context, logger *slog.Logger, instruments *instr
 	}
 	s.settled = sync.NewCond(&s.leaseMu)
 
+	// A START's own check does not cover it: a node writes this key before it has any run.
+	if key := s.nodeKey(nodeID); len(key) > maxKeyBytes {
+		return nil, fmt.Errorf("node id is too long: its %d-byte key exceeds storage's limit of %d", len(key), maxKeyBytes)
+	}
+
 	// Before the first goroutine and the first write: a refused store leaves nothing behind.
 	if err := s.openFormat(ctx); err != nil {
 		return nil, err
@@ -327,6 +332,11 @@ func (s *objectStore) eventKey(resourceID, action string, runVersion, eventVersi
 
 func (s *objectStore) eventPrefix(resourceID, action string, runVersion ulid.ULID) string {
 	return s.key("events", escapeSegment(resourceID), escapeSegment(action), runVersion.String()) + "/"
+}
+
+// historyDate is the day a run's history is filed under, the one it was started on.
+func historyDate(runVersion ulid.ULID) string {
+	return ulid.Time(runVersion.Time()).Format(time.DateOnly)
 }
 
 func (s *objectStore) historyKey(date string, runVersion ulid.ULID) string {
@@ -747,14 +757,14 @@ func (s *objectStore) createHistory(ctx context.Context, runVersion ulid.ULID, h
 		return fmt.Errorf("marshal history: %w", err)
 	}
 
-	date := ulid.Time(runVersion.Time()).Format(time.DateOnly)
+	date := historyDate(runVersion)
 	return s.putIfAbsent(ctx, s.historyKey(date, runVersion), body)
 }
 
 // readHistory reads the history record for a completed run. A record of any other run is an error,
 // never an answer.
 func (s *objectStore) readHistory(ctx context.Context, runVersion ulid.ULID) (*fsmv1.HistoryEvent, error) {
-	date := ulid.Time(runVersion.Time()).Format(time.DateOnly)
+	date := historyDate(runVersion)
 	key := s.historyKey(date, runVersion)
 
 	body, _, err := s.getObject(ctx, key)

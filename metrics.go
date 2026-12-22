@@ -230,6 +230,7 @@ func (i *instruments) archiveOldestDue(ctx context.Context, seconds int64) {
 	i.archiveOldest.Record(ctx, seconds)
 }
 
+// violation counts an object found to break the storage protocol, each time it is found.
 func (i *instruments) violation(ctx context.Context, kind string) {
 	i.violations.Add(ctx, 1, metric.WithAttributes(attrViolation.String(kind)))
 }
