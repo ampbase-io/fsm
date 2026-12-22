@@ -98,17 +98,10 @@ func (s *adminServer) Wait(ctx context.Context, req *connect.Request[fsmv1.WaitR
 		}
 		return nil, connect.NewError(code, ctxErr)
 	}
-	// Not-found is checked before the outcome filter: it is neither an outcome nor transient, and
-	// reported as unavailable a client would retry it forever.
-	if errors.Is(waitErr, ErrFsmNotFound) {
-		return nil, connect.NewError(connect.CodeNotFound, waitErr)
-	}
-	// A recorded run outcome is nil or a *haltError; any other error is a transient storage
-	// failure the wait's poll surfaced, not the run's result. Report it retryable and sanitized so
-	// a caller neither records the run as failed nor receives internal storage detail.
+	// A recorded run outcome is nil or a *haltError, whatever it wraps: a run may have halted on what
+	// it was told of another. Any other error is not the run's result.
 	if !isRunOutcome(waitErr) {
-		s.m.logger.WarnContext(ctx, "wait poll failed", "error", waitErr, versionAttr(version))
-		return nil, connect.NewError(connect.CodeUnavailable, errors.New("run status temporarily unavailable"))
+		return nil, s.waitError(ctx, version, waitErr)
 	}
 
 	// TODO(follow-up): RunResult re-reads the terminal manifest WaitRun's last poll already
@@ -116,7 +109,7 @@ func (s *adminServer) Wait(ctx context.Context, req *connect.Request[fsmv1.WaitR
 	result, err := s.m.RunResult(ctx, version)
 	// A run can outlive its history, and its outcome is still the answer, without the result.
 	if err != nil && !errors.Is(err, ErrFsmNotFound) {
-		return nil, connect.NewError(connect.CodeInternal, err)
+		return nil, s.recordError(ctx, version, err)
 	}
 
 	resp := &fsmv1.WaitResponse{Result: result, HaltKind: outcomeKind(waitErr)}
@@ -138,6 +131,31 @@ func (s *adminServer) Wait(ctx context.Context, req *connect.Request[fsmv1.WaitR
 // read that aborted the wait is neither.
 func isRunOutcome(err error) bool {
 	return err == nil || isHalt(err)
+}
+
+// waitError answers for a wait that ended with no outcome. Only a storage failure the wait's poll
+// surfaced is transient: it is reported retryable and sanitized, so a caller neither records the run
+// as failed nor receives internal storage detail. The others a client would retry forever.
+func (s *adminServer) waitError(ctx context.Context, version ulid.ULID, err error) error {
+	switch {
+	case errors.Is(err, ErrFsmNotFound):
+		return connect.NewError(connect.CodeNotFound, err)
+	case errors.Is(err, errRecordMismatch):
+		return s.recordError(ctx, version, err)
+	}
+	s.m.logger.WarnContext(ctx, "wait poll failed", "error", err, versionAttr(version))
+	return connect.NewError(connect.CodeUnavailable, errors.New("run status temporarily unavailable"))
+}
+
+// recordError answers for a finished run whose record could not be read. One that is not the run's
+// own stays so: its code tells a client not to ask again, and a Wait fails with it rather than
+// leave out the result, which would say that the run recorded none.
+func (s *adminServer) recordError(ctx context.Context, version ulid.ULID, err error) error {
+	if !errors.Is(err, errRecordMismatch) {
+		return connect.NewError(connect.CodeInternal, err)
+	}
+	s.m.logger.ErrorContext(ctx, "the run's stored record is not its own", "error", err, versionAttr(version))
+	return connect.NewError(connect.CodeDataLoss, errors.New("the run's stored record is not its own"))
 }
 
 // Cancel records a durable cancel for the run; the owning worker reacts. Canceling a terminal or
@@ -204,7 +222,7 @@ func (s *adminServer) History(ctx context.Context, req *connect.Request[fsmv1.Hi
 	case errors.Is(err, ErrFsmNotFound):
 		return nil, connect.NewError(connect.CodeNotFound, err)
 	case err != nil:
-		return nil, connect.NewError(connect.CodeInternal, err)
+		return nil, s.recordError(ctx, version, err)
 	}
 	return connect.NewResponse(&fsmv1.HistoryEvent{
 		ActiveEvent: he.GetActiveEvent(),

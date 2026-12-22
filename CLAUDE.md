@@ -82,7 +82,10 @@ backend's distributed-execution design is the active work.
   so it cannot seed a row for a run that finished meanwhile.
   A slice bbolt hands out is valid only inside its transaction: `bytes.Clone` one that leaves it. The
   archive loop spans two databases, so it deletes a run's records only after the history transaction
-  that holds the run has committed (`runArchive`); a run it could not write stays whole.
+  that holds the run has committed (`runArchive`); a run it could not write stays whole. So does one
+  whose ARCHIVE entry, FINISH event or record is another run's (`archivedRun`, `checkHistory`,
+  `errRecordMismatch`): what is deleted is what the run's own entry names, no record is written over,
+  and `History` and `RunResult` answer the error. Read a record only through `recordedHistory`.
 - `objstore_store.go` / `objstore_lease.go` / `objstore_cancel.go` / `objstore.go` — the object
   backend: Append + queries + WaitRun; leases and `lease_epoch` fencing (a run that failed to
   resume keeps a `leaseReleasing` slot, which `reserveClaim` refuses until a timer clears it —

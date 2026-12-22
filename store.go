@@ -238,6 +238,9 @@ func (s *boltStore) Close() error {
 type archiveEvent struct {
 	archiveKey []byte
 
+	// entry is the run's ARCHIVE entry: what is deleted is what it names, not what a record does.
+	entry *fsmv1.ActiveEvent
+
 	historyEvent *fsmv1.HistoryEvent
 }
 
@@ -262,7 +265,8 @@ func (s *boltStore) archive(ctx context.Context) {
 // runArchive moves every finished run to history. History is another database, so no transaction
 // covers the move: a run's records are deleted only once its history has committed, and a run
 // whose history did not is left whole for the next pass. A pass that stops in between leaves a run
-// in both, and the next one writes the same history again.
+// in both, and the next one finds the record it would write. A run whose entry, FINISH event or
+// record is another's is left whole too, and nothing is written over.
 func (s *boltStore) runArchive(ctx context.Context) {
 	// TODO: clear out date buckets older than X days
 	ctx, rootSpan := s.tracer.Start(ctx, "store.archive")
@@ -326,7 +330,7 @@ func (s *boltStore) gatherArchive(ctx context.Context) map[string][]*archiveEven
 			}
 
 			var version ulid.ULID
-			if err := version.UnmarshalText(ae.StartVersion); err != nil {
+			if err := version.UnmarshalText(k); err != nil {
 				s.logger.ErrorContext(ctx, "failed to unmarshal version", "error", err)
 				span.RecordError(err)
 				// TODO: delete active event
@@ -345,6 +349,7 @@ func (s *boltStore) gatherArchive(ctx context.Context) map[string][]*archiveEven
 			archiveEvents[startDate] = append(archiveEvents[startDate], &archiveEvent{
 				// bbolt's key is valid only for the life of this transaction.
 				archiveKey:   bytes.Clone(k),
+				entry:        &ae,
 				historyEvent: history,
 			})
 			return nil
@@ -361,13 +366,23 @@ func (s *boltStore) gatherArchive(ctx context.Context) map[string][]*archiveEven
 // FINISH event it names. An event that is not there is never taken for an empty one, which would
 // read as a run that succeeded: the answer is then the record history already holds, or that the
 // run is not found. Earlier versions could delete a run's events, its history written, and leave
-// its entry behind.
+// its entry behind. An entry, event or record that is another run's is an errRecordMismatch.
 func (s *boltStore) archivedRun(tx *bbolt.Tx, version ulid.ULID, ae *fsmv1.ActiveEvent) (*fsmv1.HistoryEvent, error) {
+	// The events between these two keys are what the archive deletes.
+	prefix := bytes.Join([][]byte{[]byte(ae.GetResourceId()), []byte(ae.GetAction()), versionBytes(version), emptyPrefix}, keySeparator)
+	if !bytes.HasPrefix(ae.GetStartEvent(), prefix) || !bytes.HasPrefix(ae.GetEndEvent(), prefix) {
+		return nil, fmt.Errorf("%w: archive entry of %s names the events %q to %q", errRecordMismatch, version, ae.GetStartEvent(), ae.GetEndEvent())
+	}
+
 	v := tx.Bucket(eventsBucket).Get(ae.GetEndEvent())
 	if v == nil {
 		history, err := s.recordedHistory(version)
 		if err != nil {
 			return nil, fmt.Errorf("no end event %q: %w", ae.GetEndEvent(), err)
+		}
+		// A run's record holds its entry as it was.
+		if !proto.Equal(history.GetActiveEvent(), ae) {
+			return nil, fmt.Errorf("%w: history of %s does not hold its archive entry", errRecordMismatch, version)
 		}
 		return history, nil
 	}
@@ -375,7 +390,30 @@ func (s *boltStore) archivedRun(tx *bbolt.Tx, version ulid.ULID, ae *fsmv1.Activ
 	if err := proto.Unmarshal(v, &event); err != nil {
 		return nil, fmt.Errorf("unmarshal end event %q: %w", ae.GetEndEvent(), err)
 	}
-	return &fsmv1.HistoryEvent{ActiveEvent: ae, LastEvent: &event}, nil
+	history := &fsmv1.HistoryEvent{ActiveEvent: ae, LastEvent: &event}
+	if err := checkHistory(version, history); err != nil {
+		return nil, err
+	}
+	return history, nil
+}
+
+// errRecordMismatch reports a history record or FINISH event that is not the one of the run it was
+// read for.
+var errRecordMismatch = errors.New("record is not of its run")
+
+// checkHistory refuses a history record that is not version's own: another run's, or one put together
+// from two. Every read of a record asks it.
+func checkHistory(version ulid.ULID, he *fsmv1.HistoryEvent) error {
+	start, finish := he.GetActiveEvent(), he.GetLastEvent()
+	switch {
+	case finish.GetType() != fsmv1.EventType_EVENT_TYPE_FINISH:
+		return fmt.Errorf("%w: history of %s holds no finish event", errRecordMismatch, version)
+	case string(start.GetStartVersion()) != version.String(), string(finish.GetRunVersion()) != version.String():
+		return fmt.Errorf("%w: history of %s is of %q and %q", errRecordMismatch, version, start.GetStartVersion(), finish.GetRunVersion())
+	case start.GetResourceId() != finish.GetId(), start.GetAction() != finish.GetAction():
+		return fmt.Errorf("%w: history of %s holds the finish of another resource or action", errRecordMismatch, version)
+	}
+	return nil
 }
 
 // recordedHistory reads a run's record from the history database.
@@ -394,7 +432,7 @@ func (s *boltStore) recordedHistory(version ulid.ULID) (*fsmv1.HistoryEvent, err
 		if err := proto.Unmarshal(v, &history); err != nil {
 			return fmt.Errorf("unmarshal history event: %w", err)
 		}
-		return nil
+		return checkHistory(version, &history)
 	})
 	if err != nil {
 		return nil, err
@@ -419,7 +457,7 @@ func (s *boltStore) writeHistory(ctx context.Context, date string, events []*arc
 
 		for _, event := range events {
 			// Keyed by run version to match the archive bucket and History lookups.
-			if err := putProto(historyB, event.archiveKey, event.historyEvent); err != nil {
+			if err := putHistory(historyB, event); err != nil {
 				s.logger.ErrorContext(ctx, "failed to write history event", "error", err, "key", string(event.archiveKey))
 				trace.SpanFromContext(ctx).RecordError(err)
 				continue
@@ -434,6 +472,23 @@ func (s *boltStore) writeHistory(ctx context.Context, date string, events []*arc
 	return written, nil
 }
 
+// putHistory records a run. A record already there stays if it is the same one, which a pass that
+// stopped before its deletes wrote, and is refused if it is any other: whose it is cannot be known.
+func putHistory(b *bbolt.Bucket, event *archiveEvent) error {
+	v := b.Get(event.archiveKey)
+	if v == nil {
+		return putProto(b, event.archiveKey, event.historyEvent)
+	}
+	var recorded fsmv1.HistoryEvent
+	if err := proto.Unmarshal(v, &recorded); err != nil {
+		return fmt.Errorf("unmarshal the record already there: %w", err)
+	}
+	if !proto.Equal(&recorded, event.historyEvent) {
+		return fmt.Errorf("%w: another record is there", errRecordMismatch)
+	}
+	return nil
+}
+
 func putProto(b *bbolt.Bucket, key []byte, m proto.Message) error {
 	v, err := proto.Marshal(m)
 	if err != nil {
@@ -445,12 +500,11 @@ func putProto(b *bbolt.Bucket, key []byte, m proto.Message) error {
 // dropArchived deletes the events, child links and archive entry of a run whose history is
 // durable, all or none.
 func (s *boltStore) dropArchived(event *archiveEvent) error {
-	active := event.historyEvent.GetActiveEvent()
 	links := bytes.Join([][]byte{event.archiveKey, emptyPrefix}, keySeparator)
 
 	return s.db.Update(func(tx *bbolt.Tx) error {
-		if err := deleteKeys(tx.Bucket(eventsBucket), active.GetStartEvent(), func(k []byte) bool {
-			return bytes.Compare(k, active.GetEndEvent()) <= 0
+		if err := deleteKeys(tx.Bucket(eventsBucket), event.entry.GetStartEvent(), func(k []byte) bool {
+			return bytes.Compare(k, event.entry.GetEndEvent()) <= 0
 		}); err != nil {
 			return fmt.Errorf("delete events: %w", err)
 		}
