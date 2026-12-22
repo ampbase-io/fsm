@@ -183,7 +183,7 @@ func TestCompactRecord_FreesALeftoverLock(t *testing.T) {
 		t.Fatalf("the compact record names lock %s, want %s", got, key)
 	}
 	putLock(t, s, key, queued.StartVersion)
-	if _, err := s.Active(ctx, deployKey); err != nil {
+	if _, err := s.scanLocks(ctx, s.locksPrefix()); err != nil {
 		t.Fatal(err)
 	}
 	if !objectGone(t, s, key) {

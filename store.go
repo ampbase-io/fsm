@@ -1453,6 +1453,15 @@ func (s *boltStore) Runs(ctx context.Context, resourceType, resourceID string) (
 	return runs, nil
 }
 
+// LatestRun is the last of Runs, so of the runs whose events are not yet archived.
+func (s *boltStore) LatestRun(ctx context.Context, resourceType, resourceID string) (ulid.ULID, error) {
+	runs, err := s.Runs(ctx, resourceType, resourceID)
+	if err != nil || len(runs) == 0 {
+		return ulid.ULID{}, err
+	}
+	return runs[len(runs)-1], nil
+}
+
 func (s *boltStore) Children(ctx context.Context, parent ulid.ULID) ([]ulid.ULID, error) {
 	parentyBytes, err := parent.MarshalText()
 	if err != nil {

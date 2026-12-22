@@ -187,8 +187,8 @@ func TestLostFinishResponse(t *testing.T) {
 	s := h.busStore("worker", bus)
 	r := startRun(t, s, "finish")
 	cause := &CancelError{Reason: "before dispatch"}
-	// Both the immutable event PUT and the manifest CAS land but lose their responses.
-	h.s3.LostPuts = 2
+	// The event, the resource entry and the manifest CAS all land but lose their responses.
+	h.s3.LostPuts = 3
 	if err := s.cancelOwnedRun(t.Context(), r.token, cause); err != nil {
 		t.Fatal(err)
 	}

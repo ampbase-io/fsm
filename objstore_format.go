@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"strings"
-	"time"
 
 	fsmv1 "github.com/ampbase-io/fsm/gen/fsm/v1"
 
@@ -20,7 +19,7 @@ import (
 // building it must never pass as a finished one. Every pull request that changes what is stored
 // raises it by one, so two builds with different layouts refuse each other's buckets. 2 is
 // reserved for the release, which sets it here.
-const storageGeneration int32 = 1001
+const storageGeneration int32 = 1002
 
 // firstDevelopmentGeneration is where the generations no release runs begin.
 const firstDevelopmentGeneration int32 = 1001
@@ -44,7 +43,9 @@ func (s *objectStore) openFormat(ctx context.Context) error {
 		return err
 	}
 
-	switch first, err := s.firstKey(ctx); {
+	// The prefix ends in a slash, so a neighbour that merely starts with the same letters is not in
+	// it.
+	switch first, err := s.firstKey(ctx, s.key(""), nil); {
 	case err != nil:
 		return s.formatUnknown(err)
 	case first != "":
@@ -120,39 +121,6 @@ func (s *objectStore) createFormat(ctx context.Context) error {
 
 	s.logger.InfoContext(ctx, "initialized storage format", "bucket", s.cfg.Bucket, "prefix", s.key(""), "generation", storageGeneration)
 	return nil
-}
-
-// firstKey is the first key under the store's prefix, or empty when there is none. The prefix it
-// lists ends in a slash, so a neighbour that merely starts with the same letters is not in it.
-//
-// A page with no key is not the end while it says there are more: a versioned prefix that was
-// emptied can answer with pages of nothing but delete markers. The page size is left at storage's
-// own for the same reason: a page of one could cost a round trip for each marker. The pages are
-// walked here and not by the SDK's paginator, which asks for a repeated page for ever.
-func (s *objectStore) firstKey(ctx context.Context) (string, error) {
-	prefix := s.key("")
-	in := &s3.ListObjectsV2Input{Bucket: &s.cfg.Bucket, Prefix: &prefix}
-	for {
-		start := time.Now()
-		page, err := s.client.ListObjectsV2(ctx, in, leaderRouted)
-		s.instruments.observeStorage(ctx, "list", start, err)
-		if err != nil {
-			return "", fmt.Errorf("list objects with prefix %s: %w", prefix, err)
-		}
-		if err := s.usablePage(page, prefix); err != nil {
-			return "", fmt.Errorf("list objects with prefix %s: unusable answer: %w", prefix, err)
-		}
-		if len(page.Contents) > 0 {
-			return aws.ToString(page.Contents[0].Key), nil
-		}
-		if !aws.ToBool(page.IsTruncated) {
-			return "", nil
-		}
-		if aws.ToString(page.NextContinuationToken) == aws.ToString(in.ContinuationToken) {
-			return "", fmt.Errorf("list objects with prefix %s: unusable answer: it says there are more where it started", prefix)
-		}
-		in.ContinuationToken = page.NextContinuationToken
-	}
 }
 
 // usablePage says why an answer cannot be taken as a page of this prefix's listing. The client

@@ -100,7 +100,7 @@ func TestObjectWaitCrossManager(t *testing.T) {
 }
 
 // TestObjectWaitByIDCrossManager covers id resolution once the resource lock is gone: the
-// completed run must be found through the index/ fallback and report its outcome.
+// completed run must be found through its resource entry and report its outcome.
 func TestObjectWaitByIDCrossManager(t *testing.T) {
 	b := newObjectBackendWith(t, crossManagerTimings)
 
