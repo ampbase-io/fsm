@@ -147,7 +147,8 @@ func (s *objectStore) archivable(ctx context.Context, key string, cutoff int64) 
 		s.logger.ErrorContext(ctx, "archive: failed to read manifest", "error", err, versionAttr(version))
 		return nil
 	}
-	if !manifestTerminal(manifest) {
+	// A compact record is what is left of a run already archived, and is kept for good.
+	if !manifestTerminal(manifest) || manifestArchived(manifest) {
 		return nil
 	}
 	// TODO(migration): a terminal manifest with completed_at==0 predates the field and is never

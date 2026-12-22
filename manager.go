@@ -70,6 +70,9 @@ type Store interface {
 	// or halted, or nil when it recorded none. Safe to read the moment WaitRun returns: the object backend answers from the
 	// terminal manifest, the BoltDB backend from the record written at FINISH.
 	RunResult(ctx context.Context, runVersion ulid.ULID) ([]byte, error)
+	// recordedOutcome returns a finished run's outcome as its record has it, with the state it
+	// halted in, for as long as WaitRun can answer for the run.
+	recordedOutcome(ctx context.Context, runVersion ulid.ULID) (RunErr, error)
 	// ListActive returns every incomplete run the backend knows about.
 	ListActive(ctx context.Context) ([]runSnapshot, error)
 
