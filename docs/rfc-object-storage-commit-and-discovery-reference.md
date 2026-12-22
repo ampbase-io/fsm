@@ -225,7 +225,7 @@ and it cannot stop a binary that predates it.
 | `children/` | `<parent>/<child>` | child START, before the commit | after the completion entry is durable; or with its abort |
 | `archive-due/` | `<stamp>/<version>` | FINISH, before the flip; an abort | the archive pass |
 | `nodes/<node_id>`, `nodes-epoch` | as the liveness addendum | registration, renewal, fence | never |
-| `queues/` | as today; **each admission entry carries an admission identity** (see *Queues*) | admission, heartbeat, release | — |
+| `queues/` | as today; **each admission entry carries an admission identity** (see *Queues*), and every write raises the roster's `revision`, so its ETag never returns | admission, heartbeat, release | — |
 | `events/`, `history/`, `cancel/`, `signals/` | unchanged | unchanged | `events/` only by the archive pass |
 
 `<~version>` is the version with all 128 bits inverted, written as a ULID: an ascending listing

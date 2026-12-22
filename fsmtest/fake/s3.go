@@ -6,6 +6,7 @@
 package fake
 
 import (
+	"crypto/md5"
 	"encoding/xml"
 	"fmt"
 	"io"
@@ -63,6 +64,12 @@ type S3 struct {
 	// PageSize caps how many keys one listing page returns, whatever max-keys asks for, so a test
 	// can make a handful of objects span several pages. Zero leaves S3's own cap of 1000.
 	PageSize int
+
+	// ContentETags makes an ETag the MD5 of the object's body, as Tigris's and S3's are for a
+	// single PUT: writing the same bytes again brings the old ETag back, and a write or delete
+	// conditional on it goes through. By default every accepted write gets an ETag of its own, which
+	// hides that. Set it before the first request.
+	ContentETags bool
 
 	denied    map[string][]string
 	confined  map[string]string
@@ -208,8 +215,6 @@ func (f *S3) firePrePut(key string) {
 	}
 }
 
-// etag returns the current ETag for a key; it changes on every accepted write so If-Match
-// detects concurrent modification. Callers hold f.mu.
 func (f *S3) firePreDelete(key string) {
 	f.mu.Lock()
 	fn := f.preDelete
@@ -219,7 +224,12 @@ func (f *S3) firePreDelete(key string) {
 	}
 }
 
+// etag returns the current ETag for a key. It changes on every accepted write, so If-Match detects
+// concurrent modification, unless ContentETags has it follow the body. Callers hold f.mu.
 func (f *S3) etag(key string) string {
+	if f.ContentETags {
+		return fmt.Sprintf("%q", fmt.Sprintf("%x", md5.Sum(f.objects[key])))
+	}
 	return fmt.Sprintf("%q", fmt.Sprintf("%s#%d", key, f.revs[key]))
 }
 
