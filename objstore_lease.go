@@ -326,9 +326,12 @@ func (s *objectStore) extendLeases(ctx context.Context) {
 		case errors.Is(err, errRunSettled):
 			s.advance(token, leaseLost)
 		case errors.Is(err, ErrLeaseLost), errors.Is(err, ErrFsmNotFound):
-			s.instruments.leaseRenewal(ctx, "lost")
-			s.logger.WarnContext(ctx, "run lease lost", "error", err, versionAttr(version))
-			s.advance(token, leaseLost)
+			// The lease was lost only if this ends it: one this node gave up, or found lost in an
+			// append, while the pass was under way has ended already.
+			if s.advance(token, leaseLost) {
+				s.instruments.leaseRenewal(ctx, "lost")
+				s.logger.WarnContext(ctx, "run lease lost", "error", err, versionAttr(version))
+			}
 		case errors.Is(err, context.Canceled):
 			// Shutdown mid-pass; Close releases the leases.
 		default:
