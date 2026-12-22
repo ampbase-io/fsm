@@ -297,9 +297,11 @@ func TestLocationVerdict(t *testing.T) {
 		name        string
 		here, there string
 		want        verdict
+		says        string
 	}{
-		{name: "a multi-region geography", here: "usa", there: "usa", want: passes},
-		{name: "a single region", here: "iad", there: "iad", want: passes},
+		{name: "a multi-region geography", here: "usa", there: "usa", want: passes, says: "a multi-region bucket"},
+		{name: "the other multi-region geography", here: "eur", there: "eur", want: passes, says: "a multi-region bucket"},
+		{name: "a single region", here: "iad", there: "iad", want: passes, says: "a single region"},
 		{name: "the tigris global default", here: "global", there: "global", want: misconfigured},
 		{name: "global by its other name", here: "auto", there: "auto", want: misconfigured},
 		{name: "a dual-region pair", here: "iad,sjc", there: "iad,sjc", want: misconfigured},
@@ -313,6 +315,9 @@ func TestLocationVerdict(t *testing.T) {
 			}
 			if detail == "" {
 				t.Fatal("the verdict came with no reason")
+			}
+			if !strings.Contains(detail, tc.says) {
+				t.Errorf("%q is described as %q, want %q in it", tc.here, detail, tc.says)
 			}
 		})
 	}

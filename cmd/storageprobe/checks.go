@@ -319,8 +319,10 @@ func locationVerdict(here, there string) (verdict, string) {
 		return misconfigured, fmt.Sprintf("%q is strongly consistent only within a region, so two regions can each win one conditional write", here)
 	case strings.Contains(here, ","):
 		return misconfigured, fmt.Sprintf("%q is a dual-region bucket, strongly consistent only within a region", here)
+	case here == "usa", here == "eur": // Tigris's two multi-region geographies
+		return passes, fmt.Sprintf("%q is a multi-region bucket, which is promised strongly consistent globally", here)
 	default:
-		return passes, fmt.Sprintf("%q is a single location, which is promised strongly consistent globally", here)
+		return passes, fmt.Sprintf("%q is a single region, which is promised strongly consistent globally", here)
 	}
 }
 
