@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -78,15 +79,19 @@ func answered(status int, body string) func(*http.Request) (*http.Response, erro
 	}
 }
 
-// openLogged builds a store and returns what it logged.
-func openLogged(t *testing.T, cfg *ObjectStorageConfig) (string, error) {
+// openStoreOn builds a store over wire, and closes it if it started.
+func openStoreOn(t *testing.T, wire *formatWire) error {
 	t.Helper()
-	logs := &logCapture{}
-	store, err := newObjectStore(context.Background(), slog.New(slog.NewTextHandler(logs, nil)), testInstruments(t), cfg, "node", nil, nil)
-	if err == nil {
-		store.Close()
+	return openStoreWith(t, wire.config())
+}
+
+func openStoreWith(t *testing.T, cfg *ObjectStorageConfig) error {
+	t.Helper()
+	store, err := newObjectStore(context.Background(), slog.New(slog.DiscardHandler), testInstruments(t), cfg, "node", nil, nil)
+	if err != nil {
+		return err
 	}
-	return strings.Join(logs.lines(), "\n"), err
+	return store.Close()
 }
 
 func putFormat(t *testing.T, f *fake.S3, key, body string) {
@@ -114,7 +119,7 @@ func TestNewerFormatIsRefused(t *testing.T) {
 			cfg := wire.config()
 			cfg.ArchiveInterval = time.Millisecond
 
-			_, err := openLogged(t, cfg)
+			err := openStoreWith(t, cfg)
 			if err == nil || !strings.Contains(err.Error(), "test-bucket/fsm/ holds an object at fsm/format,") {
 				t.Fatalf("got %v, want a refusal naming the record", err)
 			}
@@ -147,8 +152,8 @@ func TestUnusableFormatAnswerRefuses(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			wire := &formatWire{fake: fake.NewS3(t), answer: answer}
-			if _, err := openLogged(t, wire.config()); err == nil {
-				t.Fatal("the store started on an answer that is not an absent record")
+			if err := openStoreOn(t, wire); err == nil || !strings.Contains(err.Error(), "holds an object at") {
+				t.Fatalf("got %v, want a refusal", err)
 			}
 		})
 	}
@@ -158,37 +163,25 @@ type failingReader struct{}
 
 func (failingReader) Read([]byte) (int, error) { return 0, errors.New("connection reset") }
 
-// TestStoreStartsWithoutAFormatObject: a prefix with none is v0.1's own, empty or not. A read that
-// failed starts too, and says so.
+// TestStoreStartsWithoutAFormatObject: a prefix with none is v0.1's own, empty or not.
 func TestStoreStartsWithoutAFormatObject(t *testing.T) {
-	const warning = "cannot tell whether a newer version uses this prefix"
-	for name, tc := range map[string]struct {
-		answer func(*http.Request) (*http.Response, error)
-		seed   string
-		warns  bool
-	}{
-		"empty":                      {},
-		"holding a run":              {seed: "fsm/runs/v"},
-		"another prefix's record":    {seed: "fsm-other/format"},
-		"a nested store's record":    {seed: "fsm/staging/format"},
-		"the read is refused":        {answer: answered(http.StatusForbidden, ""), warns: true},
-		"the read fails every retry": {answer: answered(http.StatusInternalServerError, ""), warns: true},
+	for name, seed := range map[string]string{
+		"empty":                   "",
+		"holding a run":           "fsm/runs/v",
+		"another prefix's record": "fsm-other/format",
+		"a nested store's record": "fsm/staging/format",
 	} {
 		t.Run(name, func(t *testing.T) {
 			f := fake.NewS3(t)
-			if tc.seed != "" {
-				putFormat(t, f, tc.seed, "v")
+			if seed != "" {
+				putFormat(t, f, seed, "v")
 			}
 			puts := f.Puts()
-			wire := &formatWire{fake: f, answer: tc.answer}
-			logs, err := openLogged(t, wire.config())
-			if err != nil {
+			wire := &formatWire{fake: f}
+			if err := openStoreOn(t, wire); err != nil {
 				t.Fatalf("the store did not start: %v", err)
 			}
-			if got := strings.Contains(logs, warning); got != tc.warns {
-				t.Errorf("warned: %t, want %t:\n%s", got, tc.warns, logs)
-			}
-			if !tc.warns && !slices.Equal(wire.requests(), []string{getFormat}) {
+			if !slices.Equal(wire.requests(), []string{getFormat}) {
 				t.Errorf("sent %q, want one read", wire.requests())
 			}
 			if got := f.Puts() - puts; got != 0 {
@@ -198,28 +191,86 @@ func TestStoreStartsWithoutAFormatObject(t *testing.T) {
 	}
 }
 
-// TestSilentStorageDoesNotHoldUpStart: storage that never answers delays the start by the read's
-// deadline and no more.
-func TestSilentStorageDoesNotHoldUpStart(t *testing.T) {
-	f := fake.NewS3(t)
-	synctest.Test(t, func(t *testing.T) {
-		wire := &formatWire{fake: f, answer: func(req *http.Request) (*http.Response, error) {
-			<-req.Context().Done()
-			return nil, req.Context().Err()
-		}}
-		began := time.Now()
-		opened := make(chan error, 1)
-		go func() {
-			_, err := openLogged(t, wire.config())
-			opened <- err
-		}()
-		if err := within(t, opened, time.Hour, "the store to start"); err != nil {
-			t.Fatalf("the store did not start: %v", err)
-		}
-		if took := time.Since(began); took != leaseReleaseTimeout {
-			t.Fatalf("the start took %s, want %s", took, leaseReleaseTimeout)
-		}
-	})
+// TestUnreadableFormatStopsTheStart: storage that cannot say whether there is a record is asked
+// until the deadline and no longer, and then the store does not start. The error is not the
+// refusal, and says what storage did.
+func TestUnreadableFormatStopsTheStart(t *testing.T) {
+	silent := func(req *http.Request) (*http.Response, error) {
+		<-req.Context().Done()
+		return nil, req.Context().Err()
+	}
+	refused := answered(http.StatusForbidden, "")
+	for name, tc := range map[string]struct {
+		answer func(*http.Request) (*http.Response, error)
+		says   string
+		once   bool
+	}{
+		"not permitted":        {answer: refused, says: "StatusCode: 403"},
+		"failing":              {answer: answered(http.StatusInternalServerError, ""), says: "StatusCode: 500"},
+		"silent":               {answer: silent, says: "deadline exceeded", once: true},
+		"failing, then silent": {answer: inTurn(refused, silent), says: "StatusCode: 403"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := fake.NewS3(t)
+			synctest.Test(t, func(t *testing.T) {
+				wire := &formatWire{fake: f, answer: tc.answer}
+				began := time.Now()
+				opened := make(chan error, 1)
+				go func() { opened <- openStoreOn(t, wire) }()
+				err := within(t, opened, time.Hour, "the start to end")
+				if err == nil || !strings.Contains(err.Error(), "cannot tell whether") || !strings.Contains(err.Error(), tc.says) {
+					t.Errorf("got %v, want an error that it cannot tell, saying %q", err, tc.says)
+				}
+				if took := time.Since(began); took > leaseReleaseTimeout {
+					t.Errorf("the start took %s, want at most %s", took, leaseReleaseTimeout)
+				}
+				if got := len(wire.requests()); !tc.once && got < 2 {
+					t.Errorf("the read was sent %d times, want it tried again", got)
+				}
+			})
+			if got := f.Puts(); got != 0 {
+				t.Errorf("a store that did not start wrote %d objects", got)
+			}
+		})
+	}
+}
+
+// TestFormatIsReadAgainAfterAFailure: a failure that passes within the deadline costs the start
+// nothing but time, and what is read then decides.
+func TestFormatIsReadAgainAfterAFailure(t *testing.T) {
+	refused := answered(http.StatusForbidden, "")
+	for name, tc := range map[string]struct {
+		then   func(*http.Request) (*http.Response, error)
+		starts bool
+	}{
+		"to find none":     {then: answered(http.StatusNotFound, "<Error><Code>NoSuchKey</Code></Error>"), starts: true},
+		"to find a record": {then: answered(http.StatusOK, "")},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := fake.NewS3(t)
+			synctest.Test(t, func(t *testing.T) {
+				wire := &formatWire{fake: f, answer: inTurn(refused, refused, tc.then)}
+				err := openStoreOn(t, wire)
+				if tc.starts && err != nil {
+					t.Errorf("the store did not start: %v", err)
+				}
+				if !tc.starts && (err == nil || !strings.Contains(err.Error(), "holds an object at")) {
+					t.Errorf("got %v, want a refusal", err)
+				}
+				if got := wire.requests(); !slices.Equal(got, []string{getFormat, getFormat, getFormat}) {
+					t.Errorf("sent %q, want three reads", got)
+				}
+			})
+		})
+	}
+}
+
+// inTurn answers each request with the next of answers, and with the last from then on.
+func inTurn(answers ...func(*http.Request) (*http.Response, error)) func(*http.Request) (*http.Response, error) {
+	var n atomic.Int32
+	return func(req *http.Request) (*http.Response, error) {
+		return answers[min(int(n.Add(1)), len(answers))-1](req)
+	}
 }
 
 // TestStoreKeepsTheConfigItChecked: a caller that changes its config after New does not move the
