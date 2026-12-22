@@ -1452,3 +1452,29 @@ func TestAdmissionNeedsItsRoster(t *testing.T) {
 		t.Errorf("claimed %v with no roster to admit it", claimed)
 	}
 }
+
+// TestReleaseLeavesASuccessor verifies a release changes nothing on a run that has been claimed
+// since, by another node or by this one again.
+func TestReleaseLeavesASuccessor(t *testing.T) {
+	t.Parallel()
+	for name, by := range map[string]func(*nodeHarness) owner{
+		"a peer's":  func(h *nodeHarness) owner { return nodeOwner(h.peer) },
+		"its own":   func(h *nodeHarness) owner { return nodeOwner(h.self) },
+		"unclaimed": func(*nodeHarness) owner { return owner{} },
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			h := newNodeHarness(t)
+			run := startRun(t, h.self, "taken")
+			h.rewriteRun(run.StartVersion, func(m *fsmv1.RunManifest) {
+				successor := by(h)
+				m.OwnerNode, m.OwnerEpoch, m.LeaseEpoch = successor.node, successor.epoch, m.LeaseEpoch+1
+			})
+			before := mustManifest(t, h.peer, run.StartVersion)
+			h.self.releaseLease(context.Background(), acquisitionFor(run), 0)
+			if after := mustManifest(t, h.peer, run.StartVersion); !proto.Equal(before, after) {
+				t.Errorf("the release changed %v to %v", before, after)
+			}
+		})
+	}
+}
