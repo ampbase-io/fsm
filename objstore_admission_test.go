@@ -376,6 +376,9 @@ func TestReadmissionAsksTheManifest(t *testing.T) {
 		"taken":      func(h *nodeHarness, run Run) { h.ownedBy(run.StartVersion, nodeOwner(h.peer)) },
 		"unreadable": func(h *nodeHarness, run Run) { h.spoil("fsm/runs/" + run.StartVersion.String()) },
 		"unanswered": func(h *nodeHarness, run Run) { h.next(getRun(run), answers(unanswered, "")) },
+		"invalid": func(h *nodeHarness, run Run) {
+			h.rewriteRun(run.StartVersion, func(m *fsmv1.RunManifest) { m.Generation++ })
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -386,6 +389,9 @@ func TestReadmissionAsksTheManifest(t *testing.T) {
 			sent := h.sentBy(func() { h.self.heartbeatQueues(context.Background()) })
 			if slices.Contains(sent, putRoster) || len(h.roster()) != 0 {
 				t.Errorf("the run was admitted again: %q, %v", sent, h.roster())
+			}
+			if counted := h.violations(violationOwnership) == 1; counted != (name == "invalid") {
+				t.Errorf("violation counted=%v", counted)
 			}
 		})
 	}

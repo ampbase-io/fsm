@@ -393,7 +393,12 @@ func (s *objectStore) readmit(ctx context.Context, name string, token *acquisiti
 	case err != nil:
 		s.logger.ErrorContext(ctx, "failed to read a run to admit again", "error", err, versionAttr(token.version), "queue", name)
 		return true
-	case manifestTerminal(manifest), s.checkFence(manifest, token) != nil:
+	case manifestTerminal(manifest):
+		return true
+	}
+	if err := s.checkFence(manifest, token); err != nil {
+		// The run's next write is refused as well, and may be long in coming.
+		s.reportOwnership(ctx, err)
 		return true
 	}
 	id := s.mintAdmission(token)
