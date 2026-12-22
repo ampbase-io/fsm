@@ -88,7 +88,9 @@ message StorageFormat {
 ## 2. The start-up table
 
 A binary supports exactly one format; none chooses at run time (reference, line 1317). "v0.1.x" is
-the format 1 release line as it stands today, without decision 1. "`main`" is `main` from row 4 on.
+the format 1 release line as v0.1.0 has it, without decision 1. v0.2.0-alpha.0, tagged on `main`
+before row 4, has no check either and belongs in that column: neither may share a prefix with a
+later version. "`main`" is `main` from row 4 on.
 
 | Record | Prefix | v0.1.x | `main` after row 4 |
 |---|---|---|---|
@@ -101,7 +103,7 @@ the format 1 release line as it stands today, without decision 1. "`main`" is `m
 | any other generation, including 0 | any | starts; reads nothing | refuses: **C** |
 | body does not parse | any | starts; reads nothing | refuses: **D** |
 | GET fails, other than not-found | not looked at | starts; reads nothing | refuses: **E** |
-| absent | LIST fails | starts; reads nothing | refuses: **E** |
+| absent | LIST fails, or its answer is unusable (§3) | starts; reads nothing | refuses: **E** |
 | absent | empty, create fails and the re-read finds nothing | starts; reads nothing | refuses: **E** |
 
 **The rule: v0.1.x and any later version must never run against the same prefix**, at the same
@@ -117,15 +119,17 @@ The prefix is listed only when the record is absent.
 
 | | Refusal, with `<p>` the prefix and `<b>` the bucket | Retry helps? |
 |---|---|---|
-| **A** | `storage format: <b>/<p> holds objects (first: <key>) and no format record: it is a format 1 store, which this version cannot run, or its record was lost. Convert it with the fsm migration tool, or use an empty prefix` | No |
-| **B** | `storage format: <b>/<p> is being converted to format 2 by migration <id>. Finish the migration before starting workers` | Only after activation |
-| **C** | `storage format: <b>/<p> is generation <n>, state <s>; this version runs generation 2, ACTIVE only` | No |
-| **D** | `storage format: the record at <b>/<p>format cannot be parsed: <cause>` | No |
-| **E** | `storage format: cannot establish the format of <b>/<p>: <request>: <cause>` | Yes |
+| **A** | `holds objects (first: <key>) and no format record, so this version will not initialize it: it may be a v0.1.x or v0.2.0-alpha.0 store, which this version cannot run, or have lost its record, or hold what something else left there, such as storageprobe's control objects (<p>fsm-probe/) or a console's folder marker (<p>)` | No |
+| **B** | `is being converted by migration <id>; finish the migration before starting workers` | Only after activation |
+| **C** | `is generation <n>, state <s>; this version runs generation <g> only`, or `is in state <s>; this version runs STATE_ACTIVE only` | No |
+| **D** | `has a format record that cannot be parsed: <cause>` | No |
+| **E** | `cannot establish the storage format of <b>/<p>: <request>: <cause>` | Yes |
+
+A to D begin `unsupported storage format: <b>/<p>`.
 
 - **A departs from the RFC's wording**, which has the message say "format 1" (line 198). The worker
-  cannot know that: a lost record, a restore that missed the record, or a leftover object looks the
-  same. Naming the first key found lets an operator tell which. The tool has no name until row 11.
+  cannot know that, so it names the first key, which lets an operator tell, and what the objects may
+  be. It names no migration tool: there is none until row 11.
 - A to D wrap one exported error, `ErrStorageFormat`, so a supervisor can tell a permanent refusal
   from an outage, which is worth retrying. `New` returns it from row 4 on (decision 10).
 
@@ -139,7 +143,9 @@ the other. **[R]**
 ```
 GET format
   found      -> follow the table
-  not found  -> LIST <p>/ max-keys=1
+  not found  -> LIST <p>/
+    unusable answer    -> refuse E
+    no key, more to come -> LIST the next page
     a key    -> GET format again: found -> follow the table; not found -> refuse A
     no key   -> PUT format If-None-Match: *
       accepted      -> start
@@ -153,11 +159,19 @@ GET format
 - **The listed prefix ends in a slash**: `s.key("")` gives `fsm/`. Without the slash, `fsm` also
   matches the probe's `fsm-probe/` and the benchmark's `fsm-bench/` and refuses a fresh store.
   **[T]**
-- **One page is enough.** A page with no key that claims to be truncated is not "empty"; it
-  refuses with E. `listKeys` (`objstore.go:526`) walks every page and sets no `max-keys`, so this
-  needs its own request.
+- **A page with no key is empty only if it is the last.** A versioned prefix that was emptied can
+  answer with pages that hold no key and say there are more. The check follows them to a key or the
+  end, inside the deadline. An earlier version of this note refused with E, which would have left an
+  emptied bucket unusable.
+- **The page size is storage's own.** The RFC asks for `max-keys=1`. A page of one could cost a
+  round trip for each delete marker, and reach the deadline on every start.
+- **Every page must prove what it is.** The SDK reads any 200, an unrelated document or an empty
+  body included, as a page with no key. A page must carry `KeyCount` and `IsTruncated`; the count
+  must match its entries, a token must be there exactly when it is truncated, and every key must be
+  under the prefix. `Name` and `Prefix`, when present, must be this store's. Anything else refuses
+  with E. That a real Tigris listing carries `KeyCount` and `IsTruncated` is to be confirmed.
 - **Every request is leader-routed** (`objstore.go:239`), the LIST included. That LIST sees every
-  acknowledged create, and honours `max-keys=1`, was measured across two regions once, on one
+  acknowledged create was measured across two regions once, on one
   bucket since destroyed (reference, line 945).
 - **A missing bucket is not an empty prefix.** `getObject` turns every 404 into not-found
   (`objstore.go:327`, `:500`), a missing bucket's included. The LIST then fails and the worker
@@ -231,7 +245,7 @@ Considered and not recommended:
 
 **In `newObjectStore`, once, after the `objectStore` value is built and before the archive block**
 (`objstore.go:211`). The check calls the store's own `getObject` and `putIfAbsent`, plus one new
-request, a LIST with `max-keys=1`. It lives in a new file, `objstore_format.go`. There is no second
+request, a LIST. It lives in a new file, `objstore_format.go`. There is no second
 constructor and no helper to extract, so `objstore.go` gains one call.
 
 | Order in `newObjectStore` | Today | With row 4 | With PR 64 on top |
@@ -437,6 +451,7 @@ sequential, so the count is also the round trips.
 | `main`, fresh prefix, lost at the create | 2 | 1 | 1 | **4** |
 | `main`, fresh prefix, a peer's record seen by the LIST | 2 | 1 | 0 | **3** |
 | `main`, a format 1 prefix with data | 2 | 1 | 0 | **3** |
+| `main`, *n* empty listing pages first | as above | + *n* | as above | **+ *n*** |
 
 None grows with the bucket. Under faults the SDK makes up to 3 attempts at a request, and
 `putConditional` re-sends a 409 up to 5 times (`objstore.go:376`). A real-bucket measurement is owed
@@ -477,7 +492,7 @@ Numbers 1 to 13 and 15 are as in the first revision. 14 is replaced.
 | 6 | The create lands and its response is lost, as 409 and as 500: starts, one record. The create fails and nothing is there: refuses with E | Return the create's error without re-reading; start without a record |
 | 7 | One object anywhere under the prefix, for each known sub-prefix and an unknown one: never initialized, and the message names it | Create without the emptiness check |
 | 8 | Objects at `fsm-probe/` and `fsm-bench/`: `fsm/` still initializes | List without the trailing slash |
-| 9 | An empty page marked truncated: refuses with E | Look only at the keys |
+| 9 | Empty pages marked truncated are followed, to a key and to an empty end. A truncated page with no token, and an unusable page, refuse with E, on the first page and on a later one | Look only at the first page; drop each rule of a usable page |
 | 10 | GET fails; LIST fails; storage never answers: `New` returns E, within the deadline | Treat a failed GET as absent; treat a failed LIST as empty; remove the deadline |
 | 11 | A refused `New` leaves no archive loop and no object | Start the archive loop before the check |
 | 12 | The record is created conditionally, and all requests are leader-routed | Create unconditionally; drop the routing option from the LIST |
@@ -487,6 +502,7 @@ Numbers 1 to 13 and 15 are as in the first revision. 14 is replaced.
 | 16 | A second manager on the same prefix starts, resumes the first's runs, and leaves one record | Treat a present record as a failure |
 | 17 | A record with another development generation, and one with 2, are refused by a development build | Accept any generation from 1001 up |
 | 18 | `errors.Is(err, ErrStorageFormat)` holds for A to D and not for E | Wrap E as well |
+| 19 | Changing the caller's `Prefix` or `Bucket` after `New` moves nothing: the store keeps a copy of the config it checked | Keep the caller's pointer |
 | v1 | On `release/v0.1`, if decision 1 is accepted: any object at `format` refuses; none starts; a failed read starts and logs | Skip the check; treat a failed read as a refusal |
 
 - **Test 12's first control proves the fake's guard, not test 3.** The fake answers an
@@ -546,7 +562,8 @@ The direction reached this note through the lead. These follow from it and were 
 ### Not checked
 
 - Anything on a real bucket: the check's latency, how the provider answers simultaneous creates of
-  this key, what it answers for a missing bucket, an empty page marked truncated, and the benchmarks
+  this key, what it answers for a missing bucket, how it pages over delete markers, which fields its listing
+  carries, and the benchmarks
   with the check in place.
 - What rows 5 to 9 will break in the existing tests. §6 measures row 4 alone.
 - Consumers' own tests against `fsmtest`. The reading of ampbase is the lead's.
