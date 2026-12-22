@@ -270,6 +270,11 @@ one, under kind `ownership`, is stopped with `fsm.ErrLeaseLost` by the node exec
 node takes it until the object is repaired: until then it stays active, waits on it do not end, a
 cancel is not applied, and a run that holds its id goes on holding it.
 
+An id's finished runs, and a parent's finished children, are listed from the objects under
+`runs-by-resource/` and `runs-by-parent/`. The library never deletes them, and no S3 lifecycle rule
+may expire them. An id whose key there would exceed S3's 1,024 bytes is refused by `Start` with
+`fsm.ErrIDTooLong`; trying again with the same id is refused again.
+
 A run whose persisted request no longer decodes with the registered definition cannot be
 resumed. The node that fails it releases the run and leaves it for ten lease timeouts (five
 minutes at the default) before trying again, while peers try on their own schedules; a restart
@@ -299,7 +304,8 @@ bus := natsbus.New(nc, logger, natsbus.WithSubjectPrefix("org.acme"))
 - **"Start this child unless I already did" needs more than that error.** Transitions and
   finalizers run at least once, so a parent re-enters the code that starts its children.
   `AlreadyRunningError` covers only a child still running: a finished child's id can be started
-  again, and a plain queued start stacks. Check `Runs(id)` before starting.
+  again, and a plain queued start stacks. Check `Runs(id)` before starting, without a limit:
+  `WithNewest(n)` can leave out the run you are looking for.
 
 ## Queues and exclusivity
 
@@ -399,7 +405,7 @@ come from the global tracer provider.
 | `fsm.queue.unadmitted` | gauge | `fsm.queue` |
 | `fsm.queue.admissions.lost` | counter | `fsm.queue` |
 | `fsm.queue.readmissions.refused` | counter | `fsm.queue` |
-| `fsm.run.cleanup.failures` | counter | `fsm.cleanup.step` (`lock`, `cancel_sentinel`, `history`, `queue_slot`) |
+| `fsm.run.cleanup.failures` | counter | `fsm.cleanup.step` (`lock`, `cancel_sentinel`, `history`, `completion_entry`, `child_link`, `queue_slot`) |
 
 A run is recorded once, when its finisher returns, by the node that finishes it. Its duration
 runs from submission through its finalizers, whether it succeeded or halted. A run resumed after a

@@ -350,7 +350,13 @@ func TestQueueSlotReclaimedAfterNodeDeath(t *testing.T) {
 // admit and claim it. It returns the Run whose lock the claim scan will surface.
 func startQueuedRun(t *testing.T, s *objectStore, id, queue string) Run {
 	t.Helper()
-	run := Run{ID: id, StartVersion: ulid.Make(), Action: "deploy", TypeName: "orderReq", Queue: queue}
+	return startQueuedChild(t, s, id, queue, ulid.ULID{})
+}
+
+// startQueuedChild is startQueuedRun for a run with a parent, when parent is not zero.
+func startQueuedChild(t *testing.T, s *objectStore, id, queue string, parent ulid.ULID) Run {
+	t.Helper()
+	run := Run{ID: id, StartVersion: ulid.Make(), Action: "deploy", TypeName: "orderReq", Queue: queue, Parent: parent}
 	_, err := s.Start(context.Background(), run, &fsmv1.StateEvent{
 		Type:         fsmv1.EventType_EVENT_TYPE_START,
 		Id:           run.ID,

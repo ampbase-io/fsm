@@ -38,10 +38,12 @@ const (
 
 // The steps of a finished run's cleanup, as fsm.cleanup.step reports the one that failed.
 const (
-	cleanupLock           = "lock"
-	cleanupCancelSentinel = "cancel_sentinel"
-	cleanupHistory        = "history"
-	cleanupQueueSlot      = "queue_slot"
+	cleanupLock            = "lock"
+	cleanupCancelSentinel  = "cancel_sentinel"
+	cleanupHistory         = "history"
+	cleanupCompletionEntry = "completion_entry"
+	cleanupChildLink       = "child_link"
+	cleanupQueueSlot       = "queue_slot"
 )
 
 // Bucket advice for a consumer whose SDK has no View for these histograms. A transition can run

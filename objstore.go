@@ -20,6 +20,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	awsconfig "github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
+	s3types "github.com/aws/aws-sdk-go-v2/service/s3/types"
 	smithyhttp "github.com/aws/smithy-go/transport/http"
 	"github.com/cenkalti/backoff/v4"
 	"github.com/oklog/ulid/v2"
@@ -51,9 +52,9 @@ type ObjectStorageConfig struct {
 	WaitPollMaxInterval time.Duration // Default 2s
 
 	// ArchiveRetention is how long a completed run's transient objects (manifest, events,
-	// children, cancel sentinel) are kept before the archive loop reclaims them; its durable
-	// record in history/ and index/ is untouched. Default-on at one week, so storage growth is
-	// bounded out of the box — leaving it unset enables deletion, it does not disable it.
+	// link under its parent, cancel sentinel) are kept before the archive loop reclaims them; its
+	// durable record in history/, runs-by-resource/ and runs-by-parent/ is untouched. Default-on
+	// at one week — leaving it unset enables deletion, it does not disable it.
 	ArchiveRetention time.Duration // Default 7 days
 
 	// ArchiveDisabled opts out of the archive loop entirely: no goroutine is started and nothing
@@ -324,14 +325,6 @@ func (s *objectStore) historyKey(date string, runVersion ulid.ULID) string {
 	return s.key("history", date, runVersion.String())
 }
 
-func (s *objectStore) runIndexKey(resourceType, resourceID, action string, runVersion ulid.ULID) string {
-	return s.key("index", escapeSegment(resourceType), escapeSegment(resourceID), escapeSegment(action), runVersion.String())
-}
-
-func (s *objectStore) runIndexPrefix(resourceType, resourceID string) string {
-	return s.key("index", escapeSegment(resourceType), escapeSegment(resourceID)) + "/"
-}
-
 func (s *objectStore) childKey(parent, child ulid.ULID) string {
 	return s.key("children", parent.String(), child.String())
 }
@@ -365,7 +358,7 @@ func isPreconditionFailed(err error) bool {
 }
 
 // isUpdateRefused reports a write under an ETag that storage refused because the object is no longer
-// the one the ETag was read from. When there is no object any more S3 says 404 and others 412;
+// the one the ETag was read from. When there is no object any more Tigris and S3 say 404 and others 412;
 // either way the object has to be read again.
 func isUpdateRefused(err error) bool {
 	return isPreconditionFailed(err) || isNotFound(err)
@@ -585,23 +578,62 @@ func (s *objectStore) getObject(ctx context.Context, key string) ([]byte, string
 // listKeys returns all object keys under the given prefix in lexicographic order.
 func (s *objectStore) listKeys(ctx context.Context, prefix string) ([]string, error) {
 	var keys []string
-	paginator := s3.NewListObjectsV2Paginator(s.client, &s3.ListObjectsV2Input{
-		Bucket: &s.cfg.Bucket,
-		Prefix: &prefix,
-	})
-
-	for paginator.HasMorePages() {
-		start := time.Now()
-		page, err := paginator.NextPage(ctx, leaderRouted)
-		s.instruments.observeStorage(ctx, "list", start, err)
-		if err != nil {
-			return nil, fmt.Errorf("list objects with prefix %s: %w", prefix, err)
-		}
-		for _, obj := range page.Contents {
+	err := s.listPages(ctx, prefix, nil, func(page []s3types.Object) bool {
+		for _, obj := range page {
 			keys = append(keys, aws.ToString(obj.Key))
 		}
+		return true
+	})
+	if err != nil {
+		return nil, err
 	}
 	return keys, nil
+}
+
+// firstKey is the first key under prefix, or empty when there is none.
+//
+// A page with no key is not the end while it says there are more: a versioned prefix that was
+// emptied can answer with pages of nothing but delete markers. For the same reason the page size is
+// storage's own: a page of one could cost a round trip for each marker.
+func (s *objectStore) firstKey(ctx context.Context, prefix string) (string, error) {
+	var first string
+	err := s.listPages(ctx, prefix, nil, func(page []s3types.Object) bool {
+		if len(page) == 0 {
+			return true
+		}
+		first = aws.ToString(page[0].Key)
+		return false
+	})
+	return first, err
+}
+
+// listPages hands visit each page of the listing under prefix, until it returns false or there are
+// no more. Every page has to be usable (usablePage), and one that says there are more must not send
+// the listing back to where that page started. The SDK's paginator checks neither: it ends the
+// listing without an error at a page that does not say where the rest is, which passes a partial
+// listing off as a whole one, and asks for a repeated page for ever.
+func (s *objectStore) listPages(ctx context.Context, prefix string, pageSize *int32, visit func([]s3types.Object) bool) error {
+	in := &s3.ListObjectsV2Input{Bucket: &s.cfg.Bucket, Prefix: &prefix, MaxKeys: pageSize}
+	for {
+		start := time.Now()
+		page, err := s.client.ListObjectsV2(ctx, in, leaderRouted)
+		s.instruments.observeStorage(ctx, "list", start, err)
+		if err != nil {
+			return fmt.Errorf("list objects with prefix %s: %w", prefix, err)
+		}
+		if err := s.usablePage(page, prefix); err != nil {
+			return fmt.Errorf("list objects with prefix %s: unusable answer: %w", prefix, err)
+		}
+		if !visit(page.Contents) || !aws.ToBool(page.IsTruncated) {
+			return nil
+		}
+
+		next := aws.ToString(page.NextContinuationToken)
+		if next == aws.ToString(in.ContinuationToken) {
+			return fmt.Errorf("list objects with prefix %s: unusable answer: it says there are more where it started", prefix)
+		}
+		in.ContinuationToken = &next
+	}
 }
 
 // --- Event operations ---
@@ -712,40 +744,39 @@ func (s *objectStore) readHistory(ctx context.Context, runVersion ulid.ULID) (*f
 
 // --- Children operations ---
 
-// writeChild records a parent-to-child run relationship.
+// writeChild links a child to its parent for as long as the child is not finished.
 // Idempotent — duplicate writes are silently ignored.
 func (s *objectStore) writeChild(ctx context.Context, parent, child ulid.ULID) error {
 	return s.putIdempotent(ctx, s.childKey(parent, child), []byte(child.String()))
 }
 
-// listChildren returns all child run versions for a parent.
+// listChildren returns the children still linked to parent. A link is written before the run
+// exists, so it may name one that never did: see linkedChildren.
 func (s *objectStore) listChildren(ctx context.Context, parent ulid.ULID) ([]ulid.ULID, error) {
-	keys, err := s.listKeys(ctx, s.childPrefix(parent))
+	return s.listVersions(ctx, s.childPrefix(parent))
+}
+
+// listVersions lists a prefix whose keys are each a run version and nothing more. Any other key
+// fails the listing.
+func (s *objectStore) listVersions(ctx context.Context, prefix string) ([]ulid.ULID, error) {
+	keys, err := s.listKeys(ctx, prefix)
 	if err != nil {
 		return nil, err
 	}
 
-	children := make([]ulid.ULID, 0, len(keys))
+	versions := make([]ulid.ULID, 0, len(keys))
 	for _, key := range keys {
-		child, err := versionFromKey(key)
+		version, err := ulid.ParseStrict(strings.TrimPrefix(key, prefix))
 		if err != nil {
-			s.logger.ErrorContext(ctx, "failed to parse child ULID from key", "error", err, "key", key)
-			continue
+			return nil, fmt.Errorf("malformed key %s: %w", key, err)
 		}
-		children = append(children, child)
+		versions = append(versions, version)
 	}
-
-	return children, nil
+	return versions, nil
 }
 
 // versionFromKey parses a run version (ULID) from the last slash-delimited segment of an object
-// key — the shape of the children/, index/, and cancel/ prefixes, whose final segment is always
-// a run version.
+// key — the shape of the runs/ and cancel/ prefixes, whose final segment is always a run version.
 func versionFromKey(key string) (ulid.ULID, error) {
-	segment := key[strings.LastIndex(key, "/")+1:]
-	var version ulid.ULID
-	if err := version.UnmarshalText([]byte(segment)); err != nil {
-		return ulid.ULID{}, err
-	}
-	return version, nil
+	return ulid.ParseStrict(key[strings.LastIndex(key, "/")+1:])
 }

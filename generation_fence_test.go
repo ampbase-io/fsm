@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"testing"
+	"time"
 
 	fsmv1 "github.com/ampbase-io/fsm/gen/fsm/v1"
 
@@ -181,5 +182,105 @@ func TestChangedRunFreesItsSlotWhenStopped(t *testing.T) {
 	q, _, err := h.peer.getQueue(context.Background(), "deploys")
 	if err != nil || len(q.GetJobs()) != 0 {
 		t.Errorf("the roster keeps %v (err=%v)", q.GetJobs(), err)
+	}
+}
+
+// TestMisnamedManifestIsAViolation verifies a claim pass that finds a manifest naming no run, or
+// another, counts it and leaves it, and goes on to the runs it can take.
+func TestMisnamedManifestIsAViolation(t *testing.T) {
+	t.Parallel()
+	for name, body := range map[string]func(*testing.T, *nodeHarness) []byte{
+		"empty": func(*testing.T, *nodeHarness) []byte { return nil },
+		"another run's": func(t *testing.T, h *nodeHarness) []byte {
+			b, err := proto.Marshal(mustManifest(t, h.peer, h.unowned("other").StartVersion))
+			if err != nil {
+				t.Fatal(err)
+			}
+			return b
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			h := newNodeHarness(t)
+			run, want := h.unowned("misnamed"), body(t, h)
+			key := "fsm/runs/" + run.StartVersion.String()
+			h.replace(key, want)
+			fine := h.unowned("fine")
+
+			taken := false
+			for _, c := range h.claim() {
+				taken = taken || c.resource.version == fine.StartVersion
+			}
+			if !taken {
+				t.Error("the pass did not claim the other run")
+			}
+			if counted := h.violations(violationOwnership); counted != 1 {
+				t.Errorf("%d violations counted, want 1", counted)
+			}
+			if got := objects(t, h.s3)[key]; string(got) != string(want) {
+				t.Errorf("the manifest was written over with %q", got)
+			}
+		})
+	}
+}
+
+// TestMisnamedManifestStopsItsRun verifies a run whose manifest is found empty stops, rather than run
+// its transition again for each append that fails, and gives its queue slot back. Once the object is
+// repaired the run is any node's.
+func TestMisnamedManifestStopsItsRun(t *testing.T) {
+	t.Parallel()
+	h := newNodeHarness(t)
+	h.self.cfg.HeartbeatPeriod = 20 * time.Millisecond
+	run := startQueuedRun(t, h.peer, "emptied", "deploys")
+	claimed := h.claim()
+	if len(claimed) != 1 {
+		t.Fatalf("claimed %v, want the run", claimed)
+	}
+	run.token = claimed[0].resource.token
+	key := "fsm/runs/" + run.StartVersion.String()
+	good := objects(t, h.s3)[key]
+	h.replace(key, nil)
+
+	if err := appendComplete(h.self, run); !errors.Is(err, ErrLeaseLost) {
+		t.Errorf("the append returned %v, want a lost lease", err)
+	}
+	if counted := h.violations(violationOwnership); counted != 1 {
+		t.Errorf("%d violations counted, want 1", counted)
+	}
+	q, _, err := h.peer.getQueue(context.Background(), "deploys")
+	if err != nil || len(q.GetJobs()) != 0 {
+		t.Errorf("the roster keeps %v (err=%v)", q.GetJobs(), err)
+	}
+	if body := objects(t, h.s3)[key]; len(body) != 0 {
+		t.Errorf("the manifest was written over with %q", body)
+	}
+
+	h.replace(key, good)
+	eventually(t, 10*time.Second, func() bool {
+		return ownerOf(mustManifest(t, h.peer, run.StartVersion)) == owner{}
+	}, "the repaired run still names the node that gave it up")
+}
+
+// TestOneBadReadCostsNothing verifies an append outlasts one unusable answer to its read of the
+// manifest: giving the run up would run a transition again that has succeeded.
+func TestOneBadReadCostsNothing(t *testing.T) {
+	t.Parallel()
+	for name, write := range map[string]func(*objectStore, Run) error{
+		"complete": appendComplete,
+		"finish":   appendFinished,
+		"running":  func(s *objectStore, run Run) error { return s.SetRunning(context.Background(), run) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			h := newNodeHarness(t)
+			run := startRun(t, h.self, "misread")
+			h.next(getRun(run), readsEmpty)
+			if err := write(h.self, run); err != nil {
+				t.Errorf("the write returned %v", err)
+			}
+			if counted := h.violations(violationOwnership); counted != 0 {
+				t.Errorf("%d violations counted for one bad answer", counted)
+			}
+		})
 	}
 }

@@ -438,6 +438,11 @@ func (s *objectStore) reportOwnership(ctx context.Context, err error) {
 	}
 }
 
+// reportMisnamed reports a manifest that names no run, or another than the one it is stored under.
+func (s *objectStore) reportMisnamed(ctx context.Context, err error, where ...any) {
+	s.violation(ctx, violationOwnership, "manifest names no run or another, leaving it", append([]any{"error", err}, where...)...)
+}
+
 // errSlotTaken refuses a run this node already claims, holds or has yet to let go of.
 var errSlotTaken = errors.New("run is already claimed here")
 
@@ -805,10 +810,6 @@ func (s *objectStore) clearOwner(ctx context.Context, token *acquisition) releas
 	manifest, err := s.casManifest(ctx, token.version, func(m *fsmv1.RunManifest) error {
 		if manifestTerminal(m) {
 			return errManifestNoChange
-		}
-		// An empty answer parses, as a run at no lease epoch, and says nothing about this one.
-		if string(m.GetRunVersion()) != token.version.String() {
-			return errors.New("manifest does not name its run")
 		}
 		if err := checkOwnership(token.version, m); err != nil {
 			return fmt.Errorf("%w: %w", ErrLeaseLost, err)
