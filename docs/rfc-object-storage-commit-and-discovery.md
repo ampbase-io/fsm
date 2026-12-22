@@ -265,10 +265,10 @@ arbitration; joint approval of activation.
 Decided on 2026-12-22: v0.1.0 is released first, and format 2 is then built in place on `main`; a
 development generation from 1001, with 2 reserved for the release; a second read of the format
 record after a listing that is not empty; a deadline on the start-up check; an exported
-`ErrStorageFormat`; v0.1.1 refuses a prefix that has a format record.
+`ErrStorageFormat`; v0.1.1 refuses a prefix that has a format record, and starts if it cannot read
+whether one exists.
 
 To confirm: a format record that is empty or does not parse is an error that may pass, not a
-permanent refusal; and v0.1.1 does not start when it cannot read whether a record exists, where the
-decision above had it start.
+permanent refusal.
 
 Open: whether Tigris answers a listing with every field the start-up check requires.

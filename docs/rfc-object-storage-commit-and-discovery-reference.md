@@ -257,7 +257,7 @@ this; the operator ensures that no format 1 process can write to the prefix.
 **v0.1.x and later versions never share a prefix**, at the same time or in turn, other than
 through the migration. A later version refuses a v0.1.x store that holds data. v0.1.0 does not read
 the record, and neither does v0.2.0-alpha.0, tagged on `main` before row 4. v0.1.1 is to refuse a
-prefix that holds one (#102, in review); what it does when the read fails is *Open*.
+prefix that holds one, and to start with a warning if it cannot be read (#102, in review).
 
 The record identifies the protocol and an interrupted migration. It is not a coordination object,
 and it cannot stop a binary that predates it.
@@ -1546,7 +1546,7 @@ By JP, relayed by the lead, on the questions row 4's design note asked.
 | Deadline on the start-up check | The longer of the lease timeout and the lease-release timeout |
 | Development generation | From 1001, raised by every change to what is stored; 2 reserved for the release |
 | `ErrStorageFormat` | Exported |
-| v0.1.x and the record | v0.1.1 refuses to start if one exists. Whether it starts when the read fails was decided as yes, and is asked again under *Open* |
+| v0.1.x and the record | v0.1.1 refuses to start if one exists. If the read fails it starts as before. Built in #102; #112 is a draft of the stricter alternative |
 | A pre-release tag on `main` after v0.1.0 | Yes: v0.2.0-alpha.0 |
 
 Left to row 11's runbook: the wording of the stopped-fleet requirement, the probe's approval of a
@@ -1556,9 +1556,6 @@ fresh bucket, how a mistaken record is removed, and the order of the probe and t
 
 - **To confirm by JP.** The lead ruled that a format record that is empty or does not parse is an
   ordinary error. It was a permanent refusal when the decisions above were made.
-- **To confirm by JP.** v0.1.1, as built in #102 on the lead's recommendation, does not start when it
-  cannot read whether a record exists. The decision above was that it starts. Starting gives way
-  just when storage misbehaves; not starting makes a storage outage at start-up fail `New`.
 - Whether a listing from Tigris carries `KeyCount` and `IsTruncated` on every page. The start-up
   check refuses one that does not, so a provider that omits either cannot start on a fresh prefix.
 - How storage pages over delete markers.
