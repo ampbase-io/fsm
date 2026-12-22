@@ -273,6 +273,8 @@ does not start.
 attempt lasts at most a heartbeat period and at most half the lease, so one storage never answers is
 given up while the record still stands.
 
+A 404 to the write, which S3 gives when the object is gone, is read again like a 412.
+
 | Answer | The node |
 |---|---|
 | Success | Goes on |
@@ -424,6 +426,7 @@ in the editor.
 | One run, one process, a loss in mid-claim: one execution | The same | Skip the dispatch check |
 | A loss during a blocked claim pass stops an executing run | `LIST locks/…`, held | Sweep only on the tick |
 | A claim answer lost: the run is dispatched once. The read lost too: it is released | `PUT runs/<v>` that names us, then `GET runs/<v>` | Skip the read-back; free the slot |
+| A claim gives up on its write, which lands afterwards: refused, because giving up raised the lease epoch | `PUT runs/<v>` that names us, delivered late | Only read the manifest |
 | A failed release is sent again, for a type not registered here | `PUT runs/<v>` that clears the owner | Free the slot after one attempt |
 | A released holder's write is refused; the next claim increments | — | Compare `lease_epoch` alone |
 | Shutdown: renewal in flight; its answer lost; fence unconfirmed; goroutine live, and renewal stopped all the same; a delayed run due during shutdown not started; roster freed | `PUT nodes/<id>`, `PUT queues/<q>` | Fence without waiting; publish always; ignore the live goroutine; leave renewal running; drop the slots after asking |
