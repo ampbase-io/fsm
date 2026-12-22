@@ -1301,7 +1301,17 @@ func (s *boltStore) History(ctx context.Context, runVersion ulid.ULID) (*fsmv1.H
 	return history, nil
 }
 
+// recordedOutcome reads a finished run's outcome off its row, as WaitRun does: the row can outlive
+// the history, and has a cancel before the run's FINISH does. A run without one is left to its history.
 func (s *boltStore) recordedOutcome(ctx context.Context, runVersion ulid.ULID) (RunErr, error) {
+	txn := s.memDB.Txn(false)
+	defer txn.Abort()
+	switch row, err := runRow(txn, runVersion); {
+	case err != nil:
+		return RunErr{}, err
+	case row.State == fsmv1.RunState_RUN_STATE_COMPLETE:
+		return row.Error, nil
+	}
 	return historyRunErr(ctx, s, runVersion)
 }
 

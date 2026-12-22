@@ -119,7 +119,7 @@ func (s *adminServer) Wait(ctx context.Context, req *connect.Request[fsmv1.WaitR
 	// The halting state is on the record, not the error; only a halted run pays the read.
 	outcome, err := s.m.store.recordedOutcome(ctx, version)
 	if err != nil {
-		return nil, connect.NewError(connect.CodeInternal, err)
+		return nil, s.waitError(ctx, version, err)
 	}
 	resp.Error = errorText(waitErr)
 	resp.ErrorState = outcome.State
