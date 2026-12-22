@@ -744,10 +744,9 @@ func (s *objectStore) clearOwner(ctx context.Context, token *acquisition) releas
 		if manifestTerminal(m) {
 			return errManifestNoChange
 		}
-		// No claim was written over one of these, and nothing else may be: an empty answer parses
-		// as a run at no lease epoch.
-		if reason := invalidOwnership(m); reason != "" {
-			return &errOwnershipInvalid{run: lockedRun(token.version, m), reason: reason}
+		// An empty answer parses, as a run at no lease epoch, and says nothing about this one.
+		if string(m.GetRunVersion()) != token.version.String() {
+			return errors.New("manifest does not name its run")
 		}
 		// Token has the run's slot, so a lower lease epoch under its registration is an earlier
 		// write of its own claim, or of an acquisition that has ended.
@@ -755,7 +754,7 @@ func (s *objectStore) clearOwner(ctx context.Context, token *acquisition) releas
 		// A manifest one lease epoch short is the one token's claim was written over, and the
 		// owner it names is dead or none, or it could not have been. The write may still be on its
 		// way. Raising the epoch in its place leaves it an ETag that no longer matches.
-		pending := m.GetLeaseEpoch() == token.leaseEpoch-1
+		pending := invalidOwnership(m) == "" && m.GetLeaseEpoch() == token.leaseEpoch-1
 		if !ours && !pending {
 			return ErrLeaseLost
 		}

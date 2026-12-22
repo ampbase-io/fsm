@@ -1506,3 +1506,20 @@ func TestReleaseLeavesAnUnusableManifest(t *testing.T) {
 		return ownerOf(mustManifest(t, h.peer, run.StartVersion)) == owner{}
 	}, "the release was not sent again")
 }
+
+// TestReleaseEndsAtAnInvalidOwner verifies a release leaves a manifest no claim could have been
+// written over as it is, and gives up the slot: asking again would find the same.
+func TestReleaseEndsAtAnInvalidOwner(t *testing.T) {
+	t.Parallel()
+	h := newNodeHarness(t)
+	run := startRun(t, h.self, "broken")
+	h.rewriteRun(run.StartVersion, func(m *fsmv1.RunManifest) { m.OwnerEpoch, m.LeaseEpoch = 0, 0 })
+	before := mustManifest(t, h.peer, run.StartVersion)
+	h.self.releaseLease(context.Background(), acquisitionFor(run), 0)
+	if after := mustManifest(t, h.peer, run.StartVersion); !proto.Equal(before, after) {
+		t.Errorf("the release changed %v to %v", before, after)
+	}
+	if got := slot(h.self, run.StartVersion); got != leaseFree {
+		t.Errorf("the slot is %v, want it free", got)
+	}
+}
