@@ -197,7 +197,9 @@ cannot go stale. An owner that changed is judged afresh.
 A pass keeps its verdicts, so each owner costs one GET however many runs it has.
 
 **A claim whose CAS answer is lost** is read back. Our tuple at the `lease_epoch` we wrote means it
-was won. Without this the run has a live owner that is not running it.
+was won; anything else, lost. If the read fails too, the claim is installed at the epoch it tried and
+released at once, which is retried as in §6: under the fence, a release of a claim that never landed
+changes nothing. Without this the run can have a live owner that is not running it.
 
 ## 6. Row 5: on `leaseState`
 
@@ -253,13 +255,18 @@ does not start.
 | 1. GET own record, GET counter | Nothing written | — |
 | 2. cPUT counter = max(counter, own epoch) + 1. Any failure: read again, take another | A wasted epoch | Nothing to repair |
 | 3. cPUT own record at that epoch | The old epoch is dead, and its runs claimable | The claim pass |
-| 3a. No success: read back. Our epoch and registrant: registered. Else start again, bounded | As 2 or 3 | — |
+| 3a. No success: read back. Our epoch and registrant, **not fenced**: registered. Else start again, bounded | As 2 or 3 | — |
 
 - The counter is behind the node's own record: reported, and the greater is used.
 - The counter is missing and so is the node's record: one LIST of `nodes/`. Empty: a new prefix. Not
-  empty: the counter was lost, and the node refuses to start.
-- Recovery after a fence may replace only a record at the epoch it lost, or one of its own.
-  Another process's higher epoch: superseded, for good.
+  empty: read the counter again, since a peer may have created both meanwhile. Still missing: the
+  counter was lost, and the node refuses to start.
+- Recovery takes an epoch above the one it lost as well. It may replace the record it lost, a lower
+  one, a missing one, or one of its own. Another process's higher epoch: superseded, for good.
+- An unusable record or counter is never replaced. The attempt fails and is reported, and the next
+  tick tries again, so the node has no registration until storage answers properly or an operator
+  repairs the record. At start-up it does not start.
+- A record of its own that a peer has fenced is not adopted: the next renewal would clear `fenced`.
 
 **Renewal**, each heartbeat period: cPUT with a new expiry under the ETag last held.
 
@@ -270,7 +277,8 @@ does not start.
 | 412, own record, unfenced | Expiry at or past the one asked for: that write landed. Otherwise writes again on the fresh ETag, bounded |
 | 412, own record, fenced | Loses the registration and registers again |
 | 412, a higher epoch by another process | Loses it, retires, reports |
-| 412, missing, unusable, lower, or its own epoch by another registrant | Violation; loses it and registers again |
+| 412, missing, lower, or its own epoch by another registrant | Violation; loses it and registers again |
+| 412, and the read back is unusable | Violation; loses it. Registering waits for a usable record, as above |
 
 **START** (requests unchanged; the marker is row 7's, writing together row 6's):
 
@@ -296,17 +304,22 @@ and its runs open to anybody. A stop after the manifest is as START step 3.
 
 **Shutdown**, in `Close`:
 
-1. Retire: no reservation and no START from here.
-2. Wait, bounded, for storage operations in flight. Then ask the slots whether any goroutine is live.
-3. **If either is so, stop here**: no fence, nothing published. The object expires instead.
-4. Drop the slots. Remove the node's roster entries, one CAS per queue.
-5. Stop renewal, and let one in flight return.
+1. In one critical section: retire, so there is no further reservation or START, and lose the
+   registration, as in §6. Idle slots go, and no goroutine can begin an execution after this.
+2. Wait, bounded, for storage operations in flight. Then ask the slots whether a goroutine is live.
+3. Stop renewal, and let one in flight return. **On every path**: a store that closed and went on
+   renewing would keep its runs from everybody.
+4. An operation or a goroutine is still live: stop here. No fence, nothing published. The object
+   expires, and a claimant fences it.
+5. Remove the node's roster entries, one CAS per queue.
 6. cPUT `fenced`. Refused or unanswered: read, and decide as the addendum says, bounded.
 7. Confirmed fenced or superseded, and a run was held: publish `fsm.run.pending`, once. It is only a
    wake-up, and each scan it causes covers every run.
 
 A delayed or run-after run waits in a held slot with no execution begun, so it does not block the
-fence. Roster entries go in step 4 because the node writes nothing after step 6, and a queued run
+fence. If its wait ends during shutdown, its slot is gone and it is not started. Step 1 is one
+section for that reason: asking first and dropping later would let a timer start a run in between,
+and the fence would hand it to a peer mid-transition. Roster entries go in step 5 because the node writes nothing after step 6, and a queued run
 whose old entry stayed would wait out the roster timeout.
 
 ## 8. Row 5b: admission identity
@@ -386,21 +399,22 @@ in the editor.
 |---|---|---|
 | Each row of §5's table, on the first read and after a conflict | A peer's `PUT runs/<v>` between the claim's GET and PUT | Read a zero epoch as unowned; drop the `generation` check; judge once, outside the CAS |
 | A violation is counted and the pass claims the next run | — | Return it as an error |
-| Epochs grow with either record lost; both lost refuses | — | Use one record alone; skip the LIST |
+| Epochs grow with either record lost; both lost refuses; a peer that registers before the LIST does not make a new prefix look like a lost counter | `PUT nodes-epoch` by the peer, before `LIST nodes/` | Use one record alone; skip the LIST; skip the second read |
 | Counter answer lost: a new epoch | `PUT nodes-epoch` #1, landed | Reuse the candidate |
-| Registration answer lost, read lost: adopted later, not superseded | `PUT nodes/<id>`, then `GET nodes/<id>` | Compare the epoch alone |
+| Registration answer lost, read lost: adopted later, not superseded; fenced meanwhile: not adopted, and `fenced` stays | `PUT nodes/<id>`, then `GET nodes/<id>` | Compare the epoch alone; adopt without reading `fenced` |
 | Renewal answer lost; renewal refused by a write that did not extend | `PUT nodes/<id>` #2 | Take any 412 as success; skip the extension check |
 | Renewal against a fence, both orders | `PUT nodes/<id>`, from each side | Renew without a condition |
 | Superseded: retires, claims nothing, never registers | — | Register on any refusal |
+| Recovery over a missing and a lower record; not over an unusable one | — | Replace only the epoch lost |
 | Missing, lower and unusable records: no claim, reported | `GET nodes/<id>` answered 404, or 200 with nothing | Treat missing as dead |
 | Fence answer lost: the run is taken | `PUT nodes/<id>` by the claimant, landed | Give up on an error |
 | A START, claim and cancel's claim across a loss, with and without a successor's reservation | Their own `PUT runs/<v>`, held | Leave claiming slots at a loss |
 | One run, one process, a loss in mid-claim: one execution | The same | Skip the dispatch check |
 | A loss during a blocked claim pass stops an executing run | `LIST locks/…`, held | Sweep only on the tick |
-| A claim answer lost: the run is dispatched once | `PUT runs/<v>` that names us | Skip the read-back |
+| A claim answer lost: the run is dispatched once. The read lost too: it is released | `PUT runs/<v>` that names us, then `GET runs/<v>` | Skip the read-back; free the slot |
 | A failed release is sent again, for a type not registered here | `PUT runs/<v>` that clears the owner | Free the slot after one attempt |
 | A released holder's write is refused; the next claim increments | — | Compare `lease_epoch` alone |
-| Shutdown: renewal in flight; its answer lost; fence unconfirmed; goroutine live; roster freed | `PUT nodes/<id>`, `PUT queues/<q>` | Fence without waiting; publish always; ignore the live goroutine |
+| Shutdown: renewal in flight; its answer lost; fence unconfirmed; goroutine live, and renewal stopped all the same; a delayed run due during shutdown not started; roster freed | `PUT nodes/<id>`, `PUT queues/<q>` | Fence without waiting; publish always; ignore the live goroutine; leave renewal running; drop the slots after asking |
 | Lock bodies: message, empty, bare ULID, garbage | — | Accept a bare ULID; skip the count |
 | §9's counts, and leader routing on every node request | — | Judge per run; drop the option |
 
