@@ -3,6 +3,7 @@ package fsm
 import (
 	"bytes"
 	"context"
+	"crypto/md5"
 	"encoding/xml"
 	"errors"
 	"fmt"
@@ -211,8 +212,8 @@ func (i *interview) refused(round int) {
 	i.ask("DELETE If-Match, existing, another etag", i.delete(name, aws.String(neverWritten)), "412")
 }
 
-// listed is one listing to walk: the pages it asks for and the keys it must hold.
-type listed struct {
+// askedListing is one listing to walk: the pages it asks for and the keys it must hold.
+type askedListing struct {
 	question string
 	under    string
 	maxKeys  *int32
@@ -223,7 +224,7 @@ type listed struct {
 // walk reads every page of a listing, holding each to what the backend refuses a page for: a count
 // and a truncation flag on the wire, a count that is the keys it holds, a token exactly when there
 // is more, the bucket and prefix it was asked for where it names them, and no token twice.
-func (i *interview) walk(l listed) {
+func (i *interview) walk(l askedListing) {
 	i.t.Helper()
 	in := &s3.ListObjectsV2Input{Bucket: &i.bucket, Prefix: i.key(l.under), MaxKeys: l.maxKeys}
 	if l.after != "" {
@@ -274,7 +275,7 @@ func (i *interview) listings(round int) {
 	}
 	i.mustPut(dir+"one/a", []byte("a"))
 
-	for _, l := range []listed{
+	for _, l := range []askedListing{
 		{question: "empty prefix", under: dir + "none/"},
 		{question: "empty prefix, max-keys 1", under: dir + "none/", maxKeys: aws.Int32(1)},
 		{question: "one key", under: dir + "one/", want: []string{"a"}},
@@ -293,7 +294,7 @@ func (i *interview) listings(round int) {
 	if err := i.delete(dir+"one/a", nil); err != nil {
 		i.t.Errorf("failed to delete the only key: %v", err)
 	}
-	i.walk(listed{question: "prefix just emptied", under: dir + "one/"})
+	i.walk(askedListing{question: "prefix just emptied", under: dir + "one/"})
 }
 
 // readsBack writes an object and replaces it, and reads it after each: what comes back must be
@@ -307,13 +308,56 @@ func (i *interview) readsBack(kind string, size, round int) {
 		i.t.Errorf("failed to create %s: %v", name, err)
 		return
 	}
+	i.derived(kind+", created", first, created)
 	i.readBack(kind+", after its create", name, first, created)
 	replaced, err := i.put(name, second, onlyIf(created))
 	if err != nil {
 		i.t.Errorf("failed to replace %s: %v", name, err)
 		return
 	}
+	i.derived(kind+", replaced", second, replaced)
 	i.readBack(kind+", after an overwrite", name, second, replaced)
+}
+
+// derived notes whether an object's ETag is the MD5 of its body, which makes it repeat whenever
+// the body does. The backend may rest on neither answer, so it is only noted.
+func (i *interview) derived(what string, body []byte, etag string) {
+	got := "something else"
+	if etag == fmt.Sprintf("%q", fmt.Sprintf("%x", md5.Sum(body))) {
+		got = "the MD5 of the body"
+	}
+	i.note("ETag of "+what, got)
+}
+
+// rewritten asks whether an ETag comes back with the bytes it was given for: after an overwrite
+// with the same ones, after others in between, and after a delete.
+func (i *interview) rewritten(round int) {
+	name := fmt.Sprintf("rewritten-%s-%d", i.routing, round)
+	first := i.mustPut(name, []byte("same"))
+	compare := func(question string) {
+		got := "another"
+		if i.mustPut(name, []byte("same")) == first {
+			got = "the first one again"
+		}
+		i.note("ETag, same bytes "+question, got)
+	}
+	compare("over themselves")
+	i.mustPut(name, []byte("other"))
+	compare("after others")
+	if err := i.delete(name, nil); err != nil {
+		i.t.Errorf("failed to delete %s: %v", name, err)
+	}
+	compare("after a delete")
+}
+
+// noBucket reads from a bucket that does not exist, under a name nobody else has. The answers are
+// only noted: what the backend makes of one is not settled here.
+func (i *interview) noBucket() {
+	bucket := aws.String("fsm-check-" + strings.ToLower(ulid.Make().String()))
+	_, err := i.client.GetObject(i.t.Context(), &s3.GetObjectInput{Bucket: bucket, Key: aws.String("absent")}, i.opts...)
+	i.ask("GET, no such bucket", err)
+	_, err = i.client.ListObjectsV2(i.t.Context(), &s3.ListObjectsV2Input{Bucket: bucket}, i.opts...)
+	i.ask("LIST, no such bucket", err)
 }
 
 func (i *interview) readBack(what, name string, want []byte, etag string) {
@@ -447,6 +491,8 @@ func TestBucketAnswers(t *testing.T) {
 			i.missing(round)
 			i.refused(round)
 			i.listings(round)
+			i.rewritten(round)
+			i.noBucket()
 		}
 		for round := range answersRounds {
 			i.readsBack("roster", 600, round)
