@@ -234,7 +234,7 @@ func TestCancelLeavesExpiredStartedRunToTakeover(t *testing.T) {
 		cfg.LeaseTimeout = 150 * time.Millisecond
 		if nodes == 3 {
 			// The peer, which takes the run over.
-			cfg.HeartbeatPeriod = 75 * time.Millisecond
+			cfg.HeartbeatPeriod = 50 * time.Millisecond
 			cfg.ClaimInterval = 75 * time.Millisecond
 			return
 		}

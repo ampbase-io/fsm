@@ -137,7 +137,9 @@ backend's distributed-execution design is the active work.
   before any run is admitted again. A lost lease keeps its entry until the run's goroutine returns
   (`leaveLost`). A reclaim spares the entries of runs this node holds. The entries of a crashed
   process stand until they are stale, for the same node id's next process too.
-- `objstore_node.go` — the node's registration: `register`, the renewal goroutine (`maintain`,
+- `objstore_node.go` — the node's registration: `register`, the timer that ends one gone unrenewed
+  (`lapse`: at `registration.until`, a tenth of the lease before peers may fence it, on the monotonic
+  clock from the sending of the last acknowledged renewal), the renewal goroutine (`maintain`,
   apart from the coordination loop, which a claim pass can hold up), `fence`/`judge` for a peer's
   death, and `handOver` at Close. `registration` and `retired` live under `leaseMu` with the slots:
   `reserve` pins the current registration on the acquisition, and `loseRegistration` ends it and

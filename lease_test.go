@@ -68,7 +68,7 @@ func asymmetricTimings(ownerHeartbeat time.Duration) func(*ObjectStorageConfig) 
 			cfg.ClaimInterval = time.Hour
 			return
 		}
-		cfg.HeartbeatPeriod = 75 * time.Millisecond
+		cfg.HeartbeatPeriod = 50 * time.Millisecond
 		cfg.ClaimInterval = 75 * time.Millisecond
 	}
 }
@@ -97,6 +97,8 @@ func (h *leaseHarness) storeWith(nodeID string, leaseTimeout time.Duration, clie
 		Bucket:       h.s3.Bucket(),
 		Client:       client,
 		LeaseTimeout: leaseTimeout,
+		// So that a short lease runs out under its holder.
+		HeartbeatPeriod: 10 * time.Second,
 	}, nodeID, nil, nil)
 	if err != nil {
 		h.t.Fatalf("failed to create object store: %v", err)
@@ -276,12 +278,12 @@ func TestClaimEligibility(t *testing.T) {
 		t.Fatalf("expected no claims against a live lease, got %v (err=%v)", claimed, err)
 	}
 
-	// The holder itself never re-claims a run it is executing, even past expiry.
+	// Its holder counts on an expired lease no more than a peer does, and claims nothing.
 	c := h.store("node-c", 50*time.Millisecond)
 	startRun(t, c, "self-1")
 	time.Sleep(120 * time.Millisecond)
-	if claimed, err := c.claimRuns(ctx, []fsmKey{deployKey}); err != nil || len(claimed) != 0 {
-		t.Fatalf("expected no self-claims of tracked runs, got %v (err=%v)", claimed, err)
+	if claimed, err := c.claimRuns(ctx, []fsmKey{deployKey}); !errors.Is(err, ErrNodeUnregistered) || len(claimed) != 0 {
+		t.Fatalf("expected no claims by a node whose lease ran out, got %v (err=%v)", claimed, err)
 	}
 
 	// The expired run is claimable by a peer; the live one stays with its owner.
@@ -569,7 +571,8 @@ func TestForgetRunReleasesLease(t *testing.T) {
 func TestForgetRunDefersReclaim(t *testing.T) {
 	h := newLeaseHarness(t)
 	ctx := context.Background()
-	a := h.store("node-a", 20*time.Millisecond) // a 200ms retry interval
+	a := h.store("node-a", time.Minute)
+	a.cfg.LeaseTimeout = 20 * time.Millisecond // a 200ms retry interval, under a registration that stands
 	b := h.store("node-b", 10*time.Second)
 
 	run := startRun(t, a, "defer-1")
@@ -1096,7 +1099,7 @@ func TestResumeContinuesPastFailedRun(t *testing.T) {
 		nodes++
 		cfg.LeaseTimeout = 150 * time.Millisecond
 		cfg.ClaimInterval = time.Hour // the explicit Resume is the only claim path
-		cfg.HeartbeatPeriod = 75 * time.Millisecond
+		cfg.HeartbeatPeriod = 50 * time.Millisecond
 		if nodes == 1 {
 			cfg.HeartbeatPeriod = time.Hour
 		}

@@ -267,7 +267,7 @@ func TestClaimPassContinuesPastFailedDispatch(t *testing.T) {
 	b := newObjectBackendWith(t, func(cfg *ObjectStorageConfig) {
 		nodes++
 		cfg.LeaseTimeout = 150 * time.Millisecond
-		cfg.HeartbeatPeriod = 75 * time.Millisecond
+		cfg.HeartbeatPeriod = 50 * time.Millisecond
 		cfg.ClaimInterval = 75 * time.Millisecond
 		if nodes == 1 {
 			cfg.HeartbeatPeriod = time.Hour

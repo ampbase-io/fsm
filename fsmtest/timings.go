@@ -22,7 +22,7 @@ func AsymmetricTimings(ownerHeartbeat time.Duration) func(*fsm.ObjectStorageConf
 			cfg.ClaimInterval = time.Hour
 			return
 		}
-		cfg.HeartbeatPeriod = 75 * time.Millisecond
+		cfg.HeartbeatPeriod = 50 * time.Millisecond
 		cfg.ClaimInterval = 75 * time.Millisecond
 	}
 }

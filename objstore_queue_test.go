@@ -308,7 +308,7 @@ func TestQueueSlotReclaimedAfterNodeDeath(t *testing.T) {
 		nodes++
 		cfg.LeaseTimeout = 150 * time.Millisecond
 		cfg.ClaimInterval = time.Hour // only the pending wakeup claims, for determinism
-		cfg.HeartbeatPeriod = 75 * time.Millisecond
+		cfg.HeartbeatPeriod = 50 * time.Millisecond
 		if nodes == 1 {
 			cfg.HeartbeatPeriod = time.Hour // node-1's lease and queue slot lapse undefended
 		}
