@@ -285,6 +285,11 @@ func (s *objectStore) eventPrefix(resourceID, action string, runVersion ulid.ULI
 	return s.key("events", escapeSegment(resourceID), escapeSegment(action), runVersion.String()) + "/"
 }
 
+// historyDate is the day a run's history is filed under, the one it was started on.
+func historyDate(runVersion ulid.ULID) string {
+	return ulid.Time(runVersion.Time()).Format(time.DateOnly)
+}
+
 func (s *objectStore) historyKey(date string, runVersion ulid.ULID) string {
 	return s.key("history", date, runVersion.String())
 }
@@ -674,13 +679,13 @@ func (s *objectStore) writeHistory(ctx context.Context, runVersion ulid.ULID, hi
 		return fmt.Errorf("marshal history: %w", err)
 	}
 
-	date := ulid.Time(runVersion.Time()).Format(time.DateOnly)
+	date := historyDate(runVersion)
 	return s.putIdempotent(ctx, s.historyKey(date, runVersion), body)
 }
 
 // readHistory reads the history record for a completed run.
 func (s *objectStore) readHistory(ctx context.Context, runVersion ulid.ULID) (*fsmv1.HistoryEvent, error) {
-	date := ulid.Time(runVersion.Time()).Format(time.DateOnly)
+	date := historyDate(runVersion)
 	key := s.historyKey(date, runVersion)
 
 	body, _, err := s.getObject(ctx, key)

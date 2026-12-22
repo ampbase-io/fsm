@@ -1,6 +1,7 @@
 package fsm
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -55,14 +56,38 @@ func invertVersion(version ulid.ULID) ulid.ULID {
 	return version
 }
 
-// checkEntryFits refuses a run whose resource entry storage would not take. Only its FINISH writes
-// the entry, so without this the run would start, do its work, and fail every FINISH.
-func (s *objectStore) checkEntryFits(event *fsmv1.StateEvent, version ulid.ULID) error {
-	key := s.runEntryKey(event.GetResourceType(), event.GetId(), event.GetAction(), version)
-	if len(key) <= maxKeyBytes {
+// runKeys is every key a run writes over its life, from its START to its archival, whichever node
+// writes it and whether or not this run comes to need it. A change that has a run write a new key
+// adds it here. Versions are all of one length, so the run's own stands in for those not minted yet.
+func (s *objectStore) runKeys(run Run) []string {
+	version := run.StartVersion
+	keys := []string{
+		s.lockKey(run),
+		s.eventKey(run.ID, run.Action, version, version),
+		s.manifestKey(version),
+		s.runEntryKey(run.TypeName, run.ID, run.Action, version),
+		s.historyKey(historyDate(version), version),
+		s.cancelKey(version),
+		s.signalKey(version, version.String()),
+	}
+	if run.Parent != (ulid.ULID{}) {
+		keys = append(keys, s.childKey(run.Parent, version), s.completionKey(run.Parent, version))
+	}
+	if run.Queue != "" {
+		keys = append(keys, s.queueKey(run.Queue))
+	}
+	return keys
+}
+
+// checkKeysFit refuses a run with a key storage would not take, before its START writes anything.
+// Most of a run's keys are first written long after it, so without this the run would start, and
+// fail for good at its first claim, its FINISH or its cleanup.
+func (s *objectStore) checkKeysFit(run Run) error {
+	longest := slices.MaxFunc(s.runKeys(run), func(a, b string) int { return cmp.Compare(len(a), len(b)) })
+	if len(longest) <= maxKeyBytes {
 		return nil
 	}
-	return fmt.Errorf("%w: its %d-byte key exceeds storage's limit of %d", ErrIDTooLong, len(key), maxKeyBytes)
+	return fmt.Errorf("%w: the run needs a %d-byte key and storage's limit is %d", ErrIDTooLong, len(longest), maxKeyBytes)
 }
 
 // entryVersion is the run a resource entry's key names. The action after it may be empty, because
@@ -136,7 +161,7 @@ func (s *objectStore) readLocks(ctx context.Context, prefix string) ([]heldLock,
 // readLock resolves one listed lock, or returns nil when it is gone: its run has finished, or a
 // failed START's lock was reaped.
 func (s *objectStore) readLock(ctx context.Context, lockKey string) (*heldLock, error) {
-	action, err := s.lockAction(lockKey)
+	action, _, err := s.parseLockKey(lockKey)
 	if err != nil {
 		return nil, err
 	}
@@ -148,30 +173,34 @@ func (s *objectStore) readLock(ctx context.Context, lockKey string) (*heldLock, 
 		return nil, err
 	}
 
-	manifest, _, err := s.getManifest(ctx, version)
+	manifest, err := s.lockHolder(ctx, lockKey, version)
 	switch {
 	case errors.Is(err, ErrFsmNotFound):
 		return &heldLock{action: action, version: version}, nil
 	case err != nil:
 		return nil, err
 	}
-	if want := s.lockKey(lockedRun(version, manifest)); want != lockKey {
-		return nil, fmt.Errorf("resource lock %s names run %s, whose lock is %s", lockKey, version, want)
-	}
 	return &heldLock{action: action, version: version, manifest: manifest}, nil
 }
 
-// lockAction is the action a lock key names: locks/<type>/<id>/<action>[/<run_version>].
-func (s *objectStore) lockAction(lockKey string) (string, error) {
+// parseLockKey is the action a lock key names, and the version of a run that stacks, empty for one
+// that does not: locks/<type>/<id>/<action>[/<run_version>].
+func (s *objectStore) parseLockKey(lockKey string) (action, version string, err error) {
 	segments := strings.Split(strings.TrimPrefix(lockKey, s.locksPrefix()), "/")
-	if len(segments) < 3 || len(segments) > 4 {
-		return "", fmt.Errorf("malformed lock key %s", lockKey)
+	switch len(segments) {
+	case 3:
+	case 4:
+		version = segments[3]
+		if _, err := ulid.ParseStrict(version); err != nil {
+			return "", "", fmt.Errorf("%w: key %s: %w", errLockMalformed, lockKey, err)
+		}
+	default:
+		return "", "", fmt.Errorf("%w: key %s", errLockMalformed, lockKey)
 	}
-	action, err := unescapeSegment(segments[2])
-	if err != nil {
-		return "", fmt.Errorf("malformed lock key %s: %w", lockKey, err)
+	if action, err = unescapeSegment(segments[2]); err != nil {
+		return "", "", fmt.Errorf("%w: key %s: %w", errLockMalformed, lockKey, err)
 	}
-	return action, nil
+	return action, version, nil
 }
 
 // readActive is the locks under prefix whose runs exist and are not finished.

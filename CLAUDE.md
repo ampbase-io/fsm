@@ -142,14 +142,21 @@ backend's distributed-execution design is the active work.
   beside the event and awaits both before the flip (a failure is an unconfirmed FINISH), and
   `completeChild` writes the completion entry after the flip and only then deletes the link, in
   `cleanUpFinished` and again in the archive pass, before the manifest that names the parent goes.
-  A link belongs to the child: reaping a parent leaves it. START writes no entry, and refuses an id
-  whose entry key storage would not take (`checkEntryFits`), which only its FINISH would meet.
+  A link belongs to the child: reaping a parent leaves it. START writes no entry, and refuses a
+  run with any key storage would not take (`checkKeysFit`), most of which only its FINISH or its
+  cleanup would meet: **`runKeys` is every key a run writes over its life, so a change that adds one
+  adds it there** (a test holds the list to a run's own writes).
   **A query lists locks or links first and entries second, sends no write, and returns every
   storage error**: a listed key that does not parse, an object that contradicts the one that led to
   it, a page that is not a whole answer (`listPages`, `usablePage`). A lock or link with no manifest
   is a START that has not made its run, and not a run; `ActiveRuns` alone reports the lock, in
   `RUN_STATE_UNSPECIFIED`. Queries read locks through `readLocks`. `scanLocks` is the claim pass's:
   it skips a lock it cannot read and deletes terminal and stale ones, so never build a query on it.
+  **`lockHolder` alone decides whether a lock is that of the run it names**: go from a lock to a
+  manifest through nothing else. A lock or manifest unusable for good (`unusableRecord`: undecodable,
+  malformed, or of another run) is an error to a query and to a START, and costs a claim scan that
+  lock alone; it is reported (`fsm.object_storage.violations`) and never deleted. A manifest storage
+  failed to read is none of these, and fails the scan.
 - `coordinate.go` — the lease-coordinated background loop (`leaseCoordinator`): heartbeat
   (extend leases, sweep for lost leases and cancels), jittered claim pass, event-driven wakeups.
   The sweep (`cancelUnleased`) stops a run whose own FINISH ended its lease too, being unable to
