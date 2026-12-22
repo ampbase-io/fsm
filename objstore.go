@@ -224,14 +224,12 @@ func newObjectStore(ctx context.Context, logger *slog.Logger, instruments *instr
 	if err != nil {
 		return nil, err
 	}
-	// The caller's to change after New returns, and read from goroutines until Close.
-	config := *cfg
 
 	s := &objectStore{
 		logger:      logger.With("node_id", nodeID),
 		instruments: instruments,
 		client:      client,
-		cfg:         &config,
+		cfg:         cfg,
 		node:        nodeID,
 		bus:         busOrNoop(bus),
 		queues:      maps.Clone(queues),
@@ -258,7 +256,7 @@ func newObjectStore(ctx context.Context, logger *slog.Logger, instruments *instr
 
 	// The archive loop reclaims completed runs past retention. It is store-scoped (it only
 	// touches store objects) with its own context so Close can stop it independently of any run.
-	if !config.ArchiveDisabled {
+	if !cfg.ArchiveDisabled {
 		archiveCtx, cancel := context.WithCancel(context.Background())
 		s.archiveCancel = cancel
 		s.archiveDone = make(chan struct{})
