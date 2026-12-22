@@ -504,6 +504,31 @@ func TestBoltHistory_IsNotAnotherRuns(t *testing.T) {
 	check("without it")
 }
 
+// TestRPCWaitTellsAnOutcomeFromAFailure: a run that halted on what it was told of another run, that it
+// is unknown or its record is not its own, is answered for by its own outcome.
+func TestRPCWaitTellsAnOutcomeFromAFailure(t *testing.T) {
+	ctx := context.Background()
+	for _, cause := range []error{ErrFsmNotFound, errRecordMismatch} {
+		s := boltStoreOf(t)
+		run := Run{ID: "parent", StartVersion: ulid.Make(), Action: "deploy", TypeName: "orderReq"}
+		if _, err := s.Start(ctx, run, &fsmv1.StateEvent{
+			Type: fsmv1.EventType_EVENT_TYPE_START, Id: run.ID, ResourceType: run.TypeName, Action: run.Action,
+		}, &startRecord{Resource: []byte("{}"), Transitions: []string{"one", "done"}}); err != nil {
+			t.Fatal(err)
+		}
+		run.fsmErr = RunErr{Err: halt(Abort(fmt.Errorf("child: %w", cause))), State: "one"}
+		if _, err := s.Append(ctx, run, finishEvent(run, "done")); err != nil {
+			t.Fatal(err)
+		}
+
+		admin := &adminServer{m: &Manager{logger: s.logger, store: s}}
+		resp, err := admin.Wait(ctx, connect.NewRequest(&fsmv1.WaitRequest{Version: run.StartVersion.String()}))
+		if err != nil || resp.Msg.GetHaltKind() != fsmv1.HaltKind_HALT_KIND_ABORT || resp.Msg.GetErrorState() != "one" {
+			t.Errorf("a run that aborted on %q: Wait = %v, %v; want its abort", cause, resp, err)
+		}
+	}
+}
+
 // contents reads every key of the databases, with its value.
 func contents(t *testing.T, dbs ...*bbolt.DB) map[string]string {
 	t.Helper()

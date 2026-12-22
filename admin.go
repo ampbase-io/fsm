@@ -98,20 +98,10 @@ func (s *adminServer) Wait(ctx context.Context, req *connect.Request[fsmv1.WaitR
 		}
 		return nil, connect.NewError(code, ctxErr)
 	}
-	// Not-found is checked before the outcome filter: it is neither an outcome nor transient, and
-	// reported as unavailable a client would retry it forever.
-	if errors.Is(waitErr, ErrFsmNotFound) {
-		return nil, connect.NewError(connect.CodeNotFound, waitErr)
-	}
-	if errors.Is(waitErr, errRecordMismatch) {
-		return nil, s.recordError(ctx, version, waitErr)
-	}
-	// A recorded run outcome is nil or a *haltError; any other error is a transient storage
-	// failure the wait's poll surfaced, not the run's result. Report it retryable and sanitized so
-	// a caller neither records the run as failed nor receives internal storage detail.
+	// A recorded run outcome is nil or a *haltError, whatever it wraps: a run may have halted on what
+	// it was told of another. Any other error is not the run's result.
 	if !isRunOutcome(waitErr) {
-		s.m.logger.WarnContext(ctx, "wait poll failed", "error", waitErr, versionAttr(version))
-		return nil, connect.NewError(connect.CodeUnavailable, errors.New("run status temporarily unavailable"))
+		return nil, s.waitError(ctx, version, waitErr)
 	}
 
 	// TODO(follow-up): RunResult re-reads the terminal manifest WaitRun's last poll already
@@ -140,6 +130,20 @@ func (s *adminServer) Wait(ctx context.Context, req *connect.Request[fsmv1.WaitR
 // read that aborted the wait is neither.
 func isRunOutcome(err error) bool {
 	return err == nil || isHalt(err)
+}
+
+// waitError answers for a wait that ended with no outcome. Only a storage failure the wait's poll
+// surfaced is transient: it is reported retryable and sanitized, so a caller neither records the run
+// as failed nor receives internal storage detail. The others a client would retry forever.
+func (s *adminServer) waitError(ctx context.Context, version ulid.ULID, err error) error {
+	switch {
+	case errors.Is(err, ErrFsmNotFound):
+		return connect.NewError(connect.CodeNotFound, err)
+	case errors.Is(err, errRecordMismatch):
+		return s.recordError(ctx, version, err)
+	}
+	s.m.logger.WarnContext(ctx, "wait poll failed", "error", err, versionAttr(version))
+	return connect.NewError(connect.CodeUnavailable, errors.New("run status temporarily unavailable"))
 }
 
 // recordError answers for a finished run whose record could not be read. One that is not the run's
