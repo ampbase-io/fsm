@@ -399,7 +399,7 @@ come from the global tracer provider.
 | `fsm.transition.duration` (s) | histogram | same |
 | `fsm.object_storage.operation.duration` (s) | histogram | `fsm.storage.op`, `fsm.storage.outcome` |
 | `fsm.object_storage.cas.retries` | counter | `fsm.cas.kind` |
-| `fsm.object_storage.violations` | counter | `fsm.violation` (`ownership`, `lock`, `node_liveness`, `epoch_counter`) |
+| `fsm.object_storage.violations` | counter | `fsm.violation` (`ownership`, `lock`, `resource_entry`, `node_liveness`, `epoch_counter`) |
 | `fsm.lease.renewals` | counter | `fsm.lease.result` (`extended`, `lost`: the node's registration; `claimed`, `claim_lost`: a run) |
 | `fsm.queue.depth` | gauge | `fsm.queue` |
 | `fsm.queue.commits` | counter | `fsm.queue` |
@@ -422,6 +422,9 @@ leaves it and claims the other runs; a `Start` on that resource, and a query tha
 fail with an error until it is corrected. `ownership` is a manifest whose owner is invalid, or that
 the node running its run finds unusable. `node_liveness` and `epoch_counter` are a record under
 `nodes/` and `nodes-epoch`.
+`resource_entry` is a finished run's entry under its resource whose key does not parse, or that
+names a run another entry already names. A query that reads it logs it at Error, leaves it and
+fails: `Runs` of that id, with or without a limit, and `WaitByID`.
 
 A transition can run for hours, so the duration histograms carry explicit bucket advice up to
 4 h for an SDK with no View. The recommended configuration is a base-2 exponential histogram,
