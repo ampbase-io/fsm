@@ -78,7 +78,7 @@ Both have empty bodies. Everything a reader needs is in the key.
 
 *L* is locks listed, *H* the id's finished runs, *K* links left, *C* finished children.
 
-**What each answer counts as.** "Error" fails the query. The claim scan column is today's behaviour.
+**What each answer counts as.** "Error" fails the query. The claim scan column is today's behaviour, but for the check of a manifest's version, which is new.
 
 | Answer | Query | Claim scan |
 |---|---|---|
@@ -88,7 +88,7 @@ Both have empty bodies. Everything a reader needs is in the key.
 | Lock gone since the listing | Skip: its run finished, and its entry is in the listing that follows | Skip |
 | Lock GET fails, or its body is not one ULID | **Error** | Log, skip |
 | Manifest GET fails, or does not parse | Error | Error |
-| Manifest that does not name the version it was read at. An empty body parses, as a run in no state | **Error**, in `getManifest`, so no CAS writes over one either | Error |
+| Manifest that does not name the version it was read at. An empty body parses, as a run in no state | **Error**, in `getManifest`, so no CAS writes over one either | Log, skip: reading it again finds the same, and it must not stop the other runs' claims |
 | Manifest that belongs to another lock or another parent | **Error** | Unchanged |
 | No manifest under a lock | An unresolved START, not a run. `ActiveRuns` alone reports it, in state `RUN_STATE_UNSPECIFIED` | Reaped past the stale age, else skip |
 | No manifest under a link | Not a child | — |
