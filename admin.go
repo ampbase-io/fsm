@@ -170,6 +170,9 @@ func (s *adminServer) Cancel(ctx context.Context, req *connect.Request[fsmv1.Can
 	switch err := s.m.Cancel(ctx, version, req.Msg.GetCause()); {
 	case errors.Is(err, ErrFsmNotFound):
 		return nil, connect.NewError(connect.CodeNotFound, err)
+	case errors.Is(err, ErrNodeSuperseded), errors.Is(err, ErrShutdown):
+		// Nothing was written: another worker can take the same request.
+		return nil, connect.NewError(connect.CodeUnavailable, err)
 	case err != nil:
 		return nil, connect.NewError(connect.CodeInternal, err)
 	}
@@ -191,6 +194,9 @@ func (s *adminServer) Signal(ctx context.Context, req *connect.Request[fsmv1.Sig
 		return nil, connect.NewError(connect.CodeNotFound, err)
 	case errors.Is(err, errSignalNotDeclared), errors.Is(err, errInvalidSignal):
 		return nil, connect.NewError(connect.CodeInvalidArgument, err)
+	case errors.Is(err, ErrNodeSuperseded), errors.Is(err, ErrShutdown):
+		// Nothing was written: another worker can take the same request.
+		return nil, connect.NewError(connect.CodeUnavailable, err)
 	case err != nil:
 		return nil, connect.NewError(connect.CodeInternal, err)
 	}
@@ -251,6 +257,9 @@ func startError(err error) error {
 		return connect.NewError(connect.CodeNotFound, err)
 	case errors.Is(err, errAmbiguousAction), errors.Is(err, errInvalidResource), errors.Is(err, errQueueConflict), errors.Is(err, ErrIDTooLong):
 		return connect.NewError(connect.CodeInvalidArgument, err)
+	case errors.Is(err, ErrNodeUnregistered), errors.Is(err, ErrNodeSuperseded), errors.Is(err, ErrShutdown):
+		// Refused before anything was written, so the client can send it again, to any worker.
+		return connect.NewError(connect.CodeUnavailable, err)
 	default:
 		return connect.NewError(connect.CodeInternal, err)
 	}

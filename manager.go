@@ -197,8 +197,9 @@ type Config struct {
 
 	// NodeID uniquely identifies this node in the object storage backend's run leases, for
 	// fencing and observability. It is an identity, never a network address; no component
-	// needs a routable address for any other. Defaults to "<hostname>-<ulid>". Ignored for
-	// BoltDB.
+	// needs a routable address for any other. No two live processes may share one: the later to
+	// start takes it over, and the earlier stops its runs for good (ErrNodeSuperseded). New refuses
+	// one whose record's key storage would not take. Defaults to "<hostname>-<ulid>". Ignored for BoltDB.
 	NodeID string
 
 	// EventBus is an optional low-latency transport for run-lifecycle events: it accelerates
@@ -308,11 +309,8 @@ func New(cfg Config) (*Manager, error) {
 
 	// Started after the last fallible step, so a failed New leaks no coordination goroutine.
 	if distributed {
-		man.wg.Add(1)
-		go func() {
-			defer man.wg.Done()
-			man.coordinate(lc)
-		}()
+		man.wg.Go(func() { man.coordinate(lc) })
+		man.wg.Go(func() { man.stopUnleased(lc) })
 	}
 
 	return man, nil

@@ -258,7 +258,7 @@ func TestCancelLeavesExpiredStartedRunToTakeover(t *testing.T) {
 		t.Fatalf("expected objectStore, got %T", canceller.store)
 	}
 	eventually(t, 5*time.Second, func() bool {
-		return s.claimable(mustManifest(t, s, version), time.Now())
+		return s.mayTake(ctx, version, mustManifest(t, s, version), verdicts{})
 	}, "the owner's lease to expire")
 
 	if err := canceller.Cancel(ctx, version, "stop it"); err != nil {
@@ -375,7 +375,7 @@ func TestCancelPendingRacesTheClaim(t *testing.T) {
 		settleErr, claimErr := race(
 			func() error { return canceller.cancelPending(ctx, run.StartVersion, &CancelError{Reason: "racing"}) },
 			func() error {
-				_, err := claimer.claimManifest(ctx, run.StartVersion)
+				_, err := claimer.claimManifest(ctx, run.StartVersion, verdicts{})
 				return err
 			})
 		if settleErr != nil {

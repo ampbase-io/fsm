@@ -5,6 +5,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
 	"time"
 
 	fsmv1 "github.com/ampbase-io/fsm/gen/fsm/v1"
@@ -139,7 +141,7 @@ func (s *objectStore) putRoster(ctx context.Context, key string, body []byte, et
 // pending for a configured node rather than running it ungated (casQueue).
 func (s *objectStore) admitQueued(ctx context.Context, name string, version ulid.ULID) (bool, error) {
 	admitted := false
-	_, err := s.casQueue(ctx, name, func(q *fsmv1.QueueFile) error {
+	roster, err := s.casQueue(ctx, name, func(q *fsmv1.QueueFile) error {
 		// casQueue re-runs this on every CAS retry, against a freshly read roster, so the verdict
 		// is recomputed from scratch: an attempt that appended a job and then lost the write must
 		// not leave admitted set when the retry finds the race winner holding the last slot.
@@ -167,7 +169,8 @@ func (s *objectStore) admitQueued(ctx context.Context, name string, version ulid
 		}
 		return nil
 	})
-	return admitted, err
+	// No roster, and none this node can seed: an attempt before it went was refused.
+	return admitted && roster != nil, err
 }
 
 // releaseQueued removes this node's job for version from the queue roster, freeing its slot.
@@ -188,7 +191,11 @@ func (s *objectStore) releaseQueued(ctx context.Context, name string, version ul
 // missing is re-added — so a rare roster/lease miscount from a takeover race self-heals: it only
 // asserts jobs whose captured acquisition is still held at the time of the CAS attempt.
 func (s *objectStore) heartbeatQueues(ctx context.Context) {
-	for name, tokens := range s.ownedByQueue() {
+	if s.begin() != nil {
+		return
+	}
+	defer s.end()
+	for name, tokens := range byQueue(maps.Values(s.snapshotOwned())) {
 		// A heartbeat always rewrites now into this node's entries, so the CAS always writes; it
 		// reclaims any stale entries it passes over on the way.
 		_, err := s.casQueue(ctx, name, func(q *fsmv1.QueueFile) error {
@@ -204,11 +211,31 @@ func (s *objectStore) heartbeatQueues(ctx context.Context) {
 	}
 }
 
+// leaveQueues removes the roster entries that went with tokens, one CAS per queue, so a run this
+// node gives up at shutdown is admitted elsewhere at once instead of once its entry is stale.
+func (s *objectStore) leaveQueues(ctx context.Context, tokens []*acquisition) {
+	for name, tokens := range byQueue(slices.Values(tokens)) {
+		_, err := s.casQueue(ctx, name, func(q *fsmv1.QueueFile) error {
+			removed := false
+			for _, token := range tokens {
+				removed = removeOwnedJob(q, token.version, s.node) || removed
+			}
+			if !removed {
+				return errQueueNoChange
+			}
+			return nil
+		})
+		if err != nil {
+			s.logger.ErrorContext(ctx, "failed to leave queue roster", "error", err, "queue", name)
+		}
+	}
+}
+
 // reclaimStaleJobs drops roster entries whose heartbeat is older than the lease timeout — the slots
 // of nodes that died or lost the run — and reports whether any were removed. Staleness uses the
-// lease timeout so a job and its owner's manifest lease expire together on a crash.
+// lease timeout so a job and its owner's registration expire together on a crash.
 //
-// Staleness is a local-clock liveness heuristic, mirroring lease expiry (claimable): a roster slot
+// Staleness is a local-clock liveness heuristic, as a node's expiry is: a roster slot
 // carries no fencing token, unlike the manifest's lease epoch. So a node whose clock runs far ahead
 // of a peer — or a peer paused longer than the lease timeout — can reclaim a still-live slot and
 // admit another run, briefly exceeding capacity. Capacity is therefore a soft limit under clock

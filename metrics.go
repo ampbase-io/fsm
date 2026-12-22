@@ -30,8 +30,11 @@ const (
 
 // What a record that breaks the object storage protocol is about, as fsm.violation reports it.
 const (
-	violationLock  = "lock"
-	violationEntry = "resource_entry"
+	violationOwnership = "ownership"
+	violationLock      = "lock"
+	violationEntry     = "resource_entry"
+	violationLiveness  = "node_liveness"
+	violationCounter   = "epoch_counter"
 )
 
 // The steps of a finished run's cleanup, as fsm.cleanup.step reports the one that failed.
