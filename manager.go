@@ -191,7 +191,8 @@ type Config struct {
 	AdminSocketPath string
 
 	// Queues defines which queues are available for FSMs to use. The key is the queue name and the
-	// value is the maximum number of FSMs that can run concurrently.
+	// value is the maximum number of FSMs that can run concurrently. With object storage New refuses
+	// a name whose object key, with the prefix, would be longer than the 1,024 bytes S3 allows.
 	Queues map[string]int
 
 	// NodeID uniquely identifies this node in the object storage backend's run leases, for

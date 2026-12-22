@@ -286,6 +286,82 @@ func TestClaimScanReportsStorageFailure(t *testing.T) {
 	}
 }
 
+// TestFailingScanStarvesNoOtherType: a type whose scan storage fails every time ends each pass it is
+// met in, and is reported. The types around it are all claimed within a pass or two, because the
+// next pass begins with the type after it.
+func TestFailingScanStarvesNoOtherType(t *testing.T) {
+	t.Parallel()
+	s, wire, _ := newLeaseHarness(t).countedStore("node-a")
+	var keys []fsmKey
+	runs := map[string]Run{}
+	for _, typeName := range []string{"a", "b", "c", "d"} {
+		run := Run{ID: "res-1", StartVersion: ulid.Make(), Action: "deploy", TypeName: typeName}
+		if err := appendStartedWith(s, &run, &startRecord{Resource: []byte("{}"), Transitions: []string{"created", "done"}, Unowned: true}); err != nil {
+			t.Fatal(err)
+		}
+		keys = append(keys, fsmKey{typeName: typeName, action: run.Action})
+		runs[typeName] = run
+	}
+	wire.refuse("GET " + s.manifestKey(runs["a"].StartVersion))
+	wire.refuse("GET " + s.manifestKey(runs["c"].StartVersion))
+	resume := func(typeName string) {
+		t.Helper()
+		if _, err := s.claimRuns(context.Background(), []fsmKey{{typeName: typeName, action: "deploy"}}); err == nil {
+			t.Errorf("the resume of type %q reported no failure", typeName)
+		}
+	}
+
+	for pass, want := range [][]string{nil, {"b"}, {"d"}} {
+		// A failed Resume of one type between passes does not send the next pass back.
+		resume("c")
+		sent := len(wire.requests())
+		claimed, err := s.claimRuns(context.Background(), keys)
+		if err == nil {
+			t.Errorf("pass %d reported no failure", pass)
+		}
+		var got []string
+		for _, c := range claimed {
+			got = append(got, c.key.typeName)
+		}
+		if !slices.Equal(got, want) {
+			t.Errorf("pass %d claimed types %q, want %q", pass, got, want)
+		}
+		if last := wire.since(sent)[len(wire.since(sent))-1]; !strings.HasPrefix(last, "GET "+s.runsPrefix()) {
+			t.Errorf("pass %d went on after the failure, to %s", pass, last)
+		}
+	}
+
+	wire.allow()
+	if claimed, err := s.claimRuns(context.Background(), keys); err != nil || len(claimed) != 2 {
+		t.Errorf("claimed %v, %v once storage answers; want the last two", claimed, err)
+	}
+}
+
+// TestNewRefusesAQueueItCannotStore: a queue whose roster key is over storage's limit could admit no
+// run on any node, so the store is refused before it sends anything. One at the limit opens.
+func TestNewRefusesAQueueItCannotStore(t *testing.T) {
+	t.Parallel()
+	h := newLeaseHarness(t)
+	open := func(name string) (int, error) {
+		wire := newFormatWire(h.s3)
+		s, err := newObjectStore(context.Background(), slog.New(slog.DiscardHandler), testInstruments(t), wire.config(), "node-a", nil, map[string]int{"jobs": 1, name: 1})
+		if err == nil {
+			t.Cleanup(func() { s.Close() })
+		}
+		return len(wire.requests()), err
+	}
+
+	room := maxKeyBytes - len((&objectStore{cfg: &ObjectStorageConfig{}}).queueKey(""))
+	// A slash is three bytes of key.
+	fits := "/" + strings.Repeat("q", room-len("%2F"))
+	if sent, err := open(fits + "q"); err == nil || sent != 0 {
+		t.Errorf("one byte over: %v after %d requests, want a refusal before any", err, sent)
+	}
+	if _, err := open(fits); err != nil {
+		t.Errorf("at the limit: %v", err)
+	}
+}
+
 // TestStartChecksEveryKeyOfTheRun: a run is refused before anything is sent when any key it will ever
 // need is over storage's limit, whichever of them is the longest, and runs to its end when that one
 // is exactly at the limit.
@@ -327,7 +403,8 @@ func TestStartChecksEveryKeyOfTheRun(t *testing.T) {
 				cfg.Prefix = "p"
 				short := len(tc.longest(&objectStore{cfg: cfg}, run))
 				cfg.Prefix = strings.Repeat("p", 1+maxKeyBytes-short+over)
-				s, err := newObjectStore(context.Background(), slog.New(slog.DiscardHandler), testInstruments(t), cfg, "node-a", nil, map[string]int{run.Queue: 1})
+				// A node that has not configured the queue may still be asked to start a run on it.
+				s, err := newObjectStore(context.Background(), slog.New(slog.DiscardHandler), testInstruments(t), cfg, "node-a", nil, nil)
 				if err != nil {
 					t.Fatal(err)
 				}

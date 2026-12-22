@@ -941,10 +941,10 @@ func testWaitByIDResolvesAcrossTypes(t *testing.T, b *backend) {
 		t.Fatalf("the gadget run: %v", err)
 	}
 
-	// The types come out of a map, so one resolution proves nothing.
+	// The types come out of a map, and two of them in one order far more often than the other.
 	resolves := func(when string, want ulid.ULID) {
 		t.Helper()
-		for range 20 {
+		for range 200 {
 			if got, err := m.resolveRun(ctx, "shared-1"); err != nil || got != want {
 				t.Fatalf("%s: resolved to %v, %v; want %v", when, got, err, want)
 			}
