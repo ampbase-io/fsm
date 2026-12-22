@@ -235,7 +235,10 @@ I proceed on the recommendation in each case.
 **Question 1's consumers.** The lead read ampbase's four calls of `Manager.Active` (`entrypool.go`,
 `assigner.go`, `deploy_run.go`, `rollout_guard.go`). Each matches on the action or version, none reads
 the state, and each takes presence for busy, which is the safe side for an unresolved START. I have
-not read them myself. `rollout_guard` passes the version on, so what it answers matters:
+not read them myself. `rollout_guard` neither waits on the version nor reads its result: it looks up
+the rollout that recorded it as its settle run. For an unresolved START it can find none, and so
+reports the channel held and names no rollout, which is the safe answer too. A consumer that did
+pass the version on would get:
 
 | On the version of an unresolved START | Answer |
 |---|---|
