@@ -343,34 +343,90 @@ func sameResponse(got, want []byte) bool {
 	return (got == nil) == (want == nil) && bytes.Equal(got, want)
 }
 
-// ensureHistory verifies the run's durable history record exists, reconstructing it from the
-// manifest and the FINISH event it points at when a finish that crashed after the manifest flip
-// but before the history write left it missing (the RFC's history-verify step, which repairs that
-// window for free), and returns it. It errors on a storage failure, on a record that is not one, and
-// when history is missing and cannot be rebuilt because the FINISH event is gone too, so the caller
-// leaves a run it cannot back up as it is.
+// ensureHistory returns the run's durable history record, writing it first when a finish that
+// crashed after the manifest flip left it missing. The record is built as that finish would have
+// built it, from the manifest and the FINISH event it names. Only when storage says that event does
+// not exist is it built from the manifest alone, and says so (reconstructed). An error leaves the
+// run to a later pass: storage failed, or holds something under either key that is not a record.
 func (s *objectStore) ensureHistory(ctx context.Context, version ulid.ULID, manifest *fsmv1.RunManifest) (*fsmv1.HistoryEvent, error) {
-	switch history, err := s.readHistory(ctx, version); {
-	case err == nil && history.GetLastEvent().GetType() != fsmv1.EventType_EVENT_TYPE_FINISH:
-		// An empty body parses, and is no reason to delete what the record could be rebuilt from.
-		return nil, fmt.Errorf("history of %s holds no finish event", version)
-	case err == nil:
-		return history, nil // already durable
-	case !errors.Is(err, ErrFsmNotFound):
-		return nil, err
+	history, err := s.durableHistory(ctx, version)
+	if !errors.Is(err, ErrFsmNotFound) {
+		return history, err
 	}
 
 	finishEvent, err := s.finishEventFromManifest(ctx, manifest)
-	if err != nil {
-		return nil, fmt.Errorf("reconstruct history for %s: %w", version, err)
+	switch {
+	case errors.Is(err, errKeyAbsent):
+		return s.reconstructHistory(ctx, version, manifest)
+	case err != nil:
+		return nil, fmt.Errorf("rebuild history of %s: %w", version, err)
 	}
-	history := historyFromManifest(manifest, finishEvent)
+	history = historyFromManifest(manifest, finishEvent)
 	return history, s.writeHistory(ctx, version, history)
 }
 
-// finishEventFromManifest reads the FINISH event the terminal manifest points at, for history
-// reconstruction. A manifest with no end_event_key, or whose event object is already gone, cannot
-// be backed up.
+// durableHistory reads the run's history record and refuses one with no FINISH in it: an empty body
+// parses, and is no reason to delete what the record could be rebuilt from.
+func (s *objectStore) durableHistory(ctx context.Context, version ulid.ULID) (*fsmv1.HistoryEvent, error) {
+	history, err := s.readHistory(ctx, version)
+	if err != nil {
+		return nil, err
+	}
+	if history.GetLastEvent().GetType() != fsmv1.EventType_EVENT_TYPE_FINISH {
+		return nil, fmt.Errorf("history of %s holds no finish event", version)
+	}
+	return history, nil
+}
+
+// reconstructHistory writes the run's history record from its manifest alone. A record that appears
+// first stands, and is the one returned: a peer's pass wrote it from the event and then deleted
+// that, between this pass's reads of the two.
+func (s *objectStore) reconstructHistory(ctx context.Context, version ulid.ULID, manifest *fsmv1.RunManifest) (*fsmv1.HistoryEvent, error) {
+	history := historyFromManifest(manifest, reconstructedFinish(manifest))
+	history.Reconstructed = true
+
+	switch err := s.createHistory(ctx, version, history); {
+	case errors.Is(err, errPreconditionFailed):
+		return s.durableHistory(ctx, version)
+	case err != nil:
+		return nil, err
+	}
+	s.instruments.archiveReconstruction(ctx)
+	s.logger.WarnContext(ctx, "archive: finish event is gone, rebuilt the run's history from its manifest", versionAttr(version))
+	return history, nil
+}
+
+// reconstructedFinish is a finished run's FINISH event as far as its manifest tells it. Retries,
+// iterations and consumed signals stay unset, as a FINISH never carries them; the signals the run
+// left unread are lost.
+func reconstructedFinish(m *fsmv1.RunManifest) *fsmv1.StateEvent {
+	return &fsmv1.StateEvent{
+		Type:         fsmv1.EventType_EVENT_TYPE_FINISH,
+		Id:           m.GetResourceId(),
+		ResourceType: m.GetResourceType(),
+		Action:       m.GetAction(),
+		State:        settledState(m),
+		Error:        m.GetError(),
+		HaltKind:     m.GetHaltKind(),
+		ErrorState:   m.GetErrorState(),
+		Response:     m.GetLatestResponse(),
+		RunVersion:   m.GetRunVersion(),
+	}
+}
+
+// settledState is the state a finished run's FINISH recorded: its last transition, or, for a run
+// canceled before it began, the label it was settled under.
+func settledState(m *fsmv1.RunManifest) string {
+	transitions := m.GetTransitions()
+	settled := m.GetErrorState() == cancelBeforeExecState && !slices.Contains(transitions, cancelBeforeExecState)
+	if settled || len(transitions) == 0 {
+		return m.GetErrorState()
+	}
+	return transitions[len(transitions)-1]
+}
+
+// finishEventFromManifest reads the FINISH event the terminal manifest points at. The error is
+// errKeyAbsent only when storage says the event does not exist.
 func (s *objectStore) finishEventFromManifest(ctx context.Context, manifest *fsmv1.RunManifest) (*fsmv1.StateEvent, error) {
 	endKey := manifest.GetEndEventKey()
 	if len(endKey) == 0 {

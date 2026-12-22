@@ -126,7 +126,12 @@ backend's distributed-execution design is the active work.
   history before the events, the completion entry before the link, the compact record before the
   marker, which goes last and is what brings the next pass back. A marker is deleted only over a run
   that is archived or finished under another stamp; over anything else (`archiveResult`) it is kept
-  and counted. `completed_at` is never written: a format 1 archive loop must find nothing due.
+  and counted. A missing history record is written from the manifest and the FINISH event it names;
+  only when storage answers `NoSuchKey` for that event (`errKeyAbsent`, which no other 404 is) is it
+  built from the manifest alone, marked `reconstructed` (`reconstructHistory`), and it never replaces
+  a record. Until the pass gets there `History` answers `ErrHistoryUnavailable`, never not-found. A
+  manifest field is either copied by `compactRecord` or listed as dropped in its test: a new one
+  takes a decision. `completed_at` is never written: a format 1 archive loop must find nothing due.
   **Archiving a run must not change what `RunResult` or `History` answers for it.** A run whose
   manifest holds a response its history lacks, as a halted run's does, therefore keeps its manifest,
   events and marker (`losesResult`, a stop-gap), until its FINISH event carries that response.

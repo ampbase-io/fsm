@@ -389,6 +389,7 @@ come from the global tracer provider.
 | `fsm.queue.commits` | counter | `fsm.queue` |
 | `fsm.archive.markers` | counter | `fsm.archive.result` (`compacted`, `redundant`, `live`, `contended`, `withheld`, `missing`, `unknown`, `failed`) |
 | `fsm.archive.oldest_due` (s) | gauge | |
+| `fsm.archive.reconstructed` | counter | |
 | `fsm.run.cleanup.failures` | counter | `fsm.cleanup.step` (`lock`, `cancel_sentinel`, `history`, `completion_entry`, `child_link`, `queue_slot`) |
 
 A run is recorded once, when its finisher returns, by the node that finishes it. Its duration
@@ -406,6 +407,13 @@ was no longer needed. The rest stay and are visited again: `live` and `contended
 themselves, `withheld` is a run whose archival would lose the last response a halted run recorded,
 and `missing`, `unknown` and `failed` are logged as errors. `fsm.archive.oldest_due` is how long the
 oldest marker has been due; one that keeps growing means the pass is behind, or cannot process it.
+
+A finished run that lost both its history record and its FINISH event answers `History` with
+`fsm.ErrHistoryUnavailable` (`FailedPrecondition` over the RPC); `Wait` and `RunResult` still answer.
+Once the run is past `ArchiveRetention` the pass rebuilds the record from the manifest, marks it
+`reconstructed`, and counts it in `fsm.archive.reconstructed`. How the run ended, and its response,
+are exact in it; the list of signals the run left unread is lost. Nothing in the library loses an
+event early, so a count here points at a lifecycle rule or a delete from outside.
 
 A transition can run for hours, so the duration histograms carry explicit bucket advice up to
 4 h for an SDK with no View. The recommended configuration is a base-2 exponential histogram,

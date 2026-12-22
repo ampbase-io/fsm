@@ -1311,16 +1311,17 @@ func (s *objectStore) localFinish(version ulid.ULID) (RunErr, finishState) {
 // History returns the terminal record for a completed run, on any node, from the moment the run
 // is observably terminal. The history object is written after the manifest flip every waiter is
 // released at, so a run without one is not yet archived, not unknown, and is answered from its
-// terminal manifest.
+// terminal manifest. If the event it is answered with is gone as well, the error is
+// ErrHistoryUnavailable until the archive pass rebuilds the record.
 func (s *objectStore) History(ctx context.Context, runVersion ulid.ULID) (*fsmv1.HistoryEvent, error) {
 	history, err := s.readHistory(ctx, runVersion)
 	if !errors.Is(err, ErrFsmNotFound) {
 		return history, err
 	}
 
-	history, notFound := s.terminalHistory(ctx, runVersion)
-	if !errors.Is(notFound, ErrFsmNotFound) {
-		return history, notFound
+	history, missing := s.terminalHistory(ctx, runVersion)
+	if !errors.Is(missing, ErrFsmNotFound) && !errors.Is(missing, ErrHistoryUnavailable) {
+		return history, missing
 	}
 
 	// The archive loop writes a missing record before it deletes what the record is rebuilt from,
@@ -1328,7 +1329,7 @@ func (s *objectStore) History(ctx context.Context, runVersion ulid.ULID) (*fsmv1
 	// is durable by then, which makes this read conclusive.
 	history, err = s.readHistory(ctx, runVersion)
 	if errors.Is(err, ErrFsmNotFound) {
-		return nil, notFound
+		return nil, missing
 	}
 	return history, err
 }
@@ -1351,7 +1352,10 @@ func (s *objectStore) terminalHistory(ctx context.Context, runVersion ulid.ULID)
 	}
 
 	finishEvent, err := s.finishEventFromManifest(ctx, manifest)
-	if err != nil {
+	switch {
+	case errors.Is(err, errKeyAbsent):
+		return nil, fmt.Errorf("%w: run %s has neither a history record nor its finish event", ErrHistoryUnavailable, runVersion)
+	case err != nil:
 		return nil, err
 	}
 	return historyFromManifest(manifest, finishEvent), nil

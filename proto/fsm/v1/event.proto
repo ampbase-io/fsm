@@ -125,6 +125,11 @@ message HistoryEvent {
   ActiveEvent active_event = 1;
 
   StateEvent last_event = 2;
+
+  // reconstructed is a record rebuilt from the run's manifest alone, because its FINISH event was
+  // gone before the record was written. How the run ended and its response are exact. last_event has
+  // no signals the run left unread, and its state is the manifest's best account of it.
+  bool reconstructed = 3;
 }
 
 // RunEventKind is the bus-level category of a RunEvent. It classifies what the event is at the

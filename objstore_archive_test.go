@@ -275,35 +275,6 @@ func TestHistoryReadableInFinishWindow(t *testing.T) {
 	}
 }
 
-func TestArchiveSkipsUnreconstructableHistory(t *testing.T) {
-	h := newLeaseHarness(t)
-	s := h.store("node-a", 10*time.Second)
-	ctx := context.Background()
-
-	run := startRun(t, s, "arch-norepair")
-	finishRun(t, s, run)
-	ageRun(t, s, run.StartVersion, pastRetention)
-
-	// Both the history record and the events (including the FINISH event) are gone, so the record
-	// cannot be rebuilt: the run must be left intact rather than deleted.
-	histKey := s.historyKey(ulid.Time(run.StartVersion.Time()).Format(time.DateOnly), run.StartVersion)
-	if err := s.deleteObject(ctx, histKey); err != nil {
-		t.Fatalf("failed to remove history: %v", err)
-	}
-	if err := s.deletePrefix(ctx, s.eventPrefix(run.ID, run.Action, run.StartVersion)); err != nil {
-		t.Fatalf("failed to remove events: %v", err)
-	}
-
-	s.runArchive(ctx)
-
-	if _, _, err := s.getManifest(ctx, run.StartVersion); err != nil {
-		t.Fatalf("a run whose history cannot be rebuilt must not be deleted, got %v", err)
-	}
-	if _, err := s.History(ctx, run.StartVersion); !errors.Is(err, ErrFsmNotFound) {
-		t.Fatalf("expected history to remain absent, got %v", err)
-	}
-}
-
 func TestArchivedFailedRunPreservesError(t *testing.T) {
 	h := newLeaseHarness(t)
 	a := h.store("node-a", 10*time.Second)

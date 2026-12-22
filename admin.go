@@ -202,13 +202,13 @@ func (s *adminServer) History(ctx context.Context, req *connect.Request[fsmv1.Hi
 	switch {
 	case errors.Is(err, ErrFsmNotFound):
 		return nil, connect.NewError(connect.CodeNotFound, err)
+	case errors.Is(err, ErrHistoryUnavailable):
+		// Not CodeUnavailable, which clients retry at once: it can be days before the record is there.
+		return nil, connect.NewError(connect.CodeFailedPrecondition, err)
 	case err != nil:
 		return nil, connect.NewError(connect.CodeInternal, err)
 	}
-	return connect.NewResponse(&fsmv1.HistoryEvent{
-		ActiveEvent: he.GetActiveEvent(),
-		LastEvent:   he.GetLastEvent(),
-	}), nil
+	return connect.NewResponse(he), nil
 }
 
 // startError maps an opaque Start failure to a Connect code. An already-running id is not a

@@ -388,7 +388,9 @@ func (f *S3) get(w http.ResponseWriter, r *http.Request, bucket, key string) {
 	}
 	body, ok := f.objects[key]
 	if !ok {
+		w.Header().Set("Content-Type", "application/xml")
 		w.WriteHeader(http.StatusNotFound)
+		io.WriteString(w, "<Error><Code>NoSuchKey</Code></Error>")
 		return
 	}
 	w.Header().Set("ETag", f.etag(key))

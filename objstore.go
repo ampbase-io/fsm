@@ -509,6 +509,10 @@ func (s *objectStore) deletePrefix(ctx context.Context, prefix string) error {
 	return nil
 }
 
+// errKeyAbsent is an ErrFsmNotFound that storage gave as its answer about the one key. Any other 404
+// is of something else, such as a missing bucket, and proves nothing about the object.
+var errKeyAbsent = fmt.Errorf("no such object: %w", ErrFsmNotFound)
+
 // getObject reads an object and returns its body and ETag.
 func (s *objectStore) getObject(ctx context.Context, key string) ([]byte, string, error) {
 	start := time.Now()
@@ -519,6 +523,9 @@ func (s *objectStore) getObject(ctx context.Context, key string) ([]byte, string
 	// Observe the raw error before the 404 wrap so not_found classifies correctly.
 	s.instruments.observeStorage(ctx, "get", start, err)
 	if err != nil {
+		if _, absent := errors.AsType[*s3types.NoSuchKey](err); absent {
+			return nil, "", errKeyAbsent
+		}
 		if isNotFound(err) {
 			return nil, "", ErrFsmNotFound
 		}
@@ -680,13 +687,21 @@ func (s *objectStore) listRunEvents(ctx context.Context, resourceID, action stri
 // writeHistory writes a history record for a completed run.
 // Idempotent — duplicate writes are silently ignored.
 func (s *objectStore) writeHistory(ctx context.Context, runVersion ulid.ULID, history *fsmv1.HistoryEvent) error {
+	if err := s.createHistory(ctx, runVersion, history); err != nil && !errors.Is(err, errPreconditionFailed) {
+		return err
+	}
+	return nil
+}
+
+// createHistory writes the run's history record, or returns errPreconditionFailed when it has one.
+func (s *objectStore) createHistory(ctx context.Context, runVersion ulid.ULID, history *fsmv1.HistoryEvent) error {
 	body, err := proto.Marshal(history)
 	if err != nil {
 		return fmt.Errorf("marshal history: %w", err)
 	}
 
 	date := ulid.Time(runVersion.Time()).Format(time.DateOnly)
-	return s.putIdempotent(ctx, s.historyKey(date, runVersion), body)
+	return s.putIfAbsent(ctx, s.historyKey(date, runVersion), body)
 }
 
 // readHistory reads the history record for a completed run.

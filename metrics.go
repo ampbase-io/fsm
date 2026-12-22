@@ -62,6 +62,7 @@ type instruments struct {
 	cleanupFailures metric.Int64Counter
 	archiveMarkers  metric.Int64Counter
 	archiveOldest   metric.Int64Gauge
+	archiveRebuilt  metric.Int64Counter
 }
 
 func newInstruments(meter metric.Meter) (*instruments, error) {
@@ -95,6 +96,7 @@ func newInstruments(meter metric.Meter) (*instruments, error) {
 		cleanupFailures:    counter("fsm.run.cleanup.failures", "{failure}", "Cleanup steps that failed after a run finished, by step."),
 		archiveMarkers:     counter("fsm.archive.markers", "{marker}", "Due markers of finished runs the archive pass visited, by result."),
 		archiveOldest:      oldest,
+		archiveRebuilt:     counter("fsm.archive.reconstructed", "{run}", "History records rebuilt from a run's manifest alone, its FINISH event being gone."),
 	}
 	return i, errors.Join(errs...)
 }
@@ -184,6 +186,11 @@ func (i *instruments) cleanupFailure(ctx context.Context, step string) {
 // archiveVisit counts what the archive pass made of one due marker.
 func (i *instruments) archiveVisit(ctx context.Context, result archiveResult) {
 	i.archiveMarkers.Add(ctx, 1, metric.WithAttributes(attrArchiveResult.String(string(result))))
+}
+
+// archiveReconstruction counts a history record rebuilt without the run's FINISH event.
+func (i *instruments) archiveReconstruction(ctx context.Context) {
+	i.archiveRebuilt.Add(ctx, 1)
 }
 
 // archiveOldestDue records how long the oldest due marker has been due.
