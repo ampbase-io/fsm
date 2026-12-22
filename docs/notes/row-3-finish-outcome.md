@@ -284,7 +284,7 @@ finds the run already terminal. A crash between the flip and the metric loses it
 ends the lease before the run's goroutine returns, so a heartbeat pass in between finds an executing
 run without a lease; `cancelUnleased` stops it, and `execute` took that stop over the recorded
 FINISH and returned before the metric. A shutdown at the same point does it on BoltDB too. It
-predates #81, #83 and #85. #89, open as this is written, has `execute` disregard a stop once the
+predates #81, #83 and #85. #89 has `execute` disregard a stop once the
 finisher has returned without error, and logs a lost lease where the heartbeat finds it, so a
 finished run is no longer logged as one.
 
@@ -501,8 +501,10 @@ What `main` at `5fad496` has of the reference's rows 2 and 3 (item 7):
 | Owner's code review: History during archival | #86. The fallback to the terminal manifest (§1) can find nothing because the archive loop has just written the record and reaped the run, so `History` then reads the record once more. An unknown run costs three reads, not two | By test, in #86 | |
 | Owner's code review: a reconciled winner held its waiters for a roster write | #83. §3, waiters before the roster: the release is split, and the winner's roster entry is `cleanUpFinished`'s | By test, in #83: `TestReconciledFinishCompletesBeforeRoster`, with the roster PUT parked | A real bucket |
 | Mine, from checking its siblings: a loser held its waiters the same way | #83. A loser settles its local verdict before it frees its slot, as do a run given back and one with no manifest | By test, in #83: `TestDecidedFinishFreesRoster`. The loser told by its CAS had the delay on `main` | A real bucket. For a run given back, only that the attempt stayed in flight was shown, not a waiter held |
-| Owner's code review of #89: a FINISH with no manifest reported an outcome | #89, open. §1, the details under the table, and §3, the invariant. BoltDB's stale FINISH had the same fault, found from the review | By test, in #89: `TestArchivedWinnerLeavesNoOutcome`, `TestFinishedElsewhereLeavesNoOutcome` on both backends. Without a sweep both fail on `main` too | A real bucket |
-| Mine: a stop behind the FINISH loses the run metric | #89, open. §3, the run metric behind a stop | By test, in #89: `TestSweepBehindFinishKeepsOutcome`, and `TestShutdownBehindFinishKeepsOutcome` on both backends. Before the fix, on `8751cd1` and `009be7e` (the sweep) | A real bucket |
+| Owner's code review of #89: a FINISH with no manifest reported an outcome | #89, merged. §1, the details under the table, and §3, the invariant. BoltDB's stale FINISH had the same fault, found from the review | By test, in #89: `TestArchivedWinnerLeavesNoOutcome`, `TestFinishedElsewhereLeavesNoOutcome` on both backends. Without a sweep both fail on `main` too | A real bucket |
+| Mine: a stop behind the FINISH loses the run metric | #89, merged. §3, the run metric behind a stop | By test, in #89: `TestSweepBehindFinishKeepsOutcome`, and `TestShutdownBehindFinishKeepsOutcome` on both backends. Before the fix, on `8751cd1` and `009be7e` (the sweep) | A real bucket |
+| Mine: a run whose manifest is gone mid-run keeps executing | **Not fixed; tracked by the lead.** Not row 3's. A non-FINISH append answers `ErrFsmNotFound`, which `interceptor.go:canceller` and `retry` log and carry on past, so the run goes on to its next transition until a heartbeat stops it or it reaches its FINISH | By reading | Not reproduced |
+| Mine: a run resumed under a definition whose `End` name changed never gets a FINISH | **Not fixed; tracked by the lead.** Not row 3's. `fsm.go:remaining` puts a no-op stand-in (`missing`) in place of the recorded end state, and it is not a finisher: the goroutine returns, one outcome is observed, the run stays unfinished and `Wait` never resolves | By a throwaway test on both backends, on `3f35da8` with #89's last fix | What becomes of the run's lease and lock afterwards |
 
 The reproductions were throwaway tests, run with `-race` and deleted, except where a row names the
 pull request that has the test and for test 24, which is in #85; none is in this one. No verify loop was run, since nothing but this file changed.
