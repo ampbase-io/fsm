@@ -13,12 +13,15 @@ at `runs/<version>`.
 | 5b, queue admission | #110 | `c14f8225` | 1004 |
 | 8, bounded `Runs` | #105 | `19c4ba33` | 1002, unchanged: it stores nothing new |
 | 9, archive | #111 | `eed1fc34` | 1006 |
+| 9, reconstruction, stacked on #111 | #116 | `db3063c7` | 1007 |
 
-**[T]** marks what I ran on a trial merge of all six, which is not pushed. The rest is by reading.
+**[T]** marks what I ran on a trial merge of all of these but #116, which came later. It is not
+pushed. The rest is by reading, #116 included.
 
 ## 1. Result
 
 - **No field number is used twice.** `RunManifest` 32 and 33 are row 5's, 34 is row 9's.
+  `HistoryEvent` 3 is #116's.
 - **With its conflicts resolved, the trial merge passes the root suite with `-race` [T].**
 - **Six things do not fit** (§3). Two are in open pull requests: the compact record drops
   `generation`, and the generation numbers do not survive merging. One appears when rows 5 and 7
@@ -44,8 +47,10 @@ at `runs/<version>`.
 | `index/…` | | | | | 7, removed |
 | `archive-due/<stamp>/<version>` | empty | FINISH, before the flip | the archive pass | the archive pass | 9, new |
 
-`events/`, `history/`, `cancel/` and `signals/` keep their keys and messages. From row 9 their
-objects are reclaimed through the marker instead of a listing of `runs/`.
+`events/`, `history/`, `cancel/` and `signals/` keep their keys, and their messages but for one
+field of `HistoryEvent`. With #116 the archive pass can also write a `history/` record from the
+manifest alone, by a conditional create, when the FINISH event is gone. From row 9 the objects under
+these prefixes are reclaimed through the marker instead of a listing of `runs/`.
 
 ### Fields
 
@@ -63,8 +68,9 @@ objects are reclaimed through the marker instead of a listing of `runs/`.
 | `RunManifest.completed_at` | 27 | int64 | **nobody**, from row 9 | nobody | 9 |
 | `RunManifest.completion_stamp` | 34 | int64 | the flip to terminal | the archive pass | 9 |
 | `RunManifest.status` = `ARCHIVED` | 1 | existing value | the archive pass | every reader | 9 |
+| `HistoryEvent.reconstructed` | 3 | bool | the archive pass, on a record built from the manifest alone | callers of the history API; the library does not act on it | 9, #116 |
 
-Next free: `RunManifest` 35, `ResourceLock` 3, `QueueJob` 5, `HistoryEvent` 3, `RunState` 5.
+Next free: `RunManifest` 35, `ResourceLock` 3, `QueueJob` 5, `HistoryEvent` 4, `RunState` 5.
 
 ### The shapes of `runs/<version>`
 
@@ -91,13 +97,13 @@ an error. The same holds for 1004, and for 1006, which was built without rows 5 
 in #95 said a merge takes the next number only after a *higher* one, which is not enough.
 
 > **Rule proposed.** A pull request keeps its number only if it merges onto exactly the layout it
-> was developed on. Otherwise it takes the next number no branch has used. That starts at 1007;
-> 1005 is on no branch and stays unused.
+> was developed on. Otherwise it takes the next number no branch has used. That starts at 1008,
+> since #116 has 1007; 1005 is on no branch and stays unused.
 
-| Merge order | #92 | #96 | #104 | #110 | #111 |
-|---|---|---|---|---|---|
-| Row 7 first | 1001 | 1002 | 1007 | 1008 | 1009 |
-| Rows 5 and 5b first | 1001 | 1007 | 1003 | 1004 | 1008 |
+| Merge order | #92 | #96 | #104 | #110 | #111 | #116 |
+|---|---|---|---|---|---|---|
+| Row 7 first | 1001 | 1002 | 1008 | 1009 | 1010 | 1011 |
+| Rows 5 and 5b first | 1001 | 1008 | 1003 | 1004 | 1009 | 1010 |
 
 **2. The compact record drops `generation` [T].** `compactRecord` copies named fields, and 33 did
 not exist on its branch. Archiving a run of generation 1006 leaves a record of generation 0. No
@@ -164,7 +170,7 @@ skips the manifest: #110 as things stand, or #96 if it lands second.*
 | 9 | The marker's key, `completion_stamp`, and a branch in the pass that deletes an abort's events and link, then the marker | The first two. The pass keeps what it does not know, so nothing is lost before the branch exists |
 
 Proposed for row 6: `RunState` 5, `RUN_STATE_ABORTED`, and `RunManifest` 35, the cause: by its
-starter, by a scan, or excluded at migration. `HistoryEvent` 3 is left for row 9's `reconstructed`.
+starter, by a scan, or excluded at migration. `HistoryEvent` 3 is taken by #116's `reconstructed`.
 `RunState` is also in the RPC API, so clients can see the new value.
 
 ## 5. Decisions for JP
