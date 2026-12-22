@@ -1298,11 +1298,13 @@ func TestClaimResumesFromCompletedStates(t *testing.T) {
 	}
 }
 
-// failManifestPut refuses the nth PUT to each run manifest from now on and lets the others through.
-func failManifestPut(s3 *fake.S3, n int) {
+// failManifestPut refuses the first PUT to each run manifest from now on and lets the others
+// through. It takes whichever write comes first: where a heartbeat or a claim loop runs, name the
+// write instead (manifestFault).
+func failManifestPut(s3 *fake.S3) {
 	var (
-		mu   sync.Mutex
-		puts = map[string]int{}
+		mu      sync.Mutex
+		refused = map[string]bool{}
 	)
 	s3.SetPrePut(func(key string) {
 		if path.Base(path.Dir(key)) != "runs" {
@@ -1310,8 +1312,8 @@ func failManifestPut(s3 *fake.S3, n int) {
 		}
 		mu.Lock()
 		defer mu.Unlock()
-		puts[key]++
-		if puts[key] == n {
+		if !refused[key] {
+			refused[key] = true
 			s3.SetFailPut(key)
 			return
 		}
@@ -1329,7 +1331,7 @@ func TestSetRunningReleasesRunOnFailedWrite(t *testing.T) {
 
 	run := startRun(t, a, "sr-fail")
 	// The START has written the manifest, so SetRunning's is the next write to it.
-	failManifestPut(h.s3, 1)
+	failManifestPut(h.s3)
 	defer h.s3.SetPrePut(nil)
 
 	if err := a.SetRunning(context.Background(), run); !errors.Is(err, ErrLeaseLost) {
@@ -1350,11 +1352,12 @@ func TestSetRunningReleasesRunOnFailedWrite(t *testing.T) {
 // neither stranded nor executed unrecorded: it is handed back, claimed again, and runs once.
 func TestRunFinishesAfterFailedStartRecord(t *testing.T) {
 	h := newLeaseHarness(t)
+	fault := &manifestFault{}
 	m, err := New(Config{
 		NodeID: "node-a",
 		ObjectStorage: &ObjectStorageConfig{
 			Bucket:              h.s3.Bucket(),
-			Client:              h.s3.Client(),
+			Client:              fault.client(h),
 			ClaimInterval:       50 * time.Millisecond,
 			HeartbeatPeriod:     100 * time.Millisecond,
 			WaitPollInterval:    time.Millisecond,
@@ -1371,10 +1374,8 @@ func TestRunFinishesAfterFailedStartRecord(t *testing.T) {
 	close(release)
 	start := blockingFSM(t, m, "unrecorded", entered, release)
 
-	// A run started on this node creates its manifest at START, so its second write is
-	// SetRunning's.
-	failManifestPut(h.s3, 2)
-	defer h.s3.SetPrePut(nil)
+	// SetRunning's write is the first to say the run is running; a heartbeat may write before it.
+	fault.arm(func(m *fsmv1.RunManifest) bool { return m.GetStatus() == fsmv1.RunState_RUN_STATE_RUNNING })
 
 	version, err := start(context.Background(), "unrecorded-1", NewRequest(&orderReq{}, &orderResp{}))
 	if err != nil {
@@ -1384,6 +1385,9 @@ func TestRunFinishesAfterFailedStartRecord(t *testing.T) {
 	within(t, entered, 10*time.Second, "the run's one execution")
 	if !noSignal(entered) {
 		t.Fatal("the run executed more than once")
+	}
+	if epoch := mustManifest(t, m.store.(*objectStore), version).GetLeaseEpoch(); epoch < 2 {
+		t.Fatalf("the run finished at lease epoch %d, so its start was never refused and it was not handed back", epoch)
 	}
 }
 

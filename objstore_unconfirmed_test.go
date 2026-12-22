@@ -111,7 +111,7 @@ func TestUnconfirmedFinishRelinquishes(t *testing.T) {
 	b := h.store("node-b", 10*time.Second)
 
 	run := executingRun(t, a, "unconfirmed-1")
-	failManifestPut(h.s3, 1)
+	failManifestPut(h.s3)
 	err := finishWith(a, run, Abort(errors.New("not recorded")))
 	h.s3.SetPrePut(nil)
 	h.s3.SetFailPut("")
@@ -374,7 +374,7 @@ func TestDecidedFinishFreesRoster(t *testing.T) {
 		{
 			name: "a run given back",
 			arrange: func(_ *testing.T, h *leaseHarness, a *objectStore, _ *manifestReads, run Run) (*objectStore, Run) {
-				failManifestPut(h.s3, 1)
+				failManifestPut(h.s3)
 				return a, run
 			},
 			want: ErrLeaseLost,
@@ -810,7 +810,7 @@ func TestUnconfirmedFinishUnderEndedContext(t *testing.T) {
 			defer cancel()
 
 			run := executingRun(t, s, "ended-1")
-			failManifestPut(h.s3, 1)
+			failManifestPut(h.s3)
 			_, err := s.Append(ctx, run, finishEvent(run, "done"))
 			h.s3.SetPrePut(nil)
 			h.s3.SetFailPut("")
