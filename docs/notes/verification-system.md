@@ -353,8 +353,8 @@ run it waits for has finished, and its handlers return.
 | P4 | No unfinished eligible run names a dead owner. If no survivor registers its FSM, a second `Cancel`, sent through any survivor, settles it when it has not started | A dead owner that was never judged |
 | P5 | For every resource whose type a survivor scans, a new START succeeds once the earlier run is over | A lock over nothing |
 | P6 | One new run through each queue is admitted and finishes | A slot nobody gives back |
-| P7 | Runs past retention are compact, aborts are collected, and no marker is older than retention plus one pass | An archive pass that stops at one bad record |
-| P8 | Every acknowledged signal is recorded as consumed or discarded, once its run has finished | A marker lost at a takeover |
+| P7 | **By a later bound of its own**: every finished run is compact, every abort is collected, and no marker is left but one that the pass keeps on purpose (`missing`, `unknown`) | An archive pass that stops at one bad record |
+| P8 | **Open decision, below.** Every acknowledged signal is recorded as consumed or discarded, once its run has finished | A marker lost at a takeover |
 
 **P3 is the one that matters most, and it is not enough by itself.** I put today's #104 case to the code at
 `2d881f2`. A cancel's claim is adopted at lease epoch 1, and its second write then lands at epoch 2:
@@ -366,10 +366,55 @@ run it waits for has finished, and its handlers return.
 So a simulation in which every node registers every FSM heals this and finds nothing. That is why the
 scenario with a node that only cancels is required.
 
-**The bound** is a sum of the configuration: twice the lease timeout (when a START may be aborted), once more
-for a dead owner, two claim intervals with their jitter, the time the handlers take, and all of that
-once for each run ahead in a queue. A bound this long hides delays shorter than it. The corpus table
-says which defects that lets through.
+**The first bound is for P1 to P6 and P8.** It is a sum of the configuration: twice the lease timeout (when a
+START may be aborted), once more for a dead owner, two claim intervals with their jitter, the time the handlers
+take, and all of that once for each run ahead in a queue. A bound this long hides delays shorter than it.
+The corpus table says which defects that lets through.
+
+**The second bound is for P7 alone**, and is counted from the last FINISH or abort of the recovery:
+
+| Part | Length | From |
+|---|---|---|
+| Retention | `ArchiveRetention`, and one second because stamps are whole seconds | `runArchive` |
+| Waiting for a pass | up to 1.25 × `ArchiveInterval`. The timer has a quarter of jitter each way, and starts again when a pass **ends** | `archive`, `withJitter` |
+| The pass | up to one `ArchiveInterval`, and the page it is on | `archivePass.spent` |
+| How many passes | one for each `archivePassLimit` (10,000) of due markers, rounded up, and one more: a pass takes its cutoff as it begins, and leaves a marker it contended for to the next | `runArchive`, `archiveContended` |
+
+So with few runs it is `ArchiveRetention` + 1 s + 2 × (2.25 × `ArchiveInterval`). It holds only if a surviving
+node has archiving on. The scenario sets retention **longer than the first bound**, so that P1 to P6 look at
+runs before their events are gone, and short enough that virtual time stays cheap: the defaults are 7 days
+and 10 minutes. A unit test, not the simulation, covers more than 10,000 markers.
+
+### Open decision: a signal accepted as its run finishes
+
+**P8 as worded fails on today's code.** The finisher lists the unread signals, then writes its FINISH. A
+signal accepted between the two is acknowledged, never read and never listed. A throwaway test with a
+barrier at that point reproduced it at `2d881f2` on both backends:
+
+| | BoltDB | Object storage |
+|---|---|---|
+| The sender is told | the signal's id, and no error | the same |
+| `discarded_signals` | does not name it | does not name it |
+| Left behind | the SIGNAL event, until the run is archived. The pending entry is deleted with the FINISH | the SIGNAL event and the marker, until the run is archived |
+
+`rfc-addendum-signals.md` allows this: "The list is best effort: a signal accepted in the moment the run
+finishes may be discarded without being listed." The README and `event.proto` say the same. But the
+addendum's next sentence is not qualified, and is not true: "A run canceled before it executes lists every
+signal sent to it." The same race was reproduced there, on both backends.
+
+**This is the owner's decision. Until it is made, the simulation does not assert P8.**
+
+| Option | What it takes | What it costs |
+|---|---|---|
+| **1. Narrow P8** to the contract: an acknowledged signal is consumed, or listed, or was accepted between the finisher's listing and the flip | One sentence of the addendum corrected. The driver knows the window | Nothing at run time. A sender in the window is never told |
+| **2. Make the list exact on BoltDB only** | List inside the FINISH transaction | One short scan. The two backends then promise different things |
+| **3. Also make history exact on object storage** | List the markers again after the flip, and write the late ones to history. A marker is written before the sender's last read, so none is missed | One LIST for each finish of an FSM that accepts signals, after waiters are released. `History` read at once may not have them. It may name a signal whose sender was refused. The archive pass has to do the same after a crash. A new storage generation |
+| **4. Close the door first**: mark the manifest as closing, then list, then FINISH | A manifest field, which senders check | One more manifest write before waiters are released, for each such finish. A run refuses signals while it is not finished yet. A new storage generation |
+
+**`Cancel` has the same shape, and P8 does not cover it.** Accepted in that window it returns nil and the run
+ends as a success. On object storage its sentinel stays until the run is archived; BoltDB keeps nothing.
+That is within the contract: the distributed-execution addendum speaks of a cancel that "lost the race
+with FINISH", and the caller can see the outcome with `Wait`. A3 allows it.
 
 ### The operation record
 
@@ -383,9 +428,21 @@ record when each transition was entered and left, with the run and its lease epo
 | A1 | **START outcomes** | *Success*: `runs/<v>` held this run. *`ErrStartAborted`*: it never did, and no handler ran. *`AlreadyRunningError`*: the run it names held that resource at some moment during the call. *`StartUnknownError`*: either. **Any other error: the version never became a run** |
 | A2 | **Exclusive admission** | Two runs of one lock key never overlap, from commit to flip. In a queue, more runs than its capacity execute only where the reference allows it: an entry was reclaimed after its heartbeat went stale, and its run went on. The record has to show that |
 | A3 | **Cancellation** | After an accepted `Cancel` the run ends canceled with a cause somebody gave, or with an outcome of its own that it reached first. A run settled as never started has no handler entry. Once `Shutdown` has returned, `Cancel`, `SendSignal` and `Start` on that `Manager` are refused and write nothing |
-| A4 | **Discovery is complete** | A run that finished before the call began is in `Runs`; one that was active throughout is in `ActiveRuns`; children likewise. The order is right, `WithNewest(n)` gives the newest `n`, and nothing is listed twice. **An error is always allowed; a short answer never is** |
+| A4 | **Discovery is complete** | A run that finished before the call began is in `Runs`; one that was active throughout is in `ActiveRuns`; children likewise. The order is right, `WithNewest(n)` gives the newest `n`, and nothing is listed twice. A short answer is never allowed. **An error has to be explained**, as below |
 | A5 | **Results survive** | `Wait`, `RunResult` and `History` of a run give one answer from the flip on: on every node, over RPC, before and after archival. It is the outcome and response that the handlers returned. After history has expired `Wait` still gives the outcome |
 | A6 | **The right work is done** | A handler gets only runs of its own FSM, with the id they were started with. A transition recorded as complete was entered and returned. No transition begins after the run finished |
+
+**When A4 allows an error.** Allowed without a condition, a query that always failed would pass.
+
+| When | A query must |
+|---|---|
+| Recovery and after, over valid records | **Succeed, and be complete.** The driver asks every query for every resource and parent, on every surviving node |
+| Recovery, from a damaged start | Fail if it has to read the damaged record. **Every query that does not must succeed** |
+| While faults are injected | Succeed, unless one of **its own** requests was dropped, cut off or answered with an error. The trace names the operation of each request, so the driver can tell |
+
+The same holds for the rest of the record: in recovery a `Cancel` or a signal for a live run, and a START on a
+free resource, must succeed. Three controls prove these are not empty: `Runs`, `ActiveRuns` and `Children`
+made to return an error always, each of which has to fail the check.
 
 A1 to A6 are checked for each run by its version, which is unique, so no general linearizability checker
 is needed. A2 and A4 compare intervals of virtual time.
@@ -749,7 +806,7 @@ Each is one pull request. **From #3 on, each says which corpus rows it now catch
 | **6** | **The simulation**: the four phases, P1 to P3 and P5, the operation record with A1 to A3, the late-write rule, record and replay, the `simulate` job. Two scenarios, and the node that only cancels | 900 | 1, 2, 3, 5 |
 | 7 | `docs/spec`: START, abort, claim **with a second write**, fencing, FINISH; the `spec` job; the generation test | 450 | Nothing. **Begins alongside 5 and 6** |
 | 8 | Ownership, queue, orphan and between-states rules; `cmd/fsmcheck` | 350 | 3 |
-| 9 | The other scenarios: queue, child, signal, archive, damaged start, expired history. P4 and P6 to P8, A4 to A6 | 500 | 6, 8 |
+| 9 | The other scenarios: queue, child, signal, archive, damaged start, expired history. P4, P6 and P7, A4 to A6. P8 once it is decided | 500 | 6, 8 |
 | 10 | The operation record on BoltDB, with restarts, over ids that hold separators | 200 | 9 |
 | 11 | Nightly workflow: corpus, simulation, large TLC, conformance and soak on Tigris | 200 | 1, 6, 7, 8, a bucket and key |
 | 12 | Liveness with its assumptions, archive and generations in the model | 300 | 7 |
