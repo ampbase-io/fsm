@@ -59,7 +59,19 @@ long ago lands if the object has since returned to the same bytes. fsm knows thi
 repeat. But no test on the fake can fail when such a guard is removed.
 
 With a fake changed to MD5 ETags and 404 on DELETE, the root suite passes. One of the fake's own tests
-fails (`TestDeleteHonoursIfMatch`). So the fix is cheap, and it exposed no bug.
+fails (`TestDeleteHonoursIfMatch`). So the fix is cheap. That the suite passes does not mean there is no
+bug: an audit found one.
+
+**Since this was measured** (later on 2026-12-22):
+
+- **#118, at `f5d4696`, confirms two rows** in `docs/notes/bucket-answers.md`: the ETag is the MD5 of the
+  body, over 400 writes, and a missing bucket is `NoSuchBucket`.
+- **#128 audits every `If-Match` request for ETags that come back.** One object is exposed, the queue
+  roster. An admission given up on can land after the queue has drained, and put a finished run back on
+  it. On a queue of one, the next run then waits up to one lease timeout. Capacity is never exceeded.
+- **The fix belongs to #110**: a counter in the roster that every write raises. It was not in #110's
+  head, `e677b56`, when this was written.
+- **#128 adds `fake.S3.ContentETags`**, off by default, which gives the fake MD5 ETags.
 
 ### What RustFS would answer
 
@@ -104,7 +116,8 @@ between two requests, a held request or virtual time, and the fake can.
    pull request from a fork gets no secrets, so Tigris cannot be asked there. A committed record of its
    answers can be.
 4. **"No run has two owners" is not something a bucket can show.** A manifest has one owner field. Two
-   executions are seen by the simulation, which watches the handlers.
+   executions are seen by the simulation, which watches the handlers. Some overlap is allowed: see
+   layer 2.
 
 ### The conformance suite
 
@@ -128,7 +141,7 @@ Questions to add to #118's: the first five rows of the table above, 16 concurren
 swaps against deletes, and key order over unusual characters. On both Tigris and the fake those races
 had exactly one winner in 30 of 30 rounds, and the listing was in byte order.
 
-**#118 will not compile once #111 lands.** Both declare a type named `listed` in package `fsm`. One has
+**#118 will not compile once #111 lands.** Both declare the name `listed` in package `fsm`. One has
 to be renamed.
 
 ### Should the both-backends suite run on RustFS?
@@ -257,8 +270,21 @@ At the end it stops the nodes, runs the repairs and checks the *settled* rules. 
 starts that contend, a queue, a child, a cancel, a signal, an archive pass.
 
 **A crash is a node cut off from storage.** For the bucket that is exactly a crash. Its goroutines do go
-on, as they would in a partition, so the driver also checks that a cut-off node's handlers stop before
-its registration may be fenced.
+on, as they would in a partition, and a handler may still be running after another node has taken its
+run. Ref, invariant E item 5, allows that. So the driver asserts only this:
+
+| Rule | Holds | From |
+|---|---|---|
+| Once another node has **taken over** a run, no manifest write by its earlier owner is accepted | Always | Ref, E items 2 and 3; `checkFence` |
+| Once a node's own deadline has passed unrenewed, nothing more is dispatched under that registration | Always. The deadline is on the node's monotonic clock | Ref, E item 1; Live, *Unrenewed registrations*; #121 |
+| By that deadline, the contexts of the runs held under it have ended | Always, in virtual time. In real time the timer can be late | Live, *Unrenewed registrations*; #121 |
+| Those contexts ended before a peer fenced the registration | Only while the peer's clock is ahead by less than the allowance, a tenth of `LeaseTimeout` | Live, *Unrenewed registrations* |
+| A handler has returned | **Never asserted.** A body may ignore its context, for any length of time | Ref, E item 5 |
+
+**A fence alone refuses no manifest write.** A fenced owner that has not noticed may still record a
+transition on a run nobody has taken, and that is correct (Live, *Death*). `checkFence` reads the
+manifest, not the node record. An assertion that every write under a fenced epoch is refused would fail
+on correct code.
 
 ### What the prototype showed
 
@@ -464,7 +490,7 @@ Each is one pull request, and each new check comes with the bug it catches put b
 
 | # | Pull request | Size | Needs |
 |---|---|---|---|
-| **1** | **Make the fake answer as Tigris does**: MD5 ETags, 404 on a conditional DELETE of a missing key, `NoSuchBucket`. The questions of this note as a test over a recorded answer file | About 300 lines, almost all tests | #118, and #111's `listed` renamed |
+| **1** | **Make the fake answer as Tigris does**: turn `ContentETags` on by default and correct `TestDeleteHonoursIfMatch`, which pins the old answer; 404 on a conditional DELETE of a missing key; `NoSuchBucket`. The questions of this note as a test over a recorded answer file | About 300 lines, almost all tests | #118, #128, #110's roster counter, and one `listed` renamed |
 | 2 | `internal/fsck`: the identity and existence rules, with a broken bucket for each | 600 | Row 6b's records on `main` |
 | 3 | The checker at the end of every object-backend test | 50, plus what it finds | 2 |
 | 4 | Ownership, queue and orphan rules; `cmd/fsmcheck` | 300 | 2 |
@@ -478,10 +504,10 @@ Each is one pull request, and each new check comes with the bug it catches put b
 | 12 | Weekly benchmarks and probe on machines in region | 200 | 8, a machines token |
 | 13 | Simulation traces checked against the model | 400 | 6, 11 |
 
-**#1 can land this week.** The root suite already passes over a fake with the first two changes. 5, 7
-and 9 do not depend on the checker and can go in parallel. The order differs from the four layers as
-proposed in one way: the fake is corrected first, because the checker's tests and the simulation both
-stand on it.
+**#1 can land this week if #118, #128 and #110 do.** The root suite already passes over a fake with MD5
+ETags and the 404. 5, 7 and 9 do not depend on the checker and can go in parallel. The order differs from
+the four layers as proposed in one way: the fake is corrected first, because the checker's tests and the
+simulation both stand on it.
 
 ## Antithesis
 
@@ -502,9 +528,7 @@ carry over as its properties, so none of this work would be wasted.
   runs are in #118's note.
 - Tigris was asked from one machine, outside the bucket's region. The questions wrote 284 objects under
   prefixes of their own and deleted them; a listing of each came back empty. No setting was changed.
-- Whether a repeated ETag can be reached in the protocol. By reading, the manifest is guarded by
-  `lease_epoch` and a lock by its run's version. A roster does return to earlier bytes, so an admission
-  given up on can land late; its entry then goes stale after a lease timeout. The model and the
-  simulation over a corrected fake are the real test.
+- The roster exposure on a real bucket. #128 shows it on the fake, and did not send the late write to
+  Tigris either.
 - Clock skew and held writes in the simulation, and what causes the remaining nondeterminism.
 - The size estimates in the plan are judgment, not measurement.
