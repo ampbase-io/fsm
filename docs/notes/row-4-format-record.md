@@ -3,19 +3,36 @@
 |              |                                                                                  |
 |--------------|----------------------------------------------------------------------------------|
 | **For**      | Row 4 of the [commit and discovery RFC](../rfc-object-storage-commit-and-discovery.md)'s implementation plan; reference section *The storage format record* |
-| **Status**   | Design, for review. No code                                                      |
-| **Read at**  | `main` at `113d4f2`. PR 64 at `a6a4cb5`, PR 54 at `05a26ed`, PR 59 at `14cfaa1`, PR 84 at `8b04187`, PR 87 at `d7a8297`, PR 89 at `3f35da8`, PR 72 at `02ecb14`, all read-only |
+| **Status**   | Design, for review. No code. Second revision: format 2 is built in place         |
+| **Read at**  | `main` at `113d4f2`. PR 64 at `a6a4cb5`, PR 54 at `05a26ed`, PR 59 at `14cfaa1`, PR 84 at `1ae069f`, PR 87 at `5e03bba`, PR 89 at `3f35da8`, PR 72 at `02ecb14`, all read-only |
 
 "Reference" is `docs/rfc-object-storage-commit-and-discovery-reference.md`. Each claim is marked
 **[R]**, by reading, or **[T]**, by a throwaway test: a prototype of the check run with `-race`
 against `fake.S3` in a scratch copy, not committed. Nothing here was run against a real bucket.
 
-**Summary.** The RFC's start-up table is right in every row but needs one more read to be correct
-under a race: a worker can take a peer's fresh initialization for a format 1 bucket (§3). The
-conditional create decides who writes the record. It does not prove the prefix was still empty, so
-initialization is safe only if no format 1 process can write there, and that includes an idle
-format 1 fleet, which leaves no trace (§3). Until row 12 the library does nothing about the record;
-the RFC says so, and whether to change that is JP's decision (§5).
+**What changed in this revision.** The first one followed the RFC: format 2 as a separate store only
+tests could reach. JP has since directed, as relayed by the lead, that v0.1.0 is released first and
+format 2 is then built in place. This note takes that to mean:
+
+- v0.1.0 is tagged from `main` once rows 1 to 3 are closed out. It is the format 1 release, and
+  `release/v0.1` carries its fixes.
+- After the tag, `main` becomes format 2 in the existing object store, through `New`.
+- `main` then cannot run on a format 1 bucket until the migration tool exists. That is accepted.
+- The next release, v0.2.0 or later, is format 2. Migration stays offline and in place.
+
+**Summary.** Two findings from the first revision stand and matter most:
+
+1. **The RFC's start-up table needs one more read.** Without it, a worker can take a peer's fresh
+   initialization for a format 1 bucket and refuse a correct store (§3).
+2. **Initialization is safe only if no format 1 process can write to the prefix**, and an idle
+   format 1 fleet leaves no trace (§3). No check in the format 2 worker can establish it.
+
+Going in place adds two:
+
+3. **The cost in tests is small.** With a prototype of the check inside `New`, the whole suite had
+   one failure (§6).
+4. **After row 4, `main` would write "generation 2" over a layout that is still format 1's.** I
+   recommend a development generation that no release accepts (§7).
 
 ## 1. The record
 
@@ -47,14 +64,16 @@ message StorageFormat {
 - It goes in its own file, `proto/fsm/v1/format.proto`. PR 64 adds its messages at the end of
   `manifest.proto`, where this one would otherwise conflict. The message passes `buf` lint and
   generates with the pinned version. **[T]**
+- Every "2" below is the generation the binary runs. Until the release that number is the
+  development generation of §7.
 
 | Who | Does what | Built in |
 |---|---|---|
-| An upgraded worker | Reads it at start-up; creates `2 / ACTIVE` on an empty prefix, with `If-None-Match: *` | Row 4 |
+| A worker built from `main` | Reads it at start-up; creates `2 / ACTIVE` on an empty prefix, with `If-None-Match: *` | Row 4 |
 | `apply` | Creates `2 / MIGRATING`; replaces it with `2 / ACTIVE` under `If-Match`; reads it to resume | Row 11 |
 | `inspect`, `verify` | Read it | Row 11 |
 | `storageprobe` | Reads the key and sends one conditional delete that cannot match. Never parses the body | On `main` |
-| Today's workers | Nothing | See §5 |
+| v0.1.x workers | Never write it. Whether they read it is decision 1 (§5) | `release/v0.1`, if accepted |
 
 **What `main` already assumes. [R]**
 
@@ -63,20 +82,20 @@ message StorageFormat {
 | `cmd/storageprobe/main.go:116`, `fsmtest/fake/s3.go:269` | `format` is a permanent key. Held equal by `TestPermanentSetIsTheLayouts` | Yes |
 | `cmd/storageprobe/protections.go:22` | No expiring lifecycle rule may reach it | Yes |
 | `cmd/storageprobe/protections.go:134` | A not-found on it counts as "the worker key can read here", so the probe can approve a bucket before the record exists | Yes; a fresh bucket needs that |
-| `fsmtest/fake/s3.go:294` | Any unconditional PUT to it fails the test. Matches `format` as the last part of any key | Yes. It affects one control in §8 |
+| `fsmtest/fake/s3.go:294` | Any unconditional PUT to it fails the test. Matches `format` as the last part of any key | Yes. It affects one control in §10 |
 | `cmd/storageprobe/protections_test.go` `seedFormat` | Seeds the body `"2"` | Not a valid record: it does not parse **[T]**. Harmless, since the probe never parses it |
 
 ## 2. The start-up table
 
-A binary supports exactly one format; none chooses at run time (reference, line 1317). "Today" is
-every release cut before row 12. "Upgraded" supports generation 2 only.
+A binary supports exactly one format; none chooses at run time (reference, line 1317). "v0.1.x" is
+the format 1 release line as it stands today, without decision 1. "`main`" is `main` from row 4 on.
 
-| Record | Prefix | Today | Upgraded |
+| Record | Prefix | v0.1.x | `main` after row 4 |
 |---|---|---|---|
 | absent | empty | starts; reads nothing | creates `2 / ACTIVE`, starts |
-| absent | holds an object | starts; reads nothing | refuses: **A**, after a second read (§3) |
-| `2 / ACTIVE` | any | starts; reads nothing | starts |
-| `2 / MIGRATING` | any | starts; reads nothing | refuses: **B** |
+| absent | holds an object: **every format 1 store in use** | starts; reads nothing | refuses: **A**, after a second read (§3) |
+| `2 / ACTIVE` | any | **starts; reads nothing** | starts |
+| `2 / MIGRATING` | any | **starts; reads nothing** | refuses: **B** |
 | generation 1, any state | any | starts; reads nothing | refuses: **C**. Nothing writes this: format 1 is the absence of a record |
 | generation 2, state unspecified or unknown | any | starts; reads nothing | refuses: **C** |
 | any other generation, including 0 | any | starts; reads nothing | refuses: **C** |
@@ -85,8 +104,16 @@ every release cut before row 12. "Upgraded" supports generation 2 only.
 | absent | LIST fails | starts; reads nothing | refuses: **E** |
 | absent | empty, create fails and the re-read finds nothing | starts; reads nothing | refuses: **E** |
 
-The prefix is listed only when the record is absent. The "Today" column is what makes stopping the
-old fleet and revoking its keys mandatory; no record can stop it.
+**The rule: v0.1.x and any later version must never run against the same prefix**, at the same
+time or in turn, except through the migration.
+
+| Direction | What enforces it |
+|---|---|
+| A later version on a format 1 prefix with data | The record check: refusal A |
+| A later version on a format 1 prefix with no data yet | **Nothing in code** (§3). The operator stops the fleet |
+| v0.1.x on a format 2 prefix | **Nothing in v0.1.x.** A store without the check started on an initialized prefix and ran a workflow there to completion **[T]**. The operator's procedure and separate keys enforce it, and decision 1 would add a check |
+
+The prefix is listed only when the record is absent.
 
 | | Refusal, with `<p>` the prefix and `<b>` the bucket | Retry helps? |
 |---|---|---|
@@ -99,8 +126,8 @@ old fleet and revoking its keys mandatory; no record can stop it.
 - **A departs from the RFC's wording**, which has the message say "format 1" (line 198). The worker
   cannot know that: a lost record, a restore that missed the record, or a leftover object looks the
   same. Naming the first key found lets an operator tell which. The tool has no name until row 11.
-- A to D wrap one error value so a supervisor can tell a permanent refusal from an outage. It
-  stays unexported until row 12, because nothing public can return it before then.
+- A to D wrap one exported error, `ErrStorageFormat`, so a supervisor can tell a permanent refusal
+  from an outage, which is worth retrying. `New` returns it from row 4 on (decision 10).
 
 **A worker against partially converted records is refused.** `apply` creates `2 / MIGRATING` before
 its first conversion write (reference, step 7), so every partly converted prefix has a record that
@@ -176,9 +203,9 @@ precondition: **no format 1 process can write to the prefix.** Nothing in the li
 
 **An idle format 1 fleet looks like an empty prefix.** Today's `New` sends no request, and an idle
 manager writes nothing: no PUT and no key after 300 ms with a 20 ms heartbeat **[T]**. So a
-rolling deploy of the upgraded binary onto a fleet that has not yet run anything initializes format
-2 underneath live format 1 workers. The RFC's migration procedure covers buckets with data; it does
-not say that an empty one also needs the old fleet stopped. The row 12 runbook must.
+rolling deploy of a format 2 binary onto a fleet that has not yet run anything initializes format 2
+underneath live format 1 workers. The RFC's migration procedure covers buckets with data; it does not
+say that an empty one also needs the old fleet stopped. The release runbook must.
 
 Considered and not recommended:
 
@@ -197,24 +224,35 @@ Considered and not recommended:
   key. I recommend no exemption in the check; the runbook says to finish the probe and see
   "0 refused" in its cleanup line first.
 - **A wrong `Prefix` now leaves a permanent mark.** Today a mistyped prefix is a silent empty
-  store. After row 12 it is a silent empty store with a record no worker key can delete. The worker
-  logs an initialization at Info with the bucket and prefix.
+  store. From row 4 it is a silent empty store with a record no format 2 worker key can delete. The
+  worker logs an initialization at Info with the bucket and prefix.
 
 ## 4. Where it runs
 
-- **Once, in the format 2 store's constructor**, before it starts a goroutine or writes anything.
-  Today's constructor starts the archive loop as its last act (`objstore.go:219`); the check goes
-  ahead of that.
-- **Before node registration.** PR 64 registers inside `newObjectStore` (`startNode`), which writes
-  `nodes-epoch` and `nodes/<id>`. In the other order a worker makes its own prefix non-empty and
-  then refuses it. This is a requirement on row 5.
+**In `newObjectStore`, once, after the `objectStore` value is built and before the archive block**
+(`objstore.go:211`). The check calls the store's own `getObject` and `putIfAbsent`, plus one new
+request, a LIST with `max-keys=1`. It lives in a new file, `objstore_format.go`. There is no second
+constructor and no helper to extract, so `objstore.go` gains one call.
+
+| Order in `newObjectStore` | Today | With row 4 | With PR 64 on top |
+|---|---|---|---|
+| 1 | Validate the config, build the client | same | same |
+| 2 | Build the `objectStore` | same | same |
+| 3 | | **Format check** | **Format check** |
+| 4 | Start the archive loop | Start the archive loop | `startNode`: register, then start the renewal and archive loops |
+
+- **The check precedes every goroutine and every other write.** A refused `New` on a prefix with
+  format 1 data sent no PUT and no DELETE **[T]**.
+- **It precedes node registration.** `startNode` writes `nodes-epoch` and `nodes/<id>`. In the other
+  order a worker makes its own prefix non-empty and then refuses it. PR 64 replaces the archive
+  block with `startNode`, so the two changes meet on adjacent lines. This is a requirement on row 5.
 - **Not on renewal, and not on re-registration.** PR 64 re-registers a fenced node in the same
   process (`maintainNode`). That is not a start-up and does not read the record.
 - **It needs a deadline.** `openStore` passes `context.Background()` (`manager.go:314`), and the
-  SDK's default client sets no overall request timeout. Storage that accepts a connection and never
-  answers would hang `New` for good. `New` sends nothing today, so this risk is new. The
-  constructor should bound the whole check. PR 64 bounds its registration by
-  `max(leaseReleaseTimeout, leaseTimeout)`, 30 s at the defaults; I would use the same.
+  SDK's default client sets no overall request timeout. `New` sends nothing today, so a hang here
+  is a new risk. I would bound the whole check by `max(leaseReleaseTimeout, leaseTimeout)`, as PR 64
+  bounds its registration: 30 s at the defaults. With storage that never answers and a lease timeout
+  of 1 s, `New` returned an error after 5.0 s **[T]**.
 
 **When the record changes under a running node, the node does not notice.** The RFC rejects reading
 it on every renewal (reference, line 916).
@@ -229,75 +267,209 @@ Each of these fails closed at the next start. None protects against a node that 
 
 ## 5. Row 4's boundary
 
-After row 4 merges, **today's object store does nothing about the record**: it neither reads nor
-writes it, and `New` still builds that store. Row 4 adds the message, the check and a constructor
-only tests call. This is the RFC's recorded position: "The library's constructor keeps building the
-format 1 store, unchanged, until row 12" (reference, line 1316), and a release that runs format 1
-and understands the record is an abandoned idea (line 914).
+**From row 4 on, `New` on the object backend reads the record and creates it on an empty prefix.**
 
-**Decision for JP, not taken here:** should a format 1 release do more?
+Against an existing format 1 prefix, `main` refuses with A and writes nothing **[T]**. That is
+intended, and it lasts until the migration tool lands: a process built from `main` cannot start on
+any object bucket in use today. BoltDB is unaffected. Anyone who needs the object backend on real
+data uses v0.1.x.
+
+**Decision 1, reshaped: does v0.1.x do anything about the record?** It is now a question about the
+release branch only.
 
 | Option | Gains | Costs |
 |---|---|---|
-| **Nothing** (the RFC; recommended) | Releases before row 12 behave exactly as today | A format 1 worker started against a format 2 bucket is stopped only by its key |
-| Read, and refuse a record that is present | Closes that case for every binary new enough to have it. One GET at start | `New` can fail when storage is down, which it cannot today. Helps only once deployed fleet-wide, and not against older binaries. Reverses an abandoned idea |
-| Write a format 1 record | An explicit marker, and it closes the idle-fleet hole in §3 | Changes what every fleet writes. Older binaries still write none, so its absence still proves nothing. The migration's `MIGRATING` create would have to become a replace |
+| Nothing | v0.1.x behaves exactly as today | A v0.1.x worker started on a format 2 prefix runs there, stopped only by its key |
+| **Refuse to start if `format` exists** (recommended) | Enforces the missing direction of §2's rule at every start | One GET at start. Reverses an abandoned idea (reference, line 914) |
+| Write a format 1 record | Also closes the idle-fleet hole | Changes what every fleet writes; the migration's create becomes a replace; a missing record still proves nothing about older binaries |
 
-The abandoned idea's reason is that the operator stops the fleet, so nothing needs it. The second
-option's value is against an operator mistake after the cutover, a case the RFC accepts and covers
-by revoking keys.
+**This changes my earlier recommendation, which was "nothing".** Two reasons:
 
-**Shape of the code.** The request helpers the check needs (`getObject`, `putIfAbsent`, key
-building) are methods of `objectStore`. Embedding `objectStore` in the format 2 store would lend it
-every format 1 method, and it would satisfy `Store` with format 1 behaviour. So the helpers move to
-a small type both stores embed. It changes no behaviour, but it touches the functions PR 54 and
-PR 64 edit in `objstore.go`. It should be its own commit, timed with their owners.
+- v0.1.0 does not exist yet, so the check can be in every v0.1.x worker. It then covers every fleet
+  that moves to v0.1.x before the cutover, which the runbook can require. Under the first plan no
+  such release was foreseen.
+- Two incompatible lines will now be in use together for the whole of the development. The mistake
+  it catches, a deployment rolled back by reflex after the cutover, is one the RFC names and leaves
+  to credentials.
 
-## 6. Overlap with open work
+It should be the smallest form: refuse if the object exists, without parsing it, and **if the read
+fails, log and start as today**. Then v0.1.x gains no new way to fail when storage is down. It
+belongs in v0.1.0 itself if that does not delay the tag, otherwise in v0.1.1. It does not replace
+revoking keys: it acts only at a start, and does nothing about binaries from before v0.1.0.
+
+## 6. Existing tests and benchmarks
+
+Measured by putting the prototype check into `newObjectStore` and running every suite with `-race`:
+the root module, `fsmtest`, `fsmtest/fake`, `cmd/storageprobe` and `eventbus/nats`. **One test
+failed.** Counts below are by grep at `113d4f2`. The four functions that need a real
+bucket were not run, as in CI.
+
+| Class | Count | Breaks? | Way through |
+|---|---|---|---|
+| Tests on an empty fake, the store or manager built first | 118 uses of the lease harness, 10 of `newTestObjectStore`, 18 of `runBackends`, 18 of `newObjectBackend*` | No. The first store initializes; later ones on the same fake read the record | None |
+| Absolute request counts | 1: `TestPutIfAbsentRetriesConflict` (`objstore_test.go:113`) wants 3 PUTs | **Yes.** It gets 4 **[T]** | Count from after the store is built, as the other tests do |
+| Assertions that become vacuous | 3: `objstore_test.go:60` and `:88` (some PUT was sent), `:205` (some consistent read was sent) | **They still pass, and no longer prove anything**: `New`'s own requests satisfy them | Count from after the store is built. Must be in the same PR, since no failure points at them |
+| Counts taken as a difference | 7 before-and-after pairs, in 7 files | No | None |
+| Tests that `New` sends nothing | 0 | There are none | — |
+| Objects seeded before the first store | 0: nothing in the suite was refused | No | A later test that needs it writes the record first, or builds a store first and seeds after |
+| Faults armed before a store is built | None broke | No | A hook set before `New` now sees `format`; match on the key |
+| Real-bucket benchmarks and tests | 4 functions, all through `openBenchBucket` | No, by reading. Each run uses a new `fsm-bench/<ulid>/` prefix, so leftovers of an earlier run are not under it. The counts are differences | The sweep now deletes `format` too, so the benchmark key must be allowed to. A worker key is not |
+| `storageprobe`'s own tests | 13 places that start a fake | No. The probe never builds a store | None |
+| The probe's control objects | 3 kinds, under `<prefix>/fsm-probe/` | Only in use: a leftover blocks a first initialization (§3) | Runbook order |
+
+**`fsmtest`, the harness consumers use.** `NewObjectBackend` starts an empty fake, so its first
+manager initializes and later ones read. `RunBackends` needs no change. It does not expose its fake.
+A consumer that builds its own fake, which `fsmtest/doc.go:17` invites, can be affected in three
+ways: an absolute count from `Puts()` rises by one; objects seeded before `fsm.New` cause refusal A;
+and a `Hold` or a fault armed before `fsm.New` can now stop it. The v0.2.0 notes should say so.
+
+So row 4's own cost is four assertions. **Later rows will cost more**, since they change what
+existing tests assert about locks, manifests and index entries. That is not measured here.
+
+## 7. `main` between row 4 and the release
+
+After row 4 alone, a record saying `2 / ACTIVE` sits over format 1's lock bodies, `index/` and
+unconditional archive deletes. Each later row changes the layout again. If all of them write
+generation 2, a bucket made by `main` halfway through is accepted by the v0.2.0 release, which finds
+manifests with no `generation`, finished runs with no resource entry, and nothing to repair them.
+
+**Decision 8: how is a development bucket kept from passing as a real one?**
+
+| Option | A development bucket meets the release | Two development builds of different layouts |
+|---|---|---|
+| Write 2 from row 4 on | **Accepted, wrongly.** Only a rule in a document prevents it | Accepted, wrongly |
+| A `DEVELOPMENT` state | Refused | Accepted, wrongly |
+| **A development generation, raised by every layout change** (recommended) | Refused: C | Refused: C |
+
+The recommended form:
+
+- One constant holds the generation the binary runs. During development it starts at **1001** and
+  goes up by one in every pull request that changes what is stored. The record and, from row 5, the
+  manifest's `generation` both use it.
+- **2 is reserved for the release.** The release PR sets the constant to 2 and changes nothing else
+  about the format.
+- The check needs no special case: a different generation is already refused with C, both ways.
+- Two open PRs that both raise it conflict on that line, so the second has to rebase and take the
+  next number.
+- A binary with a development generation logs a warning at every start: not a released format, and
+  the data cannot be carried forward.
+- There is no way to upgrade a development bucket. The migration tool refuses one. Whoever runs
+  `main` starts on a fresh prefix after each raise.
+
+Nothing forces the release to set 2. It is an item on row 12's joint approval. Missing it is safe
+for existing data, since a migrated bucket would be refused, but a fresh bucket would be initialized
+with a number the next release rejects.
+
+Two more facts about the interval:
+
+- **`main` cannot run under format 2's bucket protections until the archive row lands.** Its archive
+  still deletes under `runs/`, which a format 2 worker key may not do.
+- **Go's version numbers invite a mistake. Decision 9.** After the v0.1.0 tag, an untagged commit on
+  `main` gets a version like `v0.1.1-0.<date>-<hash>`, which sorts *below* v0.1.1. A consumer
+  testing `main` who runs `go get -u` once v0.1.1 exists moves to the format 1 line, which runs on
+  its format 2 prefix (§2). Tagging `main` with a pre-release such as `v0.2.0-alpha.0` straight
+  after the branch point makes those versions sort above every v0.1.x, and `@latest` still picks
+  v0.1.x. This is from Go's version rules, not tested.
+
+## 8. Consequences for later rows
+
+| Row | Consequence |
+|---|---|
+| 5 to 9 | Each replaces format 1 behaviour in the store instead of adding a second one, keeps the suite passing on a half-converted layout, and raises the development generation |
+| 11, reading | The store stops reading format 1 as the rows land, so the tool needs **its own format 1 reader**: bare-ULID locks, `lease_expiry`, `completed_at`, `history/`. Those manifest fields stay in the proto, unused by the store |
+| 11, fixtures | They must be written **by v0.1.0**, not by hand and not by `main`. A module cannot import another version of itself, so this needs a nested module that requires `github.com/ampbase-io/fsm v0.1.0` and dumps the fake's objects to files the tool's tests read |
+| Tests of an old binary (reference, line 1205) | They run a format 1 store against a format 2 bucket. They need that same nested module, since `main` no longer has a format 1 store |
+| 12 | Shrinks from switching the constructor and deleting a store to removing what is left of format 1 and setting the generation to 2. The joint approval stays, and becomes the release gate |
+
+**RFC passages to amend.** Listed only; this PR does not edit the RFC.
+
+| Where | What no longer holds |
+|---|---|
+| Condensed, line 212 | Rows 2 and 3 "in flight" |
+| Condensed, line 228 | Row 12 as "switch to format 2 and delete format 1" |
+| Condensed, lines 230 to 231 | "A separate store that only tests can reach, so `main` stays releasable" |
+| Condensed, lines 118 to 119; reference, line 543 | "The existing binary (unchanged)": now v0.1.x, and changed if decision 1 is accepted |
+| Reference, lines 197 and 198 | The start-up table: the second GET, and the wording of refusal A |
+| Reference, lines 293 and 408 | True only with §3's precondition |
+| Reference, line 914 | The abandoned transitional release, if decision 1 is accepted. Line 1326 repeats it |
+| Reference, line 1291 | "None begins before this revision is approved": the RFC's status is still Draft |
+| Reference, line 1307 | Row 12's description |
+| Reference, lines 1314 to 1320 | The whole paragraph: a separate `Store`, the constructor unchanged, every release from `main` being the existing binary. "No binary ever chooses a format at run time" still holds |
+| Reference, lines 1322 to 1323 | Whether rows 2 and 3 go on format 1: settled, they do |
+| Reference, line 1388 | "Cross-region LIST is still unmeasured", which line 945 contradicts |
+
+`CLAUDE.md` and the probe's approval text (`checks.go:403`) call format 1 "today's format". Row 4
+should correct what it makes untrue. CodeQL runs only for `main`, so PRs to `release/v0.1` would not
+get it.
+
+## 9. Overlap, cost and consumers
+
+### Open pull requests
 
 By reading each diff. None defines or reads a format record.
 
 | PR | Overlap |
 |---|---|
-| **64**, node liveness | Defines `nodes-epoch` (`NodeEpoch`) and `nodes/<id>` (`NodeLiveness`): consistent with the RFC's layout, and not row 4's. Adds `owner_epoch` as manifest field 32 and no `generation`. Implements the mixed-format design (`EpochOnly`, `CountEpochRuns`) the RFC supersedes. Two things matter here: registration order (§4), and edits to `putConditional` and to the end of `manifest.proto`. If it merged as it stands, its workers would write `nodes/` at start, so an idle fleet on it would no longer look empty |
-| **54**, visibility and round trips | `putIfAbsent` and `putConditional` return an ETag. The check ignores it. Adds `Gets()` and `Lists()` counters to the fake, which §8's request-count test also wants. Textual conflict only |
+| **64**, node liveness | Defines `nodes-epoch` (`NodeEpoch`) and `nodes/<id>` (`NodeLiveness`), consistent with the RFC's layout and not row 4's. Adds `owner_epoch` as manifest field 32 and no `generation`. Implements the mixed-format design (`EpochOnly`, `CountEpochRuns`) the RFC supersedes. Meets row 4 on adjacent lines of `newObjectStore` (§4) |
+| **54**, visibility and round trips | `putIfAbsent` returns an ETag; the check ignores it. Adds `Gets()` and `Lists()` to the fake, which test 13 also wants |
 | **59**, concurrent START writes | None. Held by the RFC |
-| **84**, **87**, `storageprobe` | None in behaviour: neither changes what is sent at `format` |
+| **84**, **87**, `storageprobe` | None: neither changes what is sent at `format` |
 | **72**, **89** | None. PR 72 also creates `docs/notes/` |
 
 Ownership is as the RFC has it (reference, line 1383): this workstream defines `StorageFormat`;
 liveness proposes the lock message, the manifest's `generation`, the ownership fields and the
-admission identity. The record's `generation` and the manifest's are different fields that carry
-the same number. They should be named and typed alike when the three are reviewed before row 6.
+admission identity. The record's `generation` and the manifest's should share a name, a type and
+§7's constant.
 
-## 7. Request cost at start-up
+### Request cost at start-up
 
-By reasoning, with no faults. `New` on the object backend sends nothing today **[T]**. The requests
-are sequential, so the count is also the round trips.
+With no faults. `New` on the object backend sends nothing before row 4 **[T]**. The requests are
+sequential, so the count is also the round trips.
 
 | State | GET | LIST | PUT | Total |
 |---|---|---|---|---|
-| Today's store, any state, before and after row 4 | 0 | 0 | 0 | **0** |
 | BoltDB | 0 | 0 | 0 | **0** |
-| Format 2, `ACTIVE`: every start but the first | 1 | 0 | 0 | **1** |
-| Record present and refused | 1 | 0 | 0 | **1** |
-| Fresh prefix, the winner | 1 | 1 | 1 | **3** |
-| Fresh prefix, lost at the create | 2 | 1 | 1 | **4** |
-| Fresh prefix, a peer's record seen by the LIST | 2 | 1 | 0 | **3** |
-| No record, prefix holds objects | 2 | 1 | 0 | **3** |
+| v0.1.x as it stands | 0 | 0 | 0 | **0** |
+| v0.1.x with decision 1 | 1 | 0 | 0 | **1** |
+| `main`, `ACTIVE`: every start but the first | 1 | 0 | 0 | **1** |
+| `main`, record present and refused | 1 | 0 | 0 | **1** |
+| `main`, fresh prefix, the winner **[T]** | 1 | 1 | 1 | **3** |
+| `main`, fresh prefix, lost at the create | 2 | 1 | 1 | **4** |
+| `main`, fresh prefix, a peer's record seen by the LIST | 2 | 1 | 0 | **3** |
+| `main`, a format 1 prefix with data | 2 | 1 | 0 | **3** |
 
 None grows with the bucket. Under faults the SDK makes up to 3 attempts at a request, and
-`putConditional` re-sends a 409 up to 5 times (`objstore.go:376`). A real-bucket measurement is
-owed with the code.
+`putConditional` re-sends a 409 up to 5 times (`objstore.go:376`). A real-bucket measurement is owed
+with the code.
 
-## 8. Tests the implementation will carry
+### What consumers meet at the format 2 release
+
+Three changes to `fsm.New` on the object backend, now certain:
+
+- It sends requests, so it takes at least a round trip.
+- It can fail because storage is down or its key is not yet in effect. Before, that showed only at
+  the first operation.
+- It can take up to the deadline, 30 s at the defaults, before it fails.
+
+**The lead's reading of `ampbase-io/ampbase`**, which this session has no access to: three
+production call sites of `fsm.New` (`internal/jobs/manager.go:124`,
+`internal/console/rollout_manager.go:150`, `internal/configstore/configstoretest/deploys.go:30`),
+each returning the error to its caller. It pins fsm at a pseudo-version of 2026-11-25; fsm has no
+tags.
+
+What follows for it: move that pin to v0.1.0 and hold it on v0.1.x until the migration. Moved to
+`main` after row 4 instead, it would refuse to start on its existing buckets. That is an outage, not
+a loss of data.
+
+## 10. Tests the implementation will carry
 
 Object backend only, against `fake.S3`: BoltDB has no format. Each control is the rule reverted in
-the editor, the test seen failing, and the rule restored.
+the editor, the test seen failing, and the rule restored. All go through `New` or `newObjectStore`.
+Numbers 1 to 13 and 15 are as in the first revision. 14 is replaced.
 
 | # | Test | Control |
 |---|---|---|
-| 1 | Every "Upgraded" row of §2, asserting the refusal and that nothing was written | Drop the state check; drop the generation check |
+| 1 | Every "`main`" row of §2, asserting the refusal and that nothing was written | Drop the state check; drop the generation check |
 | 2 | An empty body and a body that does not parse | Give `ACTIVE` the enum's zero value; ignore the parse error |
 | 3 | Two workers held at the create on an empty prefix: one record, both start | Treat a refused create as a failure |
 | 4 | A peer initializes between the GET and the LIST: this worker starts | Remove the second GET |
@@ -306,23 +478,56 @@ the editor, the test seen failing, and the rule restored.
 | 7 | One object anywhere under the prefix, for each known sub-prefix and an unknown one: never initialized, and the message names it | Create without the emptiness check |
 | 8 | Objects at `fsm-probe/` and `fsm-bench/`: `fsm/` still initializes | List without the trailing slash |
 | 9 | An empty page marked truncated: refuses with E | Look only at the keys |
-| 10 | GET fails; LIST fails; storage never answers: E, within the deadline | Treat a failed GET as absent; treat a failed LIST as empty; remove the deadline |
-| 11 | A refused start leaves no goroutine and no object | Start the archive loop before the check |
+| 10 | GET fails; LIST fails; storage never answers: `New` returns E, within the deadline | Treat a failed GET as absent; treat a failed LIST as empty; remove the deadline |
+| 11 | A refused `New` leaves no archive loop and no object | Start the archive loop before the check |
 | 12 | The record is created conditionally, and all requests are leader-routed | Create unconditionally; drop the routing option from the LIST |
-| 13 | Request counts for each row of §7 | Always list |
-| 14 | `New` on today's store sends no request, with a record present and absent | Call the check from today's constructor |
+| 13 | Request counts for each `main` row of §9 | Always list |
+| 14 | **Replaced.** A prefix written by a real format 1 store, runs finished and unfinished: `New` refuses with A and changes nothing | Skip the check |
 | 15 | An object lands between the LIST and the PUT: the worker starts. Pins the known gap in §3 | None: it records a limitation, not a rule |
+| 16 | A second manager on the same prefix starts, resumes the first's runs, and leaves one record | Treat a present record as a failure |
+| 17 | A record with another development generation, and one with 2, are refused by a development build | Accept any generation from 1001 up |
+| 18 | `errors.Is(err, ErrStorageFormat)` holds for A to D and not for E | Wrap E as well |
+| v1 | On `release/v0.1`, if decision 1 is accepted: any object at `format` refuses; none starts; a failed read starts and logs | Skip the check; treat a failed read as a refusal |
 
 - **Test 12's first control proves the fake's guard, not test 3.** The fake answers an
   unconditional PUT at `format` with 400 and fails the test itself (`s3.go:294`). That is the RFC's
   "create unconditionally" control, and it holds, but it cannot also show that test 3 detects a
   second write. Test 5's control covers that side.
+- Test 14 cannot get its prefix from `main`, whose store now writes a record first. Until §8's
+  nested module exists, it uses a small set of objects dumped from v0.1.0.
 - Test 9 needs a doctored LIST answer, and test 10 a failed one; a transport wrapper on the client
   does both. `Hold` serves tests 3, 4 and the silent half of 10, and `SetPrePut` tests 5 and 15.
-- The RFC lists fake features needed first (paging, denied deletes, held requests) and the guard
-  for unconditional writes. All are on `main`.
+- The same PR fixes §6's four assertions.
 
-## 9. Not checked, and open decisions
+## 11. Open decisions, and what was not checked
+
+### Decisions for JP
+
+Numbers 2 to 7 are the same questions as in the first revision, with the same recommendations.
+
+| # | Question | Recommendation |
+|---|---|---|
+| 1 | **Changed.** Does v0.1.x do anything about the record? (§5) | **Yes: refuse to start if it exists; start as today if it cannot be read.** In v0.1.0 if that does not delay it. I recommended "nothing" before |
+| 2 | Accept the second GET after a non-empty LIST, and amend the RFC's table? (§3) | **Yes.** Without it a fresh fleet's first deploy can refuse at random |
+| 3 | Accept that initialization is safe only with no format 1 process able to write, and state it in the RFC and the release runbook, for empty prefixes too? (§3) | **Yes.** No check can replace it |
+| 4 | Bound the start-up check, and by how much? (§4) | **Yes**, by `max(leaseReleaseTimeout, leaseTimeout)`: 30 s at the defaults |
+| 5 | Should first use of a fresh bucket need the probe's approval? | **In the runbook, not in code.** The library cannot see an approval, and small or single-region deployments may not run the probe |
+| 6 | How is a mistaken record removed? | **By an operator with an administrative key, every worker stopped, after confirming nothing format 2 is under the prefix.** Written in row 11's runbook; no command |
+| 7 | Exempt the probe's leftovers from the emptiness check? (§3) | **No.** Name the key in the refusal and order the steps in the runbook |
+| 8 | **New.** How is a bucket made by unreleased `main` kept from passing as format 2? (§7) | **A development generation from 1001, raised by every layout change; 2 reserved for the release** |
+| 9 | **New.** Tag `main` with a v0.2.0 pre-release right after the v0.1.0 branch point? (§7) | **Yes**, so `go get -u` cannot move a `main` user to v0.1.x |
+| 10 | **New.** Export `ErrStorageFormat` from row 4? (§2) | **Yes.** `New` is public and now has a permanent failure and a retryable one |
+
+### To confirm about the direction itself
+
+The direction reached this note through the lead. These follow from it and were not said:
+
+- From row 4 until the format 2 release, **no release can be cut from `main` for a format 1 user**.
+  Any feature or fix one needs goes to `release/v0.1`, and usually to `main` as well.
+- "Or more if needed" cannot mean a release from `main` partway through. The layout would not be
+  final, and a bucket made by it could not be carried forward.
+- Row 4 starts before the RFC is formally approved (reference, line 1291).
+- Whether PR 54 is wanted in v0.1.0, since `main` stops being format 1 after the tag.
 
 ### Where the RFC is silent, or the text and the code disagree
 
@@ -334,28 +539,16 @@ the editor, the test seen failing, and the rule restored.
 | A start-up deadline | Silent. The error "is returned to the supervisor", but with no deadline there may be none |
 | Approval of a fresh bucket | Silent. A migrated bucket needs the probe's approval before `ACTIVE`; a fresh one is made `ACTIVE` by the first worker with no such gate |
 | Removing a record made by mistake | Silent. "Never deleted" leaves an operator no stated way back |
-| Cross-region LIST | The reference disagrees with itself: measured on 2026-12-21 (line 945), "still unmeasured" (line 1388). The condensed RFC also says unmeasured |
-
-### Decisions for JP
-
-| # | Question | Recommendation |
-|---|---|---|
-| 1 | Does a format 1 release read, or write, the record before row 12? (§5) | **No**, as the RFC has it. If the second option is wanted, decide early: it helps only binaries deployed before the cutover |
-| 2 | Accept the second GET after a non-empty LIST, and amend the RFC's table? | **Yes.** Without it a fresh fleet's first deploy can refuse at random |
-| 3 | Accept that initialization is safe only with no format 1 process able to write, and state it in the RFC and the row 12 runbook, for empty prefixes too? | **Yes.** No check can replace it |
-| 4 | Bound the start-up check, and by how much? | **Yes**, by `max(leaseReleaseTimeout, leaseTimeout)`: 30 s at the defaults |
-| 5 | Should first use of a fresh bucket need the probe's approval? | **Required in the runbook, not enforced in code.** The library cannot see an approval, and small or single-region deployments may not run the probe |
-| 6 | How is a mistaken record removed? | **By an operator with an administrative key, every worker stopped, after confirming nothing format 2 is under the prefix.** Written in row 11's runbook; no command |
-| 7 | Exempt the probe's leftovers from the emptiness check? | **No.** Name the key in the refusal and order the steps in the runbook |
-
-For the lead rather than JP: when the request helpers move out of `objectStore`, given PR 54 and
-PR 64 (§5).
+| Cross-region LIST | The reference disagrees with itself: lines 945 and 1388 |
 
 ### Not checked
 
 - Anything on a real bucket: the check's latency, how the provider answers simultaneous creates of
-  this key, what it answers for a missing bucket, and an empty page marked truncated.
-- That today's worker and a format 2 worker refuse each other's locks. Format 2's lock does not
+  this key, what it answers for a missing bucket, an empty page marked truncated, and the benchmarks
+  with the check in place.
+- What rows 5 to 9 will break in the existing tests. §6 measures row 4 alone.
+- Consumers' own tests against `fsmtest`. The reading of ampbase is the lead's.
+- That a format 1 worker and a format 2 worker refuse each other's locks. Format 2's lock does not
   exist yet; this rests on the RFC and on `lockOwner` (`objstore_store.go:248`).
-- That the SDK's client never times out by itself. Read in its source, not provoked.
-- Consumers' handling of an error from `New`. `ampbase-io/ampbase` was not read.
+- That a nested module can import v0.1.0 beside `main` as §8 needs. By reasoning; there is no tag to
+  try it with.
