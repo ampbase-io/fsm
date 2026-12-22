@@ -2,6 +2,7 @@ package fsm
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"slices"
 	"testing"
@@ -284,8 +285,9 @@ func TestLostRosterIsLostAdmissions(t *testing.T) {
 	}
 }
 
-// TestReadmissionMeetsFinish crosses a re-admission with the run's FINISH in each order there is.
-// The finished run never keeps a slot.
+// TestReadmissionMeetsFinish crosses a re-admission with the run's FINISH in each order there is,
+// its goroutine returning at once or only after the re-admission is over. Once both are done the
+// finished run has no slot.
 func TestReadmissionMeetsFinish(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
@@ -319,24 +321,78 @@ func TestReadmissionMeetsFinish(t *testing.T) {
 			})
 		}},
 	} {
+		for _, returned := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s/returned=%t", tc.name, returned), func(t *testing.T) {
+				t.Parallel()
+				h := newNodeHarness(t)
+				run := h.admitted("finishing")
+				h.rewriteRoster(evict)
+				finished := false
+				tc.cross(h, run, func() {
+					finished = true
+					if err := appendFinished(h.self, run); err != nil {
+						t.Errorf("FINISH: %v", err)
+					}
+					if returned {
+						h.self.endExecution(run.token)
+					}
+				})
+				h.self.heartbeatQueues(ctx)
+				if !finished {
+					t.Fatal("the run never finished")
+				}
+				if !returned {
+					h.self.endExecution(run.token)
+				}
+				if jobs := h.roster(); len(jobs) != 0 {
+					t.Errorf("the finished run keeps a slot: %v", jobs)
+				}
+			})
+		}
+	}
+}
+
+// TestReadmissionMeetsLostLease loses the node's registration while a run it is executing is being
+// admitted again. The run may still be executing, so the entry stands until its goroutine returns,
+// and goes then: neither is another run let in beside it, nor the slot left to go stale.
+func TestReadmissionMeetsLostLease(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name  string
+		cross func(lose func()) func(*http.Request, sender) (*http.Response, error)
+	}{
+		{name: "before the write lands", cross: after},
+		{name: "once it has landed", cross: func(lose func()) func(*http.Request, sender) (*http.Response, error) {
+			return func(req *http.Request, send sender) (*http.Response, error) {
+				resp, err := send(req)
+				lose()
+				return resp, err
+			}
+		}},
+		{name: "its answer lost as well", cross: func(lose func()) func(*http.Request, sender) (*http.Response, error) {
+			return func(req *http.Request, send sender) (*http.Response, error) {
+				lose()
+				return losesAnswer(unanswered)(req, send)
+			}
+		}},
+	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			h := newNodeHarness(t)
-			run := h.admitted("finishing")
+			run := h.admitted("lost")
 			h.rewriteRoster(evict)
-			finished := false
-			tc.cross(h, run, func() {
-				finished = true
-				if err := appendFinished(h.self, run); err != nil {
-					t.Errorf("FINISH: %v", err)
-				}
-			})
-			h.self.heartbeatQueues(ctx)
-			if !finished {
-				t.Fatal("the run never finished")
+			h.next(putRoster, tc.cross(func() { h.self.loseRegistration() }))
+
+			h.self.heartbeatQueues(context.Background())
+			if got := slot(h.self, run.StartVersion); got != leaseUnwinding {
+				t.Fatalf("the slot is %v, want it unwinding", got)
 			}
+			if jobs := h.roster(); len(jobs) != 1 {
+				t.Errorf("the roster has %v while the run may still be executing, want its entry", jobs)
+			}
+			h.self.endExecution(run.token)
 			if jobs := h.roster(); len(jobs) != 0 {
-				t.Errorf("the finished run keeps a slot: %v", jobs)
+				t.Errorf("the run's goroutine returned, and it keeps a slot: %v", jobs)
 			}
 		})
 	}

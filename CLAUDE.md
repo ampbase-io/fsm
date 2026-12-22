@@ -166,9 +166,10 @@ backend's distributed-execution design is the active work.
   successor's entry, the same node's included. A heartbeat adds nothing: a held run whose entry is
   gone is counted and asks for a new admission (`readmit`), within capacity, and executes without one
   meanwhile. `readmit` asks whether the lease is held on every attempt and again after its write,
-  because a FINISH that read the roster first found nothing to remove. Every queue is renewed
-  before any run is admitted again. A lost lease keeps its entry until the run's goroutine returns
-  (`leaveLost`). A reclaim spares the entries of runs this node holds. The entries of a crashed
+  because a FINISH that read the roster first found nothing to remove; a lease gone by then leaves
+  the entry to the run's goroutine if that has yet to return. So a release forgets only an identity
+  it took off the roster. Every queue is renewed before any run is admitted again. A lost lease
+  keeps its entry until the run's goroutine returns (`leaveLost`). A reclaim spares the entries of runs this node holds. The entries of a crashed
   process stand until they are stale, for the same node id's next process too.
 - `objstore_node.go` — the node's registration: `register`, the renewal goroutine (`maintain`,
   apart from the coordination loop, which a claim pass can hold up), `fence`/`judge` for a peer's
