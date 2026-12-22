@@ -682,9 +682,11 @@ func (s *objectStore) commitFinish(ctx context.Context, run Run, token *acquisit
 		if m.CompletedAt == 0 {
 			m.CompletedAt = time.Now().Unix()
 		}
-		// LatestResponse is not set here: the last transition's COMPLETE already materialized it
-		// (appendMidRun), so RunResult reads it from the terminal manifest, race-free and
-		// cross-node. The FINISH event still carries that same response for the history record.
+		// The last COMPLETE may have failed to record its response here, which a run survives, so
+		// the FINISH has the last word on what RunResult answers.
+		if event.GetResponse() != nil {
+			m.LatestResponse = event.GetResponse()
+		}
 		if run.fsmErr.Err != nil {
 			recordOutcome(m, event)
 		}
@@ -734,7 +736,9 @@ func (s *objectStore) reconcileFinish(ctx context.Context, run Run, token *acqui
 	defer cancel()
 
 	settled, began := s.settledAfter(ctx, run, token)
-	won := settled != nil && string(settled.GetEndEventKey()) == eventKey
+	// A compact record names the winning event too, but the winner's cleanup is long done by then
+	// and cannot be repeated from a record without the run's resource, options and transitions.
+	won := settled != nil && !manifestArchived(settled) && string(settled.GetEndEventKey()) == eventKey
 	switch {
 	case began && won:
 		s.advance(token, releaseEnded)
@@ -881,6 +885,13 @@ func historyFromManifest(m *fsmv1.RunManifest, finishEvent *fsmv1.StateEvent) *f
 // progress.
 func manifestTerminal(m *fsmv1.RunManifest) bool {
 	return m.GetStatus() == fsmv1.RunState_RUN_STATE_COMPLETE || m.GetStatus() == fsmv1.RunState_RUN_STATE_ARCHIVED
+}
+
+// manifestArchived reports whether the manifest is an archived run's compact record: its identity,
+// lock options, outcome and end event key, and nothing else. The record is written once the run's
+// history is durable, so whatever it leaves out is in history or nowhere.
+func manifestArchived(m *fsmv1.RunManifest) bool {
+	return m.GetStatus() == fsmv1.RunState_RUN_STATE_ARCHIVED
 }
 
 // admissionQueue returns the queue whose cluster-wide capacity gates this run, or "" when the run
@@ -1337,7 +1348,7 @@ func (s *objectStore) terminalHistory(ctx context.Context, runVersion ulid.ULID)
 	case err != nil:
 		return nil, err
 	}
-	if !manifestTerminal(manifest) {
+	if !manifestTerminal(manifest) || manifestArchived(manifest) {
 		return nil, notFound
 	}
 
@@ -1349,8 +1360,8 @@ func (s *objectStore) terminalHistory(ctx context.Context, runVersion ulid.ULID)
 }
 
 // RunResult returns the run's marshaled response. It reads the terminal manifest, whose
-// LatestResponse the last completed transition materialized — durable and cross-node the moment
-// WaitRun returns. A manifest already archived away falls back to the history record.
+// LatestResponse the FINISH settled — durable and cross-node the moment WaitRun returns. An
+// archived run's is in its history record.
 func (s *objectStore) RunResult(ctx context.Context, runVersion ulid.ULID) ([]byte, error) {
 	switch manifest, _, err := s.getManifest(ctx, runVersion); {
 	case errors.Is(err, ErrFsmNotFound):
@@ -1358,8 +1369,28 @@ func (s *objectStore) RunResult(ctx context.Context, runVersion ulid.ULID) ([]by
 		return responseFromHistory(s.History(ctx, runVersion))
 	case err != nil:
 		return nil, err
+	case manifestArchived(manifest):
+		return responseFromHistory(s.readHistory(ctx, runVersion))
 	default:
 		return manifest.GetLatestResponse(), nil
+	}
+}
+
+// recordedOutcome reads a finished run's outcome off its manifest, which holds it for as long as
+// the manifest or its compact record is there; history is the operator's to expire.
+func (s *objectStore) recordedOutcome(ctx context.Context, runVersion ulid.ULID) (RunErr, error) {
+	// What this process finished itself it knows for longer than storage may, as WaitRun does.
+	if runErr, state := s.localFinish(runVersion); state == finishDone {
+		return runErr, nil
+	}
+
+	switch manifest, _, err := s.getManifest(ctx, runVersion); {
+	case errors.Is(err, ErrFsmNotFound):
+		return historyRunErr(ctx, s, runVersion)
+	case err != nil:
+		return RunErr{}, err
+	default:
+		return recordedRunErr(manifest), nil
 	}
 }
 

@@ -302,8 +302,8 @@ func TestFailedStartIsNotARun(t *testing.T) {
 	if err := s.WaitRun(waitCtx, run.StartVersion); !errors.Is(err, ErrFsmNotFound) {
 		t.Errorf("WaitRun = %v, want ErrFsmNotFound", err)
 	}
-	if result, err := s.RunResult(ctx, run.StartVersion); err != nil || result != nil {
-		t.Errorf("RunResult = %q, %v; want neither a result nor an error", result, err)
+	if result, err := s.RunResult(ctx, run.StartVersion); !errors.Is(err, ErrFsmNotFound) {
+		t.Errorf("RunResult = %q, %v; want ErrFsmNotFound", result, err)
 	}
 	if err := appendStarted(s, &run); err != nil {
 		t.Fatalf("the START sent again: %v", err)
