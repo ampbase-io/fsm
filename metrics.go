@@ -184,6 +184,7 @@ func (i *instruments) cleanupFailure(ctx context.Context, step string) {
 	i.cleanupFailures.Add(ctx, 1, metric.WithAttributes(attrCleanupStep.String(step)))
 }
 
+// violation counts an object found to break the storage protocol, each time it is found.
 func (i *instruments) violation(ctx context.Context, kind string) {
 	i.violations.Add(ctx, 1, metric.WithAttributes(attrViolation.String(kind)))
 }

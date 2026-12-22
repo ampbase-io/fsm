@@ -71,10 +71,14 @@ type Store interface {
 	// WaitRun blocks until the run reaches a terminal state or ctx ends, returning the run's
 	// recorded error (nil on success), or ErrFsmNotFound for a run the backend does not know.
 	WaitRun(ctx context.Context, runVersion ulid.ULID) error
-	// RunResult returns the marshaled W response of a completed run, or nil when it recorded
-	// none. Safe to read the moment WaitRun returns: the object backend answers from the
+	// RunResult returns the last marshaled W response a finished run recorded, whether it succeeded
+	// or halted, nil when it recorded none, or ErrFsmNotFound for a run the backend has no record
+	// of. Safe to read the moment WaitRun returns: the object backend answers from the
 	// terminal manifest, the BoltDB backend from the record written at FINISH.
 	RunResult(ctx context.Context, runVersion ulid.ULID) ([]byte, error)
+	// recordedOutcome returns a finished run's outcome as its record has it, with the state it
+	// halted in, for as long as WaitRun can answer for the run.
+	recordedOutcome(ctx context.Context, runVersion ulid.ULID) (RunErr, error)
 	// ListActive returns every incomplete run the backend knows about.
 	ListActive(ctx context.Context) ([]runSnapshot, error)
 
@@ -194,8 +198,8 @@ type Config struct {
 	// NodeID uniquely identifies this node in the object storage backend's run leases, for
 	// fencing and observability. It is an identity, never a network address; no component
 	// needs a routable address for any other. No two live processes may share one: the later to
-	// start takes it over, and the earlier stops its runs for good (ErrNodeSuperseded). Defaults to "<hostname>-<ulid>". Ignored for
-	// BoltDB.
+	// start takes it over, and the earlier stops its runs for good (ErrNodeSuperseded). New refuses
+	// one whose record's key storage would not take. Defaults to "<hostname>-<ulid>". Ignored for BoltDB.
 	NodeID string
 
 	// EventBus is an optional low-latency transport for run-lifecycle events: it accelerates
@@ -412,8 +416,8 @@ type ActiveSet map[ActiveKey]fsmv1.RunState
 //
 // On the object storage backend a state of RUN_STATE_UNSPECIFIED is a start under way, or one that
 // failed part way. It holds the resource, so another start is refused, but there is no run to wait
-// for and there may never be: until there is, Wait on its version returns ErrFsmNotFound at once, and
-// RunResult nil, as for any version not known.
+// for and there may never be: until there is, Wait and RunResult on its version return
+// ErrFsmNotFound at once, as for any version not known.
 func (m *Manager) Active(ctx context.Context, id string) (ActiveSet, error) {
 	active := ActiveSet{}
 	for _, typeName := range m.registeredTypes() {
@@ -752,8 +756,11 @@ func (m *Manager) History(ctx context.Context, version ulid.ULID) (*fsmv1.Histor
 	return m.store.History(ctx, version)
 }
 
-// RunResult returns the marshaled W response of a completed run, or nil when the run recorded
-// none (an error before any transition produced a result). The bytes are opaque — a client
+// RunResult returns the marshaled W response of a finished run, or nil when the run recorded none
+// (an error before any transition produced a result). It is the last response a transition
+// supplied, whether the run then succeeded or halted; one returned together with the error that
+// halts the run is not recorded. It is ErrFsmNotFound for a run that never existed, or whose history
+// has expired: neither can say what the run recorded. Wait says which way the run ended. The bytes are opaque — a client
 // decodes them with the same response codec the FSM was registered with.
 func (m *Manager) RunResult(ctx context.Context, version ulid.ULID) ([]byte, error) {
 	return m.store.RunResult(ctx, version)

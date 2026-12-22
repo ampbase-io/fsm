@@ -266,14 +266,15 @@ down, with `unavailable`, and another worker can take the same request. The reco
 under `nodes/` and `nodes-epoch`, and no S3 lifecycle rule may expire them: with `nodes-epoch` gone,
 a node whose own record is not there does not start. `fsm.object_storage.violations` counts objects
 no version of the library writes, which it leaves alone for an operator. A run whose manifest is
-one, under kind `ownership`, is stopped with `fsm.ErrLeaseLost` by the node executing it, and no
+one is stopped with `fsm.ErrLeaseLost` by the node executing it, and no
 node takes it until the object is repaired: until then it stays active, waits on it do not end, a
 cancel is not applied, and a run that holds its id goes on holding it.
 
 An id's finished runs, and a parent's finished children, are listed from the objects under
 `runs-by-resource/` and `runs-by-parent/`. The library never deletes them, and no S3 lifecycle rule
-may expire them. An id whose key there would exceed S3's 1,024 bytes is refused by `Start` with
-`fsm.ErrIDTooLong`; trying again with the same id is refused again.
+may expire them. `Start` refuses a run any of whose keys would exceed S3's 1,024 bytes, over its
+whole life and with the configured prefix counted, with `fsm.ErrIDTooLong`; trying again with the
+same id is refused again.
 
 A run whose persisted request no longer decodes with the registered definition cannot be
 resumed. The node that fails it releases the run and leaves it for ten lease timeouts (five
@@ -412,6 +413,15 @@ On the object backend a run is finished once its manifest says so. What follows 
 lock and cancel sentinel, writing its history record, freeing its queue slot — cannot fail the
 run: a step that fails is logged, counted in `fsm.run.cleanup.failures`, and repaired later by the
 same passes that repair a crash at that point.
+
+`fsm.object_storage.violations` counts objects that break the storage protocol, each time one is
+met, and any count above zero needs an operator. `lock` is a resource lock that does not lead to its
+own run: its key or body does not parse, or the run's manifest does not decode or records another
+type, id, action or version. The library writes no such lock. The claim pass logs it at Error,
+leaves it and claims the other runs; a `Start` on that resource, and a query that reads the lock,
+fail with an error until it is corrected. `ownership` is a manifest whose owner is invalid, or that
+the node running its run finds unusable. `node_liveness` and `epoch_counter` are a record under
+`nodes/` and `nodes-epoch`.
 
 A transition can run for hours, so the duration histograms carry explicit bucket advice up to
 4 h for an SDK with no View. The recommended configuration is a base-2 exponential histogram,

@@ -1539,3 +1539,26 @@ func TestReleaseEndsAtAnInvalidOwner(t *testing.T) {
 		t.Errorf("the slot is %v, want it free", got)
 	}
 }
+
+// TestNodeIDMustFitItsKey: the node's record is the first object a new node writes, so an id storage
+// has no key for is refused before anything is sent, and one that fits exactly registers.
+func TestNodeIDMustFitItsKey(t *testing.T) {
+	t.Parallel()
+	for _, over := range []int{0, 1} {
+		wire := newFormatWire(fake.NewS3(t))
+		cfg := wire.config()
+		room := maxKeyBytes - len((&objectStore{cfg: cfg}).nodeKey(""))
+		// Two of them are escaped, to three bytes each: it is the key that has to fit.
+		id := "//" + strings.Repeat("n", room-6+over)
+		s, err := newObjectStore(context.Background(), slog.New(slog.DiscardHandler), testInstruments(t), cfg, id, nil, nil)
+		if err == nil {
+			s.Close()
+		}
+		if refused := err != nil; refused != (over > 0) {
+			t.Errorf("a key %d over the limit: New = %v", over, err)
+		}
+		if sent := wire.requests(); over > 0 && len(sent) != 0 {
+			t.Errorf("the refused node sent %q", sent)
+		}
+	}
+}
