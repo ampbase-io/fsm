@@ -16,7 +16,7 @@ func TestStaleAcquisition(t *testing.T) {
 			s := newLeaseHarness(t).store("worker", time.Minute)
 			old := startRun(t, s, "stale")
 			releaseAll(t.Context(), s)
-			if _, err := s.claimManifest(t.Context(), old.StartVersion, verdicts{}); err != nil {
+			if _, err := claimVersion(t.Context(), s, old.StartVersion, verdicts{}); err != nil {
 				t.Fatal(err)
 			}
 			before := mustManifest(t, s, old.StartVersion)
@@ -111,7 +111,7 @@ func TestStaleLeaseCleanup(t *testing.T) {
 		t.Fatal("current acquisition no longer held")
 	}
 	s.advance(old, releaseEnded)
-	if _, err := s.claimManifest(t.Context(), run.StartVersion, verdicts{}); !errors.Is(err, errClaimLost) {
+	if _, err := claimVersion(t.Context(), s, run.StartVersion, verdicts{}); !errors.Is(err, errClaimLost) {
 		t.Fatalf("old timer cleared a newer deferral: %v", err)
 	}
 }

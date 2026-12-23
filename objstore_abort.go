@@ -1,6 +1,7 @@
 package fsm
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -132,14 +133,16 @@ func (s *objectStore) finishAbort(ctx context.Context, hold lockHold, record *fs
 	return nil
 }
 
-// checkAbortOf refuses an abort record of another resource than the lock that led to it. The key of a
-// run's lock is compared whole, but it depends on the run's queue options, which no abort knows.
+// checkAbortOf refuses an abort record of another START than the lock that led to it, as checkLock
+// does a manifest. The key of a run's lock is compared whole, but it depends on the run's queue
+// options, which no abort knows.
 func checkAbortOf(hold lockHold, record *fsmv1.RunManifest) error {
-	if record.GetResourceType() == hold.typeName && record.GetResourceId() == hold.id && record.GetAction() == hold.action {
+	if record.GetResourceType() == hold.typeName && record.GetResourceId() == hold.id && record.GetAction() == hold.action &&
+		bytes.Equal(record.GetParent(), optionalVersionBytes(hold.parent)) {
 		return nil
 	}
-	return fmt.Errorf("%w: %s names run %s, aborted as a start of %s/%s/%s", errLockMismatch, hold.key, hold.version,
-		record.GetResourceType(), record.GetResourceId(), record.GetAction())
+	return fmt.Errorf("%w: %s names run %s, aborted as a start of %s/%s/%s under parent %q", errLockMismatch, hold.key, hold.version,
+		record.GetResourceType(), record.GetResourceId(), record.GetAction(), record.GetParent())
 }
 
 // getRun is getManifest for a caller asking after a run: an aborted version never was one.

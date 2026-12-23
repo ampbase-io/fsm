@@ -55,6 +55,22 @@ func mustManifest(t *testing.T, s *objectStore, version ulid.ULID) *fsmv1.RunMan
 	return manifest
 }
 
+// claimVersion claims a run as a claim pass does that found its lock agreeing with its manifest.
+func claimVersion(ctx context.Context, s *objectStore, version ulid.ULID, seen verdicts) (*activeResource, error) {
+	m, _, err := s.getManifest(ctx, version)
+	if err != nil {
+		return nil, err
+	}
+	parent, err := manifestParent(m)
+	if err != nil {
+		return nil, err
+	}
+	hold := lockHold{key: s.lockKey(lockedRun(version, m)), version: version, parent: parent}
+	return s.claimManifest(ctx, lockEntry{lockHold: hold, manifest: m}, seen)
+}
+
+func anyStatus(*fsmv1.RunManifest) bool { return true }
+
 // asymmetricTimings gives the first manager a backend creates a lapsing lease (a heartbeat too slow
 // for it, or none, and no claim loop) and every later manager aggressive claim timings, so the second
 // manager takes over the first's runs. The first has to start its run within its lease; the second's
@@ -442,7 +458,7 @@ func TestShutdownDuringClaimPass(t *testing.T) {
 	if manifest.Status != fsmv1.RunState_RUN_STATE_PENDING {
 		t.Fatalf("expected a pending run, got status=%v", manifest.Status)
 	}
-	if _, err := peer.claimManifest(t.Context(), run.StartVersion, verdicts{}); err != nil {
+	if _, err := claimVersion(t.Context(), peer, run.StartVersion, verdicts{}); err != nil {
 		t.Fatalf("peer could not recover the run: %v", err)
 	}
 }
@@ -1397,7 +1413,7 @@ func TestSetRunningReleasesRunOnFailedWrite(t *testing.T) {
 	if owner := mustManifest(t, a, run.StartVersion).GetOwnerNode(); owner != "" {
 		t.Fatalf("expected the manifest released, still owned by %q", owner)
 	}
-	if _, err := b.claimManifest(context.Background(), run.StartVersion, verdicts{}); err != nil {
+	if _, err := claimVersion(context.Background(), b, run.StartVersion, verdicts{}); err != nil {
 		t.Fatalf("expected a peer to claim the released run, got %v", err)
 	}
 }
@@ -1530,7 +1546,7 @@ func TestDispatchLosesLeaseBeforeResponse(t *testing.T) {
 	var replaced atomic.Bool
 	replace := func() {
 		s.advance(acquisitionFor(run), leaseLost)
-		if _, err := s.claimManifest(t.Context(), run.StartVersion, verdicts{}); err != nil {
+		if _, err := claimVersion(t.Context(), s, run.StartVersion, verdicts{}); err != nil {
 			t.Errorf("reclaim: %v", err)
 		}
 	}
