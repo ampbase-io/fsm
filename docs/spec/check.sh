@@ -48,8 +48,8 @@ queue-progress-runs 1 2 1 2 0 1 false false 0 false 0'
 #
 # name        transitions repeats iterations leases unanswered halts
 resume_holds='
-resume-run    2           2       2          3      2          true
-resume-long   3           2       2          3      2          true
+resume-run      2         2       2          3      2          true
+resume-long     3         2       2          3      2          true
 '
 
 # design is the model's Design, and without the assumptions that are not made, of those in capacity_assumed. The
@@ -66,9 +66,15 @@ capacity_live='
 capacity-progress      F      loop         2 1 0 2 0 0 true  0'
 capacity_assumed='clocks no-pause prompt one-process no-edits loop'
 
+# The same columns, and the transitions whose COMPLETE storage refuses for good. These are of the rule that nothing
+# follows a transition until its end is recorded (#143), which the code compared with does not have.
+resume_recorded='
+resume-recorded 2         2       2          3      2          true  -
+resume-refused  2         2       2          3      1          true  1'
+
 pull_request='ownership resource
   queue-node queue-pair queue-exclusive queue-progress-node queue-progress-runs
-  resume-run resume-long
+  resume-run resume-long resume-recorded resume-refused
   capacity-registration capacity-restart capacity-margin capacity-follow capacity-progress'
 
 # Each has to be found by the steps that controls.md gives, and no others.
@@ -145,6 +151,13 @@ wins-by-status            1 - 1 2 0 false FinishedOnce
 unconfirmed-is-lost       1 - 1 2 1 false WinnerIsTold
 '
 
+# The same, of the rule of #143.
+resume_recorded_broken='
+goes-on-unrecorded        1 - 1 1 1 false FinalizersAwaitTheRecord
+goes-on-unrecorded        2 - 1 2 1 false OneRunAgain
+records-again             1 - 1 1 1 false RecordedOnce
+'
+
 # What the protocol does not keep, with no rule broken. The steps are held to controls.md as those above are, so
 # that a change which comes to keep one of them is seen.
 resume_open='
@@ -191,6 +204,7 @@ queue_liveness='NoneIsStarved'
 resume_invariants='TypeOK RecordedOnce RecordedEventExists NoneSkipped NoneRunAgain OncePerExecution RefusalStops
   HaltIsFinal FinishedOnce WinnerIsTold FinishedAfterLast OutcomeIsTheFinishers'
 resume_properties='RecordOnlyGrows'
+recorded_invariants='EveryCompleteIsRecorded FinalizersAwaitTheRecord OneRunAgain'
 
 # D bounds the runs that have begun, and the other two the handlers.
 capacity_invariants='CTypeOK RosterWithinLimit OneEntryPerRun'
@@ -273,7 +287,8 @@ live_config() {
     must "" "${13}"; } >"$work/tlc.cfg"
 }
 
-# resume_config rule <the columns of resume_holds> invariants properties
+# resume_config rule <the columns of resume_holds> invariants properties [<the last column of resume_recorded>],
+# which is given for the rule of #143 alone.
 resume_config() {
   model=resume
   { echo "SPECIFICATION Spec"
@@ -284,6 +299,9 @@ resume_config() {
     echo "  MaxLease = $5"
     echo "  MaxUnanswered = $6"
     echo "  Halts = ${7^^}"
+    [[ -n ${10:-} ]] && echo "  UntilRecorded = TRUE" || echo "  UntilRecorded = FALSE"
+    local refused=${10:-}
+    echo "  TooLarge = {${refused#-}}"
     echo "  Broken = {${1:+\"$1\"}}"
     echo "VIEW State"
     must "$8" "$9"; } >"$work/tlc.cfg"
@@ -429,6 +447,14 @@ while read -r name columns; do
   check_holds "$name" || status=1
 done <<<"$capacity_live"
 
+while read -r name columns; do
+  asked "$name" resume || continue
+  found=yes
+  # shellcheck disable=SC2086
+  resume_config "" ${columns% *} "$resume_invariants $recorded_invariants" "$resume_properties" "${columns##* }"
+  check_holds "$name" || status=1
+done <<<"$resume_recorded"
+
 while read -r rule nodes versions restarts leases unanswered property; do
   [[ -n $rule ]] && { all_of fsm || [[ $wanted == "$rule" ]]; } || continue
   found=yes
@@ -452,12 +478,14 @@ while read -r rule columns; do
   check_broken "$rule" "$property" || status=1
 done <<<"$queue_broken"
 
-# check_resume rule <the columns of resume_holds and the property> [open], where open has no rule broken.
+# check_resume rule <the columns of resume_holds and the property> [open|recorded], where open has no rule broken,
+# and recorded is of the rule of #143.
 check_resume() {
-  local rule=$1 property=$8 invariant="" action="" break=$1
+  local rule=$1 property=$8 invariant="" action="" break=$1 refused=""
   [[ ${9:-} != open ]] || break=""
+  [[ ${9:-} != recorded ]] || refused=-
   if [[ " $resume_properties " == *" $property "* ]]; then action=$property; else invariant=$property; fi
-  resume_config "$break" "${@:2:6}" "$invariant" "$action"
+  resume_config "$break" "${@:2:6}" "$invariant" "$action" "$refused"
   check_broken "$rule" "$property"
 }
 
@@ -467,6 +495,13 @@ while read -r rule columns; do
   # shellcheck disable=SC2086
   check_resume "$rule" $columns || status=1
 done <<<"$resume_broken"
+
+while read -r rule columns; do
+  [[ -n $rule ]] && { all_of resume || [[ $wanted == "$rule" ]]; } || continue
+  found=yes
+  # shellcheck disable=SC2086
+  check_resume "$rule" $columns recorded || status=1
+done <<<"$resume_recorded_broken"
 
 while read -r rule columns; do
   [[ -n $rule ]] && { all_of resume || [[ $wanted == "$rule" ]]; } || continue

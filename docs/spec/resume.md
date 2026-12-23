@@ -24,7 +24,7 @@ found a violation:
 | `resume-run` | 1,019,514 | 30 | 40 s | 4 cores |
 | `resume-long` | 2,775,774 | 33 | 1 min 46 s | the same |
 
-A pull request runs both. Nothing is said beyond these bounds.
+A pull request runs both, and the two of *The rule of #143*. Nothing is said beyond these bounds.
 
 ## What is checked
 
@@ -51,6 +51,33 @@ change comes to keep them:
 - **`events/` may hold the same COMPLETE twice** (`orphan-event`). `appendMidRun` writes the event and then asks the
   manifest whose the run is. An owner that lost the run may leave an event that no manifest took in. Nothing resumes
   from `events/`, so no run is changed by it.
+
+## The rule of #143
+
+#143 is to hold a run until the end of its transition is recorded: no next transition, iteration, finalizer or FINISH
+before that. It is not in the code compared here. The model has it as a switch, `UntilRecorded`, checked in two
+configurations of its own:
+
+| Configuration | Transitions | Repeated | Lease epochs | Unanswered writes | Also | Distinct states | Time, 4 cores |
+|---|---|---|---|---|---|---|---|
+| `resume-recorded` | 2 | the second, twice | 3 | 2 | | 395,597 | 10 s |
+| `resume-refused` | 2 | the second, twice | 3 | 1 | storage refuses the COMPLETE of the first for good | 3,789 | 1 s |
+
+**The rule does what it is for, within those bounds.** Everything in the table above holds with it, and so do three more:
+
+| Property | Says |
+|---|---|
+| `EveryCompleteIsRecorded` | A run that succeeded has the COMPLETE of every transition |
+| `FinalizersAwaitTheRecord` | No finalizer runs before the end of every body that the execution ran is recorded |
+| `OneRunAgain` | An execution runs again at most one body that an earlier one had run, or one iteration |
+
+An append is sent again under the same key, and does nothing if the manifest names its event already. A cancel waits
+for the record. An event that storage refuses for good has the run given back, or a CANCEL recorded in its place if the
+run is canceled. The next owner comes to the same transition and the same refusal: nothing in the rule ends that.
+**`events/` may still hold a COMPLETE twice.**
+
+When the rule is merged, `UntilRecorded` becomes what the code does, `unconfirmed-complete` goes, and the section above
+and the one below are changed to say so.
 
 ## How often a body can run
 

@@ -945,6 +945,46 @@ back (`reconcileFinish` without its release).
 | `Reconcile 1` | `reconcileFinish` | the manifest does not name it, and execution 1 reports that it lost |
 | `Land FINISH 1` | storage | the flip arrives. Its FINISH is the outcome, and nobody cleans up after it |
 
+## goes-on-unrecorded: FinalizersAwaitTheRecord
+
+**Of the rule of #143, which is not in the code compared.** `canceller` goes on when an append is not
+confirmed, as it does now.
+
+| Step | In the code | |
+|---|---|---|
+| `Claim 1` | `claimReserved`, `resumeOne` | execution 1 begins |
+| `Body 1 1 0` | `execute` | execution 1 runs T1 |
+| `PutEventFails 1 1 0` | `appendMidRun`, its PUT | storage fails, and the finalizers are next, with no COMPLETE of T1 |
+
+## goes-on-unrecorded: OneRunAgain
+
+The same: a taker runs two transitions again, and not only the one that was in progress.
+
+| Step | In the code | |
+|---|---|---|
+| `Claim 1` | `claimReserved`, `resumeOne` | execution 1 begins |
+| `Claim 2` | `claimReserved`, `resumeOne` | another node takes the run. Execution 1 does not know |
+| `Body 1 1 0` | `execute` | execution 1 runs T1 |
+| `PutEventFails 1 1 0` | `appendMidRun`, its PUT | storage fails, and execution 1 goes on without being refused |
+| `Body 1 2 0` | `execute` | it runs T2 |
+| `Body 2 1 0` | `execute` | execution 2 runs T1 again |
+| `PutEvent 2 1 0` | `appendMidRun`, its PUT | its event is written |
+| `Record 2 1 0` | `appendMidRun`, the CAS | the manifest has it |
+| `Body 2 2 0` | `execute` | and T2 |
+
+## records-again: RecordedOnce
+
+**Of the same rule.** An append that is sent again does not ask whether the manifest names its event already.
+
+| Step | In the code | |
+|---|---|---|
+| `Claim 1` | `claimReserved`, `resumeOne` | execution 1 begins |
+| `Body 1 1 0` | `execute` | execution 1 runs T1 |
+| `PutEvent 1 1 0` | `appendMidRun`, its PUT | its event is written |
+| `RecordUnanswered 1 1 0` | `appendMidRun`, the CAS | the write is sent, and its answer is lost |
+| `Land COMPLETE 1` | storage | it arrives |
+| `Record 1 1 0` | `appendMidRun`, the CAS | execution 1 sends it again, and the COMPLETE of T1 is taken in a second time |
+
 ## unconfirmed-complete: EveryCompleteIsRecorded
 
 **No rule is broken here: this is what the code does.** `canceller` goes on when storage fails to record a
