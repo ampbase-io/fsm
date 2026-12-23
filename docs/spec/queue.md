@@ -14,20 +14,36 @@ that module's actions, used as they are, with what they do to the queue beside t
 
 ## What was run
 
-Every bound is small, and nothing is said beyond it. All have a queue of one place, and lease epochs up to 2.
+Every bound is small, and nothing is said beyond it. All have two nodes but `queue-progress-runs`, and a queue of
+one place.
 
-| Configuration | Nodes | Versions | Nodes that register twice | Unanswered writes | Also |
-|---|---|---|---|---|---|
-@BOUNDS@
+| Configuration | Nodes | Versions | Nodes that register twice | Highest lease epoch | Unanswered writes | Also |
+|---|---|---|---|---|---|---|
+| `queue-node` | 2 | 1 | 1 | 2 | 1 | late heartbeats, cancels, superseded, generation |
+| `queue-pair` | 2 | 2 | none | 1 | none | late heartbeats, cancels |
+| `queue-exclusive` | 2 | 2, both exclusive | none | 1 | 1 | late heartbeats, cancels |
+| `queue-progress-node` | 2 | 1 | 1 | 2 | none | checked for liveness alone |
+| `queue-progress-runs` | 1 | 2 | 1 | 2 | none | checked for liveness alone |
+| `queue-shared` | 2 | 2 | none | 1 | 1 | late heartbeats, cancels |
+| `queue-takeover` | 2 | 2 | none | 2 | none | late heartbeats |
+| `queue-wide` | 2 | 2 | 1 | 2 | 1 | late heartbeats, cancels |
 
 *Late heartbeats* let the entry of a run that a live node holds be taken for stale. *Superseded* lets another process
 register a node's id. *Generation* lets a manifest become one of another storage generation.
 
-Run to their end on 23 December 2026, and none found a violation:
+A pull request runs the first five. Six have been run to their end, on 23 December 2026, and none found a violation:
 
 | Configuration | Distinct states | Depth | Time | On |
 |---|---|---|---|---|
-@RESULTS@
+| `queue-node` | 6,708,482 | 44 | 3 min 35 s | 4 cores |
+| `queue-pair` | 439,155 | 37 | 25 s | the same |
+| `queue-exclusive` | 1,262,086 | 41 | 1 min 15 s | the same |
+| `queue-progress-node` | 156,188 | 38 | 20 s | the same |
+| `queue-progress-runs` | 384,099 | 49 | 40 s | the same |
+| `queue-shared` | 6,622,928 | 41 | 7 min, with other work running | the same |
+
+`queue-takeover` and `queue-wide` have not been run to their end yet. Every state of `queue-shared` and
+`queue-takeover` is one of `queue-wide`. They are for a nightly run.
 
 ## What is checked
 
@@ -54,11 +70,12 @@ Run to their end on 23 December 2026, and none found a violation:
 
 A registration is *dead* once its record is fenced or replaced, as in `fsm.tla`. A lapse alone does not make it so.
 
-**The limit is on admissions. Execution can exceed it, in two ways that the model shows and the code allows:**
+**The limit is on admissions. Execution can exceed it, in two ways that the model shows and the code has.** Both are
+stated here as found. What the queue is to promise has not been decided.
 
 1. **A heartbeat is late.** The roster's heartbeats and the node's renewal are separate, so the entry of a live
-   node's run can be taken for stale. The run goes on, and another is admitted beside it. That is the soft limit
-   stated at `reclaimStaleJobs` and in the reference (*Queues*).
+   node's run can be taken for stale. The run goes on, and another is admitted beside it. The comment at
+   `reclaimStaleJobs` and the reference (*Queues*) call capacity a soft limit for this.
 2. **A handler is slow to return.** Only the entries of held leases are refreshed (`renewAdmissions`). Once a lease
    is lost its entry ages, and a handler that takes longer than the lease timeout to return loses its place while
    it is still at work.
