@@ -218,7 +218,8 @@ backend's distributed-execution design is the active work.
   (`lapse`: at `registration.until`, a tenth of the lease before peers may fence it, on the monotonic
   clock from the sending of the last acknowledged renewal; the next registration then waits, tick by
   tick, while a run is still returning and the record still keeps peers off, or for one admitted to a
-  queue until its drain time is over whatever the record says, `errRunsReturning`: a
+  queue until its drain time is over whatever the record says (a missing one is restored meanwhile,
+  `awaitRuns`), `errRunsReturning`, and the last run to return wakes it: a
   later epoch is a death, so peers would take the run, or its slot, at once), the renewal goroutine (`maintain`,
   apart from the coordination loop, which a claim pass can hold up), `fence`/`judge` for a peer's
   death, and `handOver` at Close. `registration` and `retired` live under `leaseMu` with the slots:

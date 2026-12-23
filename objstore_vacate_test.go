@@ -372,6 +372,71 @@ func TestRegistrationWaitsForQueuedRuns(t *testing.T) {
 	}
 }
 
+// TestWaitingNodeRestoresItsRecord: while a queued run keeps a node from registering, a record found
+// missing or below its epoch is written again, or a process that ended meanwhile would leave a node no
+// peer can fence, and runs no peer can take.
+func TestWaitingNodeRestoresItsRecord(t *testing.T) {
+	t.Parallel()
+	const node = "fsm/nodes/self"
+	for name, lose := range map[string]func(h *nodeHarness){
+		"missing": func(h *nodeHarness) { h.remove(node) },
+		"at an earlier epoch": func(h *nodeHarness) {
+			h.rewriteNode("self", func(l *fsmv1.NodeLiveness) { l.Epoch = 1 })
+		},
+		"missing, the write unanswered": func(h *nodeHarness) {
+			h.remove(node)
+			h.nth("PUT "+node, 2, losesAnswer(unanswered)) // the first is the renewal, refused
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			h := newNodeHarness(t)
+			h.self = h.open(nil) // for there to be an epoch before its own
+			run := h.admitted("stopping")
+			h.capacity(1)
+			epoch := h.epoch()
+			lose(h)
+			h.self.maintain(context.Background())
+			if h.self.currentRegistration() != nil {
+				t.Fatal("the node registered over its returning run")
+			}
+			record, err := h.peer.readNode(context.Background(), "self")
+			if err != nil || record.live.GetEpoch() != epoch {
+				t.Fatalf("the record is %v (err=%v), want epoch %d", record.live, err, epoch)
+			}
+
+			// The process ends here, and a peer takes the run in its time.
+			h.expires("self", drained)
+			claimed, err := h.peer.claimRuns(context.Background(), []fsmKey{deployKey})
+			if err != nil || len(claimed) != 1 || acquisitionOf(claimed[0].resource.token).version != run.StartVersion {
+				t.Errorf("the peer claimed %v (err=%v), want the run", claimed, err)
+			}
+		})
+	}
+}
+
+// TestLastRunToReturnWakesTheRegistration: a node waiting for its runs refuses every start, so it does
+// not leave the next attempt to a heartbeat once the last of them is back.
+func TestLastRunToReturnWakesTheRegistration(t *testing.T) {
+	t.Parallel()
+	h := newNodeHarness(t)
+	woken := func() bool { return len(h.self.renewSoon) != 0 }
+	h.self.endExecution(h.admitted("before").token)
+	if woken() {
+		t.Error("a run that returned under a standing registration woke the renewal")
+	}
+	first, last := h.admitted("first"), h.admitted("last")
+	loseRegistration(h.self)
+	h.self.endExecution(first.token)
+	if woken() {
+		t.Error("the renewal was woken with a run still returning")
+	}
+	h.self.endExecution(last.token)
+	if !woken() {
+		t.Error("the last run to return did not wake the renewal")
+	}
+}
+
 // givesSlotBack is every path on which a node gives a run's queue slot back. refuse has storage answer no
 // removal from then on.
 var givesSlotBack = map[string]func(h *nodeHarness, refuse func()){

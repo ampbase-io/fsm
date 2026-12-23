@@ -333,6 +333,10 @@ func (s *objectStore) endExecution(f fenceable) {
 	s.advance(token, executionEnded)
 	// After the event, not before: a lease lost in between would be taken for one still held.
 	s.leaveLost(token)
+	if epoch := token.registration.epoch; s.currentRegistration() == nil && !s.returning(epoch) && !s.draining(epoch) {
+		// The last run a new registration waited for.
+		signal(s.renewSoon)
+	}
 }
 
 // leaveLost gives back the queue admission of a lease that ended with nobody to release it. While

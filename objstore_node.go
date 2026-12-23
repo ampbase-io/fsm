@@ -263,7 +263,7 @@ func (s *objectStore) attemptRegistration(ctx context.Context) (nodeRecord, time
 		return nodeRecord{}, time.Time{}, ErrNodeSuperseded
 	case s.draining(held):
 		// Whatever the record says: a later epoch gives those runs' queue slots away at once.
-		return nodeRecord{}, time.Time{}, errRunsReturning
+		return nodeRecord{}, time.Time{}, s.awaitRuns(ctx, found)
 	case epoch == held && mine && !found.live.GetFenced() && !expired(found.live) && s.returning(epoch):
 		// Peers leave those runs alone until the record expires, but take a later epoch for the death
 		// of this one at once.
@@ -281,6 +281,20 @@ func (s *objectStore) attemptRegistration(ctx context.Context) (nodeRecord, time
 		Registrant: s.registrant,
 	}, found.etag)
 	return record, s.reliableUntil(sent), err
+}
+
+// awaitRuns puts a registration off, and first restores a record found missing, or below the epoch this
+// node last held: with none to fence, a process that ended while it waits would leave its runs to nobody.
+func (s *objectStore) awaitRuns(ctx context.Context, found nodeRecord) error {
+	if found.live.GetEpoch() >= s.liveness.live.GetEpoch() {
+		return errRunsReturning
+	}
+	record, err := s.writeNode(ctx, s.node, s.liveness.live, found.etag)
+	if err != nil {
+		return err
+	}
+	s.liveness = record
+	return errRunsReturning
 }
 
 func (s *objectStore) wroteRecord(live *fsmv1.NodeLiveness) bool {
