@@ -320,16 +320,18 @@ func (s *objectStore) beginRegistration(epoch int64, until time.Time) error {
 	return nil
 }
 
-// extendRegistration counts on the current registration until then. One that has lapsed stays so,
-// though the renewal landed: its leases are gone.
-func (s *objectStore) extendRegistration(until time.Time) {
+// extendRegistration counts on the current registration until then, and reports whether it does. One
+// that has lapsed stays so, though the renewal landed: its leases are gone. So does one past its time
+// that its timer has yet to end: which of the two gets the lock first must not decide it.
+func (s *objectStore) extendRegistration(until time.Time) bool {
 	s.leaseMu.Lock()
 	defer s.leaseMu.Unlock()
-	if s.registration == nil {
-		return
+	if s.registration == nil || !time.Now().Before(s.registration.until) {
+		return false
 	}
 	s.registration.until = until
 	s.registration.lapse.Reset(time.Until(until))
+	return true
 }
 
 // lapse ends reg once it has gone unrenewed for as long as the node may count on it. A renewal that
@@ -462,9 +464,10 @@ func signal(ch chan struct{}) {
 	}
 }
 
-// registrationOver reports whether err is an answer, rather than storage's failure to give one.
+// registrationOver reports whether err is an answer, one that came too late included, rather than
+// storage's failure to give one.
 func registrationOver(err error) bool {
-	return errors.Is(err, errNodeDead) || errors.Is(err, ErrNodeSuperseded)
+	return errors.Is(err, errNodeDead) || errors.Is(err, errNodeLapsed) || errors.Is(err, ErrNodeSuperseded)
 }
 
 // refusal is why the store takes no new run: it retired, or is between registrations.
@@ -577,7 +580,8 @@ func (s *objectStore) renewalTimeout() time.Duration {
 }
 
 // renew extends the registration. It reports errNodeDead or ErrNodeSuperseded when the record no
-// longer is this registration's, and any other error when storage did not say.
+// longer is this registration's, errNodeLapsed when the answer came too late to count on, and any
+// other error when storage did not say.
 func (s *objectStore) renew(ctx context.Context) error {
 	sent := time.Now()
 	expiry := s.expiryFrom(sent)
@@ -610,7 +614,9 @@ func (s *objectStore) renew(ctx context.Context) error {
 	if err := backoff.Retry(op, retryBackoff(ctx, maxNodeAttempts)); err != nil {
 		return err
 	}
-	s.extendRegistration(s.reliableUntil(sent))
+	if !s.extendRegistration(s.reliableUntil(sent)) {
+		return errNodeLapsed
+	}
 	return nil
 }
 

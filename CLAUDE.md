@@ -224,7 +224,8 @@ backend's distributed-execution design is the active work.
   never for one run alone**: it takes the registration the news is about, so late news leaves a
   successor alone, and it tells a fenced node, which registers again, from a superseded one, which
   retires. A lapse is ended there too (`errNodeLapsed`), and refused if the registration was renewed
-  as its timer fired. Apart from that only the node's own record says that a registration is over. A manifest or a roster entry
+  as its timer fired. A renewal answered once `until` has passed extends nothing (`extendRegistration`), whether or not
+  the timer has ended the registration yet. Apart from that only the node's own record says that a registration is over. A manifest or a roster entry
   that names another holder of this node's run (`heedOwner`), or a later epoch of this node, is
   evidence: it wakes the renewal (`renewSoon`), which asks the record, and nothing waits for that. A
   re-admission reads the record itself (`checkRegistration`) and acts on it at once. In a test that
