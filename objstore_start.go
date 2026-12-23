@@ -171,6 +171,9 @@ func (s *objectStore) bounded(ctx context.Context, step func(context.Context) er
 // Otherwise the run has since become someone else's, which takes nothing from the START's success:
 // its dispatch here is refused. A finished run's lock may be one this START took again.
 func (s *objectStore) startCommitted(ctx context.Context, a *startAttempt, manifest *fsmv1.RunManifest) {
+	if a.r != nil {
+		s.heedOwner(manifest, a.r)
+	}
 	if manifestTerminal(manifest) {
 		if err := s.bounded(ctx, func(ctx context.Context) error { return s.releaseLock(ctx, a.lockKey, a.run.StartVersion) }); err != nil {
 			s.logger.ErrorContext(ctx, "failed to delete lock of completed run", "error", err, "key", a.lockKey)

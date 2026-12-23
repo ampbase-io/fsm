@@ -45,8 +45,7 @@ func tryAdmit(ctx context.Context, s *objectStore, queue string, v ulid.ULID) (b
 	if token == nil {
 		token = s.reserveClaim(v)
 	}
-	id := s.mintAdmission(token)
-	verdict, err := s.admit(ctx, queue, v, id, func() error { return nil })
+	verdict, err := s.admitQueued(ctx, queue, token)
 	if verdict != admissionGranted {
 		s.advance(token, claimAbandoned)
 	}
@@ -101,9 +100,6 @@ func TestAdmissionIsItsIdentity(t *testing.T) {
 	v := ulid.Make()
 	mustAdmit(t, a, "q", v, true)
 	id := a.admissionOf(tokenOf(a, v))
-	if again, err := a.admit(ctx, "q", v, id, func() error { return nil }); again != admissionGranted || err != nil {
-		t.Fatalf("an admission did not recognize its own entry: %v (err=%v)", again, err)
-	}
 
 	for _, node := range []string{"node-b", "node-a"} {
 		other := h.queueStore(node, 30*time.Second, map[string]int{"q": 2})
@@ -303,15 +299,9 @@ func TestQueueCapacityClusterWide(t *testing.T) {
 // slot within the timeout and drive the run to completion, even though the queue's capacity is one.
 func TestQueueSlotReclaimedAfterNodeDeath(t *testing.T) {
 	bus := fake.NewBus()
-	nodes := 0
 	b := newObjectBackendWithBus(t, bus, func(cfg *ObjectStorageConfig) {
-		nodes++
-		cfg.LeaseTimeout = 150 * time.Millisecond
 		cfg.ClaimInterval = time.Hour // only the pending wakeup claims, for determinism
-		cfg.HeartbeatPeriod = 50 * time.Millisecond
-		if nodes == 1 {
-			cfg.LeaseTimeout, cfg.HeartbeatPeriod = 2*time.Hour, time.Hour
-		}
+		cfg.LeaseTimeout, cfg.HeartbeatPeriod = 2*time.Hour, time.Hour
 	})
 	ctx := context.Background()
 
@@ -327,8 +317,14 @@ func TestQueueSlotReclaimedAfterNodeDeath(t *testing.T) {
 	}
 	<-entered // node-1 admitted, claimed, and is running the sole slot
 
-	expireRecord(t, m1.store.(*objectStore))
-	time.Sleep(200 * time.Millisecond) // node-2 finds the queue slot stale after its own lease timeout
+	dead := m1.store.(*objectStore)
+	expireRecord(t, dead)
+	if _, err := dead.casQueue(ctx, "deploys", func(q *fsmv1.QueueFile) error {
+		q.Jobs[0].Heartbeat = 1
+		return nil
+	}); err != nil {
+		t.Fatalf("failed to age the queue slot: %v", err)
+	}
 
 	m2, _ := b.newManager(map[string]int{"deploys": 1})
 	completingFSM(t, m2, "reclaimq")

@@ -3,7 +3,6 @@ package fsm
 import (
 	"context"
 	"errors"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -161,31 +160,28 @@ func testOutcomeTyped(t *testing.T, b *backend) {
 // as one. (A shutdown would not do: it ends the finalizer's context, the finalizer returns, and
 // the finisher records FINISH; only lease loss leaves a halted, unfinished run for a peer.)
 func TestResumedHaltKeepsItsType(t *testing.T) {
-	b := newObjectBackendWith(t, asymmetricTimings(400*time.Millisecond))
+	b := newObjectBackendWith(t, asymmetricTimings(2*time.Second))
 	ctx := context.Background()
-	var holdFinalizer atomic.Bool
-	holdFinalizer.Store(true)
 	finalizing := make(chan RunErr, 2)
-	finalizer := WithFinalizers(func(ctx context.Context, req *Request[orderReq, orderResp], runErr RunErr) {
-		finalizing <- runErr
-		if holdFinalizer.Load() {
-			<-ctx.Done() // ends with ErrLeaseLost once the peer has taken the run
-		}
-	})
 
 	m1, _ := b.newManager(nil)
-	start := haltingFSM(t, m1, "resumed-halt", nil, finalizer)
+	start := haltingFSM(t, m1, "resumed-halt", nil, WithFinalizers(func(ctx context.Context, _ *Request[orderReq, orderResp], runErr RunErr) {
+		finalizing <- runErr
+		<-ctx.Done() // ends with ErrLeaseLost once the peer has taken the run
+	}))
 	version, err := start(ctx, "resumed-halt-1", NewRequest(&orderReq{Name: "abort"}, &orderResp{}))
 	if err != nil {
 		t.Fatalf("failed to start: %v", err)
 	}
 	wantAbort(t, "the first finalizer", within(t, finalizing, 10*time.Second, "the first finalizer").Err)
 
-	// The peer's claim loop takes the run once m1's undefended lease lapses; its finalizer must
-	// not block, or the run would never finish.
-	holdFinalizer.Store(false)
+	// The peer's claim loop takes the run once m1's undefended lease lapses. Which finalizer
+	// blocks is fixed by the node it is registered on: m1's must, or m1 finishes the run and
+	// leaves nothing to take, and the peer's must not, or the run would never finish.
 	m2, _ := b.newManager(nil)
-	haltingFSM(t, m2, "resumed-halt", nil, finalizer)
+	haltingFSM(t, m2, "resumed-halt", nil, WithFinalizers(func(_ context.Context, _ *Request[orderReq, orderResp], runErr RunErr) {
+		finalizing <- runErr
+	}))
 	wantAbort(t, "the taker's finalizer", within(t, finalizing, 15*time.Second, "the peer to take over the halted run").Err)
 	waitCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()

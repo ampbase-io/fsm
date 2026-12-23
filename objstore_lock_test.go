@@ -191,38 +191,47 @@ func TestStartAdoptsNoOtherRun(t *testing.T) {
 	}
 }
 
-// TestContradictoryLockRunsNoOtherFSM: the same through a Manager. The FSM a contradictory lock is
-// filed under never executes the run it names.
+// TestContradictoryLockRunsNoOtherFSM: the same through a Manager, to the execution. The FSM of the
+// type a contradictory lock is filed under never runs the run it names. That type's locks are scanned
+// first, so its FSM would have the run before the run's own could.
 func TestContradictoryLockRunsNoOtherFSM(t *testing.T) {
 	h := newLeaseHarness(t)
 	s := h.store("submitter", 10*time.Second)
 	run := startQueuedRun(t, s, "good-1", "")
 	wrong := run
-	wrong.Action = "aaa-delete"
+	wrong.TypeName = "gadgetReq"
+	if wrong.TypeName >= run.TypeName {
+		t.Fatalf("type %s is not scanned before %s", wrong.TypeName, run.TypeName)
+	}
 	putLock(t, s, s.lockKey(wrong), run.StartVersion)
 
 	m := h.manager("worker", claimsFast)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	ran := make(chan string, 8)
-	for _, action := range []string{wrong.Action, run.Action} {
-		if _, _, err := m.Register[orderReq, orderResp](action).Start("created", func(context.Context, *Request[orderReq, orderResp]) (*Response[orderResp], error) {
-			ran <- action
-			return nil, nil
-		}).End("done").Build(ctx); err != nil {
-			t.Fatal(err)
-		}
+	if _, _, err := m.Register[gadgetReq, gadgetResp](run.Action).Start("created", func(context.Context, *Request[gadgetReq, gadgetResp]) (*Response[gadgetResp], error) {
+		ran <- wrong.TypeName
+		return nil, nil
+	}).End("done").Build(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := m.Register[orderReq, orderResp](run.Action).Start("created", func(context.Context, *Request[orderReq, orderResp]) (*Response[orderResp], error) {
+		ran <- run.TypeName
+		return nil, nil
+	}).End("done").Build(ctx); err != nil {
+		t.Fatal(err)
 	}
 	if err := m.Wait(ctx, run.StartVersion); err != nil {
 		t.Fatalf("Wait: %v", err)
 	}
-	if got := <-ran; got != run.Action || len(ran) != 0 {
-		t.Errorf("the FSM of action %q ran the run, and %d more; want only that of %q", got, len(ran), run.Action)
+	if got := <-ran; got != run.TypeName || len(ran) != 0 {
+		t.Errorf("the FSM of type %q ran the run, and %d more; want only that of %q", got, len(ran), run.TypeName)
 	}
 }
 
 // TestClaimScanPassesAnUnusableLock: what will read the same again costs a claim scan that lock
-// alone, on its own type and on the ones after it, and is reported and left. The queries refuse it.
+// alone, on its own type and on the ones after it, and is reported and left. It is no failure of the
+// scan, so the next pass begins where this one did. The queries refuse it.
 func TestClaimScanPassesAnUnusableLock(t *testing.T) {
 	t.Parallel()
 	bad := Run{ID: "bad-1", Action: "deploy", TypeName: "orderReq", StartVersion: ulid.Make()}
@@ -233,10 +242,12 @@ func TestClaimScanPassesAnUnusableLock(t *testing.T) {
 	for _, tc := range []struct {
 		name           string
 		lock, manifest []byte
+		spell          func(key string) string // nil for the library's own spelling
 	}{
 		{name: "a manifest that does not decode", lock: version, manifest: []byte{0xff}},
 		{name: "a manifest that names no run", lock: version, manifest: []byte{}},
 		{name: "a lock that names no run", lock: []byte("not a version")},
+		{name: "a key spelled another way", lock: version, spell: func(key string) string { return strings.Replace(key, "/deploy", "/%64eploy", 1) }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -248,7 +259,11 @@ func TestClaimScanPassesAnUnusableLock(t *testing.T) {
 			if err := appendStartedWith(s, &next, &startRecord{Resource: []byte("{}"), Transitions: []string{"created", "done"}, Unowned: true}); err != nil {
 				t.Fatal(err)
 			}
-			seed(t, h.s3, s.lockKey(bad), tc.lock)
+			lockKey := s.lockKey(bad)
+			if tc.spell != nil {
+				lockKey = tc.spell(lockKey)
+			}
+			seed(t, h.s3, lockKey, tc.lock)
 			if tc.manifest != nil {
 				seed(t, h.s3, s.manifestKey(bad.StartVersion), tc.manifest)
 			}
@@ -260,7 +275,10 @@ func TestClaimScanPassesAnUnusableLock(t *testing.T) {
 			if n := lockViolations(t, reader); n != 1 {
 				t.Errorf("%d violations counted, want 1", n)
 			}
-			if objectGone(t, s, s.lockKey(bad)) {
+			if last := s.failedScan.Load(); last != nil {
+				t.Errorf("the next pass begins after type %q, as if its scan had failed", *last)
+			}
+			if objectGone(t, s, lockKey) {
 				t.Error("the claim scan freed the resource of a run it could not read")
 			}
 			if active, err := s.ListActive(ctx); err == nil {

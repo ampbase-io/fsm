@@ -190,6 +190,7 @@ type objectStore struct {
 	registration *registration
 	retired      error
 	lost         chan struct{}
+	renewSoon    chan struct{} // asks for a renewal now, not at the next tick
 
 	// unadmitted is the queues this node last reported runs without an admission in, under leaseMu.
 	unadmitted map[string]struct{}
@@ -261,6 +262,7 @@ func newObjectStore(ctx context.Context, logger *slog.Logger, instruments *instr
 		queues:      maps.Clone(queues),
 		leases:      map[ulid.ULID]lease{},
 		lost:        make(chan struct{}, 1),
+		renewSoon:   make(chan struct{}, 1),
 		registrant:  versionBytes(ulid.Make()),
 		finishes:    map[ulid.ULID]*runFinish{},
 	}
@@ -334,6 +336,36 @@ func escapeSegment(s string) string {
 // unescapeSegment reverses escapeSegment when parsing values back out of listed keys.
 func unescapeSegment(s string) (string, error) {
 	return url.PathUnescape(s)
+}
+
+// A key read from a listing is one of the library's only if parsing it and building it again gives
+// the same key. Another spelling of the same value (a version in lower case, a "/" not escaped the way
+// escapeSegment does) is an object nothing here wrote, and acting on it would be acting on a run by
+// way of an object that is not the run's. So every parser of a listed key reads its segments through
+// these two.
+
+// canonicalVersion parses a key segment that is a version, spelled as the library spells it.
+func canonicalVersion(segment string) (ulid.ULID, error) {
+	version, err := ulid.ParseStrict(segment)
+	if err != nil {
+		return ulid.ULID{}, err
+	}
+	if version.String() != segment {
+		return ulid.ULID{}, fmt.Errorf("%q is not how version %s is written", segment, version)
+	}
+	return version, nil
+}
+
+// canonicalSegment reverses escapeSegment for a segment that escapeSegment wrote.
+func canonicalSegment(segment string) (string, error) {
+	value, err := unescapeSegment(segment)
+	if err != nil {
+		return "", err
+	}
+	if escapeSegment(value) != segment {
+		return "", fmt.Errorf("%q is not how %q is written", segment, value)
+	}
+	return value, nil
 }
 
 // key joins the configured prefix and the given segments verbatim. Caller-supplied segments
@@ -816,7 +848,7 @@ func (s *objectStore) listChildren(ctx context.Context, parent ulid.ULID) ([]uli
 }
 
 // listVersions lists a prefix whose keys are each a run version and nothing more. Any other key
-// fails the listing.
+// fails the listing, and is reported.
 func (s *objectStore) listVersions(ctx context.Context, prefix string) ([]ulid.ULID, error) {
 	keys, err := s.listKeys(ctx, prefix)
 	if err != nil {
@@ -825,8 +857,9 @@ func (s *objectStore) listVersions(ctx context.Context, prefix string) ([]ulid.U
 
 	versions := make([]ulid.ULID, 0, len(keys))
 	for _, key := range keys {
-		version, err := ulid.ParseStrict(strings.TrimPrefix(key, prefix))
+		version, err := canonicalVersion(strings.TrimPrefix(key, prefix))
 		if err != nil {
+			s.reportMalformedKey(ctx, key, err)
 			return nil, fmt.Errorf("malformed key %s: %w", key, err)
 		}
 		versions = append(versions, version)
@@ -834,8 +867,8 @@ func (s *objectStore) listVersions(ctx context.Context, prefix string) ([]ulid.U
 	return versions, nil
 }
 
-// versionFromKey parses a run version (ULID) from the last slash-delimited segment of an object
-// key — the shape of the runs/ and cancel/ prefixes, whose final segment is always a run version.
-func versionFromKey(key string) (ulid.ULID, error) {
-	return ulid.ParseStrict(key[strings.LastIndex(key, "/")+1:])
+// reportMalformedKey logs and counts a listed key that is not one the library writes, which is left
+// as it is.
+func (s *objectStore) reportMalformedKey(ctx context.Context, key string, err error) {
+	s.violation(ctx, violationKey, "a listed key is not one the library writes, leaving it", "error", err, "key", key)
 }

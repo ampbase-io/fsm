@@ -381,12 +381,15 @@ The background archive loop is simplified compared to the BoltDB version. There 
 
 1. List `archive-due/` in key order, which is the order runs fall due in, up to the retention
    threshold, and read the manifest each marker names. The steps below are for a finished run that
-   names the marker. A marker over an archived run, or one finished under another marker, is deleted;
-   over anything else it is kept and counted.
-1. Verify the history object exists and is this run's: its run, end event, outcome and response are
-   the manifest's. If they are not, stop, and leave the run whole. If there is none, write it from the
-   manifest and the FINISH event it names, or, only when that event definitively does not exist,
-   from the manifest alone, marked `reconstructed`. A record that already exists is never replaced.
+   names the marker. A marker over an archived run, or one finished under another marker that is
+   still there, is deleted; over anything else it is kept and counted. So is a marker whose key is not
+   exactly the one its stamp and version give.
+1. Verify the history object exists and is this run's: how the run was started and which event ended it
+   are the manifest's, field for field, and its last event is the FINISH event, field for field. If they
+   are not, stop, and leave the run whole. If there is none, write it from the manifest and the FINISH event it names, or, only when that event definitively does not exist, from
+   the manifest alone, marked `reconstructed`, unless another FINISH event left of the run says it ended
+   differently. For a child, first verify the parent the manifest names by the link or completion entry
+   there. A record that already exists is never replaced.
 1. For a child, verify its `runs-by-parent/` entry the same way, then delete its link under
    `children/`. The links to this run's own children are theirs, and stay.
 1. Delete event objects under `events/<id>/<action>/<run_version>/`, and any signals left under

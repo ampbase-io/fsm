@@ -97,6 +97,9 @@ func (s *objectStore) casQueue(ctx context.Context, name string, mutate func(*fs
 			queue = &fsmv1.QueueFile{Capacity: int32(capacity)}
 		case err != nil:
 			return backoff.Permanent(err)
+		default:
+			// Known whatever becomes of a write, which may not be needed or not be answered.
+			s.instruments.queueDepth(ctx, name, len(queue.GetJobs()))
 		}
 
 		switch mErr := mutate(queue); {
@@ -152,7 +155,8 @@ func (s *objectStore) putRoster(ctx context.Context, key string, body []byte, et
 type admission int
 
 const (
-	admissionFull     admission = iota // no room, or no roster this node can seed
+	admissionUnknown  admission = iota // the roster was not read, or the run may not be admitted
+	admissionFull                      // no room, or no roster this node can seed
 	admissionOccupied                  // another admission of the run is still on the roster
 	admissionGranted
 )
@@ -165,37 +169,52 @@ const (
 // admitted and stays pending for a configured node rather than running ungated (casQueue).
 //
 // Its identity is recorded on token before the roster is written, so an admission whose answer was
-// lost can still be given back.
+// lost can still be given back. The manifest is not asked again here: the claim that follows asks it,
+// and gives the admission back if the run is no longer to be had.
 func (s *objectStore) admitQueued(ctx context.Context, name string, token *acquisition) (admission, error) {
-	return s.admit(ctx, name, token.version, s.mintAdmission(token), func() error { return nil })
+	return s.admit(ctx, name, token, func() error { return nil })
 }
 
-// admit CAS-adds an entry with identity id for version iff there is room and no entry for the run,
-// reclaiming the stale ones it passes. An entry with id is an earlier attempt of this very
+// admit CAS-adds an entry for token's run iff there is room and no entry for the run, reclaiming the
+// stale ones it passes. An entry with the identity it mints is an earlier attempt of this very
 // admission. Any other, a peer's or an earlier acquisition's of this node, is not this one's to
-// use: it goes when its holder removes it, or stale. may is asked on every attempt.
-func (s *objectStore) admit(ctx context.Context, name string, version ulid.ULID, id []byte, may func() error) (admission, error) {
-	verdict := admissionFull
+// use: it goes when its holder removes it, or stale.
+//
+// may is asked on every attempt that would add the entry, after the roster was read, so whatever
+// changes the roster once may has answered has the write refused.
+//
+// With an error, the verdict is what the roster read gave before the request that failed: a refusal
+// stands, and an admission is one whose write may or may not have landed.
+func (s *objectStore) admit(ctx context.Context, name string, token *acquisition, may func() error) (admission, error) {
+	id := versionBytes(ulid.Make())
+	verdict := admissionUnknown
 	roster, err := s.casQueue(ctx, name, func(q *fsmv1.QueueFile) error {
 		// casQueue re-runs this on every CAS retry, against a freshly read roster, so the verdict
 		// is recomputed from scratch: an attempt that appended a job and then lost the write must
 		// not leave the run admitted when the retry finds the race winner holding the last slot.
-		verdict = admissionFull
-		if err := may(); err != nil {
-			return err
-		}
-
+		verdict = admissionUnknown
 		if findAdmission(q, id) != nil {
 			verdict = admissionGranted
 			return errQueueNoChange
 		}
+		// An attempt before this one was refused, or its entry would be here.
+		s.dropAdmission(token, id)
+
 		changed := s.reclaimStaleJobs(q)
 		switch {
-		case findJob(q, version) != nil:
+		case findJob(q, token.version) != nil:
 			verdict = admissionOccupied
-		case len(q.GetJobs()) < int(q.GetCapacity()):
+		case len(q.GetJobs()) >= int(q.GetCapacity()):
+			verdict = admissionFull
+		default:
+			if err := may(); err != nil {
+				return err
+			}
+			if !s.recordAdmission(token, id) {
+				return ErrLeaseLost
+			}
 			q.Jobs = append(q.Jobs, &fsmv1.QueueJob{
-				RunVersion: versionBytes(version),
+				RunVersion: versionBytes(token.version),
 				OwnerNode:  s.node,
 				Heartbeat:  time.Now().UnixMilli(),
 				Admission:  id,
@@ -209,48 +228,85 @@ func (s *objectStore) admit(ctx context.Context, name string, version ulid.ULID,
 		}
 		return nil
 	})
-	if roster == nil {
+	switch {
+	case err != nil:
+		return verdict, err
+	case roster == nil:
 		// None, and none this node can seed: an attempt before it went was refused.
-		return admissionFull, err
+		return admissionFull, nil
+	case verdict == admissionGranted:
+		s.confirmAdmission(token, id)
 	}
-	return verdict, err
+	return verdict, nil
 }
 
-// mintAdmission records a new admission identity on token and returns it.
-func (s *objectStore) mintAdmission(token *acquisition) []byte {
-	id := versionBytes(ulid.Make())
+// recordAdmission notes id on token before the write that adds its entry is sent. It refuses an
+// acquisition that has given its slot up: whoever ended it found no admission to give back.
+func (s *objectStore) recordAdmission(token *acquisition, id []byte) bool {
 	s.leaseMu.Lock()
 	defer s.leaseMu.Unlock()
-	token.admission = id
-	return id
+	if !s.hasSlot(token) {
+		return false
+	}
+	token.admission, token.admitted = id, false
+	return true
 }
 
-// admissionOf returns the identity token was last given, or nil when it has no admission.
+// confirmAdmission notes that id's entry is on the roster, unless token has given it up since.
+func (s *objectStore) confirmAdmission(token *acquisition, id []byte) {
+	s.leaseMu.Lock()
+	defer s.leaseMu.Unlock()
+	if bytes.Equal(token.admission, id) {
+		token.admitted = true
+	}
+}
+
+// admissionOf returns the identity recorded on token, or nil when it has no admission.
 func (s *objectStore) admissionOf(token *acquisition) []byte {
 	s.leaseMu.Lock()
 	defer s.leaseMu.Unlock()
 	return token.admission
 }
 
-// heldAdmissions is the identities of the admissions this node's leases have.
-func (s *objectStore) heldAdmissions() map[string]struct{} {
+// admittedTo reports whether token's entry has been seen on its queue's roster, and not gone since.
+func (s *objectStore) admittedTo(token *acquisition) bool {
 	s.leaseMu.Lock()
 	defer s.leaseMu.Unlock()
-	held := map[string]struct{}{}
-	for _, l := range s.leases {
-		if l.state.held() && l.token.admission != nil {
-			held[string(l.token.admission)] = struct{}{}
-		}
-	}
-	return held
+	return token.admitted
 }
 
-// dropAdmission forgets id once it is known to be on no roster, unless token has a later one.
+// holdsEntry reports whether a roster entry is that of a lease this node holds.
+func (s *objectStore) holdsEntry(job *fsmv1.QueueJob) bool {
+	version, err := ulid.Parse(string(job.GetRunVersion()))
+	if err != nil {
+		return false
+	}
+	s.leaseMu.Lock()
+	defer s.leaseMu.Unlock()
+	l := s.leases[version]
+	return l.state.held() && l.token.admission != nil && bytes.Equal(l.token.admission, job.GetAdmission())
+}
+
+// loseAdmission notes that id's entry is gone from the roster, and reports whether that ended an
+// admission the run had. The identity stays: until the roster is next written, a write that would
+// add the entry may be on its way.
+func (s *objectStore) loseAdmission(token *acquisition, id []byte) bool {
+	s.leaseMu.Lock()
+	defer s.leaseMu.Unlock()
+	if !bytes.Equal(token.admission, id) || !token.admitted {
+		return false
+	}
+	token.admitted = false
+	return true
+}
+
+// dropAdmission forgets id once no entry of it is on the roster or can still land there, unless token
+// has a later one.
 func (s *objectStore) dropAdmission(token *acquisition, id []byte) {
 	s.leaseMu.Lock()
 	defer s.leaseMu.Unlock()
 	if bytes.Equal(token.admission, id) {
-		token.admission = nil
+		token.admission, token.admitted = nil, false
 	}
 }
 
@@ -333,7 +389,7 @@ func (s *objectStore) readmitAll(ctx context.Context, byName map[string][]*acqui
 	deadline := time.Now().Add(s.cfg.heartbeatPeriod())
 	for name, tokens := range byName {
 		for _, token := range tokens {
-			if s.admissionOf(token) != nil {
+			if s.admissionOf(token) != nil || !s.holds(token) {
 				continue
 			}
 			if ctx.Err() != nil || time.Now().After(deadline) {
@@ -349,10 +405,12 @@ func (s *objectStore) readmitAll(ctx context.Context, byName map[string][]*acqui
 // renewAdmissions refreshes the entries of the admissions tokens hold, reclaims the stale ones of
 // others, and drops the admissions whose entry is gone. It adds nothing: an entry that is gone
 // gave its slot away, and another run may have it. One that is gone may also have yet to land, sent
-// by a readmit that got no answer, so finding one gone is written too, which has it refused.
+// by a readmit that got no answer, so finding one gone is written too, which has it refused. What the
+// roster read said is noted even if that write fails; only the identity then has to stay.
 func (s *objectStore) renewAdmissions(ctx context.Context, name string, tokens []*acquisition) error {
-	gone := map[*acquisition][]byte{}
+	present, gone := map[*acquisition][]byte{}, map[*acquisition][]byte{}
 	roster, err := s.casQueue(ctx, name, func(q *fsmv1.QueueFile) error {
+		clear(present)
 		clear(gone)
 		now, changed := time.Now().UnixMilli(), s.reclaimStaleJobs(q)
 		for _, token := range tokens {
@@ -365,6 +423,7 @@ func (s *objectStore) renewAdmissions(ctx context.Context, name string, tokens [
 				gone[token], changed = id, true
 				continue
 			}
+			present[token] = id
 			job.Heartbeat, changed = now, true
 		}
 		if !changed {
@@ -372,10 +431,7 @@ func (s *objectStore) renewAdmissions(ctx context.Context, name string, tokens [
 		}
 		return nil
 	})
-	if err != nil {
-		return err
-	}
-	if roster == nil {
+	if err == nil && roster == nil {
 		// There is no roster, and none this node can seed: nothing on it is anyone's.
 		for _, token := range tokens {
 			if id := s.admissionOf(token); id != nil {
@@ -383,42 +439,49 @@ func (s *objectStore) renewAdmissions(ctx context.Context, name string, tokens [
 			}
 		}
 	}
-	for token, id := range gone {
-		s.dropAdmission(token, id)
-		s.instruments.admissionLost(ctx, name)
-		s.logger.WarnContext(ctx, "queue admission of an executing run is gone, asking for another", versionAttr(token.version), "queue", name)
+	for token, id := range present {
+		s.confirmAdmission(token, id)
 	}
-	return nil
+	for token, id := range gone {
+		if s.loseAdmission(token, id) {
+			s.instruments.admissionLost(ctx, name)
+			s.logger.WarnContext(ctx, "queue admission of an executing run is gone, asking for another", versionAttr(token.version), "queue", name)
+		}
+		if err == nil {
+			s.dropAdmission(token, id)
+		}
+	}
+	return err
 }
 
-// readmit asks for a new admission for a run this node holds and has none for. The run may be
-// finishing meanwhile, and its FINISH removes the entry of whatever identity is recorded: so the
-// lease is asked for on every attempt of the write, which the identity is recorded before. A FINISH
-// that finds no entry writes the roster all the same, so this write is refused and the next attempt
-// finds the lease gone. It is asked once more after the write, for a lease lost with no FINISH and
+// readmit asks for a new admission for a run this node holds and has none for. This node may be the
+// last to learn that it holds it no longer, so the run's manifest is asked on every attempt, after
+// the roster is read, and the node's own record once the entry may be on the roster. Whoever takes the
+// run, or cancels it, has fenced that record first. A takeover the manifest does not show, and that
+// changes no roster either, is therefore found there, and the entry is given back: a cancel's, or
+// that of a peer whose own admission was reclaimed as stale before it claimed the run. Finding
+// the node fenced ends its registration, and with it every lease, not this run's alone
+// (checkRegistration).
+//
+// So an entry added here is that of a run whose owner had not been fenced once it was there. If the
+// node is fenced later, or its record cannot be read, the entry goes as that of any lost lease does:
+// when this node has learned of it and the run's goroutine has returned, or once stale.
+//
+// The run may be finishing here meanwhile, and its FINISH gives back whatever identity is recorded,
+// writing the roster even if it finds no entry, so this write is refused; and none is recorded once
+// the lease is gone. The lease is asked for again after the write, for one lost with no FINISH and
 // for a removal that failed: the entry then goes when the run's goroutine returns, or here if it has.
 // It reports false when the queue had no room.
 func (s *objectStore) readmit(ctx context.Context, name string, token *acquisition) bool {
-	manifest, _, err := s.getManifest(ctx, token.version)
-	switch {
-	case err != nil:
-		s.logger.ErrorContext(ctx, "failed to read a run to admit again", "error", err, versionAttr(token.version), "queue", name)
-		return true
-	case manifestTerminal(manifest):
+	verdict, err := s.admit(ctx, name, token, func() error { return s.stillOurs(ctx, token) })
+	if verdict == admissionOccupied {
+		// Only one that took this run from this node was admitted for it.
+		signal(s.renewSoon)
+	}
+	if s.holds(token) && s.admissionOf(token) != nil && s.checkRegistration(ctx, token.registration) {
+		s.leaveUnclaimed(name, token)
 		return true
 	}
-	if err := s.checkFence(manifest, token); err != nil {
-		// The run's next write is refused as well, and may be long in coming.
-		s.reportOwnership(ctx, err)
-		return true
-	}
-	id := s.mintAdmission(token)
-	verdict, err := s.admit(ctx, name, token.version, id, func() error {
-		if !s.holds(token) {
-			return ErrLeaseLost
-		}
-		return nil
-	})
 	if !s.holds(token) {
 		if s.executing(token) {
 			// The run may be at work yet, and keeps the slot until its goroutine returns, which
@@ -426,37 +489,51 @@ func (s *objectStore) readmit(ctx context.Context, name string, token *acquisiti
 			return true
 		}
 		// Nothing to do if the goroutine gave the admission back. If that failed the entry may be
-		// there, and is removed here, on a context a shutdown does not end.
-		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), leaseReleaseTimeout)
-		defer cancel()
-		if err := s.releaseQueued(ctx, name, token); err != nil {
-			s.logger.ErrorContext(ctx, "failed to release queue slot", "error", err, versionAttr(token.version), "queue", name)
-		}
+		// there, and is removed here.
+		s.leaveUnclaimed(name, token)
 		return true
 	}
-	switch {
-	case err != nil:
-		// Unanswered: the identity stays, and the next heartbeat finds its entry or does not.
-		s.logger.ErrorContext(ctx, "failed to admit an executing run again", "error", err, versionAttr(token.version), "queue", name)
-		return true
-	case verdict == admissionGranted:
-		s.logger.InfoContext(ctx, "executing run admitted to its queue again", versionAttr(token.version), "queue", name)
-		return true
-	case verdict == admissionFull:
+	if verdict == admissionFull {
 		s.instruments.readmissionRefused(ctx, name)
 	}
-	s.dropAdmission(token, id)
+	switch {
+	case errors.Is(err, ErrLeaseLost), errors.Is(err, errRunSettled):
+		// The run's next write is refused as well, and may be long in coming.
+		return true
+	case err != nil:
+		// If the write was sent the identity stays, and the next heartbeat finds its entry or does not.
+		s.logger.ErrorContext(ctx, "failed to admit an executing run again", "error", err, versionAttr(token.version), "queue", name)
+	case verdict == admissionGranted:
+		s.logger.InfoContext(ctx, "executing run admitted to its queue again", versionAttr(token.version), "queue", name)
+	}
 	return verdict != admissionFull
 }
 
-// reportUnadmitted records how many of the runs held have no admission, for each queue, and a last
-// zero for a queue that had some and has no run here now.
+// stillOurs reports, as an error when not, whether the run's manifest names token's lease.
+func (s *objectStore) stillOurs(ctx context.Context, token *acquisition) error {
+	manifest, _, err := s.getManifest(ctx, token.version)
+	if err != nil {
+		return fmt.Errorf("read the run's manifest: %w", err)
+	}
+	// Asked first: a run another has finished was taken from this node before that.
+	if err := s.checkFence(manifest, token); err != nil {
+		s.reportOwnership(ctx, err)
+		return err
+	}
+	if manifestTerminal(manifest) {
+		return errRunSettled
+	}
+	return nil
+}
+
+// reportUnadmitted records how many of the runs held are not known to have an
+// admission, for each queue, and a last zero for a queue that had some and has no run here now.
 func (s *objectStore) reportUnadmitted(ctx context.Context, held map[string][]*acquisition) {
 	counts := map[string]int{}
 	for name, tokens := range held {
 		counts[name] = 0
 		for _, token := range tokens {
-			if s.holds(token) && s.admissionOf(token) == nil {
+			if s.holds(token) && !s.admittedTo(token) {
 				counts[name]++
 			}
 		}
@@ -495,11 +572,10 @@ func (s *objectStore) reportUnadmitted(ctx context.Context, held map[string][]*a
 // rests on the epoch CAS; only the concurrency count is heuristic).
 func (s *objectStore) reclaimStaleJobs(q *fsmv1.QueueFile) bool {
 	cutoff := time.Now().Add(-s.cfg.leaseTimeout()).UnixMilli()
-	mine := s.heldAdmissions()
 	kept := q.Jobs[:0]
 	removed := false
 	for _, job := range q.Jobs {
-		if _, held := mine[string(job.GetAdmission())]; job.GetHeartbeat() < cutoff && !held {
+		if job.GetHeartbeat() < cutoff && !s.holdsEntry(job) {
 			removed = true
 			continue
 		}
