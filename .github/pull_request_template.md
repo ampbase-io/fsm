@@ -34,6 +34,12 @@ the cutover. -->
 
 <!-- The exported API with fsmtest, metrics, log attributes, RPC and proto. Or "None". -->
 
+## TLA+ model
+
+<!-- Delete if your base branch has no docs/spec. If the change touches a file listed in docs/spec/watched.txt, a
+check needs one of two things. Compare the change with the model and move the commit in "Last compared with" in
+docs/spec/README.md. Or write a line here, outside this comment: Model: unaffected — and the reason. -->
+
 ## Not checked
 
 <!-- What you did not run or verify. -->
