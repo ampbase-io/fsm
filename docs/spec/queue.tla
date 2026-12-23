@@ -590,8 +590,10 @@ HeedOwner(n, v) ==
     /\ Wrong("ended a live registration", ~Dead(Me(n)))
     /\ UNCHANGED <<roster, rosterFlying, exec, started, news, known, other, excused, owed>>
 
-(* attemptRegistration. While the record of the last registration is unfenced it waits for the runs of that
-   one to return (errRunsReturning). A node whose id another process has taken registers no more. *)
+(* attemptRegistration. While the record of the last registration is good, neither fenced nor expired, it waits for
+   the runs of that one to return (errRunsReturning). Expiry is not modelled: a node that registers over its own
+   expired record does what FenceNode and then this step do, as a peer may fence that record. A node whose id
+   another process has taken registers no more. *)
 RegisterAgain(n) ==
     /\ LET returned == record[n].fenced \/ \A v \in Versions : exec[n][v] = 0 IN
        /\ returned \/ "registers-early" \in Broken

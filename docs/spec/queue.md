@@ -67,7 +67,7 @@ Every state of `queue-shared` and `queue-takeover` is one of it. Those two are f
 | `SuccessorIsSpared` | News of one registration does not end the next |
 | `SupersededStaysDown` | A node whose id another process has registered registers no more |
 | `LiveRegistrationIsKept` | A manifest that names another owner ends no registration by itself |
-| `RunsReturnFirst` | A node whose record is unfenced does not register again before its runs have returned |
+| `RunsReturnFirst` | A node does not register again before its runs have returned, unless its record is fenced. One whose record has expired registers too: here that is a fence and then the registration |
 | `StartedRunIsNotSettled` | A cancel settles only a run that never started |
 | `OtherGenerationIsLeft` | No owner writes over a manifest of another generation |
 | `ExclusiveRunsAlone` | Two exclusive runs of one resource are not unfinished at once |
@@ -114,7 +114,7 @@ no unanswered write.
 | `CheckRecord` | `checkRegistration` | The node's record is read once the entry may be there | `readmit-without-record` |
 | `EndRegistration` | `endRegistration`, `invalidate` | The registration is the one the news is of, and ends for every run | `late-news`, `one-lease-ended` |
 | `Lose` | `endRegistration`, `loseRegistration` | Nothing, as in `fsm.tla`. A manifest is not enough (`heedOwner`) | `heed-is-proof` |
-| `RegisterAgain` | `attemptRegistration` | Its runs have returned or its record is fenced, and no other process has its id | `registers-early`, `superseded-returns` |
+| `RegisterAgain` | `attemptRegistration` | Its runs have returned or its record is fenced (or expired, which is a fence here), and no other process has its id | `registers-early`, `superseded-returns` |
 | `Submit` | `lockKey`, `Run.stacks` | An exclusive run waits for the lock | `exclusive-stacks` |
 
 ## The defects found in review of #110
