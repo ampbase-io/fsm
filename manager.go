@@ -192,7 +192,11 @@ type Config struct {
 	AdminSocketPath string
 
 	// Queues defines which queues are available for FSMs to use. The key is the queue name and the
-	// value is the maximum number of FSMs that can run concurrently.
+	// value is its capacity: how many of its runs are admitted at once. With DBPath a run keeps its
+	// place until its handlers have returned, so that is also how many execute. With object storage
+	// the capacity is cluster-wide, a handler can outlast its run's place, and the value only sets
+	// the stored capacity when the queue is first used: changing it later has no effect. The README's
+	// "Queues and exclusivity" has the cases. A run with a delay or a run-after skips its queue.
 	Queues map[string]int
 
 	// NodeID uniquely identifies this node in the object storage backend's run leases, for
