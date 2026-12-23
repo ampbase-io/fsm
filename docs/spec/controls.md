@@ -901,3 +901,281 @@ whose the run is. An owner that lost the run leaves an event that no manifest to
 | `PutEvent 1 1 0` | `appendMidRun`, its PUT | the first COMPLETE of T1. Its write of the manifest will be refused |
 | `Body 2 1 0` | `execute` | execution 2 runs T1 |
 | `PutEvent 2 1 0` | `appendMidRun`, its PUT | the second |
+
+# What a queue could promise
+
+Of `capacity.tla`, which `capacity.md` describes. The queue has a limit of one. None of its designs is built, so there
+is no code to name. These break a rule of a design.
+
+## registers-past-fence: HandlersWithinLimit
+
+F without its first rule. A process waits for its handlers to return before it registers again, but not once its
+record is fenced, as `errRunsReturning` does now. The later epoch lets the entry go at once.
+
+| Step | |
+|---|---|
+| `Submit v1` | the run is durable, and nobody owns it |
+| `Submit v2` | the run is durable, and nobody owns it |
+| `Admit n1 v1` | n1 puts the entry of v1 on the roster |
+| `ClaimQueued n1 v1` | n1 holds v1 |
+| `Dispatch n1 v1` | n1 runs v1's handler |
+| `Lose n1` | the registration of n1 ends, and the contexts of its runs with it |
+| `FenceNode n1` | the registration of n1 is fenced |
+| `RegisterAgain n1` | n1 registers again, at the next epoch |
+| `Drop n1 n1 v1` | the entry names an earlier epoch |
+| `Admit n1 v2` | n1 puts the entry of v2 on the roster |
+| `ClaimQueued n1 v2` | n1 holds v2 |
+| `Dispatch n1 v2` | the second handler, on a queue of one |
+
+## no-drain: HandlersWithinLimit
+
+F or B without the drain time: an entry goes as soon as its registration is dead.
+
+| Step | |
+|---|---|
+| `Submit v1` | the run is durable, and nobody owns it |
+| `Submit v2` | the run is durable, and nobody owns it |
+| `Admit n1 v1` | n1 puts the entry of v1 on the roster |
+| `ClaimQueued n1 v1` | n1 holds v1 |
+| `Dispatch n1 v1` | n1 runs v1's handler |
+| `Lose n1` | the registration of n1 ends, and the contexts of its runs with it |
+| `FenceNode n1` | the registration of n1 is fenced |
+| `Drop n2 n1 v1` | n2 drops the entry, while the handler has yet to return |
+| `Admit n2 v2` | n2 puts the entry of v2 on the roster |
+| `ClaimQueued n2 v2` | n2 holds v2 |
+| `Dispatch n2 v2` | the second handler, on a queue of one |
+
+## clears-returning: HandlersWithinLimit
+
+F, where the second rule does not spare a run whose lease was lost and whose handler has yet to return.
+
+| Step | |
+|---|---|
+| `Submit v1` | the run is durable, and nobody owns it |
+| `Submit v2` | the run is durable, and nobody owns it |
+| `Admit n1 v1` | n1 puts the entry of v1 on the roster |
+| `ClaimQueued n1 v1` | n1 holds v1 |
+| `Dispatch n1 v1` | n1 runs v1's handler |
+| `Regenerate v1` | its manifest is of another storage generation |
+| `WriteRefused n1 v1` | the lease ends, and the handler has yet to return |
+| `Drop n1 n1 v1` | n1 takes the entry for an orphan |
+| `Admit n1 v2` | n1 puts the entry of v2 on the roster |
+| `ClaimQueued n1 v2` | n1 holds v2 |
+| `Dispatch n1 v2` | the second handler, on a queue of one |
+
+## by-heartbeat: LiveEntryIsKept
+
+F, where a peer goes by a heartbeat after all.
+
+| Step | |
+|---|---|
+| `Submit v1` | the run is durable, and nobody owns it |
+| `Admit n1 v1` | n1 puts the entry of v1 on the roster |
+| `Drop n2 n1 v1` | n2 drops the entry of a node whose registration is live |
+
+## keeps-orphans: EntriesGo
+
+F without its second rule. Nothing happens after the last step: n1 is live, so its entry is nobody's to drop.
+
+| Step | |
+|---|---|
+| `Submit v1` | the run is durable, and nobody owns it |
+| `Admit n1 v1` | n1 puts the entry of v1 on the roster |
+| `ClaimQueued n1 v1` | n1 holds v1 |
+| `Dispatch n1 v1` | n1 runs v1's handler |
+| `Finish n1 v1` | n1 finishes v1 |
+| `LeaveUnanswered n1 v1` | the removal of its entry is sent, and never arrives |
+
+## drops-unbegun: BegunWithinLimit
+
+D, where the entry of a dead owner may be dropped if its run has not begun. The owner does not know that it is
+dead, and its manifest still names it.
+
+| Step | |
+|---|---|
+| `Submit v1` | the run is durable, and nobody owns it |
+| `Submit v2` | the run is durable, and nobody owns it |
+| `Admit n1 v1` | n1 puts the entry of v1 on the roster |
+| `ClaimQueued n1 v1` | n1 holds v1 |
+| `FenceNode n1` | the registration of n1 is fenced |
+| `Drop n2 n1 v1` | n2 drops the entry |
+| `Dispatch n1 v1` | n1 begins v1 |
+| `Admit n1 v2` | n1 puts the entry of v2 on the roster |
+| `ClaimQueued n1 v2` | n1 holds v2 |
+| `Dispatch n1 v2` | a second run has begun, on a queue of one |
+
+## gives-back-inherited: BegunWithinLimit
+
+D, where whoever took an entry over gives it back if its run has not begun. The first owner may still begin it.
+
+| Step | |
+|---|---|
+| `Submit v1` | the run is durable, and nobody owns it |
+| `Submit v2` | the run is durable, and nobody owns it |
+| `Admit n1 v1` | n1 puts the entry of v1 on the roster |
+| `ClaimQueued n1 v1` | n1 holds v1 |
+| `FenceNode n1` | the registration of n1 is fenced |
+| `Admit n2 v1` | n2 takes the entry over |
+| `Lose n2` | the registration of n2 ends before its claim |
+| `LeaveLost n2 v1` | n2 gives the entry back |
+| `Dispatch n1 v1` | n1 begins v1 |
+| `Admit n1 v2` | n1 puts the entry of v2 on the roster |
+| `ClaimQueued n1 v2` | n1 holds v2 |
+| `Dispatch n1 v2` | a second run has begun, on a queue of one |
+
+The ones below break no rule. They are what a design does not give: without one of its assumptions, or at all.
+
+## without-clocks: HandlersWithinLimit
+
+F, where a peer's clock may run ahead by more than the margins.
+
+| Step | |
+|---|---|
+| `Submit v1` | the run is durable, and nobody owns it |
+| `Submit v2` | the run is durable, and nobody owns it |
+| `Admit n1 v1` | n1 puts the entry of v1 on the roster |
+| `ClaimQueued n1 v1` | n1 holds v1 |
+| `Dispatch n1 v1` | n1 runs v1's handler |
+| `FenceNode n1` | n2 takes the record to have expired |
+| `Drop n2 n1 v1` | and the drain time to be over |
+| `Admit n1 v2` | n1 puts the entry of v2 on the roster |
+| `ClaimQueued n1 v2` | n1 holds v2 |
+| `Dispatch n1 v2` | the second handler, on a queue of one |
+
+## without-no-pause: HandlersWithinLimit
+
+F, where a process may be paused, and ends no context when its record expires.
+
+| Step | |
+|---|---|
+| `Submit v1` | the run is durable, and nobody owns it |
+| `Submit v2` | the run is durable, and nobody owns it |
+| `Admit n1 v1` | n1 puts the entry of v1 on the roster |
+| `ClaimQueued n1 v1` | n1 holds v1 |
+| `Dispatch n1 v1` | n1 runs v1's handler |
+| `Expire n1 1` | the record of n1 expires, and n1 has not ended anything |
+| `Drain n1 1` | the drain time after that is over |
+| `FenceNode n1` | the registration of n1 is fenced |
+| `Drop n2 n1 v1` | n2 drops the entry |
+| `Admit n1 v2` | n1 puts the entry of v2 on the roster |
+| `ClaimQueued n1 v2` | n1 holds v2 |
+| `Dispatch n1 v2` | the second handler, on a queue of one |
+
+## without-prompt: HandlersWithinLimit
+
+F, where a handler may take longer than the drain time to return.
+
+| Step | |
+|---|---|
+| `Submit v1` | the run is durable, and nobody owns it |
+| `Submit v2` | the run is durable, and nobody owns it |
+| `Admit n1 v1` | n1 puts the entry of v1 on the roster |
+| `ClaimQueued n1 v1` | n1 holds v1 |
+| `Dispatch n1 v1` | n1 runs v1's handler |
+| `Lose n1` | the registration of n1 ends, and the contexts of its runs with it |
+| `Expire n1 1` | the record of n1 expires |
+| `Drain n1 1` | the drain time is over, and the handler has not returned |
+| `FenceNode n1` | the registration of n1 is fenced |
+| `Drop n2 n1 v1` | n2 drops the entry |
+| `Admit n2 v2` | n2 puts the entry of v2 on the roster |
+| `ClaimQueued n2 v2` | n2 holds v2 |
+| `Dispatch n2 v2` | the second handler, on a queue of one |
+
+## without-one-process: HandlersWithinLimit
+
+F, where two live processes may have one node id. The later one's epoch lets the entry go at once.
+
+| Step | |
+|---|---|
+| `Submit v1` | the run is durable, and nobody owns it |
+| `Submit v2` | the run is durable, and nobody owns it |
+| `Admit n1 v1` | n1 puts the entry of v1 on the roster |
+| `ClaimQueued n1 v1` | n1 holds v1 |
+| `Dispatch n1 v1` | n1 runs v1's handler |
+| `Supersede n1` | another process registers the node id of n1 |
+| `Drop n2 n1 v1` | the entry names an earlier epoch |
+| `Admit n1 v2` | n1 puts the entry of v2 on the roster |
+| `ClaimQueued n1 v2` | n1 holds v2 |
+| `Dispatch n1 v2` | the second handler, on a queue of one |
+
+## without-no-edits: HandlersWithinLimit
+
+F, where an operator may remove an entry.
+
+| Step | |
+|---|---|
+| `Submit v1` | the run is durable, and nobody owns it |
+| `Submit v2` | the run is durable, and nobody owns it |
+| `Admit n1 v1` | n1 puts the entry of v1 on the roster |
+| `ClaimQueued n1 v1` | n1 holds v1 |
+| `Dispatch n1 v1` | n1 runs v1's handler |
+| `Edit n1 v1` | an operator removes n1's entry |
+| `Admit n1 v2` | n1 puts the entry of v2 on the roster |
+| `ClaimQueued n1 v2` | n1 holds v2 |
+| `Dispatch n1 v2` | the second handler, on a queue of one |
+
+## without-loop: HandlersWithinLimit
+
+B, where a node's roster heartbeats may be late while it is registered.
+
+| Step | |
+|---|---|
+| `Submit v1` | the run is durable, and nobody owns it |
+| `Submit v2` | the run is durable, and nobody owns it |
+| `Admit n1 v1` | n1 puts the entry of v1 on the roster |
+| `ClaimQueued n1 v1` | n1 holds v1 |
+| `Dispatch n1 v1` | n1 runs v1's handler |
+| `Drop n2 n1 v1` | the entry has gone stale |
+| `Admit n1 v2` | n1 puts the entry of v2 on the roster |
+| `ClaimQueued n1 v2` | n1 holds v2 |
+| `Dispatch n1 v2` | the second handler, on a queue of one |
+
+## interleaved: BegunWithinLimit
+
+F, with every assumption: a run that has begun and is given back leaves its place to another.
+
+| Step | |
+|---|---|
+| `Submit v1` | the run is durable, and nobody owns it |
+| `Submit v2` | the run is durable, and nobody owns it |
+| `Admit n1 v1` | n1 puts the entry of v1 on the roster |
+| `ClaimQueued n1 v1` | n1 holds v1 |
+| `Dispatch n1 v1` | n1 runs v1's handler |
+| `GiveBack n1 v1` | n1 gives v1 back |
+| `ClearQueued n1 v1` | nobody owns it |
+| `Leave n1 v1` | its entry is given back |
+| `Admit n1 v2` | n1 puts the entry of v2 on the roster |
+| `ClaimQueued n1 v2` | n1 holds v2 |
+| `Dispatch n1 v2` | a second run has begun, and the first is not finished |
+
+## same-run-twice: HandlersWithinLimit
+
+D, with every assumption: the entry follows the run, and its old handler may still be returning.
+
+| Step | |
+|---|---|
+| `Submit v1` | the run is durable, and nobody owns it |
+| `Admit n1 v1` | n1 puts the entry of v1 on the roster |
+| `ClaimQueued n1 v1` | n1 holds v1 |
+| `Dispatch n1 v1` | n1 runs v1's handler |
+| `Lose n1` | the registration of n1 ends, and the contexts of its runs with it |
+| `FenceNode n1` | the registration of n1 is fenced |
+| `Admit n2 v1` | n2 takes the entry over |
+| `ClaimQueued n2 v1` | n2 holds v1 |
+| `Dispatch n2 v1` | the second handler, of the same run |
+
+## blocked-queue: NoneIsStarved
+
+D, with every assumption: nobody can run v1 again, for whatever reason. Nothing happens after the last step, and v2
+waits for ever.
+
+| Step | |
+|---|---|
+| `Submit v2` | v2 will wait for the queue |
+| `Submit v1` | the run is durable, and nobody owns it |
+| `Admit n1 v1` | n1 puts the entry of v1 on the roster |
+| `ClaimQueued n1 v1` | n1 holds v1 |
+| `Dispatch n1 v1` | n1 runs v1's handler |
+| `GiveBack n1 v1` | n1 gives v1 back |
+| `ClearQueued n1 v1` | nobody owns it |
+| `Leave n1 v1` | its entry stays, as the run has begun and is not finished |
