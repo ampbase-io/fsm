@@ -21,6 +21,10 @@ import (
 type endRecorder interface {
 	appender
 	ForgetRun(run Run) error
+
+	// recorded reports whether an attempt to append the event is in the run's record (run.pending),
+	// whatever that attempt was answered.
+	recorded(ctx context.Context, run Run, event *fsmv1.StateEvent) (bool, error)
 }
 
 var (
@@ -29,6 +33,10 @@ var (
 
 	// errStoreReadOnly reports a store that takes no write at all in this process any more.
 	errStoreReadOnly = errors.New("store takes no writes")
+
+	// errReplacedRecorded refuses an event whose place in the record is taken: the one it was to replace
+	// is recorded after all (pendingAppend.replaces).
+	errReplacedRecorded = errors.New("the event to replace is recorded")
 
 	// errGivenUp reports a run that stops here with nothing recorded of how its transition ended, and so
 	// with no outcome (giveUp).
@@ -40,6 +48,10 @@ var (
 // wrote and had no answer for.
 type pendingAppend struct {
 	version ulid.ULID
+
+	// replaces is the version of the event this one takes the place of. A write of that one may still be
+	// on its way, so a backend where that can happen records only one of the two.
+	replaces ulid.ULID
 }
 
 // appendEnd is what an Append of a transition's end came to.
@@ -52,6 +64,7 @@ const (
 	appendSettled                     // the run finished without this event
 	appendRefused                     // the backend refuses this event, and always will
 	appendReadOnly                    // the backend takes no event any more
+	appendReplaced                    // the event this one was to replace is recorded
 )
 
 // classifyAppend is the one place an error of Append is told apart for the end of a transition. What it
@@ -65,6 +78,8 @@ func classifyAppend(err error) appendEnd {
 		return appendFenced
 	case errors.Is(err, errRunSettled):
 		return appendSettled
+	case errors.Is(err, errReplacedRecorded):
+		return appendReplaced
 	case errors.Is(err, bbolt.ErrDatabaseReadOnly), errors.Is(err, bbolt.ErrDatabaseNotOpen), errors.Is(err, bbolt.ErrInvalidMapping):
 		return appendReadOnly
 	case eventRefused(err):
@@ -103,9 +118,12 @@ func eventRefused(err error) bool {
 // An operator's cancel does not end the attempts: the transition did end, and the record of the cancel
 // has to come after it, through the same storage. A shutdown or a lost lease does, and whoever resumes
 // the run executes the transition again.
-func recordEnd(ctx context.Context, store endRecorder, instruments *instruments, req AnyRequest, event *fsmv1.StateEvent) error {
+//
+// A refusal is the answer to one attempt, and says nothing of an earlier one that had none. So it stands
+// only once the record has been read and the event is not in it.
+func recordEnd(ctx context.Context, store endRecorder, instruments *instruments, req AnyRequest, event *fsmv1.StateEvent, pending *pendingAppend) error {
 	logger, run := req.Log(), req.Run()
-	run.pending = &pendingAppend{}
+	run.pending = pending
 
 	untilStopped, release := finalizerContext(ctx, req.runContext())
 	defer release()
@@ -114,6 +132,9 @@ func recordEnd(ctx context.Context, store endRecorder, instruments *instruments,
 	err := backoff.RetryNotify(
 		func() error {
 			_, err := store.Append(ctx, run, event)
+			if classifyAppend(err) == appendRefused {
+				err = confirmRefusal(ctx, store, run, event, err)
+			}
 			if classifyAppend(err) != appendUnanswered {
 				return backoff.Permanent(err)
 			}
@@ -146,6 +167,9 @@ func recordEnd(ctx context.Context, store endRecorder, instruments *instruments,
 		// The run finished under this execution: there is no next transition to run.
 		logger.InfoContext(ctx, "run already finished, halting", "error", err)
 		return err
+	case appendReplaced:
+		logger.InfoContext(ctx, "the refused transition is recorded after all")
+		return err
 	case appendRefused:
 		logger.ErrorContext(ctx, "storage refuses to record the transition", "error", err, "event", event.GetType())
 		return fmt.Errorf("%w: %w", errEventRefused, err)
@@ -156,7 +180,19 @@ func recordEnd(ctx context.Context, store endRecorder, instruments *instruments,
 	return err
 }
 
-// haltOnRefusal is what a run halts with when storage refuses to record how its transition ended. An
+// confirmRefusal returns nil if the refused event is recorded all the same, the refusal if it is not, and
+// the error of a store that could not say, which leaves the event unanswered.
+func confirmRefusal(ctx context.Context, store endRecorder, run Run, event *fsmv1.StateEvent, refusal error) error {
+	switch recorded, err := store.recorded(ctx, run, event); {
+	case err != nil:
+		return fmt.Errorf("read whether a refused event is recorded: %w", err)
+	case recorded:
+		return nil
+	}
+	return refusal
+}
+
+// haltOnRefusal is what a run halts with when how its transition ended cannot be recorded. An
 // operator's cancel that has reached it by then stays its outcome: Cancel has answered its caller.
 func haltOnRefusal(ctx context.Context, run Run, refusal error) error {
 	if cancel, canceled := errors.AsType[*CancelError](context.Cause(ctx)); canceled {

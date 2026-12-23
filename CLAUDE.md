@@ -266,7 +266,11 @@ backend's distributed-execution design is the active work.
   errors are tried again; one it does not know is. The attempts end with the run's own context
   (`runContext`: shutdown, lost lease), never on an operator's cancel. An event that is refused for
   what is in it halts the run: a CANCEL with an `UnrecordableError`, or the operator's cancel if one is
-  pending, is recorded in its place (`haltOnRefusal`), with no response, signals or iteration. Only a
+  pending, is recorded in its place (`haltOnRefusal`), with no response, signals or iteration; a response
+  that does not encode takes the same way. **A refusal answers one attempt only**: it stands once the
+  store says the event is not `recorded`, and the CANCEL carries the version it `replaces`, which the
+  manifest CAS refuses to follow (`errReplacedRecorded`). Every error the canceller is given is recorded
+  as a CANCEL, except when the run stops here. Only a
   store that takes no write, or that refuses the halt too, has the run given up (`giveUp`,
   `errGivenUp`), which `execute` takes for a stop, not a halt: its lease goes back, and on BoltDB its row
   stays, since `ForgetRun` would tell its waiters there is no run.

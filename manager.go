@@ -90,6 +90,10 @@ type Store interface {
 	SetRunning(ctx context.Context, run Run) error
 	// ForgetRun discards local run state after a failed resume so waiters consult the backend.
 	ForgetRun(run Run) error
+
+	// recorded reports whether an attempt to append the event is in the run's record, whatever that
+	// attempt was answered.
+	recorded(ctx context.Context, run Run, event *fsmv1.StateEvent) (bool, error)
 	// cancelPending settles a run waiting to start — behind a full queue, or a delay — with the
 	// given cause, so its waiters resolve and its resource frees rather than the cancel waiting
 	// for a run to begin that may never get a slot. Settling and starting are mutually

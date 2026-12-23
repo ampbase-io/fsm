@@ -105,17 +105,26 @@ func canceller(store endRecorder, instruments *instruments, codec Codec) Transit
 				// records the transition finished, so resume and ListActive move past it, and
 				// consumes any signal the predicate received.
 				event.ConsumedSignals = req.mailbox().received()
-			case err != nil:
+			case errors.Is(err, ErrLeaseLost), errors.Is(err, errRunSettled), err != nil && req.runContext().Err() != nil:
+				// The run stops here, and is another execution's to go on with.
 				return resp, err
+			case err != nil:
+				// The retries ended with no halt: the handler ended them (backoff.Permanent), or a
+				// deadline of the caller's own did. The run ends in this transition all the same.
+				logger.InfoContext(ctx, "transition failed for good, completing run", "error", err)
+				err = halt(err)
+				event = cancelEvent(run, err)
 			default:
 				logger.DebugContext(ctx, "transition completed successfully")
 				event.IterationsCompleted = run.iterationsCompleted()
 				event.ConsumedSignals = req.mailbox().received()
 				if resp != nil && resp.Any() != nil {
-					b, err := marshalResponse(codec, resp)
-					if err != nil {
-						logger.ErrorContext(ctx, "failed to marshal response", "error", err)
-						return nil, err
+					b, encodeErr := marshalResponse(codec, resp)
+					if encodeErr != nil {
+						logger.ErrorContext(ctx, "failed to marshal response", "error", encodeErr)
+						err = haltOnRefusal(ctx, run, fmt.Errorf("encode the response: %w", encodeErr))
+						event = cancelEvent(run, err)
+						break
 					}
 					event.Response = b
 				}
@@ -123,14 +132,22 @@ func canceller(store endRecorder, instruments *instruments, codec Codec) Transit
 
 			// The transition is over once this is recorded, and not before: the run loop starts
 			// whatever comes next as soon as this returns.
-			recordErr := recordEnd(ctx, store, instruments, req, event)
+			pending := &pendingAppend{}
+			recordErr := recordEnd(ctx, store, instruments, req, event, pending)
 			if errors.Is(recordErr, errEventRefused) {
 				// Left there, the run would come back to the same transition and the same refusal each
 				// time it was resumed. So it halts, and that is recorded in place of what cannot be:
 				// without the response, and consuming no signal, as for any halt.
-				err = haltOnRefusal(ctx, run, recordErr)
-				event = cancelEvent(run, err)
-				recordErr = recordEnd(ctx, store, instruments, req, event)
+				haltErr := haltOnRefusal(ctx, run, recordErr)
+				replacement := cancelEvent(run, haltErr)
+				recordErr = recordEnd(ctx, store, instruments, req, replacement, &pendingAppend{replaces: pending.version})
+				if errors.Is(recordErr, errReplacedRecorded) {
+					// A write of the refused event landed in the meantime. This finds it, and finishes
+					// what that write would have.
+					recordErr = recordEnd(ctx, store, instruments, req, event, pending)
+				} else {
+					event, err = replacement, haltErr
+				}
 			}
 			if errors.Is(recordErr, errEventRefused) || errors.Is(recordErr, errStoreReadOnly) {
 				recordErr = giveUp(ctx, store, req, recordErr)

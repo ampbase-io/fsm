@@ -125,8 +125,8 @@ func Abort(err error) error {
 	return &AbortError{err: err}
 }
 
-// UnrecordableError is the outcome of a run whose transition ended in a way storage refuses to record:
-// a response larger than it takes, say. Running the transition again would meet the same refusal, so the
+// UnrecordableError is the outcome of a run whose transition ended in a way that cannot be recorded: a
+// response larger than storage takes, say, or one its codec cannot encode. Running the transition again would end the same way, so the
 // run halts in it instead: its response is not recorded, and its finalizers run. The transition's own
 // work is done. A handler that returns the one another run ended with halts its own run, as with an
 // AbortError.

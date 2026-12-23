@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"net/http"
 	"slices"
 	"strings"
@@ -17,6 +18,7 @@ import (
 
 	"github.com/ampbase-io/fsm/fsmtest/fake"
 	"github.com/aws/smithy-go"
+	"github.com/cenkalti/backoff/v4"
 	"github.com/oklog/ulid/v2"
 	"go.etcd.io/bbolt"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
@@ -748,6 +750,291 @@ func TestManifestThatCannotBeWrittenEndsRecording(t *testing.T) {
 	}
 }
 
+// TestRefusalAfterALostAnswer verifies a refusal that answers a retry does not replace a COMPLETE an
+// earlier attempt recorded: the run goes on, whichever backend holds it.
+func TestRefusalAfterALostAnswer(t *testing.T) { runBackends(t, testRefusalAfterALostAnswer) }
+
+func testRefusalAfterALostAnswer(t *testing.T, b *backend) {
+	m, _ := b.newManager(nil)
+	faults := faultAppends(m)
+	var lost atomic.Bool
+	faults.set(func(event *fsmv1.StateEvent) error {
+		if lost.Load() {
+			return named("COMPLETE stage 1", bbolt.ErrValueTooLarge)(event)
+		}
+		return nil
+	}, func(event *fsmv1.StateEvent) error {
+		err := named("COMPLETE stage 1", errStorageDown)(event)
+		if err != nil {
+			lost.Store(true)
+		}
+		return err
+	})
+	ran := &steps{}
+	start, _, recorded := stagedFSM(t, m, ran)
+	waitRun(t, m, startStaged(t, start))
+	if got := ran.all(); !slices.Equal(got, allSteps) {
+		t.Errorf("ran %q, want %q", got, allSteps)
+	}
+	if got := within(t, recorded, time.Second, "the finalizer"); !slices.Equal(got, allEvents) {
+		t.Errorf("recorded %q, want %q", got, allEvents)
+	}
+}
+
+// TestReplacementMeetsAnOutstandingComplete verifies a CANCEL that takes the place of a COMPLETE whose
+// write is still on its way: whichever reaches the manifest first is the transition's end, and the other
+// is refused. Object backend only: a BoltDB transaction is over when it returns.
+func TestReplacementMeetsAnOutstandingComplete(t *testing.T) {
+	ctx := context.Background()
+	setup := func(t *testing.T) (s *objectStore, bucket *fake.S3, complete, cancel func() error, version ulid.ULID) {
+		h := newLeaseHarness(t)
+		s = h.store("node-a", time.Minute)
+		run := startRun(t, s, "order-1")
+		run.CurrentState = "created"
+		original := &pendingAppend{version: ulid.Make()}
+		appendAs := func(pending *pendingAppend, event *fsmv1.StateEvent) func() error {
+			return func() error {
+				run := run
+				run.pending = pending
+				_, err := s.Append(ctx, run, event)
+				return err
+			}
+		}
+		complete = appendAs(original, endEvent(run, fsmv1.EventType_EVENT_TYPE_COMPLETE))
+		cancel = appendAs(&pendingAppend{replaces: original.version}, cancelEvent(run, halt(&UnrecordableError{err: errors.New("refused")})))
+		return s, h.s3, complete, cancel, run.StartVersion
+	}
+
+	t.Run("the COMPLETE lands before the CANCEL is written", func(t *testing.T) {
+		s, bucket, complete, cancel, version := setup(t)
+		var landed atomic.Bool
+		bucket.SetPrePut(func(key string) {
+			// The CANCEL's own event, so after the store has looked for the COMPLETE and before its CAS.
+			if !strings.Contains(key, "events/") || !landed.CompareAndSwap(false, true) {
+				return
+			}
+			if err := complete(); err != nil {
+				t.Errorf("COMPLETE: %v", err)
+			}
+		})
+		if err := cancel(); !errors.Is(err, errReplacedRecorded) {
+			t.Errorf("CANCEL = %v, want it told that the COMPLETE is recorded", err)
+		}
+		m := mustManifest(t, s, version)
+		if m.GetHaltKind() != fsmv1.HaltKind_HALT_KIND_UNSPECIFIED || m.GetEventCount() != 2 {
+			t.Errorf("the manifest has halt %v and %d events, want the COMPLETE alone", m.GetHaltKind(), m.GetEventCount())
+		}
+	})
+
+	t.Run("the CANCEL is written first", func(t *testing.T) {
+		s, _, _, cancel, version := setup(t)
+		// What the outstanding write read.
+		manifest, etag, err := s.getManifest(ctx, version)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := cancel(); err != nil {
+			t.Fatalf("CANCEL: %v", err)
+		}
+		manifest.CompletedStates = append(manifest.CompletedStates, "created")
+		body, err := proto.Marshal(manifest)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := s.putIfMatch(ctx, s.manifestKey(version), body, etag); !errors.Is(err, errEtagMismatch) {
+			t.Errorf("the late COMPLETE's write = %v, want it refused", err)
+		}
+		if got := mustManifest(t, s, version).GetHaltKind(); got != fsmv1.HaltKind_HALT_KIND_UNRECORDABLE {
+			t.Errorf("the manifest has halt %v", got)
+		}
+	})
+}
+
+// lateStore answers every COMPLETE of the first transition with a refusal, and lands the first of them
+// only when the CANCEL that is to replace it is appended.
+type lateStore struct {
+	*objectStore
+	land func() error
+}
+
+func (s *lateStore) Append(ctx context.Context, run Run, event *fsmv1.StateEvent) (ulid.ULID, error) {
+	switch eventName(event) {
+	case "COMPLETE first":
+		if s.land == nil {
+			run.pending.version = ulid.Make()
+			s.land = func() error { _, err := s.objectStore.Append(ctx, run, event); return err }
+		}
+		return ulid.ULID{}, &statusError{http.StatusRequestEntityTooLarge}
+	case "CANCEL first":
+		if err := s.land(); err != nil {
+			return ulid.ULID{}, err
+		}
+	}
+	return s.objectStore.Append(ctx, run, event)
+}
+
+// TestRunGoesOnWithALateComplete verifies a run whose refused COMPLETE is recorded after all, while its
+// replacement is on the way, takes it for the transition's end: it goes on and nothing halts.
+func TestRunGoesOnWithALateComplete(t *testing.T) {
+	m, _ := newObjectBackend(t).newManager(nil)
+	s := m.store.(*objectStore)
+	m.store = &lateStore{objectStore: s}
+	start, _, err := m.Register[orderReq, orderResp]("late").
+		Start("first", func(context.Context, *Request[orderReq, orderResp]) (*Response[orderResp], error) {
+			return NewResponse(&orderResp{Status: "first"}), nil
+		}).
+		To("last", noOp[orderReq, orderResp]).
+		End("done").
+		Build(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	version := startStaged(t, start)
+	waitRun(t, m, version)
+
+	result, err := s.RunResult(context.Background(), version)
+	if err != nil || string(result) != `{"Status":"first"}` {
+		t.Errorf("RunResult = %q, %v", result, err)
+	}
+	events, err := s.listRunEvents(context.Background(), "order-1", "late", version)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var names []string
+	for _, event := range events {
+		names = append(names, eventName(event))
+	}
+	if want := []string{"START first", "COMPLETE first", "COMPLETE last", "FINISH done"}; !slices.Equal(names, want) {
+		t.Errorf("recorded %q, want %q", names, want)
+	}
+}
+
+// TestConfirmedCompleteDeletesItsMarkers verifies a COMPLETE found to be recorded is finished as an
+// acknowledged one is: the markers of the signals it consumed go.
+func TestConfirmedCompleteDeletesItsMarkers(t *testing.T) {
+	ctx := context.Background()
+	s := newLeaseHarness(t).store("node-a", time.Minute)
+	run := startRun(t, s, "order-1")
+	run.CurrentState = "created"
+	run.pending = &pendingAppend{}
+	event := endEvent(run, fsmv1.EventType_EVENT_TYPE_COMPLETE)
+	event.ConsumedSignals = []string{ulid.Make().String()}
+	if _, err := s.Append(ctx, run, event); err != nil {
+		t.Fatal(err)
+	}
+	// As the lost answer leaves it.
+	marker := s.signalKey(run.StartVersion, event.ConsumedSignals[0])
+	if err := s.putIdempotent(ctx, marker, []byte("x")); err != nil {
+		t.Fatal(err)
+	}
+	if recorded, err := s.recorded(ctx, run, event); !recorded || err != nil {
+		t.Fatalf("recorded = %t, %v", recorded, err)
+	}
+	if _, _, err := s.getObject(ctx, marker); !errors.Is(err, ErrFsmNotFound) {
+		t.Errorf("the marker is still there: %v", err)
+	}
+}
+
+// TestRefusalWaitsForTheRecord verifies a refusal does not end the run while storage cannot say whether
+// the event is recorded.
+func TestRefusalWaitsForTheRecord(t *testing.T) {
+	ctx := context.Background()
+	h := newLeaseHarness(t)
+	s := h.store("node-a", time.Minute)
+	run := startRun(t, s, "order-9")
+	refusal := fmt.Errorf("x: %w", bbolt.ErrValueTooLarge)
+	run.pending = &pendingAppend{version: ulid.Make()}
+	event := endEvent(run, fsmv1.EventType_EVENT_TYPE_COMPLETE)
+
+	if err := confirmRefusal(ctx, s, run, event, refusal); classifyAppend(err) != appendRefused {
+		t.Errorf("not recorded: %v", err)
+	}
+	h.s3.SetFailGet(s.manifestKey(run.StartVersion))
+	if err := confirmRefusal(ctx, s, run, event, refusal); classifyAppend(err) != appendUnanswered {
+		t.Errorf("storage that cannot say: %v, want the event left unanswered", err)
+	}
+	h.s3.SetFailGet("")
+}
+
+// floatResponse has values JSON cannot encode.
+type floatResponse struct{ Value float64 }
+
+// TestEveryEndIsRecordedBeforeTheFinalizers verifies the ways a transition can end that are neither a
+// success nor a halt the handler asked for: each is recorded as a CANCEL before the finalizers run.
+func TestEveryEndIsRecordedBeforeTheFinalizers(t *testing.T) {
+	runBackends(t, testEveryEndIsRecordedBeforeTheFinalizers)
+}
+
+func testEveryEndIsRecordedBeforeTheFinalizers(t *testing.T, b *backend) {
+	boom := errors.New("boom")
+	for name, tc := range map[string]struct {
+		body    func(context.Context) (*Response[floatResponse], error)
+		init    Initializer[orderReq, floatResponse]
+		message string
+		typed   func(error) bool
+	}{
+		"the response does not encode": {
+			body: func(context.Context) (*Response[floatResponse], error) {
+				return NewResponse(&floatResponse{Value: math.NaN()}), nil
+			},
+			message: "NaN",
+			typed:   isA[*UnrecordableError],
+		},
+		"the handler ends its retries": {
+			body:    func(context.Context) (*Response[floatResponse], error) { return nil, backoff.Permanent(boom) },
+			message: "boom",
+			typed:   isHalt,
+		},
+		"a context of the caller's own ends": {
+			body: func(ctx context.Context) (*Response[floatResponse], error) {
+				<-ctx.Done()
+				return nil, ctx.Err()
+			},
+			init: func(ctx context.Context, _ *Request[orderReq, floatResponse]) context.Context {
+				ctx, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
+				t.Cleanup(cancel)
+				return ctx
+			},
+			message: context.DeadlineExceeded.Error(),
+			typed:   isHalt,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			each := *b
+			each.t = t
+			m, stop := each.newManager(nil)
+			defer stop()
+			faultAppends(m)
+			recorded := make(chan []string, 1)
+			opts := []StartOption[orderReq, floatResponse]{}
+			if tc.init != nil {
+				opts = append(opts, WithInitializers(tc.init))
+			}
+			start, _, err := m.Register[orderReq, floatResponse]("ends").
+				Start("first", func(ctx context.Context, _ *Request[orderReq, floatResponse]) (*Response[floatResponse], error) {
+					return tc.body(ctx)
+				}, opts...).
+				End("done", WithFinalizers(func(_ context.Context, req *Request[orderReq, floatResponse], _ RunErr) {
+					recorded <- eventsOf(t, m, req.Run())
+				})).
+				Build(context.Background())
+			if err != nil {
+				t.Fatal(err)
+			}
+			version, err := start(context.Background(), "order-1", NewRequest(&orderReq{}, &floatResponse{}))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := waitFor(m, version); !tc.typed(err) || !strings.Contains(err.Error(), tc.message) {
+				t.Errorf("Wait = %T %v", err, err)
+			}
+			if got, want := within(t, recorded, time.Second, "the finalizer"), []string{"START first", "CANCEL first"}; !slices.Equal(got, want) {
+				t.Errorf("the finalizers ran on %q, want %q", got, want)
+			}
+		})
+	}
+}
+
 // TestCancelEndsAnUnrecordableTransition verifies an operator can end a run whose transition's result
 // can never be recorded: the cancel is recorded in its place, without the response, and the finalizers
 // run.
@@ -939,6 +1226,7 @@ func TestClassifyAppend(t *testing.T) {
 		"recorded":              {nil, appendRecorded},
 		"lease lost":            {fmt.Errorf("%w: %w", ErrLeaseLost, errManifestUnusable), appendFenced},
 		"settled":               {errRunSettled, appendSettled},
+		"replaced event there":  {errReplacedRecorded, appendReplaced},
 		"does not marshal":      {unmarshalable, appendRefused},
 		"invalid type":          {fmt.Errorf("x: %w", errInvalidEventType), appendRefused},
 		"value too large":       {bbolt.ErrValueTooLarge, appendRefused},

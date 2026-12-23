@@ -654,12 +654,57 @@ func (s *objectStore) linkParent(ctx context.Context, parent, child ulid.ULID) e
 	return s.writeChild(ctx, parent, child)
 }
 
+// recorded answers from the manifest, which alone says what is recorded. A run that is not this node's
+// any more, or whose manifest says nothing, has no event of this execution to confirm: the append that
+// comes next is told so, and does what that takes.
+func (s *objectStore) recorded(ctx context.Context, run Run, event *fsmv1.StateEvent) (bool, error) {
+	if run.pending.version == (ulid.ULID{}) {
+		return false, nil
+	}
+	if s.begin() != nil {
+		return false, nil
+	}
+	defer s.end()
+	// As for the append: an operator's cancel does not end this.
+	ctx = context.WithoutCancel(ctx)
+
+	token := acquisitionFor(run)
+	m, _, err := s.getManifest(ctx, run.StartVersion)
+	switch {
+	case errors.Is(err, errManifestUnusable), errors.Is(err, ErrFsmNotFound):
+		return false, nil
+	case err != nil:
+		return false, err
+	case manifestTerminal(m), !s.holds(token), s.checkFence(m, token) != nil:
+		return false, nil
+	case string(m.GetLatestEventKey()) != s.eventKey(event.GetId(), event.GetAction(), run.StartVersion, run.pending.version):
+		return false, nil
+	}
+	s.deleteConsumedSignals(ctx, token, event.GetConsumedSignals())
+	return true, nil
+}
+
 func (s *objectStore) appendMidRun(ctx context.Context, run Run, event *fsmv1.StateEvent, eventKey string, eventBytes []byte) error {
 	// The local ownership guard keeps a fenced writer from creating orphan event objects in
 	// the common case; the fence check inside the CAS is authoritative for the true race.
 	token := acquisitionFor(run)
 	if !s.holds(token) {
 		return ErrLeaseLost
+	}
+
+	replaced := ""
+	if p := run.pending; p != nil && p.replaces != (ulid.ULID{}) {
+		// Asked before the event is written, so that one with no place in the record leaves no object
+		// behind, and again in the CAS, which decides between the two.
+		replaced = s.eventKey(event.GetId(), event.GetAction(), run.StartVersion, p.replaces)
+		switch m, _, err := s.getManifest(ctx, run.StartVersion); {
+		case errors.Is(err, errManifestUnusable), errors.Is(err, ErrFsmNotFound):
+			// The CAS meets it too, and answers it.
+		case err != nil:
+			return err
+		case string(m.GetLatestEventKey()) == replaced:
+			return errReplacedRecorded
+		}
 	}
 
 	if err := s.putIdempotent(ctx, eventKey, eventBytes); err != nil {
@@ -680,6 +725,8 @@ func (s *objectStore) appendMidRun(ctx context.Context, run Run, event *fsmv1.St
 		case string(m.LatestEventKey) == eventKey:
 			// The execution appends serially, so its next event cannot overtake this retry.
 			return errManifestNoChange
+		case replaced != "" && string(m.LatestEventKey) == replaced:
+			return errReplacedRecorded
 		}
 		m.LatestEventKey = []byte(eventKey)
 		m.EventCount++

@@ -115,7 +115,8 @@ The wait has no limit of its own. On the object backend it ends when the node lo
 down; BoltDB has no lease, so with a disk that keeps refusing writes it lasts until the process shuts
 down. The first failure is logged as a warning, and `fsm.transition.record.retries` counts each.
 
-A result that storage refuses for what it is, a response larger than it takes, say, ends the run: it
+A result that cannot be recorded for what it is, a response larger than storage takes or one its codec
+cannot encode, say, ends the run: it
 halts in that transition with a `*fsm.UnrecordableError`, its finalizers run, and `Wait` returns the
 error on every node. The handler's work is done by then and is not repeated. The refused response is
 not recorded, so `RunResult` answers with the one before it, and the signals the handler received are
@@ -125,7 +126,8 @@ the run was canceled meanwhile, its outcome is the cancel.
 
 If storage refuses the record of that failure too, the run is given up without an outcome, and whoever
 resumes it runs the handler again into the same refusal; a cancel ends that only if it reaches the run
-while it is executing and storage takes the record of the cancel.
+while it is executing and storage takes the record of the cancel. Otherwise it needs an operator, to
+have storage take the record.
 
 A BoltDB file that takes no more writes at all, closed, read-only or no longer mapped, can record neither
 result nor error. The run then stops without an outcome, `Cancel` cannot reach it and `Wait` goes on

@@ -1301,6 +1301,23 @@ func (s *boltStore) record(ctx context.Context, run Run, event *fsmv1.StateEvent
 	return eventVersion, nil
 }
 
+// recorded looks for the event of the last attempt. What a mid-run event writes is all in its own
+// transaction, so an event that is there needs nothing more done.
+func (s *boltStore) recorded(_ context.Context, run Run, event *fsmv1.StateEvent) (bool, error) {
+	if run.pending.version == (ulid.ULID{}) {
+		return false, nil
+	}
+	key := bytes.Join([][]byte{
+		[]byte(event.GetId()), []byte(event.GetAction()), []byte(run.StartVersion.String()), []byte(run.pending.version.String()),
+	}, keySeparator)
+	found := false
+	err := s.db.View(func(tx *bbolt.Tx) error {
+		found = tx.Bucket(eventsBucket).Get(key) != nil
+		return nil
+	})
+	return found, err
+}
+
 // dropIncompleteRow removes the row a stale dispatch left for a run that is no longer the active
 // one, leaving its waiters to its history: nothing else would ever complete that row. A row that
 // already records the run's outcome stands, since it is what the run's own FINISH wrote and holds
