@@ -526,9 +526,8 @@ func TestClaimRaceSameStore(t *testing.T) {
 
 // TestClaimSurvivesLostResponse covers the lost-200 replay on the claim path: the claim's
 // manifest CAS succeeds server-side but its response is lost, so the client sends it again, is
-// refused, and re-reads its own half-acknowledged claim (this registration's, which claimable accepts) and bumps the epoch again.
-// The double bump is harmless only if nothing retains the older epoch — the tracked lease
-// must match the manifest as written, and the claimer must not fence itself.
+// refused, and reads its own claim back. It has the run then, at the epoch it wrote, and the
+// claimer must not fence itself.
 func TestClaimSurvivesLostResponse(t *testing.T) {
 	h := newLeaseHarness(t)
 	ctx := context.Background()
@@ -545,8 +544,8 @@ func TestClaimSurvivesLostResponse(t *testing.T) {
 	}
 
 	manifest := mustManifest(t, b, run.StartVersion)
-	if got := manifest.GetLeaseEpoch(); got != 3 {
-		t.Fatalf("expected the lost response to double-bump the epoch to 3, got %d", got)
+	if got := manifest.GetLeaseEpoch(); got != 2 {
+		t.Fatalf("expected the one claim to raise the epoch to 2, got %d", got)
 	}
 	if epoch, ok := b.ownedEpoch(run.StartVersion); !ok || epoch != manifest.GetLeaseEpoch() {
 		t.Fatalf("expected the tracked epoch to match the manifest's %d, got %d (tracked=%v)", manifest.GetLeaseEpoch(), epoch, ok)
@@ -668,6 +667,53 @@ func TestStartOfACommittedRun(t *testing.T) {
 	}
 	forget()
 	unleased("a later acquisition of the same registration", a)
+}
+
+// TestCommittedStartOutlivesItsOwner has a START's create land unanswered, and its node fenced and a
+// peer take the run before the client sends the create again. The run exists and executes, so the
+// START has succeeded; what it has lost is the right to run it here.
+func TestCommittedStartOutlivesItsOwner(t *testing.T) {
+	t.Parallel()
+	for _, finished := range []bool{false, true} {
+		t.Run(fmt.Sprintf("finished=%t", finished), func(t *testing.T) {
+			t.Parallel()
+			h := newNodeHarness(t)
+			run := Run{ID: "taken", StartVersion: ulid.Make(), Action: "deploy", TypeName: "orderReq"}
+			var taken Run
+			h.next(putRun(run), func(req *http.Request, send sender) (*http.Response, error) {
+				if resp, err := send(req); err != nil || resp.StatusCode != http.StatusOK {
+					t.Errorf("the create: %v %v", resp, err)
+				}
+				declareDead(t, h.self)
+				claimed, err := h.peer.claimRuns(context.Background(), []fsmKey{deployKey})
+				if err != nil || len(claimed) != 1 {
+					t.Errorf("the peer claimed %v: %v", claimed, err)
+					return reply(req, http.StatusInternalServerError, ""), nil
+				}
+				taken = run
+				taken.token = claimed[0].resource.token
+				if finished {
+					finishRun(t, h.peer, taken)
+				}
+				return reply(req, http.StatusInternalServerError, ""), nil
+			})
+			if err := appendStarted(h.self, &run); err != nil {
+				t.Fatalf("the committed START: %v", err)
+			}
+			if owns(h.self, run.StartVersion) || h.self.beginExecution(run.token) {
+				t.Error("the START took the run back")
+			}
+			if finished {
+				if !objectGone(t, h.peer, h.peer.lockKey(run)) {
+					t.Error("the finished run's lock is back")
+				}
+				return
+			}
+			if err := appendComplete(h.peer, taken); err != nil {
+				t.Errorf("the successor's write: %v", err)
+			}
+		})
+	}
 }
 
 // TestStartLinksParentBeforeManifest pins the START order for a child run: the parent link is

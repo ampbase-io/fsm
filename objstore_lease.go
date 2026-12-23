@@ -369,6 +369,9 @@ func (s *objectStore) endFenced(ctx context.Context, token *acquisition, err err
 	s.advance(token, leaseLost)
 }
 
+// maxLeaseEpoch is the last a claim may write, so that no claim raises one past what can be stored.
+const maxLeaseEpoch = math.MaxInt64 - 1
+
 // invalidOwnership says what is wrong with a manifest's ownership, or nothing. The owner's two
 // fields are one value, and a run of another generation is not this store's to read.
 func invalidOwnership(m *fsmv1.RunManifest) string {
@@ -381,7 +384,7 @@ func invalidOwnership(m *fsmv1.RunManifest) string {
 		return fmt.Sprintf("owner %s without an epoch", o.node)
 	case o.node == "" && o.epoch != 0:
 		return fmt.Sprintf("owner epoch %d without a node", o.epoch)
-	case m.GetLeaseEpoch() < 0 || m.GetLeaseEpoch() == math.MaxInt64:
+	case m.GetLeaseEpoch() < 0 || m.GetLeaseEpoch() > maxLeaseEpoch:
 		return fmt.Sprintf("lease epoch %d", m.GetLeaseEpoch())
 	}
 	return ""
@@ -409,6 +412,9 @@ func (s *objectStore) claimable(version ulid.ULID, m *fsmv1.RunManifest, reg *re
 	}
 	if err := checkOwnership(version, m); err != nil {
 		return err
+	}
+	if m.GetLeaseEpoch() == maxLeaseEpoch {
+		return &errOwnershipInvalid{run: lockedRun(version, m), reason: fmt.Sprintf("lease epoch %d is the last there is", maxLeaseEpoch)}
 	}
 
 	o := ownerOf(m)
@@ -557,12 +563,19 @@ func anyStatus(*fsmv1.RunManifest) bool { return true }
 // claimReserved takes the run for r and installs the lease. The local reservation and the durable
 // claim condition are asked on each CAS attempt, against the manifest that attempt read, so an
 // owner that changed meanwhile is judged in its turn.
+//
+// An attempt that is refused may be refused by its own write, sent again by the client after an
+// answer that was lost. The claim has the run then, and stops: one more write would be a second claim
+// over the first, and if that went unanswered in its turn it could land after the first was adopted.
 func (s *objectStore) claimReserved(ctx context.Context, r *acquisition, queue string, may func(*fsmv1.RunManifest) bool, seen verdicts) (*fsmv1.RunManifest, error) {
 	var sent int64 // the lease epoch of the last write sent, if any
 	claim := func() (*fsmv1.RunManifest, error) {
 		return s.casManifest(ctx, r.version, func(m *fsmv1.RunManifest) error {
 			if !s.reserved(r) {
 				return errClaimLost
+			}
+			if sent != 0 && s.claimedAt(m, r, sent) {
+				return errManifestNoChange
 			}
 			// Before the owner is judged: that reads its record and can end it, for a run this
 			// claim would not take.
@@ -615,27 +628,30 @@ func (s *objectStore) claimReserved(ctx context.Context, r *acquisition, queue s
 	return manifest, nil
 }
 
-// resolveClaim settles a claim whose write storage did not answer. The manifest says whether it
-// landed, or an earlier one of the same claim did: r has the run's slot, so nothing else here can
-// have written this registration as its owner. If it says neither, or cannot be read, the write may
-// have landed or may yet, and would name a live node that is not running the run: nobody else
-// could take it. So the claim is installed as though it landed and given back (clearOwner).
+// claimedAt reports whether the manifest is what r's claim wrote at leaseEpoch. r has the run's slot,
+// so nothing else here can have written its registration as the owner at that epoch.
+func (s *objectStore) claimedAt(m *fsmv1.RunManifest, r *acquisition, leaseEpoch int64) bool {
+	return !manifestTerminal(m) && invalidOwnership(m) == "" && ownerOf(m) == s.ownerUnder(r) && m.GetLeaseEpoch() == leaseEpoch
+}
+
+// resolveClaim settles a claim whose last write, at leaseEpoch, storage did not answer. The manifest
+// says whether it landed. If it does not say so, or cannot be read, the write may have landed or may
+// yet, and would name a live node that is not running the run: nobody else could take it. That holds
+// for a manifest that names this registration at a lower epoch too, which a lease this node has lost
+// track of leaves: taken at that epoch, the run would lose its lease to the write still on its way.
+// So the claim is installed as though it landed and given back (clearOwner).
 func (s *objectStore) resolveClaim(r *acquisition, leaseEpoch int64, queue string, cause error) (*fsmv1.RunManifest, error) {
 	// A shutdown may be what cut the answer off.
 	ctx, cancel := context.WithTimeout(context.Background(), leaseReleaseTimeout)
 	defer cancel()
 
 	manifest, _, err := s.getManifest(ctx, r.version)
-	landed := err == nil && !manifestTerminal(manifest) && invalidOwnership(manifest) == "" && ownerOf(manifest) == s.ownerUnder(r)
-	if landed {
-		leaseEpoch = manifest.GetLeaseEpoch()
-	}
 	switch {
 	case err == nil && manifestTerminal(manifest), errors.Is(err, ErrFsmNotFound):
 		return nil, cause
 	case !s.installLease(r, leaseEpoch, queue):
 		return nil, errClaimLost
-	case landed:
+	case err == nil && s.claimedAt(manifest, r, leaseEpoch):
 		return manifest, nil
 	}
 	if rel := s.releaseManifest(ctx, r); rel.began {

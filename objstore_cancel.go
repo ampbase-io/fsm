@@ -30,8 +30,14 @@ func (s *objectStore) cancelPrefix() string {
 // concurrent cancels of the same run collapse to the first cause — a 412 is success, the run is
 // already being canceled. A terminal or missing run has nothing to cancel and reports
 // ErrFsmNotFound. The owner reacts via its sweep or the broadcast; requestCancel never drives
-// the run itself, so a cancel accepted on any node reaches whichever node owns the run.
+// the run itself, so a cancel accepted on any node reaches whichever node owns the run. The node
+// needs no registration to ask, but a store that has closed or been superseded refuses.
 func (s *objectStore) requestCancel(ctx context.Context, version ulid.ULID, cause error) error {
+	if err := s.begin(); err != nil {
+		return err
+	}
+	defer s.end()
+
 	if _, err := s.liveRun(ctx, version); err != nil {
 		return err
 	}
@@ -94,6 +100,10 @@ func (s *objectStore) pendingCancellations(ctx context.Context) (map[fenceable]e
 // started — a takeover not yet dispatched — or gone terminal, or that this node no longer owns,
 // is left alone.
 func (s *objectStore) cancelOwnedRun(ctx context.Context, token fenceable, cause error) error {
+	if s.begin() != nil {
+		return nil // the lease has gone with the node's registration
+	}
+	defer s.end()
 	if !s.holds(token) {
 		return nil
 	}
