@@ -682,7 +682,10 @@ each of 14 rules broken on purpose:
 | `ownership` | 2 | 1 | 2 | 3 | 2 | 3,133,742 | 45 to 90 s |
 | `resource` | 2 | 2 | 1 | 2 | 1 | 817,346 | 15 to 30 s |
 
-They take the place of the two proposed below. The rest of this section is how the bounds were first sized,
+Three larger configurations hold as well, for a nightly run. The largest, `wide`, has two versions, two epochs
+and three lease epochs, one unanswered write and 167,589,017 states, and took 28 minutes on 16 cores.
+
+The two in the table take the place of the two proposed below. The rest of this section is how the bounds were first sized,
 before TLC could be run. For that, an abridged model
 (START, abort, claim, fencing, FINISH, archive; no generations, no liveness) was explored by a small
 breadth-first program on one core:
@@ -884,7 +887,7 @@ carry over as its properties, so none of this work would be wasted.
 - **RustFS and MinIO were not run.** The Docker registry answered from this container; it was the
   session's permission checks that refused fetching and running the images. Whether RustFS passes the
   questions, `storageprobe` or the suite is unknown. The optional pull request begins by finding out.
-- The spec beyond its bounds, its `wide` configuration, and liveness.
+- The spec beyond its bounds, and liveness.
 - **`storageprobe` was not run.** It needs two processes, and two regions to mean anything. The lead's
   runs are in #118's note.
 - Tigris was asked from one machine, outside the bucket's region. The questions wrote 284 objects under
