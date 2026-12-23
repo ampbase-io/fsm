@@ -19,7 +19,7 @@ EXTENDS Naturals, TLC
 CONSTANTS
     Nodes, Versions,
     NoNode, NoVersion,
-    MaxEpoch,           \* registrations of each node
+    Restarting,         \* the nodes that may register a second time
     MaxLease,           \* the highest lease epoch a claim may write
     MaxUnanswered,      \* writes that storage does not answer
     Broken              \* rules that are not kept, for the configurations that must fail
@@ -294,7 +294,8 @@ LoseRegistration(n) ==
 (* attemptRegistration: always at an epoch the counter never gave out. *)
 Register(n) ==
     /\ registered[n] = 0
-    /\ record[n].epoch < MaxEpoch
+    /\ n \in Restarting
+    /\ record[n].epoch < 2
     /\ LET epoch == IF "reused-epoch" \in Broken THEN record[n].epoch ELSE record[n].epoch + 1 IN
        /\ record' = [record EXCEPT ![n] = [epoch |-> epoch, fenced |-> FALSE]]
        /\ registered' = [registered EXCEPT ![n] = epoch]
@@ -524,8 +525,10 @@ Next ==
 
 Spec == Init /\ [][Next]_vars
 
-(* For safety alone: which node or version is which does not matter. *)
-Symmetry == Permutations(Nodes) \cup Permutations(Versions)
+(* For safety alone: which version is which does not matter, nor which node, among those that may do the
+   same. *)
+Alike == {p \in Permutations(Nodes) : {p[n] : n \in Restarting} = Restarting}
+Symmetry == Alike \cup Permutations(Versions)
 
 -----------------------------------------------------------------------------
 (* What must hold in every state. The letters are those of Ref, Invariants. *)

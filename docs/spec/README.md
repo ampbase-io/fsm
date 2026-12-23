@@ -13,20 +13,51 @@ Java 11 or later. `check.sh` downloads `tla2tools.jar` and checks its SHA-256; s
 have, which is checked too.
 
 ```
-docs/spec/check.sh               # what a pull request runs
-docs/spec/check.sh wide          # a larger configuration, too long for a pull request
+docs/spec/check.sh               # what a pull request runs: ownership, resource and every broken rule
+docs/spec/check.sh two-writes    # one configuration; so for one-restart and wide, which no job runs yet
 docs/spec/check.sh second-claim  # one broken rule, and the steps that show it
 ```
 
-| Configuration | Nodes | Versions | Registrations each | Highest lease epoch | Unanswered writes |
+What TLC says goes to `out/<name>.log`, which git ignores. A run that is stopped prints how far it was.
+
+| Configuration | Nodes | Versions | Nodes that register twice | Highest lease epoch | Unanswered writes |
 |---|---|---|---|---|---|
 | `ownership` | 2 | 1 | 2 | 3 | 2 |
-| `resource` | 2 | 2 | 1 | 2 | 1 |
+| `resource` | 2 | 2 | none | 2 | 1 |
+| `two-writes` | 2 | 2 | none | 2 | 2 |
+| `one-restart` | 2 | 2 | 1 | 3 | 1 |
 | `wide` | 2 | 2 | 2 | 3 | 1 |
 
-**`ownership` and `resource` hold for these bounds, and say nothing beyond them.** A defect that needs a third
-node, or a third unanswered write, is not found. **`wide` has never been run to its end**: stopped after 50
-minutes on 4 cores, it had found no violation, which is not a result for its bounds.
+Each has been run to its end, on 23 December 2026 at generation 1016, and none found a violation:
+
+| Configuration | Distinct states | Depth | Time | On |
+|---|---|---|---|---|
+| `ownership` | 3,133,742 | 31 | 48 s | 4 cores, 3 GB heap |
+| `resource` | 817,346 | 34 | 18 s | the same |
+| `two-writes` | 6,445,565 | 36 | 2 min | the same |
+| `one-restart` | 88,878,523 | 43 | 36 min, with other work running | the same |
+| `wide` | 167,589,017 | 44 | 28 min | 16 dedicated cores, 32 GB: a Fly `performance-16x` |
+
+**The model holds for these bounds, and this says nothing beyond them.** A defect that needs a third node, or a
+third unanswered write, is not found. TLC tells states apart by a 64-bit fingerprint: its own estimate of the
+chance that it took two for one, and so left some unchecked, is 0.9% for `wide`, 0.3% for `one-restart` and
+under 0.01% for the others.
+
+**The three larger ones add depth and no kind of defect.** At their own bounds `ownership` and `resource`
+already find all 14 broken rules between them, so there is none left for a larger one to be alone in finding.
+That is to be expected of these rules: two versions meet only at the lock, and no step that touches the lock
+reads a registration or a lease epoch. `wide` contains `resource` and `one-restart`, whose use is that it
+needs no large machine. `two-writes` is in none of the others.
+
+**For a nightly run**: `two-writes` and `wide`. On the machine above `wide` had 14 GB of heap and 14 GB for
+fingerprints outside it, used under 4 GB of disk, and was given:
+
+```
+JAVA_TOOL_OPTIONS="-Xmx14g -XX:MaxDirectMemorySize=14g -Dtlc2.tool.fp.FPSet.impl=tlc2.tool.fp.OffHeapDiskFPSet"
+```
+
+The job has to create the machine, put the spec and the jar on it, bring the log back and destroy it, with a
+time limit that the machine keeps itself. On 4 cores `wide` had not finished after 50 minutes.
 
 ## What is checked
 
