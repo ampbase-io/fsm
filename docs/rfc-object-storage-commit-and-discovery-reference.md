@@ -759,8 +759,12 @@ ordinary admission path, under three rules:
    is still current: the slot is held by the acquisition the heartbeat started from, not
    released, deferred or replaced. The manifest is **not terminal**. And the manifest's owner
    tuple and `lease_epoch` are the ones it captured. A holder that has been superseded, or whose
-   run has finished, stops there. The local condition is checked again inside the roster CAS, on
-   every attempt, and the new identity is recorded on the acquisition before the CAS is sent.
+   run has finished, stops there. All three are checked inside the roster CAS, on every attempt and
+   after the roster is read, and the new identity is recorded on the acquisition before the CAS is
+   sent. The order is what makes the manifest's answer hold: a peer adds its own admission before it
+   claims a queued run, so a takeover after the read has the CAS refused. A cancel of a run that has
+   not started claims it without the roster, and can leave the settled run an entry until its former
+   holder learns that its lease is lost, or until the entry is stale.
    FINISH gives up the local acquisition at the flip, before its cleanup releases the roster
    entry, so a re-admission racing a FINISH either is refused inside its CAS or lands first and
    is removed by that release. It cannot recreate a finished run's admission.
@@ -772,7 +776,7 @@ ordinary admission path, under three rules:
    the run keeps executing unadmitted until a slot frees or the run ends.
 
 **Unadmitted execution is measured.** Required, per queue: a gauge of runs this node is executing
-with no admission, a counter of admissions found gone at heartbeat, and a counter of
+with no admission it has seen on the roster (an attempt that failed or was not answered is none), a counter of admissions found gone at heartbeat, and a counter of
 re-admissions refused for capacity. Without them the soft limit cannot be seen to be exceeded. A durable identity stops stale roster mutations; it cannot stop the original workflow
 from running. Queue capacity is therefore a soft limit on concurrent execution, as it is today,
 and that is the documented guarantee. A hard limit would need the owner to stop at its next

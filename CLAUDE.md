@@ -196,8 +196,13 @@ backend's distributed-execution design is the active work.
   meanwhile. **Every write raises the roster's `revision`**, since an ETag may be a hash of the body:
   a drained queue must not come back to the ETag an abandoned admission was sent under. And
   **whoever gives an admission up, or finds it gone, writes the roster even with no entry to change**,
-  which has a write still on its way refused; only then is the identity forgotten. `readmit` asks
-  whether the lease is held on every attempt and again after its write; a lease gone by then leaves
+  which has a write still on its way refused; only then is the identity forgotten. **What lets a
+  re-admission add an entry is asked on every attempt after the roster is read** (`admit`'s `may`,
+  `stillOurs`): the manifest, since a peer is on the roster before it takes a queued run, so one that
+  comes later has the write refused. An identity is recorded as its write is sent, and only for an
+  acquisition that has its slot (`recordAdmission`); it is an admission once its entry was seen on the
+  roster (`admitted`), which is what the gauge and the lost counter go by. `readmit` asks for the lease
+  again after its write; one gone by then leaves
   the entry to the run's goroutine if that has yet to return. Every queue is renewed before any run is
   admitted again. A lost lease keeps its entry until the run's goroutine returns (`leaveLost`). A
   reclaim spares the entries of runs this node holds. The entries of a crashed process stand until
