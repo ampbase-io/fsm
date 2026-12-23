@@ -23,8 +23,8 @@ type edit struct {
 	file, old, new string
 }
 
-// witness is a test of the root package that fails when the defect is there, and says why: a failure
-// that does not say it is another failure.
+// witness is a test of the root package, or a subtest by its full name, that fails when the defect is
+// there, and says why: a failure that does not say it is another failure.
 type witness struct {
 	test, says string
 }
@@ -138,11 +138,16 @@ var defects = []defect{
 	},
 	{
 		id: "R9", from: "#104", what: "a claim's later write lands after an earlier one was adopted, and fences the claimant",
-		waits: "#104",
+		edits: []edit{claimAgain, adoptAnyEpoch},
+		caught: []witness{
+			{"TestOutstandingClaimSpoilsNoAdoption/its_first_write_landed/claim_pass/queue=", "SetRunning: run lease lost"},
+			{"TestOutstandingClaimSpoilsNoAdoption/its_first_write_landed/claim_pass/queue=deploys", "SetRunning: run lease lost"},
+		},
 	},
 	{
 		id: "R10", from: "#104", what: "the same through a cancel's claim leaves a live node owning a run it does not hold",
-		waits: "#104",
+		edits:  []edit{claimAgain, adoptAnyEpoch},
+		caught: []witness{{"TestOutstandingClaimSpoilsNoAdoption/its_first_write_landed/cancel", "who is not running it"}},
 	},
 	{
 		id: "R11", from: "#104", what: "a START that committed reports failure, because another node had taken the run by then",
@@ -150,11 +155,51 @@ var defects = []defect{
 	},
 	{
 		id: "R12", from: "#104", what: "Cancel and SendSignal are accepted after Shutdown",
-		waits: "#104",
+		edits: []edit{
+			{
+				file: "objstore_cancel.go",
+				old: `version ulid.ULID, cause error) error {
+	if err := s.begin(); err != nil {
+		return err
+	}
+	defer s.end()
+
+	if _, err := s.liveRun(ctx, version); err != nil {`,
+				new: `version ulid.ULID, cause error) error {
+	if err := s.begin(); err == nil {
+		defer s.end()
+	}
+
+	if _, err := s.liveRun(ctx, version); err != nil {`,
+			},
+			{
+				file: "objstore_signal.go",
+				old: `	if err := s.begin(); err != nil {
+		return err
+	}
+	defer s.end()
+
+	event, err := signalEvent(run, sig)`,
+				new: `	if err := s.begin(); err == nil {
+		defer s.end()
+	}
+
+	event, err := signalEvent(run, sig)`,
+			},
+		},
+		caught: []witness{
+			{"TestClosedStoreWritesNothing/cancel", "after Close: <nil>"},
+			{"TestClosedStoreWritesNothing/signal", "after Close: <nil>"},
+		},
 	},
 	{
 		id: "R13", from: "#104", what: "a claim writes the largest lease epoch, which every later read refuses",
-		waits: "#104",
+		edits: []edit{{
+			file: "objstore_lease.go",
+			old:  `	if m.GetLeaseEpoch() == maxLeaseEpoch {`,
+			new:  `	if m.GetLeaseEpoch() == math.MaxInt64 {`,
+		}},
+		caught: []witness{{"TestLastLeaseEpochIsNotClaimed", "the run was written over"}},
 	},
 	{
 		id: "R14", from: "#110", what: "a run whose lease is lost during a re-admission gives its slot away while it executes",
@@ -251,6 +296,25 @@ var defects = []defect{
 		id: "R24", from: "#121", what: "a node registers again while its stopped runs return, and a peer takes them",
 		waits: "#121",
 	},
+	{
+		id: "R25", from: "#104", what: "a run whose manifest is gone goes on executing",
+		edits: []edit{{
+			file: "objstore_store.go",
+			old: `	if errors.Is(err, ErrFsmNotFound) {
+		// As for a FINISH:`,
+			new: `	if errors.Is(err, ErrFsmNotFound) && token == nil {
+		// As for a FINISH:`,
+		}},
+		caught: []witness{{"TestMissingManifestStopsTheRun", "transitions executed, want the first, once"}},
+	},
+	{
+		id: "R26", from: "#104", what: "a claim adopts an earlier lease epoch of a lease its node lost track of, and its own write then lands",
+		edits: []edit{adoptAnyEpoch},
+		caught: []witness{
+			{"TestOutstandingClaimSpoilsNoAdoption/a_lease_lost_track_of/claim_pass/queue=", "SetRunning: run lease lost"},
+			{"TestOutstandingClaimSpoilsNoAdoption/a_lease_lost_track_of/cancel", "who is not running it"},
+		},
+	},
 }
 
 // passSeparators has a walk over a run's events yield whatever shares their prefix, which with an id
@@ -259,4 +323,27 @@ var passSeparators = edit{
 	file: "store.go",
 	old:  `			if isEventUnder(prefix, k) && !yield(k, v) {`,
 	new:  `			if !yield(k, v) {`,
+}
+
+// claimAgain has a claim that was refused by its own earlier write send another over it.
+var claimAgain = edit{
+	file: "objstore_lease.go",
+	old:  `			if sent != 0 && s.claimedAt(m, r, sent) {`,
+	new:  `			if sent < 0 && s.claimedAt(m, r, sent) {`,
+}
+
+// adoptAnyEpoch has a claim that went unanswered take the run at whatever epoch its node owns it.
+var adoptAnyEpoch = edit{
+	file: "objstore_lease.go",
+	old: `	switch {
+	case err == nil && manifestTerminal(manifest), errors.Is(err, ErrFsmNotFound):
+		return nil, cause
+	case !s.installLease(r, leaseEpoch, queue):`,
+	new: `	if err == nil && ownerOf(manifest) == s.ownerUnder(r) {
+		leaseEpoch = manifest.GetLeaseEpoch()
+	}
+	switch {
+	case err == nil && manifestTerminal(manifest), errors.Is(err, ErrFsmNotFound):
+		return nil, cause
+	case !s.installLease(r, leaseEpoch, queue):`,
 }

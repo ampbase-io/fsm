@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -39,7 +40,7 @@ func TestCorpusApplies(t *testing.T) {
 			t.Errorf("%s: %v", d.id, err)
 		}
 		for _, w := range d.caught {
-			if !tests[w.test] {
+			if name, _, _ := strings.Cut(w.test, "/"); !tests[name] {
 				t.Errorf("%s: there is no %s", d.id, w.test)
 			}
 			if w.says == "" {
@@ -115,8 +116,10 @@ type outcome struct {
 func run(t *testing.T, files map[string]string, tests []witness) map[string]outcome {
 	t.Helper()
 	names := make([]string, len(tests))
+	results := map[string]outcome{}
 	for i, w := range tests {
-		names[i] = w.test
+		names[i], _, _ = strings.Cut(w.test, "/")
+		results[w.test] = outcome{result: "did not finish"}
 	}
 	cmd := exec.Command("go", "test", "-json", "-count=1", "-timeout=3m",
 		"-overlay="+overlay(t, files), "-run=^("+strings.Join(names, "|")+")$", ".")
@@ -125,10 +128,6 @@ func run(t *testing.T, files map[string]string, tests []witness) map[string]outc
 	cmd.Stderr = &stderr
 	out, _ := cmd.Output() // a failing test is an error here too
 
-	results := map[string]outcome{}
-	for _, name := range names {
-		results[name] = outcome{result: "did not finish"}
-	}
 	var build strings.Builder
 	lines := bufio.NewScanner(bytes.NewReader(out))
 	lines.Buffer(nil, 1<<20)
@@ -140,20 +139,15 @@ func run(t *testing.T, files map[string]string, tests []witness) map[string]outc
 		if event.Action == "build-output" {
 			build.WriteString(event.Output)
 		}
-		name, _, sub := strings.Cut(event.Test, "/")
-		got, ours := results[name]
-		if !ours {
-			continue
-		}
-		switch event.Action {
-		case "output":
-			got.output += event.Output
-		case "pass", "fail", "skip":
-			if !sub {
+		for name, got := range results {
+			switch {
+			case event.Action == "output" && (event.Test == name || strings.HasPrefix(event.Test, name+"/")):
+				got.output += event.Output
+			case event.Test == name && slices.Contains([]string{"pass", "fail", "skip"}, event.Action):
 				got.result = event.Action
 			}
+			results[name] = got
 		}
-		results[name] = got
 	}
 	if err := lines.Err(); err != nil {
 		t.Fatal(err)
