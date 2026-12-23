@@ -196,6 +196,36 @@ func TestLateRenewalDoesNotReinstate(t *testing.T) {
 	}
 }
 
+// TestRenewalPastTheDeadlineEndsTheRegistration verifies a renewal answered after the registration's
+// time, but before its timer has ended it, comes to what it does once the timer has: the registration
+// is over, nothing is counted extended, and the node registers again in the same tick.
+func TestRenewalPastTheDeadlineEndsTheRegistration(t *testing.T) {
+	t.Parallel()
+	h := newNodeHarness(t)
+	reg := h.self.currentRegistration()
+	h.next(putSelf, after(func() {
+		h.self.leaseMu.Lock()
+		defer h.self.leaseMu.Unlock()
+		reg.lapse.Stop() // It has yet to run.
+		reg.until = time.Now()
+	}))
+	h.self.maintain(context.Background())
+
+	next := h.self.currentRegistration()
+	if next == nil || next.epoch <= reg.epoch {
+		t.Fatalf("the registration is %v after %v, want a later one", next, reg)
+	}
+	for result, want := range map[string]int64{"lost": 1, "extended": 0} {
+		if got := counterValue(t, collect(t, h.reader), "fsm.lease.renewals", attrLeaseResult, result); got != want {
+			t.Errorf("%d renewals counted %s, want %d", got, result, want)
+		}
+	}
+	h.self.lapse(reg)
+	if h.self.currentRegistration() != next {
+		t.Error("the timer, run late, ended the registration that followed")
+	}
+}
+
 // TestLapseEndsOnlyItsOwn verifies a timer that fires as its registration is renewed, or once
 // another has followed, ends nothing.
 func TestLapseEndsOnlyItsOwn(t *testing.T) {
