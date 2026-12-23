@@ -6,7 +6,8 @@ unanswered, and checks that the rules below hold in each.
 
 `queue.tla` extends it with queue admission. **`queue.md` is its README**: its bounds, results and properties, and
 what it leaves out. `resume.tla` is a model of its own, of a run's progress and what a taker resumes, and
-`resume.md` is its README. All but *Running it* below is about `fsm.tla`.
+`resume.md` is its README. `capacity.tla` is of three designs for a queue that are not built, and `capacity.md` is
+its README. All but *Running it* below is about `fsm.tla`.
 
 They find a protocol that is wrong however it is coded. They do not check the code: that is what the tests are
 for, and nothing here notices when the two differ but a person. See *Keeping it in step*.
@@ -19,7 +20,7 @@ have, which is checked too.
 ```
 docs/spec/check.sh               # what a pull request runs: the small configurations and every broken rule
 docs/spec/check.sh queue-node    # one configuration of the queue; queue.md has the others
-docs/spec/check.sh resume        # all that a pull request runs of one model: fsm, queue or resume
+docs/spec/check.sh resume        # all that a pull request runs of one model: fsm, queue, resume or capacity
 docs/spec/check.sh two-writes    # one configuration; so for one-restart and wide, which no job runs yet
 docs/spec/check.sh second-claim  # one broken rule, and the states that show it
 ```

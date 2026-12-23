@@ -58,6 +58,8 @@ resume-long   3           2       2          3      2          true
 # name                 design without      nodes versions restarts leases unanswered superseded regenerated unrunnable
 capacity_holds='
 capacity-registration  F      loop         2 2 0 1 0 0 true  0
+capacity-restart       F      loop         2 2 1 1 0 0 true  0
+capacity-wide          F      loop         2 2 1 1 1 0 true  0
 capacity-margin        B      -            2 2 0 1 0 0 false 0
 capacity-follow        D      clocks,no-pause,prompt,loop 2 2 0 2 0 0 false 0'
 capacity_live='
@@ -67,7 +69,7 @@ capacity_assumed='clocks no-pause prompt one-process no-edits loop'
 pull_request='ownership resource
   queue-node queue-pair queue-exclusive queue-progress-node queue-progress-runs
   resume-run resume-long
-  capacity-registration capacity-margin capacity-follow capacity-progress'
+  capacity-registration capacity-restart capacity-margin capacity-follow capacity-progress'
 
 # Each has to be found by the steps that controls.md gives, and no others.
 #
@@ -312,10 +314,14 @@ capacity_config() {
     must "${12}" "${13}"; } >"$work/tlc.cfg"
 }
 
-# tlc name workers runs what the last config said, and leaves TLC's own words in the log of that name.
+# tlc name workers runs what the last config said, and leaves TLC's own words in the log of that name. Which of
+# several ways round a liveness property is broken goes by TLC's hash, which it picks at random. One worker is for
+# the runs whose steps are compared, and gets the same one every time.
 tlc() {
+  local hash=()
+  [[ $2 != 1 ]] || hash=(-fp 0)
   log=$logs/$1.log
-  (cd "$here" && java -XX:+UseParallelGC -cp "$jar" tlc2.TLC -workers "$2" -metadir "$work/states" \
+  (cd "$here" && java -XX:+UseParallelGC -cp "$jar" tlc2.TLC "${hash[@]}" -workers "$2" -metadir "$work/states" \
     -config "$work/tlc.cfg" "$model.tla") >"$log" 2>&1 || true
 }
 

@@ -53,15 +53,26 @@ All have two nodes and a queue of one place, and nothing is said beyond the boun
 
 | Configuration | Design | Without | Versions | Nodes that register twice | Highest lease epoch | Unanswered writes |
 |---|---|---|---|---|---|---|
-@BOUNDS@
+| `capacity-registration` | F | `loop` | 2 | none | 1 | none |
+| `capacity-restart` | F | `loop` | 2 | 1 | 1 | none |
+| `capacity-wide` | F | `loop` | 2 | 1 | 1 | 1 |
+| `capacity-progress` | F, for liveness alone | `loop` | 1 | none | 2 | none |
+| `capacity-margin` | B | nothing | 2 | none | 1 | none |
+| `capacity-follow` | D | `clocks`, `no-pause`, `prompt`, `loop` | 2 | none | 2 | none |
 
 Run to their end on 23 December 2026, and none found a violation:
 
 | Configuration | Distinct states | Depth | Time | On |
 |---|---|---|---|---|
-@RESULTS@
+| `capacity-registration` | 36,149 | 27 | 10 s | 4 cores |
+| `capacity-restart` | 1,065,373 | 33 | 1 min 16 s | the same |
+| `capacity-wide` | 12,156,238 | 37 | 14 min, on two of them | the same |
+| `capacity-progress` | 8,599 | 22 | 5 s | the same |
+| `capacity-margin` | 18,455 | 24 | 5 s | the same |
+| `capacity-follow` | 2,069,998 | 39 | 2 min 55 s, with other work running | the same |
 
-@PR@
+A pull request runs all but `capacity-wide`. In every configuration of F a manifest may also refuse its live owner,
+which is how a lease is lost while the registration stays.
 
 | Property | Says | Of |
 |---|---|---|
