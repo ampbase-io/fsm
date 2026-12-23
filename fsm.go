@@ -936,8 +936,11 @@ func run(ctx context.Context, request AnyRequest, m *Manager, r runner, ri *runI
 		}
 		defer m.deregister(runVersion)
 		defer cleanup()
+		// Every run's own, watched or not: a child is started with its parent's context values.
+		d := &drain{}
+		ctx = withDrain(ctx, d)
 		if ri.admitted {
-			defer m.watchDrain(runCtx, logger, run)()
+			defer m.watchDrain(runCtx, logger, run, d)()
 		}
 
 		m.loadSignals(ctx, runVersion, mb)

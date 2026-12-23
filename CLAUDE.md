@@ -335,7 +335,8 @@ backend's distributed-execution design is the active work.
   objstore_lease.go).
 - `drain.go` — `watchDrain`: a run in a queue's slot (`runInstance.admitted`) that has not returned
   `Config.DrainTimeout` after `runCtx` ended is reported once. It follows `runCtx`, never `ctx`: an operator's
-  cancel ends only the latter, and finalizers go on after one. It only reports.
+  cancel ends only the latter, and finalizers go on after one. A run whose finalizers have returned
+  (`setFinalized`) is not reported: its own FINISH ends its lease, so the sweep stops it like any other. It only reports.
 - `repeat.go` — `RepeatWhile`: a repeated transition's predicate is a gate inside retry and
   outside the caller's interceptors; the run loop iterates it (`iterate`), each
   iteration's COMPLETE carries `iterations_completed`, a RepeatDone records a COMPLETE with zero

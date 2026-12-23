@@ -90,11 +90,13 @@ func TestOverrunIsReported(t *testing.T) {
 		name, backend string
 		stop          func(*drainHarness)
 		cause         error
+		inFinalizer   bool
 	}{
-		{"shutdown", "bolt", func(h *drainHarness) { h.stop() }, ErrShutdown},
-		{"shutdown", "object", func(h *drainHarness) { h.stop() }, ErrShutdown},
+		{"shutdown", "bolt", func(h *drainHarness) { h.stop() }, ErrShutdown, false},
+		{"shutdown", "object", func(h *drainHarness) { h.stop() }, ErrShutdown, false},
+		{"shutdown in a finalizer", "bolt", func(h *drainHarness) { h.stop() }, ErrShutdown, true},
 		// No lease is lost on BoltDB.
-		{"lost lease", "object", func(h *drainHarness) { loseRegistration(h.store.(*objectStore)) }, ErrLeaseLost},
+		{"lost lease", "object", func(h *drainHarness) { loseRegistration(h.store.(*objectStore)) }, ErrLeaseLost, false},
 	} {
 		t.Run(tc.name+"/"+tc.backend, func(t *testing.T) {
 			b := newBoltBackend(t)
@@ -105,7 +107,15 @@ func TestOverrunIsReported(t *testing.T) {
 			release := make(chan struct{})
 			let := sync.OnceFunc(func() { close(release) })
 			t.Cleanup(let)
-			version := h.begin(func(ctx context.Context) error { <-release; return nil }, noFinalizer, WithQueue("jobs"))
+			body, finalizer := func(context.Context) error { <-release; return nil }, noFinalizer
+			finalizing := make(chan struct{})
+			if tc.inFinalizer {
+				body, finalizer = func(context.Context) error { return nil }, func(context.Context) { close(finalizing); <-release }
+			}
+			version := h.begin(body, finalizer, WithQueue("jobs"))
+			if tc.inFinalizer {
+				within(t, finalizing, 5*time.Second, "the finalizer")
+			}
 
 			stopped := make(chan struct{})
 			go func() { defer close(stopped); tc.stop(h) }()
@@ -191,4 +201,61 @@ func TestDrainTimeoutDefault(t *testing.T) {
 			t.Errorf("DrainTimeout defaults to %s, want 10s", m.drainTimeout)
 		}
 	})
+}
+
+// TestFinishedRunIsNoOverrun: a run's own FINISH ends its lease, so the sweep stops it like one that lost
+// its lease. Storage that holds up its cleanup then does not make it an overrun.
+func TestFinishedRunIsNoOverrun(t *testing.T) {
+	lease := newLeaseHarness(t)
+	inCleanup, release := lease.holdHistoryWrite()
+	defer release()
+	h := newDrainHarness(t, &backend{name: "object", t: t, config: func(queues map[string]int) Config {
+		return Config{
+			ObjectStorage: &ObjectStorageConfig{Bucket: lease.s3.Bucket(), Client: lease.s3.Client()},
+			NodeID:        "node-1",
+			Queues:        queues,
+		}
+	}})
+	version := h.begin(func(context.Context) error { return nil }, noFinalizer, WithQueue("jobs"))
+	within(t, inCleanup, 5*time.Second, "the cleanup")
+
+	h.cancelUnleased(h.store.(fencer))
+	time.Sleep(5 * testDrainTimeout)
+	if _, executing := h.executing(version); !executing {
+		t.Fatal("the run returned, so nothing was held up")
+	}
+	if overruns, out, lines := h.reports(); overruns != 0 || out != 0 || len(lines) != 0 {
+		t.Errorf("counted %d overruns, %d out, lines %q, want none", overruns, out, lines)
+	}
+}
+
+// TestChildDoesNotSettleItsParentsDrain: a child is started with its parent's context, and its own
+// finalizers returning says nothing about the parent, which is reported.
+func TestChildDoesNotSettleItsParentsDrain(t *testing.T) { runBackends(t, testChildDrain) }
+
+func testChildDrain(t *testing.T, b *backend) {
+	h := newDrainHarness(t, b)
+	child, _ := completingStart(t, h.Manager, "child")
+	release, finished := make(chan struct{}), make(chan struct{})
+	let := sync.OnceFunc(func() { close(release) })
+	t.Cleanup(let)
+	h.begin(func(ctx context.Context) error {
+		version, err := child(ctx, "child-1", NewRequest(&orderReq{}, &orderResp{}))
+		if err == nil {
+			err = h.Wait(ctx, version)
+		}
+		if err != nil {
+			t.Errorf("child: %v", err)
+		}
+		close(finished)
+		<-release
+		return nil
+	}, noFinalizer, WithQueue("jobs"))
+	within(t, finished, 5*time.Second, "the child")
+
+	stopped := make(chan struct{})
+	go func() { defer close(stopped); h.stop() }()
+	eventually(t, 5*time.Second, func() bool { _, out, _ := h.reports(); return out == 1 }, "the parent was not reported")
+	let()
+	within(t, stopped, 10*time.Second, "the shutdown")
 }

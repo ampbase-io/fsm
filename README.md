@@ -376,7 +376,9 @@ backend the queue may by then have admitted another run in the place of one that
 handlers execute than its capacity. The report changes nothing: the run is not ended, and neither is the
 process. An operator's cancel does not start the clock, since finalizers go on after one. A process that
 exits before `DrainTimeout` is over reports nothing, so give `Shutdown` more than that to see it. A run
-with no queue, or whose delay or run-after lets it skip its queue, is not reported.
+with no queue, or whose delay or run-after lets it skip its queue, is not reported, and nor is one whose
+finalizers have returned. One held in the write that records a finished transition, by storage that does
+not answer, is.
 
 To hold the resource however a run is started, declare it on the FSM instead of at each call site:
 
