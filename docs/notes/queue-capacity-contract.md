@@ -3,34 +3,35 @@
 |              |                                                                                  |
 |--------------|----------------------------------------------------------------------------------|
 | **For**      | A decision on the queue contract. No code here |
-| **Status**   | Proposal |
+| **Status**   | **Accepted for 1, 2, 3, 4 and 8.** 5 and 6 are recommended and not decided. The plan is §7 |
 | **Read at**  | `main` at `a317850`, and PR 125's head `7b912f9`. `objstore_queue.go` is the same on both. What exists only on the unmerged chain is marked *(chain)*: PR 121's expiry stop, and `1ca711a` (PR 126), which the TLA+ traces ran against |
 
 ## Decisions for JP
 
-JP's answers reached this session through the lead on 2026-12-23. **1 and 8 are decided: yes** (PR 139).
-**2 and 3 waited for the TLA+ model's check of F, which found no violation within its bounds** (§4,
-*What the model says*). They, and the rest, are open.
+JP's answers reached this session through the lead on 2026-12-23. **Decided, yes: 1 and 8** (PR 139,
+merged), **and 2, 3 and 4** ("Yes, go ahead with F, DrainTimeout and the overrun report").
+**Recommended, not yet decided: 5 and 6.** With 2 accepted, 7 no longer arises.
 
 1. **Decided, yes. The contract.** Say that capacity bounds *admissions* exactly, and *executing
-   handlers* only under stated assumptions (§6 has the README text).
-2. **Judge a roster entry by its node's registration (option F), before
+   handlers* only under stated assumptions (PR 139 has the README text).
+2. **Decided, yes. Judge a roster entry by its node's registration (option F), before
    format 2 is released.** It changes the entry's layout, which costs a development generation now
    and a new storage format after the release. *Recommended: yes.* It gives one deadline instead of
    two, closes traces 2a and 2b up to a stated bound, and removes the roster heartbeat.
-3. **How long a handler may take to return once its context has ended,** before
+3. **Decided, yes. How long a handler may take to return once its context has ended,** before
    its slot goes to another run. *Recommended: a setting, `DrainTimeout`, default 10 s.* A
    crashed node's slots then come back 10 s later than today, unless it restarts under the same id.
-4. **A handler that overruns it is reported** (metric and Error log). *Recommended: yes, together with
-   2, and the library never exits the process.* Under F a handler that never returns can keep its slot
-   for good, and this report is then the only sign of it.
-5. **Slot follows the run (D), and a queue fencing token (E).** *Recommended: neither now.* Revisit E
-   when a consumer needs a queue as a mutex. A mutex on one resource is `WithExclusiveQueue` already.
-6. **An own-record read before dispatch (trace 1).** *Recommended: no.* Check the registration's own
-   deadline instead, which costs no request.
-7. **If 2 is declined:** the interim form of B in §5. *Recommended only then; F replaces it.*
+4. **Decided, yes. A handler that overruns it is reported** (metric and Error log). *Recommended:
+   yes, together with 2, and the library never exits the process.* Under F a handler that never
+   returns can keep its slot for good, and this report is then the only sign of it.
+5. *Not decided.* **Slot follows the run (D), and a queue fencing token (E).** *Recommended: neither
+   now.* Revisit E when a consumer needs a queue as a mutex. A mutex on one resource is
+   `WithExclusiveQueue` already.
+6. *Not decided.* **An own-record read before dispatch (trace 1).** *Recommended: no.* Check the
+   registration's own deadline instead, which costs no request.
+7. *No longer arises.* The interim form of B in §4, had 2 been declined.
 8. **Decided, yes: document it. A queued run with a delay or a run-after skips its queue's limit** on
-   both backends, and the README does not say so. Whether to change it is a separate decision.
+   both backends, and the README did not say so. Whether to change it is a separate decision.
 
 ## 1. Today's contract, from the code
 
@@ -172,11 +173,11 @@ A dead owner's entry is not dropped for another run. Whoever takes the run over 
   overlap off; it does not exclude it.
 - **What it really adds** is that begun runs do not interleave. Today v1 can stop after transition 1,
   v2 run from start to end, and v1 resume at transition 2. Every deploy can do that.
-- **What it costs is progress.** An admitted run that nobody can run, begun or not, blocks its slot until
-  someone repairs it: its FSM is not registered anywhere, its manifest is in violation, or its request
-  no longer decodes. A capacity-1 queue then stops. A stale entry must also be resolved against its
-  manifest (one more GET), since a finished run's cleanup may have crashed. It reverses re-admission
-  rule 2 of the reference ("never adds, replaces or re-attributes").
+- **What it costs is progress.** An admitted run that nobody can run, begun or not, blocks its slot
+  until someone repairs it: its FSM is not registered anywhere, its manifest is in violation, or its
+  request no longer decodes. A capacity-1 queue then stops. A stale entry must also be resolved
+  against its manifest (one more GET), since a finished run's cleanup may have crashed. It reverses
+  re-admission rule 2 of the reference ("never adds, replaces or re-attributes").
 - **Layout:** the same generation as F, if the two are taken together.
 
 ### E. A queue fencing token
@@ -204,9 +205,12 @@ owner itself wrote.
   returns within `L/10 + G − s` (13 s less the clock difference, at the defaults), no process is paused
   or suspended across that time, no operator edits the roster, and no two live processes share a
   `NodeID`.
-- **Why it follows** *(chain)*: PR 121 ends every run at 0.9 `L` after the last acknowledged renewal's
-  sending. The record's expiry is no earlier than `L` after it, and a reclaim is `G` after that, on a
-  clock at most `s` ahead. One deadline now covers the lease and the slot, so nothing needs ordering.
+- **Why it follows** *(chain)*: PR 121 ends every run at 0.9 `L` after the last acknowledged
+  renewal's sending. The record's expiry is no earlier than `L` after it, and a reclaim is `G` after
+  that, on a clock at most `s` ahead. One deadline now covers the lease and the slot, so nothing
+  needs ordering. **This rests on the expiry being the owner's own timestamp**, taken before the
+  write is sent (`expiryFrom`). One that a reader or the server worked out would move the bound by
+  the request's delay.
 - **What it closes:** 2a, since a held-up loop no longer matters; 2c; 2d, since the owner writes the
   expiry; and 2b up to the bound. **What stays open:** a handler slower than the bound, which C
   reports; pauses; and §3.
@@ -216,10 +220,11 @@ owner itself wrote.
      expiry + `G` has passed. `errRunsReturning` *(chain)* is that gate today, up to the expiry and not
      past a fence. After a crash the next process of the same id frees the slots at once, which is
      better than today: its predecessor has no handlers left.
-  2. *A live node must clear its own orphans, and only those.* Today staleness repairs a removal that
-     storage did not answer. Under F, `admit` on the owning node drops an entry that names its
-     registration and that no slot here has. A slot whose handler is still returning counts as having
-     it. The other nodes cannot do this. That alone is enough; retrying an unanswered removal only makes it sooner.
+  2. *A live node must clear its own orphans, and only those.* Today staleness repairs a removal
+     that storage did not answer. Under F, `admit` on the owning node drops an entry that names its
+     registration and that no slot here has. A slot whose handler is still returning counts as
+     having it. The other nodes cannot do this. That alone is enough; retrying an unanswered removal
+     only makes it sooner.
   3. *No request inside the mutator.* An owner without a verdict ends the attempt and is judged
      outside, as `claimReserved` does with `errOwnerUnjudged`. Only a full or occupied roster asks.
 - **A consequence:** if a run's lease alone is lost while its node stays registered, and its handler
@@ -232,12 +237,12 @@ owner itself wrote.
   the verdicts that pass has made for runs. A claim and a FINISH cost what they do today.
 - **Code:** `renewAdmissions`, the re-admission path and its two counters largely go, since a live
   node's entry is no longer taken from it. I estimate it removes more than it adds. An entry lost to an
-  operator's edit is then reported, not re-admitted.
+  operator's edit is then not re-admitted, and is seen only when the run gives its slot back.
 - **Layout:** `owner_epoch` on the entry, `heartbeat` reserved, `G` beside the expiry in the node's
   record so that peers use the owner's value. One generation (1017 is the next free number today).
 - **Upgrade:** within format 2 a new generation refuses the old prefix, so there is no mixed fleet.
-  Row 11 converts a stopped fleet's rosters, on which no entry is live. Done after the release, F needs a
-  format of its own: that is the reason to decide it now.
+  Row 11 converts a stopped fleet's rosters, on which no entry is live. Done after the release, F
+  needs a format of its own: that is the reason to decide it now.
 - The reference has this as a "separate, later phase" (*Queue rosters by node liveness*).
 
 ### What the model says
@@ -257,7 +262,7 @@ handler that has not returned counted, under a dead registration too. All of the
 **What it does not cover.** It has no clock: it shows that the orders between events are enough and
 that each is needed, not that `L/10 + G − s` delivers them. It takes the verdict on an owner, the
 roster's read and its write as one step, so F's rule 3 is unchecked. Nor does it have a capacity above
-1, a shutdown, or runs that skip the queue. PR 3 needs tests for each of these.
+1, a shutdown, or runs that skip the queue. PR b tests these (§7).
 
 ### Trace (1): should dispatch read the node's own record?
 
@@ -283,19 +288,18 @@ Of the format 2 rows still to come, only row 11 (conversion) and the release tou
 `settle` must free the entry of the run it ends under every option; under D it is the only way out
 for a blocked slot.
 
-## 5. Recommendation and build order
+## 5. Recommendation
 
-**A and C now, F before the release, not D or E.** This departs from "A and B now, D with the queue
-rework". B's node half stops healthy runs, and its peer half leaves 2a and 2d. F reaches the same
-ordering by removing the second deadline. D buys non-interleaving at the price of a queue that can
-stop, which no consumer has asked for.
+**A and C now, F before the release, not D or E.** A is done (PR 139); C and F are §7's PRs a and b.
+This departs from "A and B now, D with the queue rework". B's node half stops healthy runs, and its
+peer half leaves 2a and 2d. F reaches the same ordering by removing the second deadline. D buys
+non-interleaving at the price of a queue that can stop, which no consumer has asked for.
 
 | PR | Contents | Layout | The model should show, before it is built |
 |---|---|---|---|
-| 1 | A: README, `Config.Queues`' comment, the base RFC's sentence, the reference's list of cases | none | R1 always: entries ≤ capacity. Traces 2a–2d stay reachable, so the text is not too strong |
-| 2 | C, and the `until` check at dispatch | none | No dispatch begins after the node's own deadline has passed |
-| 3 | F with its three rules, on row 6b's head or later | 1017 | (i) With clocks within `s`, handlers returning within the bound and no pause: executing handlers ≤ capacity. (ii) Drop each assumption in turn, one process per `NodeID` and no operator's edit included: a counterexample appears. (iii) An entry of a live registration is dropped only by its own node. (iv) Every entry with no run behind it goes eventually. (v) Without rule 1, (i) fails; without rule 2, (iv) fails |
-| – | Interim B, **only if F is declined**: wait `L + H + G`, refresh returning runs' entries | none | 2b and 2c gone within the bound; 2a still reachable |
+| 139, merged | A: README, `Config.Queues`' comment, the base RFC's sentence, the reference's list of cases | none | R1 always: entries ≤ capacity. Traces 2a–2d stay reachable, so the text is not too strong |
+| a | C (the `until` check at dispatch waits for decision 6) | none | Nothing of the protocol changes |
+| b | F with its three rules | 1017 | (i) With clocks within `s`, handlers returning within the bound and no pause: executing handlers ≤ capacity. (ii) Drop each assumption in turn, one process per `NodeID` and no operator's edit included: a counterexample appears. (iii) An entry of a live registration is dropped only by its own node. (iv) Every entry with no run behind it goes eventually. (v) Without rule 1, (i) fails; without rule 2, (iv) fails |
 | – | D, if ever wanted | with F | With entries kept from admission to FINISH: distinct begun, unfinished runs ≤ capacity with no clock assumption; and the stuck run that blocks the queue |
 | – | E, if ever wanted | roster made permanent | At capacity 1, a resource that keeps the highest number accepts no write from an earlier admission after a later one's |
 
@@ -313,31 +317,87 @@ not read every handler. If that holds, a brief excess costs it load, not correct
 | D | also watch for an admitted run that cannot proceed, and settle it |
 | E | also store the highest number in the resource and compare it in the same write |
 
-**README paragraph for PR 1**, which is true of today's code:
+**The README paragraph** is as PR 139 merged it.
 
-> A queue's capacity limits how many runs are *admitted* at once, across all nodes. It is not a mutex.
-> On the object storage backend a run can briefly execute beside the one admitted after it: when its
-> node loses touch with storage, is paused, or is slow to refresh the queue, or when a handler keeps
-> going after its context has ended. Return promptly on `ctx.Done()`. Use a queue to limit load, not to
-> protect data. For one run at a time on a resource, use `WithExclusiveQueue`, and pass
-> `req.FencingToken()` to whatever the handler writes to, so that it can refuse an executor that has
-> been replaced. A run started with a delay or a run-after does not wait for its queue and does not
-> count against it. The capacity is stored when the queue is first used; changing `Config.Queues`
-> afterwards does not change it.
-
-**After PR 3** its second and third sentences become:
+**After PR b** its list of cases on object storage gives way to:
 
 > On the object storage backend, no more than that many handlers execute at once as long as each
 > returns within `DrainTimeout` of its context ending, and nodes' clocks agree to within a tenth of
 > `LeaseTimeout`. A paused or suspended process can still exceed it.
 
+## 7. Implementation plan
+
+Two stacked draft PRs on the chain, after PR 126's branch. **Neither starts before PR 111's fix has
+been merged up the chain and the lead has named the new base.**
+
+### PR a: `DrainTimeout` and the overrun report
+
+**It goes first and alone.** It needs nothing of F, changes no layout and sends no request. On today's
+layout it already shows an overlap that nothing counts: trace 2b.
+
+- `Config.DrainTimeout`, default 10 s, negative refused by `New`. For now it says only when to report.
+- **The clock starts when the run is stopped** (`runCtx` ends: `ErrLeaseLost` or `ErrShutdown`), and
+  the report is due if its goroutine has not returned `DrainTimeout` later. After that point nothing
+  of the run should be executing, finalizers included. **An operator's cancel does not start it:**
+  the finalizers run on after one, for minutes by design.
+- **The report:** one Error log with the run's `fsm` group, the cause and the queue; a counter,
+  `fsm.run.overruns`; and a gauge of the overrun runs that have still not returned,
+  `fsm.run.overrunning`. The gauge is what an alert needs, since a stuck handler reports once. An Info
+  line when one returns says how long it took. It never ends the process.
+- **BoltDB:** the same code, for a shutdown only, as no lease is lost there.
+- **Tests, each with a control:** a handler that ignores a lost lease and one that ignores a shutdown
+  are reported once, and the gauge falls when they return; a prompt handler, a run that finishes, and a
+  cancelled run in a long finalizer are not. Both backends where they apply.
+
+### PR b: option F
+
+- **Layout.** `QueueJob`: add `owner_epoch`, reserve `heartbeat`. `NodeLiveness`: add `drain`,
+  milliseconds, from the owner's `DrainTimeout`. `storageGeneration` 1017 if still free when the branch
+  is cut, and named in the PR as the template asks.
+- **When an entry may be dropped**, as one pure function of the entry, the owner's record and the time:
+  a later epoch, at once; fenced at the entry's epoch, once the time is past `expiry + drain`; anything
+  else, never. An owner expired and not fenced is fenced first, by `judge`. A clean `Close` has no
+  handler left, so `fenceSelf` clears the drain time and an entry it could not remove goes at once.
+- **Rule 1** in `attemptRegistration`: with an admitted run still returning, wait until `expiry +
+  drain`, fenced or not. `returning` stops counting a run one lease after its registration ended;
+  that limit must not come before the drain time is over.
+- **Rule 2** in `admit`: `holdsEntry` counts every slot that still has the admission, returning ones
+  included, and an entry of this registration that none has is dropped.
+- **Rule 3:** the mutator returns `errOwnerUnjudged`, and `admit` judges and tries again. Verdicts
+  are the claim pass's own. A verdict has to carry the expiry and the drain time, where today's is a
+  yes or no.
+- **Removed:** `heartbeatQueues`, `renewAdmissions`, `readmit` and what serves only them, with the
+  metrics `fsm.queue.unadmitted`, `fsm.queue.admissions.lost` and `fsm.queue.readmissions.refused`.
+  Dashboards that use them break, so the PR says so.
+- **Documents:** PR 139's README text gives way to F's guarantee and its assumptions (§6), and the
+  reference, the liveness addendum and CLAUDE.md's map follow.
+- **BoltDB:** unchanged. It has no roster and keeps a slot until its run's goroutine returns.
+- **A requirement on row 11:** the conversion keeps each roster's capacity and drops its entries. They
+  carry no epoch, and the fleet is stopped, so none is live.
+
+| Condition on PR b | How it is met; each test has a control |
+|---|---|
+| The bound | The function above by table, on both sides of `expiry + drain`; then stores over the fake with the owner's record rewritten to a chosen expiry. No sleeps |
+| Capacity above 1 | Capacity 2: one dead owner's entry goes and the live one stays; a third run waits |
+| Shutdown | Close with handlers returned frees the slots at once; with one still running, only at `expiry + drain` |
+| Rule 3 | A request sent while the mutator runs fails the test, with a wire that knows when it does |
+| Takeover and a second registration | v1 is taken by a peer while its first node registers again, its old handler returning or not |
+| Takeover and an unanswered write | The admission, the removal and the fence, each landed and not landed, each named by its key |
+| A slot held for good | A lease lost alone, a handler that never returns: the slot stays, and PR a's gauge shows it |
+| Requests | Asserted on the fake: an idle heartbeat sends none for a queue. Then before and after on a real bucket, from a performance-1x machine in its region: an idle node-minute per occupied queue (12 → 0 expected), a claim, and a pass over a full queue |
+| The model | The verification session checks liveness with two runs, and capacity 2, against the branch |
+
+**The measurement needs a bucket and a machine in JP's accounts.** Nothing is created before JP has
+agreed to it in this session.
+
 ## Not verified
 
 - Nothing was run on a real bucket. The tests behind §2 used the fake, one process and one clock.
-- I have not run the model; its results are as PR 144 and the verification session report them. Nobody
-  else has checked the bound's arithmetic.
+- I have not run the model; its results are as PR 144 and the verification session report them. The lead
+  has checked the bound's arithmetic; no test has.
 - F is a design. Its line count, and the claim that it removes more code than it adds, are estimates.
   Its request count under a full queue is reasoned, not measured.
 - How often 2a or 2c happens in production. `fsm.queue.admissions.lost` counts 2a. Nothing counts
   2b, nor 2c unless storage answers again before the node stops.
-- That 10 s suits ampbase's handlers. Suspended machines: read from Go's runtime, not tried.
+- That 10 s suits ampbase's handlers; the lead is to check. Suspended machines: read from Go's
+  runtime, not tried.
