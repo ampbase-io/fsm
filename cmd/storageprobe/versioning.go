@@ -34,7 +34,7 @@ func (d *driver) checkVersioning(here, there side) {
 // setting says how the bucket is set, so any is silence, whatever its status, and so is a status
 // S3 does not define.
 func judgeVersioning(got answer) (findings, string) {
-	const detail = "a versioned bucket keeps the old bytes at every overwrite and delete"
+	const detail = "the bucket must keep no old version of an object"
 	var f findings
 	f.control("the versioning configuration was read", got.OK, describe(got))
 	switch status := types.BucketVersioningStatus(got.Versioning); {
