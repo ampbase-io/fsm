@@ -76,10 +76,12 @@ message RunManifest {
 
   int64 updated_at = 26;
 
-  // completed_at is Unix seconds, set once when the run reaches a terminal status. The archive
-  // loop reads it to decide when a completed run has aged past retention. A dedicated field,
-  // rather than reusing updated_at, so a later manifest CAS cannot move the retention clock.
-  int64 completed_at = 27;
+  // 27 was completed_at, storage format 1's retention clock, int64 Unix seconds. Never to be used
+  // again: a format 1 archive loop let loose on this store must find no run it would delete. A
+  // format 1 manifest read with this message keeps its value among the unknown fields, where the
+  // migration can read it.
+  reserved 27;
+  reserved "completed_at";
 
   // halt_kind classifies error, as on the StateEvent that recorded it.
   HaltKind halt_kind = 28;
@@ -106,4 +108,15 @@ message RunManifest {
   // generation is the storage generation (StorageFormat.generation) that created the manifest. A
   // worker claims only a run of its own.
   int32 generation = 33;
+
+  // completion_stamp is Unix seconds by the finisher's clock when the FINISH that ended the run
+  // began. It names the run's marker, archive-due/<completion_stamp>/<run_version>, which is what
+  // the archive loop finds the run by. Set once, by the CAS that makes the manifest terminal.
+  int64 completion_stamp = 34;
+
+  // final_state is the name of the state the run's FINISH recorded, a transition's own as in
+  // StateEvent.state, for a history record rebuilt without that event. It cannot be worked out: a run
+  // canceled before it began ends in a state of the library's naming, which an FSM may also have given
+  // a transition.
+  string final_state = 36;
 }

@@ -137,10 +137,39 @@ backend's distributed-execution design is the active work.
   the finalizers again: a failed step of `cleanUpFinished` is logged, counted
   (`fsm.run.cleanup.failures`) and left to what repairs a crash there.
   An archived run's compact record (`manifestArchived`, status `ARCHIVED`) is a manifest with only
-  the run's identity, `queue` and `exclusive` (they decide its lock key), outcome, end event key and
-  completion time. Nothing writes one yet, and every reader accepts it: it is terminal, never
-  reaped, `checkFence` answers it `errRunSettled` before looking for an owner, it is nobody's win to
+  the run's identity, `queue` and `exclusive` (they decide its lock key), outcome, end event key,
+  completion stamp and `generation`. The archive pass writes it (`compactRecord`), and it is kept for good: it is
+  terminal, `checkFence` answers it `errRunSettled` before looking for an owner, it is nobody's win to
   confirm (`reconcileFinish`), and what it leaves out is in history or nowhere.
+- `objstore_archive.go` — the archive pass. It never lists `runs/`: FINISH writes an empty marker,
+  `archive-due/<stamp>/<version>`, beside its event and before the flip, and the CAS records the
+  same `completion_stamp`, so a finished run names its marker. The stamp is taken once per FINISH,
+  outside the CAS's retries. **What replaces a thing is durable before the thing is deleted**:
+  history before the events, the completion entry before the link, the compact record before the
+  marker, which goes last and is what brings the next pass back. A marker is deleted only over a run
+  that is archived, or finished under another stamp whose marker is there; over anything else (`archiveResult`), a run of
+  another storage generation included, it is kept and counted. **Nothing of a run is deleted until its history record is shown to be its own**: a
+  record whose active event is not the manifest's (`checkHistoryOf`) or whose FINISH is not the event
+  (`checkRecordedFinish`), field for field, or an event that is not the manifest's (`checkFinishOf`), is
+  `errRecordMismatch`, which
+  leaves the run whole, is counted (`violationRecord`) and is never written over, nor served by `History` or `RunResult`. Read a
+  record only through these. A missing record is written from the manifest and the FINISH event it names;
+  only when storage answers `NoSuchKey` for that event (`ErrFsmNotFound` from `getObject`, which no other 404 is, for any key) is it
+  built from the manifest alone, with the origin `HISTORY_ORIGIN_MANIFEST` (`reconstructHistory`), and it never replaces
+  a record. Until the pass gets there `History` answers `ErrHistoryUnavailable`, never not-found. The
+  manifest is held first to the run's resource entry (`checkResourceEntry`) and to every FINISH and CANCEL event left of the run (`checkLeftEvents`): one that tells another
+  end is never discounted, though it may be a fenced owner's stray, so a healthy run can wait for an operator. A manifest field is either copied by `compactRecord` or listed as dropped in its test: a new one
+  takes a decision. Field 27, format 1's `completed_at`, is reserved: a format 1
+  archive loop must find nothing due.
+  **No permanent record is made from a manifest alone where another record can contradict it**: a
+  parent is held to the run's lock, if it is still there (`checkLockLeft`), and to the link or entry under
+  it before a lost history is rebuilt (`checkParent`), and the finisher records the run's own parent and queue options in
+  history, never the manifest's (`checkRunParent`). A manifest that lost its parent, of a run whose lock
+  went and whose history was never written, has nothing to contradict it. A test changes every field the archive keeps, by
+  descriptor, so a new manifest field is checked or listed there as not kept.
+  A pass reports `fsm.archive.oldest_due` only if it reached the oldest marker or ended its round.
+  **Archiving a run must not change what `RunResult` or `History` answers for it.** That
+  rests on every FINISH carrying the run's last response: history keeps it, the compact record does not.
 - `objstore_queue.go` — queue rosters. **An entry belongs to one admission**, an identity recorded
   on the acquisition before the write that adds it; `owner_node` there is for operators, and nothing
   matches on it. Admit, release and heartbeat each go by identity, so a late one never touches a
@@ -210,8 +239,11 @@ backend's distributed-execution design is the active work.
   before the lock or link it takes over from goes.** So `commitFinish` writes the resource entry
   beside the event and awaits both before the flip (a failure is an unconfirmed FINISH), and
   `completeChild` writes the completion entry after the flip and only then deletes the link, in
-  `cleanUpFinished` and again in the archive pass, before the manifest that names the parent goes.
-  A link belongs to the child: reaping a parent leaves it. START writes no entry, and refuses a
+  `cleanUpFinished` and again in the archive pass, before the marker goes.
+  **A listed key is the library's only if it reads back as itself**: parse its segments with
+  `canonicalVersion` and `canonicalSegment`, never `ulid.Parse*` alone, which takes lower case. Any
+  other key is left, and reported (`reportMalformedKey`, or as an unusable lock or entry).
+  A link belongs to the child: archiving a parent leaves it. START writes no entry, and refuses a
   run with any key storage would not take (`checkKeysFit`), most of which only its FINISH or its
   cleanup would meet: **`runKeys` is every key a run writes over its life, so a change that adds one
   adds it there** (a test holds the list to a run's own writes).
@@ -224,8 +256,12 @@ backend's distributed-execution design is the active work.
   (`errEntryUnusable`, reported as a violation), over the whole of each page it reads; it reads every lock whatever
   the limit, and an unfinished run older than the newest *n* is left out. Queries read locks through `readLocks`. `scanLocks` is the claim pass's:
   it skips a lock it cannot read and deletes terminal and stale ones, so never build a query on it.
-  **`lockHolder` alone decides whether a lock is that of the run it names**: go from a lock to a
-  manifest through nothing else. A lock or manifest unusable for good (`unusableRecord`: undecodable,
+  **`checkLock` alone decides whether a lock is that of the run it names**, by its key (type, id,
+  action, whether the run stacks) and its body (the parent): go from a lock to a manifest only through
+  `lockHolder`, which asks it. **A run rebuilt from its manifest has been held to its lock first**:
+  the claim asks again in its CAS (`underLock`), and a settle reads the lock (`checkOwnLock`, found by `lockOf`). A START
+  that stalled until its lock was reaped leaves a run that has none and that only a cancel can end: what
+  else its START wrote is asked instead (`checkUnlocked`). The queue's name is the one lock option neither key nor body holds. A lock or manifest unusable for good (`unusableRecord`: undecodable,
   malformed, or of another run) is an error to a query and to a START, and costs a claim scan that
   lock alone; it is reported (`fsm.object_storage.violations`) and never deleted. A manifest is unusable in
   one way, `errManifestUnusable`, for the scan and for its owner alike. A manifest storage
@@ -425,6 +461,8 @@ backend's distributed-execution design is the active work.
 - The generic plumbing on `Manager` (`Register`, `start`, `finisher`, `resumeOne`) uses Go 1.27
   generic methods; new R/W helpers follow. A helper whose receiver-shaped argument is an
   interface must stay a plain function — interfaces can't carry generic methods.
+- A new proto field that says which of several kinds or states something is, is an enum with an
+  `UNSPECIFIED` zero, never a bool.
 
 ## Pull requests
 - **This repository is public, and a project that uses fsm may be private.** Put nothing of a private

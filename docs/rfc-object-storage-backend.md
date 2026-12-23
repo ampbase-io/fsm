@@ -106,6 +106,7 @@ All objects live under a configurable prefix (default `fsm/`) within a single S3
 |`children/`|`<parent_run_version>/<child_run_version>`            |Create/delete           |Link to a child that is not finished               |
 |`runs-by-resource/`|`<resource_type>/<resource_id>/<inverted run_version>/<action>`|Permanent (write-once)|A resource's finished runs, newest first|
 |`runs-by-parent/`|`<parent_run_version>/<child_run_version>`      |Permanent (write-once)  |A parent's finished children                       |
+|`archive-due/`|`<completion stamp>/<run_version>`                 |Create/delete           |Marker of a finished run the archive loop has yet to archive|
 |`history/` |`<date>/<run_version>`                                |Immutable (write-once)  |Archived completed runs                            |
 |`queues/`  |`<queue_name>`                                        |Mutable (CAS via broker)|Brokered queue state file                          |
 
@@ -150,9 +151,11 @@ message RunManifest {
 
   int64  created_at = 25;
   int64  updated_at = 26;
-  int64  completed_at = 27;     // Set on FINISH; the archive loop's retention clock
+  reserved 27;                  // completed_at, storage format 1's retention clock
   HaltKind halt_kind = 28;       // Classifies error
   map<string, uint32> iterations = 29;  // Completed iterations of each repeated transition
+  int64  completion_stamp = 34;  // Set on FINISH; names the run's marker under archive-due/
+  string final_state = 36;      // Set on FINISH; the state its event recorded
 }
 ```
 
@@ -215,13 +218,14 @@ The retry loop on the manifest CAS is bounded (e.g., 10 attempts). In practice, 
 #### FINISH (run completed)
 
 ```
-1. Write FINISH event and the run's resource entry, together:
+1. Write FINISH event, the run's resource entry and its archive marker, together:
    PUT fsm/events/<id>/<action>/<run_ver>/<evt_ver>  [If-None-Match: *]
    PUT fsm/runs-by-resource/<type>/<id>/<inverted run_ver>/<action>  [If-None-Match: *]
+   PUT fsm/archive-due/<stamp>/<run_ver>             [If-None-Match: *]
 
-2. Update manifest, once both are acknowledged:
+2. Update manifest, once all are acknowledged:
    PUT fsm/runs/<run_ver>        [If-Match: <etag>]
-   Body: RunManifest { status: "complete", end_event_key: ... }
+   Body: RunManifest { status: "complete", end_event_key: ..., completion_stamp: <stamp> }
 
 3. Delete resource lock:
    DELETE fsm/locks/<type>/<id>/<action>
@@ -381,18 +385,35 @@ func (n *node) runDelayed(ctx context.Context, manifest *RunManifest, fn func())
 
 The background archive loop is simplified compared to the BoltDB version. There is no separate history database; history objects are written at FINISH time. The archive loop becomes a cleanup process:
 
-1. List manifests with `status: "complete"` older than a retention threshold.
-1. Verify the history object exists (write it if not, idempotently).
+1. List `archive-due/` in key order, which is the order runs fall due in, up to the retention
+   threshold, and read the manifest each marker names. The steps below are for a finished run that
+   names the marker. A marker over an archived run, or one finished under another marker that is
+   still there, is deleted; over anything else it is kept and counted. So is a marker whose key is not
+   exactly the one its stamp and version give.
+1. Verify the history object exists and is this run's: how the run was started and which event ended it
+   are the manifest's, field for field, and its last event is the FINISH event, field for field. If they
+   are not, stop, and leave the run whole. If there is none, write it from the manifest and the FINISH event it names, or, only when that event definitively does not exist, from
+   the manifest alone, with the origin `HISTORY_ORIGIN_MANIFEST`, unless another FINISH event left of the run says it ended
+   differently. For a child, first verify the parent the manifest names by the link or completion entry
+   there. A record that already exists is never replaced.
 1. For a child, verify its `runs-by-parent/` entry the same way, then delete its link under
    `children/`. The links to this run's own children are theirs, and stay.
-1. Delete event objects under `events/<id>/<action>/<run_version>/`.
+1. Delete event objects under `events/<id>/<action>/<run_version>/`, and any signals left under
+   `signals/<run_version>/`.
 1. Delete the cancel sentinel `cancel/<run_version>`, if any. A canceled run deletes its own at
    FINISH; this is the backstop for a sentinel whose cancel lost the race with FINISH.
-1. Update the manifest to `status: "archived"` (or delete it).
+1. Replace the manifest, under the ETag it was read at, with a compact record of `status:
+   "archived"`: the run's identity, how it ended and its FINISH's event key and stamp. It is never
+   deleted.
+1. Delete the marker. Until then the next pass comes back to the run, so it repairs a pass that
+   stopped at any step above.
 
-**History is readable from the manifest flip.** The history object is the last write of a finish, after the manifest turns terminal and the lock is deleted — and a waiter on another node is released at the flip. `History` therefore answers a run that has a terminal manifest but no history object from that manifest and the FINISH event it points at: the same record the finish is about to write, and the one the archive loop's verify step repairs after a crashed finish. The read writes nothing. Without it, a caller that reads "no history" as "no such run" can start a run that has just finished a second time, since its lock is already free.
+A pass stops at its interval or after 10,000 markers. Each node keeps the last marker it handled in
+memory, goes on from there, and wraps round at the threshold.
 
-S3 lifecycle policies serve as a backstop: configure auto-deletion for objects under the `events/` prefix older than N days.
+**History is readable from the manifest flip.** The history object is the last write of a finish, after the manifest turns terminal and the lock is deleted — and a waiter on another node is released at the flip. `History` therefore answers a run that has a terminal manifest but no history object from that manifest and the FINISH event it points at: the same record the finish is about to write, and the one the archive loop's verify step repairs after a crashed finish. The read writes nothing. If that event is gone too, the answer is a distinct *history unavailable* error until the archive loop has rebuilt the record. Without the fallback, a caller that reads "no history" as "no such run" can start a run that has just finished a second time, since its lock is already free.
+
+No S3 lifecycle rule may cover `events/`, `archive-due/` or `runs/`: the archive loop alone knows when an event is no longer needed to rebuild a history record. A rule on `history/` must outlast the retention threshold.
 
 ### In-Process State Cache (memdb)
 

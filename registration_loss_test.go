@@ -457,7 +457,7 @@ func TestMisreadRecordEndsNothing(t *testing.T) {
 	for name, answer := range map[string]func(*http.Request, sender) (*http.Response, error){
 		"unanswered": answers(unanswered, ""),
 		"garbage":    answers(http.StatusOK, "\xff not a record"),
-		"missing":    answers(http.StatusNotFound, ""),
+		"missing":    answers(http.StatusNotFound, "<Error><Code>NoSuchKey</Code></Error>"),
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
