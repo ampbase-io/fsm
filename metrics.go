@@ -62,6 +62,7 @@ type instruments struct {
 	runDuration        metric.Float64Histogram
 	transitions        metric.Int64Counter
 	transitionDuration metric.Float64Histogram
+	recordRetries      metric.Int64Counter
 
 	storageDuration metric.Float64Histogram
 	casRetries      metric.Int64Counter
@@ -98,6 +99,7 @@ func newInstruments(meter metric.Meter) (*instruments, error) {
 		runDuration:        histogram("fsm.run.duration", "Time from a run's start to its outcome.", runBuckets),
 		transitions:        counter("fsm.transition.completed", "{transition}", "Transition attempts that reached an outcome, by status."),
 		transitionDuration: histogram("fsm.transition.duration", "Time from a transition's first attempt to its outcome.", runBuckets),
+		recordRetries:      counter("fsm.transition.record.retries", "{retry}", "Attempts to record how a transition ended that storage did not take. The run waits for it."),
 		storageDuration:    histogram("fsm.object_storage.operation.duration", "Latency of object storage operations, by op and outcome.", storageBuckets),
 		casRetries:         counter("fsm.object_storage.cas.retries", "{retry}", "Object storage compare-and-swap retries, by kind."),
 		leaseRenewals:      counter("fsm.lease.renewals", "{renewal}", "Lease renewal outcomes, by result."),
@@ -165,6 +167,11 @@ func (i *instruments) observeTransition(ctx context.Context, run Run, status str
 	))
 	i.transitions.Add(ctx, 1, set)
 	i.transitionDuration.Record(ctx, time.Since(start).Seconds(), set)
+}
+
+// recordRetry counts an append of a transition's end that failed and is sent again.
+func (i *instruments) recordRetry(ctx context.Context, run Run) {
+	i.recordRetries.Add(ctx, 1, metric.WithAttributes(attrAction.String(run.Action), attrState.String(run.CurrentState), attrResource.String(run.ResourceName)))
 }
 
 // observeStorage records one object operation's latency under its classified outcome. Called at

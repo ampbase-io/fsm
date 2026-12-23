@@ -102,6 +102,22 @@ To("stage", stage, fsm.RepeatWhile(func(ctx context.Context, req *fsm.Request[Ro
   none of those interceptors; it records the transition finished, as a COMPLETE with zero
   iterations completed, so a resumed run does not re-enter it.
 
+## What runs again
+
+Transitions run at least once. A transition is over once its result is recorded, and nothing after it
+starts before that: not the next transition, the next iteration, or the finalizers. While storage does
+not take the record, the run waits and tries again without running the handler again. So a run that is
+resumed, after a crash, a shutdown or a lost lease, executes at most the one transition that was in
+progress a second time (in a `RepeatWhile`, that one iteration), and its handler should be safe to
+repeat. On the object backend the node that lost the run may still be inside the handler then.
+
+The wait has no limit of its own. On the object backend it ends when the node loses the run, or shuts
+down; BoltDB has no lease, so with a disk that keeps refusing writes it lasts until the process shuts
+down. The first failure is logged as a warning, and `fsm.transition.record.retries` counts each. A
+result that can never be recorded, one too large for storage, say, stops the run on that node without
+an outcome: it stays unfinished, its waiters go on waiting, and it executes that transition again when
+it is next resumed. `Cancel` ends such a run, its finalizers included, once it is executing.
+
 ## Cancellation
 
 A transition's context ends for one of three reasons, and `context.Cause(ctx)` names which:
@@ -119,6 +135,9 @@ if cancel, ok := errors.AsType[*fsm.CancelError](context.Cause(ctx)); ok {
 }
 return nil, ctx.Err()
 ```
+
+A handler that returned success before the cancel reached it has finished: its result is recorded
+first, however long storage takes to answer, and then the run halts and its finalizers run.
 
 Those three are every cause the library sets. A later version may add one — always an exported
 value, never an anonymous error — so treat a cause you do not recognize as a reason to stop, not
@@ -398,6 +417,7 @@ come from the global tracer provider.
 | `fsm.run.duration` (s) | histogram | same |
 | `fsm.transition.completed` | counter | `fsm.action`, `fsm.state`, `fsm.resource`, `fsm.status` |
 | `fsm.transition.duration` (s) | histogram | same |
+| `fsm.transition.record.retries` | counter | `fsm.action`, `fsm.state`, `fsm.resource` |
 | `fsm.object_storage.operation.duration` (s) | histogram | `fsm.storage.op`, `fsm.storage.outcome` |
 | `fsm.object_storage.cas.retries` | counter | `fsm.cas.kind` |
 | `fsm.object_storage.violations` | counter | `fsm.violation` (`ownership`, `lock`, `resource_entry`, `node_liveness`, `epoch_counter`) |

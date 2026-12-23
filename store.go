@@ -1119,13 +1119,28 @@ func (s *boltStore) record(ctx context.Context, run Run, event *fsmv1.StateEvent
 		activeB := tx.Bucket(activeBucket)
 		eventB := tx.Bucket(eventsBucket)
 
+		// EVENT Bucket
+		// <resource_id>#<action>#<run_version>#<event_version>
+		keyOf := func(version ulid.ULID) []byte {
+			return bytes.Join([][]byte{eventIdentifier, event.GetRunVersion(), []byte(version.String())}, keySeparator)
+		}
+
+		// A commit that failed may stand all the same: bbolt writes the page that makes it current
+		// before it syncs it. An event appended again is recorded if the version of the last attempt
+		// is there, and with it all that attempt wrote.
+		if p := run.pending; p != nil && p.version != (ulid.ULID{}) && eventB.Get(keyOf(p.version)) != nil {
+			eventVersion = p.version
+			return nil
+		}
+
 		// Minted inside the transaction, so a run's event keys sort in the order
 		// bolt commits them: a version minted before another writer's commit would
 		// sort before an event committed ahead of it.
 		eventVersion = s.versions.mint()
-		// EVENT Bucket
-		// <resource_id>#<action>#<run_version>#<event_version>
-		eventKey := bytes.Join([][]byte{eventIdentifier, event.GetRunVersion(), []byte(eventVersion.String())}, keySeparator)
+		if p := run.pending; p != nil {
+			p.version = eventVersion
+		}
+		eventKey := keyOf(eventVersion)
 
 		switch event.GetType() {
 		case fsmv1.EventType_EVENT_TYPE_START:
@@ -1271,7 +1286,7 @@ func (s *boltStore) record(ctx context.Context, run Run, event *fsmv1.StateEvent
 		}
 	})
 	if err != nil {
-		s.logger.ErrorContext(ctx, "failed to append event", "error", err)
+		s.logger.Log(ctx, appendFailureLevel(run), "failed to append event", "error", err)
 		return ulid.ULID{}, err
 	}
 	if stale {

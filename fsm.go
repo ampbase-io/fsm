@@ -37,6 +37,10 @@ type Request[R, W any] struct {
 
 	// signals delivers the run's signals; nil for a run whose FSM accepts none.
 	signals *mailbox
+
+	// stops ends when the run is stopped short of an outcome, by a shutdown or a lost lease, and not
+	// on an operator's cancel, which is all a transition's own context can say once it has come.
+	stops context.Context
 }
 
 func (r *Request[_, _]) Any() any {
@@ -126,6 +130,16 @@ func (r *Request[_, _]) mailbox() *mailbox { return r.signals }
 
 func (r *Request[_, _]) withMailbox(mb *mailbox) { r.signals = mb }
 
+// runContext ends when the run is stopped. A request that no run loop drives has none that does.
+func (r *Request[_, _]) runContext() context.Context {
+	if r.stops == nil {
+		return context.Background()
+	}
+	return r.stops
+}
+
+func (r *Request[_, _]) withRunContext(runCtx context.Context) { r.stops = runCtx }
+
 // NewRequest creates a new request to be used for starting a FSM.
 func NewRequest[R, W any](msg *R, w *W) *Request[R, W] {
 	return &Request[R, W]{
@@ -152,6 +166,10 @@ type AnyRequest interface {
 	mailbox() *mailbox
 
 	withMailbox(*mailbox)
+
+	runContext() context.Context
+
+	withRunContext(context.Context)
 }
 
 // MockRequest takes an fsm request and customizes it with logger and run
@@ -287,6 +305,10 @@ type Run struct {
 	// unstarted is set on a run a settle finishes without executing it, so its FINISH is refused
 	// once the run has started.
 	unstarted bool
+
+	// pending is set on a run whose event may take several Appends to record, and is shared by them.
+	// Its caller reports what fails, so the backend does not.
+	pending *pendingAppend
 }
 
 // stacks reports whether the run's key carries its version, so it shares its resource with the
@@ -594,7 +616,7 @@ func (m *Manager) remaining[R, W any](ctx context.Context, f *fsm, resource *act
 // and records the transition complete.
 func (m *Manager) missing[R, W any](f *fsm, name string) *transition {
 	return newTransition(name, noOp, TransitionConfig[R, W]{
-		interceptors: []TransitionInterceptorFunc{canceller(m.store, f.wCodec)},
+		interceptors: []TransitionInterceptorFunc{canceller(m.store, m.instruments, f.wCodec)},
 	})
 }
 
@@ -908,6 +930,7 @@ func run(ctx context.Context, request AnyRequest, m *Manager, r runner, ri *runI
 		// What stops the run and what halts its transitions are different events: runCtx ends on
 		// a shutdown or a lost lease, ctx additionally on an operator's cancel.
 		runCtx, stop := context.WithCancelCause(ctx)
+		request.withRunContext(runCtx)
 		ctx, cancel := context.WithCancelCause(runCtx)
 
 		mb := newMailbox(ri.signals, ri.consumedSignals, logger)
@@ -1071,6 +1094,9 @@ func execute(runCtx, ctx context.Context, req AnyRequest, t *transition, iterati
 		// Another FINISH is the run's outcome, and its writer observed it and cleaned up.
 		logger.InfoContext(ctx, "run already finished, halting")
 		return stepStop
+	case errors.Is(err, errUnrecordable):
+		// The run was given up (giveUp). Whoever resumes it executes this transition again.
+		return stepStop
 	case errors.Is(err, errRepeatDone):
 		return stepNext
 	case err == nil && t.repeats:
@@ -1100,7 +1126,7 @@ type step int
 const (
 	stepNext  step = iota // on to the next transition
 	stepAgain             // the transition's next iteration
-	stepStop              // stop without an outcome: a shutdown or a lost lease
+	stepStop              // stop without an outcome: a shutdown, a lost lease or a run given up
 )
 
 // stopped reports whether the run was ended short of an outcome by a shutdown or a lost lease.

@@ -223,8 +223,15 @@ func (s *objectStore) record(ctx context.Context, run Run, event *fsmv1.StateEve
 	event.RunVersion = runVersionBytes
 
 	// The event version is derived once, before any write attempt, so retries inside this call
-	// re-put the same key and observe create-if-absent semantics.
+	// re-put the same key and observe create-if-absent semantics. An event appended again keeps the
+	// one it had: the manifest then says whether an earlier attempt recorded it (appendMidRun).
 	eventVersion := ulid.Make()
+	if p := run.pending; p != nil {
+		if p.version == (ulid.ULID{}) {
+			p.version = eventVersion
+		}
+		eventVersion = p.version
+	}
 	eventKey := s.eventKey(event.GetId(), event.GetAction(), run.StartVersion, eventVersion)
 
 	eventBytes, err := proto.Marshal(event)
@@ -252,7 +259,7 @@ func (s *objectStore) record(ctx context.Context, run Run, event *fsmv1.StateEve
 		s.logger.WarnContext(ctx, "append fenced, run no longer owned", "error", err)
 		return ulid.ULID{}, err
 	case err != nil:
-		s.logger.ErrorContext(ctx, "failed to append event", "error", err)
+		s.logger.Log(ctx, appendFailureLevel(run), "failed to append event", "error", err)
 		return ulid.ULID{}, err
 	}
 
@@ -839,8 +846,8 @@ func (s *objectStore) commitFinish(ctx context.Context, run Run, token *acquisit
 		if m.CompletedAt == 0 {
 			m.CompletedAt = time.Now().Unix()
 		}
-		// The last COMPLETE may have failed to record its response here, which a run survives, so
-		// the FINISH has the last word on what RunResult answers.
+		// The one the last COMPLETE recorded here: a run does not reach its FINISH without that
+		// (recordEnd). Taken from the event all the same, so RunResult and History answer alike.
 		if event.GetResponse() != nil {
 			m.LatestResponse = event.GetResponse()
 		}

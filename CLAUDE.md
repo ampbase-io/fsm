@@ -260,6 +260,16 @@ backend's distributed-execution design is the active work.
   response returned together with the halting error is not recorded. Nil means none supplied: `marshalResponse` is the one place a response is encoded and
   never returns nil. Test a response for nil, never for length, and in a test never with
   `bytes.Equal` alone (`sameResponse`).
+  **A transition is over once its COMPLETE (or CANCEL) is recorded**: the canceller, outermost and so
+  outside retry, returns only when `recordEnd` (record_end.go) says so, and appends the event again
+  until then without running the body again. `classifyAppend` is the one place that decides which
+  errors are tried again; one it does not know is. The attempts end with the run's own context
+  (`runContext`: shutdown, lost lease), never on an operator's cancel. An event that is refused for
+  good gives the run up (`errUnrecordable`, `giveUp`), which `execute` takes for a stop, not a halt: its
+  lease goes back, and on BoltDB its row stays, since `ForgetRun` would tell its waiters there is no run.
+  A canceled run is not given up: a CANCEL is recorded in place of the refused event.
+  The attempts share a `pendingAppend` on the `Run`: it carries the event's version, by which either
+  backend finds what an unanswered attempt recorded, so an append that is tried again must go through it.
   An append that finds the run finished under another event (`errRunSettled`) stops the run like a
   lost lease does, in `retry`, `canceller` and `execute`: no retry, no outcome, no run metric. On
   the object backend the losing FINISH also gives up its lease and roster entry (`endSettled`,

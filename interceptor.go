@@ -83,27 +83,23 @@ func marshalResponse(codec Codec, resp AnyResponse) ([]byte, error) {
 	return b, nil
 }
 
-func canceller(store appender, codec Codec) TransitionInterceptorFunc {
+// canceller records how a transition ended, a COMPLETE or a CANCEL, and does not return until it has or
+// the run is no longer this node's to execute (recordEnd). It is the outermost interceptor, outside
+// retry, so appending the event again never runs the body again.
+func canceller(store endRecorder, instruments *instruments, codec Codec) TransitionInterceptorFunc {
 	return TransitionInterceptorFunc(func(next TransitionFunc) TransitionFunc {
 		return TransitionFunc(func(ctx context.Context, req AnyRequest) (AnyResponse, error) {
 			var (
 				logger = req.Log()
 				run    = req.Run()
-				event  = &fsmv1.StateEvent{
-					Type:         fsmv1.EventType_EVENT_TYPE_COMPLETE,
-					Id:           run.ID,
-					ResourceType: run.TypeName,
-					Action:       run.Action,
-					State:        run.CurrentState,
-				}
+				event  = endEvent(run, fsmv1.EventType_EVENT_TYPE_COMPLETE)
 			)
 
 			resp, err := next(ctx, req)
 			switch haltErr, halted := errors.AsType[*haltError](err); {
 			case halted:
 				logger.InfoContext(ctx, "transition returned cancelable error, completing run", "error", haltErr.err)
-				event.Type = fsmv1.EventType_EVENT_TYPE_CANCEL
-				RunErr{Err: haltErr, State: run.CurrentState}.stamp(event)
+				event = cancelEvent(run, haltErr)
 			case errors.Is(err, errRepeatDone):
 				// The predicate ended the repetition. The COMPLETE, with no iterations completed,
 				// records the transition finished, so resume and ListActive move past it, and
@@ -122,31 +118,53 @@ func canceller(store appender, codec Codec) TransitionInterceptorFunc {
 						return nil, err
 					}
 					event.Response = b
-					// Stash the marshaled response so the finisher can record the run's final
-					// result in the terminal record without holding a codec of its own.
-					req.setResponse(b)
 				}
 			}
 
-			switch _, appendErr := store.Append(ctx, run, event); {
-			case errors.Is(appendErr, ErrLeaseLost):
-				// A fenced append means the run must halt here even though the transition
-				// itself succeeded; swallowing it would keep executing without a durable record.
-				logger.WarnContext(ctx, "append fenced, halting run", "error", appendErr)
-				return resp, appendErr
-			case errors.Is(appendErr, errRunSettled):
-				// The run finished under this execution: there is no next transition to run.
-				logger.InfoContext(ctx, "run already finished, halting", "error", appendErr)
-				return resp, appendErr
-			case appendErr != nil:
-				logger.ErrorContext(ctx, "failed to append complete event", "error", appendErr)
-			default:
-				req.mailbox().consume(event.GetConsumedSignals())
+			// The transition is over once this is recorded, and not before: the run loop starts
+			// whatever comes next as soon as this returns.
+			recordErr := recordEnd(ctx, store, instruments, req, event)
+			if cancel, canceled := errors.AsType[*CancelError](context.Cause(ctx)); canceled && errors.Is(recordErr, errUnrecordable) {
+				// The operator's cancel ends the run whatever its transition came to, so it is recorded
+				// in place of the result that cannot be. Given up here, the run would come back to the
+				// same transition and the same refusal each time it was resumed.
+				err = halt(cancel)
+				event = cancelEvent(run, err)
+				recordErr = recordEnd(ctx, store, instruments, req, event)
 			}
+			if errors.Is(recordErr, errUnrecordable) {
+				giveUp(ctx, store, req)
+			}
+			if recordErr != nil {
+				return resp, recordErr
+			}
+			// Kept for the finisher, which holds no codec, to put on the FINISH.
+			if event.Response != nil {
+				req.setResponse(event.Response)
+			}
+			req.mailbox().consume(event.GetConsumedSignals())
 
 			return resp, err
 		})
 	})
+}
+
+// endEvent is an event of the run's current transition.
+func endEvent(run Run, kind fsmv1.EventType) *fsmv1.StateEvent {
+	return &fsmv1.StateEvent{
+		Type:         kind,
+		Id:           run.ID,
+		ResourceType: run.TypeName,
+		Action:       run.Action,
+		State:        run.CurrentState,
+	}
+}
+
+// cancelEvent records that the current transition halted the run with err.
+func cancelEvent(run Run, err error) *fsmv1.StateEvent {
+	event := endEvent(run, fsmv1.EventType_EVENT_TYPE_CANCEL)
+	RunErr{Err: err, State: run.CurrentState}.stamp(event)
+	return event
 }
 
 func retry(tracer trace.Tracer, instruments *instruments, store appender) TransitionInterceptorFunc {
