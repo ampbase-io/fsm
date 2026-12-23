@@ -45,8 +45,7 @@ func tryAdmit(ctx context.Context, s *objectStore, queue string, v ulid.ULID) (b
 	if token == nil {
 		token = s.reserveClaim(v)
 	}
-	id := s.mintAdmission(token)
-	verdict, err := s.admit(ctx, queue, v, id, func() error { return nil })
+	verdict, err := s.admitQueued(ctx, queue, token)
 	if verdict != admissionGranted {
 		s.advance(token, claimAbandoned)
 	}
@@ -101,9 +100,6 @@ func TestAdmissionIsItsIdentity(t *testing.T) {
 	v := ulid.Make()
 	mustAdmit(t, a, "q", v, true)
 	id := a.admissionOf(tokenOf(a, v))
-	if again, err := a.admit(ctx, "q", v, id, func() error { return nil }); again != admissionGranted || err != nil {
-		t.Fatalf("an admission did not recognize its own entry: %v (err=%v)", again, err)
-	}
 
 	for _, node := range []string{"node-b", "node-a"} {
 		other := h.queueStore(node, 30*time.Second, map[string]int{"q": 2})

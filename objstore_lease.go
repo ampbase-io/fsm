@@ -138,10 +138,11 @@ type acquisition struct {
 	leaseEpoch   int64
 	queue        string
 
-	// admission is the identity of the run's entry on its queue's roster, the last one recorded,
-	// or nil when it has none: never admitted, or found gone. leaseMu guards it, and it is
-	// recorded before the write that adds the entry.
+	// admission is the identity of the run's entry on its queue's roster, or nil when it has none
+	// and no write that would add one can still land. It is recorded before that write is sent, and
+	// admitted once the entry has been seen on the roster. leaseMu guards both.
 	admission []byte
+	admitted  bool
 }
 
 func (a *acquisition) fence() FencingToken {
@@ -501,6 +502,13 @@ func (s *objectStore) reserved(r *acquisition) bool {
 	return l.state == leaseClaiming && l.token == r
 }
 
+// hasSlot reports whether token still has its run's slot, claiming it or holding the lease. The
+// caller holds leaseMu.
+func (s *objectStore) hasSlot(token *acquisition) bool {
+	l := s.leases[token.version]
+	return l.token == token && (l.state == leaseClaiming || l.state.held())
+}
+
 func (s *objectStore) installLease(r *acquisition, leaseEpoch int64, queue string) bool {
 	s.leaseMu.Lock()
 	defer s.leaseMu.Unlock()
@@ -770,6 +778,8 @@ func (s *objectStore) claimQueued(ctx context.Context, key fsmKey, e lockEntry, 
 	// ask for an admission the entry being released would refuse it.
 	defer s.advance(r, claimAbandoned)
 	switch verdict, err := s.admitQueued(ctx, queue, r); {
+	case errors.Is(err, ErrLeaseLost):
+		return claimedRun{}, false // the slot went with the node's registration, and no entry was added
 	case err != nil:
 		s.logger.ErrorContext(ctx, "failed to admit queued run", "error", err, versionAttr(e.version), "queue", queue)
 		s.leaveUnclaimed(queue, r)
