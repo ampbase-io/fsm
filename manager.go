@@ -597,6 +597,11 @@ func (m *Manager) ActiveChildren(ctx context.Context, parent ulid.ULID) ([]Run, 
 // resource and releases its waiters without running, since nothing else would apply the cancel
 // until it begins — and a run queued behind a full queue may never begin. Its finalizers do not
 // run; nothing has happened that needs finalizing.
+//
+// A nil error means the request is taken, not that the run will end canceled. The cancel takes effect when
+// it reaches the run: at once in the process that runs it, else at the owner's next heartbeat or the bus
+// event. A run that finishes before then keeps its own outcome, and one that has completed its last
+// transition is past canceling, also when it is resumed after a crash. Read the outcome from Wait.
 func (m *Manager) Cancel(ctx context.Context, version ulid.ULID, cause string) error {
 	cerr := &CancelError{Reason: cause}
 	if rec, ok := m.store.(cancelRecorder); ok {
