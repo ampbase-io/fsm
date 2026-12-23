@@ -319,6 +319,39 @@ bus := natsbus.New(nc, logger, natsbus.WithSubjectPrefix("org.acme"))
 `Config.Queues` gives a queue a cluster-wide capacity, and `fsm.WithQueue(name)` starts a run
 under it: the run is persisted immediately and the claim loop admits it when the queue has room.
 
+**Capacity limits how many runs are admitted at once, and that limit is exact. A queue is not a
+mutex.** What it says of handlers executing depends on the backend.
+
+On the object storage backend an admitted run's node refreshes its place in the queue at every
+heartbeat, and a place not refreshed for `LeaseTimeout` goes to another run. No more handlers than
+the capacity execute at once as long as every node refreshes in time, the nodes' clocks agree and
+their `LeaseTimeout` is the same, and a handler returns promptly once its context has ended. A run
+can execute beside the one admitted in its place when:
+
+- its node is cut off from storage, paused, or held up by a slow claim pass for that long, though
+  its handler does nothing wrong;
+- its node has lost it and its handler has not returned: nothing refreshes its place from then on;
+- another node has a shorter `LeaseTimeout`, or a clock that runs ahead, and so gives the place away
+  early.
+
+So use a queue to limit load, not to protect data, and return on `ctx.Done()`. For one run at a time
+on a resource, use `WithExclusiveQueue` (below). That does not stop a replaced node's handler either,
+so pass `req.FencingToken()` to whatever the handler writes to and have it refuse a token with a lower
+`LeaseEpoch` for the same run. The token orders the executors of one run, not two different runs. A
+node that finds a run of its own without a place goes on executing it and asks for a new one:
+`fsm.queue.admissions.lost` and `fsm.queue.unadmitted` count these.
+
+On BoltDB, which one process owns, a run keeps its place until its handlers have returned, so capacity
+does limit how many execute.
+
+- **A delay or a run-after skips the queue,** on both backends. A run started with `WithQueue` and
+  also `WithDelayedStart` or `WithRunAfter` executes when its time comes or that run finishes, without
+  waiting for the queue's capacity or counting against it.
+- **On object storage the stored capacity is the one that counts.** `Config.Queues` sets it when the
+  queue is first used. Changing the setting later does not change it.
+- **A queue missing from `Config.Queues`** limits nothing on BoltDB, which logs a warning. On object
+  storage its runs wait until a node that has it configured has first used it.
+
 A run started with no queue holds its resource — its type, id and action — so a second start
 while it is live gets an `*AlreadyRunningError` naming it. Queued runs stack behind one another
 instead, so several runs of one id can be live at once.
