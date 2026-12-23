@@ -10,7 +10,7 @@ only by our own choice. These are the answers of a real bucket, measured on 2026
 | **How** | `TestBucketAnswers` (`objstore_answers_test.go`), which records the response before the SDK interprets it. Retries are off |
 | **Runs** | Four: three on 2026-12-22 and one on 2026-12-23. The key could read the lifecycle configuration only in the second, which followed the owner giving it the Admin role on the bucket. Every other question asked more than once was answered the same each time. The ETag and missing-bucket questions were asked only in the last two, and the read after each refused write only in the last |
 | **Volume** | In each run: each question 3 times with the leader-routing header and 3 times without; each read-back 50 times with and 50 without |
-| **Left behind** | Nothing: 236 objects in each of the first two runs and 242 in each of the last two, each run under a prefix of its own, deleted, and a listing of it is empty. The bucket was empty before, and is not versioned |
+| **Left behind** | Nothing: 236 objects in each of the first two runs and 242 in each of the last two, each run under a prefix of its own, deleted, and a listing of it is empty. The bucket was empty before, and is not versioned. A versioned one was asked separately (*A versioned bucket*) |
 
 **Result.** Every answer is one that #92, #104, #110, #111 and #116 expect, and that `main` expects
 since #104. One mismatch is left, on `release/v0.1`: a PUT with `If-Match` to a key that is gone
@@ -93,6 +93,114 @@ could read, was not seen.
 answered 403, which the probe reports as `INCONCLUSIVE`, and that withholds the format 2 approval. The
 Admin role on the bucket is enough. Whether a narrower permission is was not tried. What a bucket *with*
 rules answers was not asked, since that would mean setting one.
+
+## A versioned bucket
+
+Asked on 2026-12-23 of `fsm-verification-versioned`, which the owner made for this. On Tigris a bucket
+is versioned when it is created with snapshots enabled, or switched to them later, and
+`GetBucketVersioning` answers `Enabled`. `GetBucketLocation` answers `iad`. Every request carried the
+leader-routing header, from the one machine described above. The script is not committed.
+
+**Result. The backend works on it as it is, and a deleted key looks deleted.** What changes is storage:
+every overwrite and delete keeps the old bytes, and Tigris has no expiry rule to remove them. **Do not
+run fsm on a snapshot-enabled bucket** unless something else deletes old versions.
+
+### Listings over delete markers
+
+Each listing was walked to its end once.
+
+| Asked | Answered |
+|---|---|
+| 60 keys, 55 of them deleted, at `max-keys` 1, 2, 5 and the default | The 5 live keys, once each and in order. Every page but the last was full |
+| The same at `max-keys=1`, `start-after` a deleted key, a live key, between keys, and past the last | The live keys after that point |
+| 30 keys, all deleted | One page: no key, `KeyCount` 0, `IsTruncated` false, no token |
+| 1,200 deleted keys and then one live, at `max-keys` 1, 5 and the default | **One page, holding the live key**, `IsTruncated` false |
+| `delimiter=/`, two prefixes holding only deleted keys, two with a live one, and a deleted key beside them | The two live prefixes. `KeyCount` counts them. The same at `max-keys=1` |
+
+**No page was short or empty while saying there was more.** Storage steps over the markers itself, and
+they do not count against `max-keys`. More than 1,200 in a row was not tried, so following an empty page
+that says there is more is still right.
+
+### Conditional requests over a delete marker
+
+Each asked three times, with the same answer each time.
+
+| Asked | Answered | Unversioned bucket |
+|---|---|---|
+| DELETE, live key | 204, and adds a marker | 204 |
+| GET, deleted key | 404 `NoSuchKey`, with `x-amz-delete-marker: true` | 404 `NoSuchKey` |
+| HEAD, deleted key | 404, with the same header | 404 |
+| **PUT `If-None-Match: *`, deleted key** | **200: the create succeeds** | 200 |
+| PUT `If-None-Match: *`, live key | 412 | 412 |
+| PUT `If-Match` its last ETag, deleted key | 404 `NoSuchKey`, and it stays deleted | 404 `NoSuchKey` |
+| PUT or DELETE `If-Match` the ETag of an older version, live key | 412, and the object is unchanged | 412 |
+| DELETE `If-Match` the current ETag | 204, and adds a marker | 204 |
+| **DELETE `If-Match` its last ETag, deleted key** | **412 `PreconditionFailed`** | **404 `NoSuchKey`** |
+| DELETE `If-Match`, key never written | 404 `NoSuchKey` | 404 `NoSuchKey` |
+| DELETE, key deleted already or never written | 204, and **adds another marker** | 204 |
+| The same bytes written again after a delete | The first ETag again, and a PUT `If-Match` that ETag from before the delete succeeds | The first ETag again |
+| DELETE of a marker by its version id | 204, and **the deleted object is back** | |
+
+One answer differs, and `deleteUnchanged` takes either as "not there any more". Eight writers at once
+gave exactly one winner, whose bytes stayed, in 10 of 10 creates over a marker and 10 of 10 `If-Match`
+PUTs.
+
+### `storageprobe`
+
+Verify mode, built from #119's head, 23306f2, with **both sides on one machine**: 32 of 32 leader-routed
+checks passed, list-after-create, list-after-delete and paging under churn among them. **It says nothing
+about two regions**, although the probe's own verdict reads "cross-region deployment", since it cannot
+tell that its two sides share a machine.
+
+The probe's cleanup reported 566 objects deleted and none left. It had left 811 versions and 906 markers,
+because it deletes without a version id.
+
+### What the backend leaves behind
+
+The store at fe48ed3 (`main` as of 96e9b02, before #110) ran five unqueued runs of one transition, with archiving off, then sat idle.
+
+| Under | Each run left, besides its live objects |
+|---|---|
+| `runs/` | 3 old versions of the manifest, about 400 bytes each |
+| `locks/` | 1 old version, 28 bytes, and 1 marker |
+
+**An idle node leaves versions too**: its `nodes/` record gained 4 in 35 seconds, at 37 bytes each. At
+that rate a node adds about 10,000 a day with nothing running. By reading, a queue's roster gains one at
+each admission, release and heartbeat, and archiving adds a marker for each object it deletes and keeps
+its bytes. So storage grows with every write and never shrinks.
+
+What Tigris's documentation says, read on 2026-12-23 and not tested:
+
+- "[You only pay for new object versions stored](https://www.tigrisdata.com/docs/snapshots.md)", so old
+  versions are paid for.
+- "[Object expiration is not supported on snapshot-enabled buckets](https://www.tigrisdata.com/docs/snapshots.md)",
+  and a bucket with lifecycle rules
+  [cannot be switched to snapshots](https://www.tigrisdata.com/docs/buckets/snapshots-and-forks.md).
+- The lifecycle pages do not mention a rule for noncurrent versions.
+- The one way given to remove a version is a DELETE with its version id. It also removes that version
+  from every snapshot.
+- Snapshots can be switched off again. What then happens to the old versions was not found.
+
+### What follows for the backend, the probe and the fake
+
+None of these is fixed here.
+
+- **Nothing in the backend must change for correctness.** It sends no version id, so it can neither
+  remove an old version nor bring one back.
+- **A delete by version id can bring a deleted lock, manifest or roster back.** Only an operator or
+  another tool sends one, and must remove a key's older versions before its marker.
+- **`storageprobe` does not check deletes by version id**, by reading. Its protection checks send deletes
+  without one. On a versioned bucket a key that may delete versions could still destroy a permanent
+  record. Whether a worker key as we scope it is refused was not asked.
+- **`storageprobe` does not notice versioning.** It could read `GetBucketVersioning` and refuse or warn.
+- **`fake.S3` has no versions.** The one answer that would differ is the 412 above, which the fake already
+  gives for a missing key, so a test on it loses little.
+
+### Left behind
+
+Nothing. Four prefixes were written, each new and under `fsm-check/` or `fsm-probe/`: 77, 2,588, 63 and
+1,717 versions and markers, each deleted by its version id. `ListObjectVersions` of `fsm-check/` and
+`fsm-probe/` then returned nothing. No setting was changed, no snapshot taken and no fork made.
 
 ## Not checked
 
