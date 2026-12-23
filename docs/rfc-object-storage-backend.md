@@ -284,7 +284,7 @@ Transitions SHOULD be idempotent. If a node crashes mid-transition and another n
 
 ### Brokered Queue (Distributed Queued Runs)
 
-The queued runner provides concurrency-limited execution: "only N runs of this queue can execute simultaneously." Distributing this requires a shared, consistent view of inflight count across all nodes.
+The queued runner provides concurrency-limited execution: within one process, only N runs of a queue execute at once. Across nodes, capacity bounds how many runs are *admitted*, not how many handlers are executing: a node that is paused, cut off from storage or slow to return can still be executing a run whose slot has gone to another. Distributing this requires a shared, consistent view of inflight count across all nodes.
 
 Following turbopuffer's pattern, each queue gets a single JSON file on object storage managed by a stateless broker process.
 
@@ -387,7 +387,7 @@ The background archive loop is simplified compared to the BoltDB version. There 
 1. Verify the history object exists and is this run's: how the run was started and which event ended it
    are the manifest's, field for field, and its last event is the FINISH event, field for field. If they
    are not, stop, and leave the run whole. If there is none, write it from the manifest and the FINISH event it names, or, only when that event definitively does not exist, from
-   the manifest alone, marked `reconstructed`, unless another FINISH event left of the run says it ended
+   the manifest alone, with the origin `HISTORY_ORIGIN_MANIFEST`, unless another FINISH event left of the run says it ended
    differently. For a child, first verify the parent the manifest names by the link or completion entry
    there. A record that already exists is never replaced.
 1. For a child, verify its `runs-by-parent/` entry the same way, then delete its link under

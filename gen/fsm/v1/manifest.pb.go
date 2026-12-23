@@ -88,9 +88,10 @@ type RunManifest struct {
 	// began. It names the run's marker, archive-due/<completion_stamp>/<run_version>, which is what
 	// the archive loop finds the run by. Set once, by the CAS that makes the manifest terminal.
 	CompletionStamp int64 `protobuf:"varint,34,opt,name=completion_stamp,json=completionStamp,proto3" json:"completion_stamp,omitempty"`
-	// final_state is the state the run's FINISH recorded, for a history record rebuilt without that
-	// event. It cannot be worked out: a run canceled before it began ends in a state of the library's
-	// naming, which an FSM may also have given a transition.
+	// final_state is the name of the state the run's FINISH recorded, a transition's own as in
+	// StateEvent.state, for a history record rebuilt without that event. It cannot be worked out: a run
+	// canceled before it began ends in a state of the library's naming, which an FSM may also have given
+	// a transition.
 	FinalState    string `protobuf:"bytes,36,opt,name=final_state,json=finalState,proto3" json:"final_state,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
