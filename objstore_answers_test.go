@@ -268,6 +268,7 @@ func (i *interview) missing(round int) {
 	never, deleted := fmt.Sprintf("never-%s-%d", i.routing, round), fmt.Sprintf("deleted-%s-%d", i.routing, round)
 	held := i.mustPut(deleted, []byte("held"))
 	i.ask("DELETE If-Match, its etag", i.delete(deleted, &held), "204", "200")
+	i.left("GET after a DELETE If-Match, its etag", deleted, nil, "")
 
 	for _, object := range []struct{ kind, name, etag string }{
 		{"never written", never, neverWritten},
@@ -299,6 +300,7 @@ func (i *interview) refused(round int) {
 	first := []byte("first")
 	etag, err := i.put(name, first, onlyIfAbsent)
 	i.ask("PUT If-None-Match: *, never written", err, "200")
+	i.left("GET after a PUT If-None-Match, never written", name, first, etag)
 	_, err = i.put(name, []byte("second"), onlyIfAbsent)
 	i.ask("PUT If-None-Match: *, existing", err, "412")
 	i.readBack("after a refused PUT If-None-Match", name, first, etag)
@@ -436,7 +438,8 @@ func (i *interview) derived(what string, body []byte, etag string) {
 // rewritten asks whether an ETag comes back with the bytes it was given for: after an overwrite
 // with the same ones, after others in between, and after a delete. And whether a condition on the
 // ETag then holds, for a request that read the object before all of that. The backend may rest on
-// neither, so nothing is wanted: only the recording says what the answers are.
+// neither, so nothing is wanted: only the recording says what the answers are. What is wanted is that
+// the object is then as the answer says.
 func (i *interview) rewritten(round int) {
 	name := fmt.Sprintf("rewritten-%s-%d", i.routing, round)
 	first := i.mustPut(name, []byte("same"))
@@ -450,68 +453,111 @@ func (i *interview) rewritten(round int) {
 	compare("over themselves")
 	i.mustPut(name, []byte("other"))
 	compare("after others")
-	_, err := i.put(name, []byte("same"), onlyIf(first))
+	late := []byte("late")
+	etag, err := i.put(name, late, onlyIf(first))
 	i.ask("PUT If-Match, its bytes back after others", err)
+	if err != nil {
+		late, etag = []byte("same"), first
+	}
+	i.left("GET after a PUT If-Match, its bytes back after others", name, late, etag)
 	if err := i.delete(name, nil); err != nil {
 		i.t.Errorf("failed to delete %s: %v", name, err)
 	}
 	compare("after a delete")
-	i.ask("DELETE If-Match, its bytes back after a delete", i.delete(name, &first))
+	err = i.delete(name, &first)
+	i.ask("DELETE If-Match, its bytes back after a delete", err)
+	var kept []byte
+	if err != nil {
+		kept = []byte("same")
+	}
+	i.left("GET after a DELETE If-Match, its bytes back after a delete", name, kept, first)
+}
+
+// racer is one request of a race. A put writes a body of its own, so what the object holds afterwards
+// says whose it is.
+type racer struct {
+	body []byte // nil for a delete
+	etag string // of what it wrote, if it was accepted
+	err  error
 }
 
 // races has many requests contend for one object under one condition, of which storage may accept
 // exactly one: that is what makes a lock, a claim and a FINISH exclusive.
 func (i *interview) races(round int) {
-	create := func(name string, n int, _ string) error {
-		_, err := i.put(name, fmt.Appendf(nil, "racer %d", n), onlyIfAbsent)
-		return err
-	}
-	swap := func(name string, n int, etag string) error {
-		_, err := i.put(name, fmt.Appendf(nil, "racer %d", n), onlyIf(etag))
-		return err
-	}
-	remove := func(name string, _ int, etag string) error { return i.delete(name, &etag) }
+	create := func(name string, r *racer, _ string) { r.etag, r.err = i.put(name, r.body, onlyIfAbsent) }
+	swap := func(name string, r *racer, etag string) { r.etag, r.err = i.put(name, r.body, onlyIf(etag)) }
+	remove := func(name string, r *racer, etag string) { r.body, r.err = nil, i.delete(name, &etag) }
 
 	for _, race := range []struct {
 		kind     string
-		contends []func(name string, n int, etag string) error
+		contends []func(name string, r *racer, etag string)
 		exists   bool
 	}{
-		{kind: "creates", contends: []func(string, int, string) error{create}},
-		{kind: "swaps", contends: []func(string, int, string) error{swap}, exists: true},
-		{kind: "swaps and deletes", contends: []func(string, int, string) error{swap, remove}, exists: true},
+		{kind: "creates", contends: []func(string, *racer, string){create}},
+		{kind: "swaps", contends: []func(string, *racer, string){swap}, exists: true},
+		{kind: "swaps and deletes", contends: []func(string, *racer, string){swap, remove}, exists: true},
 	} {
 		name, etag := fmt.Sprintf("race-%s-%s-%d", race.kind, i.routing, round), ""
 		if race.exists {
 			etag = i.mustPut(name, []byte("contended"))
 		}
-		errs := make([]error, answersRacers)
-		var racers sync.WaitGroup
-		for n := range errs {
-			racers.Go(func() { errs[n] = race.contends[n%len(race.contends)](name, n, etag) })
+		racers := make([]racer, answersRacers)
+		var running sync.WaitGroup
+		for n := range racers {
+			racers[n].body = fmt.Appendf(nil, "racer %d", n)
+			running.Go(func() { race.contends[n%len(race.contends)](name, &racers[n], etag) })
 		}
-		racers.Wait()
-		i.raced(fmt.Sprintf("%d %s at once", answersRacers, race.kind), errs)
+		running.Wait()
+		i.raced(fmt.Sprintf("%d %s at once", answersRacers, race.kind), name, racers)
 	}
 }
 
-// raced notes how a race ended. Which refusal a loser gets depends on the order storage took them
-// in, so they count as one answer: 412, 409, or 404 once a delete won.
-func (i *interview) raced(question string, errs []error) {
+// raced notes how a race ended: how many requests were accepted, and whether the object is as the one
+// winner left it. The second is asked of the object, because a request that was refused may have
+// changed it all the same. Which refusal a loser gets depends on the order storage took them in, so
+// they count as one answer: 412, 409, or 404 once a delete won.
+func (i *interview) raced(question, name string, racers []racer) {
 	i.t.Helper()
-	won := 0
-	for _, err := range errs {
+	var won []racer
+	for _, r := range racers {
 		switch {
-		case err == nil:
-			won++
-		case isPreconditionFailed(err), isConditionalConflict(err), isNotFound(err):
+		case r.err == nil:
+			won = append(won, r)
+		case isPreconditionFailed(r.err), isConditionalConflict(r.err), isNotFound(r.err):
 		default:
-			i.t.Errorf("%s: %v", question, err)
+			i.t.Errorf("%s: %v", question, r.err)
 		}
 	}
-	i.note(question, fmt.Sprintf("%d accepted", won))
-	if won != 1 {
-		i.t.Errorf("%s: %d accepted, want one", question, won)
+	i.note(question, fmt.Sprintf("%d accepted", len(won)))
+	if len(won) != 1 {
+		i.t.Errorf("%s: %d accepted, want one", question, len(won))
+		return
+	}
+	i.left("GET after "+question, name, won[0].body, won[0].etag)
+}
+
+// left asks whether an object is as an accepted write left it: these bytes under this ETag, or, with no
+// body, gone. The read is leader-routed however the writes were sent, as it is the state they left that
+// is asked for and not what an unrouted read may answer.
+func (i *interview) left(question, name string, body []byte, etag string) {
+	i.t.Helper()
+	out, err := i.client.GetObject(i.t.Context(), &s3.GetObjectInput{Bucket: &i.bucket, Key: i.key(name)}, leaderRouted)
+	wire := i.wire.answer()
+	got := "as the accepted write left it"
+	switch {
+	case body == nil && wire.String() == "404 NoSuchKey":
+	case body == nil:
+		got = "still there after an accepted delete: " + wire.String()
+	case err != nil:
+		got = wire.String()
+	case !bytes.Equal(wire.body, body):
+		got = "another write's body"
+	case aws.ToString(out.ETag) != etag:
+		got = "the accepted write's body, under another etag"
+	}
+	i.note(question, got)
+	if got != "as the accepted write left it" {
+		i.t.Errorf("%s (%s): %s", question, i.routing, got)
 	}
 }
 
