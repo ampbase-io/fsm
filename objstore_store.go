@@ -631,6 +631,14 @@ func (s *objectStore) appendMidRun(ctx context.Context, run Run, event *fsmv1.St
 		s.releaseLease(releaseCtx, token, 0)
 		return fmt.Errorf("%w: %w", ErrLeaseLost, err)
 	}
+	if errors.Is(err, ErrFsmNotFound) {
+		// As for a FINISH: nothing here deletes a manifest, so something outside removed this one.
+		// Nothing but its own writes finds a run gone, and one that took this for a storage failure
+		// would go on executing.
+		s.logger.WarnContext(ctx, "manifest not found, stopping the run", versionAttr(run.StartVersion))
+		s.endSettled(ctx, token)
+		return errRunSettled
+	}
 	if errors.Is(err, ErrLeaseLost) || errors.Is(err, errRunSettled) {
 		s.endFenced(ctx, token, err)
 	}

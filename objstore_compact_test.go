@@ -176,8 +176,7 @@ func TestCompactRecord_FreesALeftoverLock(t *testing.T) {
 	}
 }
 
-// TestCompactRecord_IsNotReaped: the archive pass that deletes manifests leaves a compact record,
-// however old.
+// TestCompactRecord_IsNotReaped: a later archive pass leaves a compact record as it is, however old.
 func TestCompactRecord_IsNotReaped(t *testing.T) {
 	h := newLeaseHarness(t)
 	s := h.store("node-a", 10*time.Second)
@@ -278,6 +277,44 @@ func TestCompactRecord_IsNoWinToConfirm(t *testing.T) {
 			}
 			if err := s.WaitRun(context.Background(), run.StartVersion); err != nil {
 				t.Errorf("WaitRun: %v, want the recorded success", err)
+			}
+		})
+	}
+}
+
+// TestCompactRecord_IsACommittedStart: a START that finds its run archived has succeeded, whichever
+// key the run's lock has. It takes no lease, gives back the lock it took again, and leaves the record.
+func TestCompactRecord_IsACommittedStart(t *testing.T) {
+	t.Parallel()
+	for name, queue := range map[string]string{"unqueued": "", "queued": "jobs"} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			h := newLeaseHarness(t)
+			s := h.store("node-a", 10*time.Second)
+			run := Run{ID: "again", StartVersion: ulid.Make(), Action: "deploy", TypeName: "orderReq", Queue: queue}
+			first := run
+			if err := appendStarted(s, &first); err != nil {
+				t.Fatal(err)
+			}
+			finishElsewhere(t, s, run.StartVersion)
+			if err := s.releaseLock(context.Background(), s.lockKey(run), run.StartVersion); err != nil {
+				t.Fatal(err)
+			}
+			compactRun(t, s, run.StartVersion)
+			record := mustManifest(t, s, run.StartVersion)
+
+			peer, again := h.store("node-b", 10*time.Second), run
+			if err := appendStarted(peer, &again); err != nil {
+				t.Errorf("the run exists, and its START returned %v", err)
+			}
+			if peer.beginExecution(again.token) {
+				t.Error("the START may execute an archived run")
+			}
+			if !objectGone(t, s, s.lockKey(run)) {
+				t.Error("the START left its lock behind")
+			}
+			if m := mustManifest(t, s, run.StartVersion); !proto.Equal(m, record) {
+				t.Errorf("the compact record became %v, want %v", m, record)
 			}
 		})
 	}
