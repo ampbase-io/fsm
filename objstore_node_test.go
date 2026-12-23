@@ -18,6 +18,7 @@ import (
 	"github.com/ampbase-io/fsm/fsmtest/fake"
 	fsmv1 "github.com/ampbase-io/fsm/gen/fsm/v1"
 
+	"connectrpc.com/connect"
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/cenkalti/backoff/v4"
@@ -816,30 +817,29 @@ func TestUnansweredClaim(t *testing.T) {
 			t.Errorf("lease epoch %d, want 1", got)
 		}
 	})
-	// The client sends an unanswered write again, is refused by its own first one, and reads itself as
-	// the owner: the claim's next write is a second one, at the next lease epoch.
-	for _, read := range []string{"read back", "unreadable"} {
-		t.Run("an earlier write landed and the last did not, "+read, func(t *testing.T) {
+	// The client sends an unanswered write again and is refused by its own first one. The claim has
+	// the run then, and writes nothing more.
+	for _, read := range []string{"read back", "unreadable once"} {
+		t.Run("landed and sent again, "+read, func(t *testing.T) {
 			t.Parallel()
 			h := newNodeHarness(t)
 			run := h.unowned("claimed")
-			h.next(putRun(run), losesAnswer(http.StatusInternalServerError))
-			h.nth(putRun(run), 3, func(req *http.Request, _ sender) (*http.Response, error) {
-				if read == "unreadable" {
+			h.next(putRun(run), func(req *http.Request, send sender) (*http.Response, error) {
+				if read == "unreadable once" {
 					h.next(getRun(run), answers(unanswered, ""))
 				}
-				return reply(req, unanswered, ""), nil
+				return losesAnswer(http.StatusInternalServerError)(req, send)
 			})
-			claimed := h.claim()
-			m := mustManifest(t, h.peer, run.StartVersion)
-			if read == "unreadable" {
-				if len(claimed) != 0 || ownerOf(m) != (owner{}) {
-					t.Errorf("claimed %v, and the run is left to %v, who is not running it", claimed, ownerOf(m))
-				}
-				return
+			var claimed []claimedRun
+			sent := h.sentBy(func() { claimed = h.claim() })
+			if epoch, held := h.self.ownedEpoch(run.StartVersion); len(claimed) != 1 || !held || epoch != 1 {
+				t.Errorf("claimed %v, held=%v at %d, want the run at 1", claimed, held, epoch)
 			}
-			if epoch, held := h.self.ownedEpoch(run.StartVersion); len(claimed) != 1 || !held || epoch != m.GetLeaseEpoch() {
-				t.Errorf("claimed %v, held=%v at %d, want the run at %d", claimed, held, epoch, m.GetLeaseEpoch())
+			if got := mustManifest(t, h.peer, run.StartVersion).GetLeaseEpoch(); got != 1 {
+				t.Errorf("lease epoch %d, want 1", got)
+			}
+			if puts := countSent(sent, putRun(run)); puts != 2 {
+				t.Errorf("the claim sent its write %d times, want the one write and the client's second send", puts)
 			}
 		})
 	}
@@ -1267,22 +1267,7 @@ func TestLateClaimCannotLand(t *testing.T) {
 			run := h.unowned("late")
 			h.ownedBy(run.StartVersion, tc.owner(h))
 			var late func() int
-			h.next(putRun(run), func(req *http.Request, send sender) (*http.Response, error) {
-				body, err := io.ReadAll(req.Body)
-				if err != nil {
-					return nil, err
-				}
-				late = func() int {
-					again := req.Clone(context.Background())
-					again.Body = io.NopCloser(bytes.NewReader(body))
-					resp, err := send(again)
-					if err != nil {
-						t.Fatal(err)
-					}
-					return resp.StatusCode
-				}
-				return reply(req, unanswered, ""), nil
-			})
+			h.next(putRun(run), keeps(&late))
 			if err := h.self.cancelPending(context.Background(), run.StartVersion, errors.New("stop")); err == nil {
 				t.Error("the cancel did not report the write that failed")
 			}
@@ -1300,6 +1285,282 @@ func TestLateClaimCannotLand(t *testing.T) {
 				t.Error("a peer could not settle the run")
 			}
 		})
+	}
+}
+
+// keeps is a fault on a write that has yet to land when its sender is told of a failure: late sends
+// it, and returns the status storage answers.
+func keeps(late *func() int) func(*http.Request, sender) (*http.Response, error) {
+	return func(req *http.Request, send sender) (*http.Response, error) {
+		body, err := io.ReadAll(req.Body)
+		if err != nil {
+			return nil, err
+		}
+		kept := req.Clone(context.Background())
+		kept.Body = io.NopCloser(bytes.NewReader(body))
+		*late = func() int {
+			resp, err := send(kept)
+			if err != nil {
+				return 0
+			}
+			resp.Body.Close()
+			return resp.StatusCode
+		}
+		return reply(req, unanswered, ""), nil
+	}
+}
+
+func countSent(sent []string, name string) int {
+	n := 0
+	for _, s := range sent {
+		if s == name {
+			n++
+		}
+	}
+	return n
+}
+
+// keepsClaim is keeps for the next write that raises run's lease epoch to epoch, whichever write of
+// the manifest that is. The others go through.
+func (h *nodeHarness) keepsClaim(run Run, epoch int64, late *func() int) {
+	for n := 1; n <= 4; n++ {
+		h.nth(putRun(run), n, func(req *http.Request, send sender) (*http.Response, error) {
+			body, err := io.ReadAll(req.Body)
+			if err != nil {
+				return nil, err
+			}
+			req.Body = io.NopCloser(bytes.NewReader(body))
+			var m fsmv1.RunManifest
+			if err := proto.Unmarshal(body, &m); err != nil {
+				return nil, err
+			}
+			switch {
+			case m.GetLeaseEpoch() == 1 && n == 1:
+				return losesAnswer(http.StatusInternalServerError)(req, send)
+			case m.GetLeaseEpoch() == epoch && ownerOf(&m) != (owner{}) && *late == nil:
+				return keeps(late)(req, send)
+			}
+			return send(req)
+		})
+	}
+}
+
+// TestOutstandingClaimSpoilsNoAdoption verifies a claim takes the run only at the lease epoch of the
+// last write it sent. Taken at an earlier one, that write could still land and raise the epoch above
+// the lease's: the run's next write would be refused as another owner's, by a manifest that names this
+// very node. It covers every claim there is, and the two ways an earlier epoch comes to name this
+// node: the claim's own first write, landed unanswered, and a lease this node lost track of.
+func TestOutstandingClaimSpoilsNoAdoption(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	for _, prior := range []struct {
+		name string
+		set  func(h *nodeHarness, queue string, late *func() int) Run
+	}{
+		{name: "its first write landed", set: func(h *nodeHarness, queue string, late *func() int) Run {
+			run := h.pending("spoiled", queue)
+			h.keepsClaim(run, 2, late)
+			return run
+		}},
+		{name: "a lease lost track of", set: func(h *nodeHarness, queue string, late *func() int) Run {
+			run := h.pending("spoiled", queue)
+			h.rewriteRun(run.StartVersion, func(m *fsmv1.RunManifest) {
+				o := nodeOwner(h.self)
+				m.OwnerNode, m.OwnerEpoch, m.LeaseEpoch = o.node, o.epoch, 1
+			})
+			h.next(putRun(run), keeps(late))
+			return run
+		}},
+	} {
+		for _, queue := range []string{"", "deploys"} {
+			t.Run(prior.name+"/claim pass/queue="+queue, func(t *testing.T) {
+				t.Parallel()
+				h := newNodeHarness(t)
+				var late func() int
+				run := prior.set(h, queue, &late)
+				claimed := h.claim()
+				h.refusedLate(late)
+				if len(claimed) == 0 {
+					// Given back: it is claimed anew, at an epoch of its own.
+					if claimed = h.claim(); len(claimed) != 1 {
+						t.Fatal("the run was not claimed again")
+					}
+				}
+				run.token = claimed[0].resource.token
+				if err := h.self.SetRunning(ctx, run); err != nil {
+					t.Fatalf("SetRunning: %v", err)
+				}
+				if err := appendComplete(h.self, run); err != nil {
+					t.Errorf("the claimed run's COMPLETE: %v", err)
+				}
+			})
+		}
+		t.Run(prior.name+"/cancel", func(t *testing.T) {
+			t.Parallel()
+			h := newNodeHarness(t)
+			var late func() int
+			run := prior.set(h, "", &late)
+			// The late write lands once the claim is over and the cancel's FINISH begins, if it gets there.
+			entry := h.self.runEntryKey(run.TypeName, run.ID, run.Action, run.StartVersion)
+			h.next("PUT "+entry, after(func() { h.refusedLate(late) }))
+			err := h.self.cancelPending(ctx, run.StartVersion, errors.New("stop"))
+			h.refusedLate(late)
+			m := mustManifest(t, h.peer, run.StartVersion)
+			switch {
+			case err == nil && !manifestTerminal(m):
+				t.Errorf("the cancel settled nothing and says it did: owned by %v", ownerOf(m))
+			case err != nil && ownerOf(m) != (owner{}):
+				t.Errorf("the cancel failed and left the run to %v, who is not running it", ownerOf(m))
+			}
+			if err := h.peer.cancelPending(ctx, run.StartVersion, errors.New("stop")); err != nil {
+				t.Errorf("a peer's cancel: %v", err)
+			}
+			if !manifestTerminal(mustManifest(t, h.peer, run.StartVersion)) {
+				t.Error("nobody could settle the run")
+			}
+		})
+	}
+}
+
+// pending is a run nobody has claimed, on queue if that is not empty.
+func (h *nodeHarness) pending(id, queue string) Run {
+	h.t.Helper()
+	if queue == "" {
+		return h.unowned(id)
+	}
+	return startQueuedRun(h.t, h.peer, id, queue)
+}
+
+// refusedLate has storage apply a write that was kept back, if one was ever sent.
+func (h *nodeHarness) refusedLate(late func() int) {
+	h.t.Helper()
+	if late == nil {
+		return
+	}
+	if status := late(); status != http.StatusPreconditionFailed {
+		h.t.Errorf("the late write was answered %d, want 412", status)
+	}
+}
+
+// TestLastLeaseEpochIsNotClaimed verifies a claim does not raise a lease epoch to one no write would
+// accept: the run is reported and left as it is, whoever asks.
+func TestLastLeaseEpochIsNotClaimed(t *testing.T) {
+	t.Parallel()
+	h := newNodeHarness(t)
+	run := h.unowned("limit")
+	h.rewriteRun(run.StartVersion, func(m *fsmv1.RunManifest) { m.LeaseEpoch = math.MaxInt64 - 1 })
+	if claimed := h.claim(); len(claimed) != 0 {
+		t.Errorf("claimed %v", claimed)
+	}
+	if got := h.violations(violationOwnership); got != 1 {
+		t.Errorf("%d violations, want 1", got)
+	}
+	if err := h.self.cancelPending(context.Background(), run.StartVersion, errors.New("stop")); err != nil {
+		t.Errorf("cancelPending: %v", err)
+	}
+	if m := mustManifest(t, h.peer, run.StartVersion); m.GetLeaseEpoch() != math.MaxInt64-1 || ownerOf(m) != (owner{}) {
+		t.Errorf("the run was written over: epoch %d, owner %v", m.GetLeaseEpoch(), ownerOf(m))
+	}
+
+	// One below it is the last a claim takes, and its owner can write.
+	last := h.unowned("last")
+	h.rewriteRun(last.StartVersion, func(m *fsmv1.RunManifest) { m.LeaseEpoch = math.MaxInt64 - 2 })
+	claimed := h.claim()
+	if len(claimed) != 1 {
+		t.Fatalf("claimed %v, want the last claimable run", claimed)
+	}
+	last.token = claimed[0].resource.token
+	if err := appendComplete(h.self, last); err != nil {
+		t.Errorf("its owner's write: %v", err)
+	}
+}
+
+// TestClosedStoreWritesNothing verifies Close refuses a cancel, a signal and the settling of a swept
+// cancel as it does every other write, and that the node is not fenced before one in flight has ended.
+func TestClosedStoreWritesNothing(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name, first       string // the request held while the store closes, up to the run's version
+		inFlight, refused error
+		send              func(s *objectStore, run Run) error
+	}{
+		// Its lease is gone by the time its read is answered.
+		{name: "sweep", first: "GET fsm/runs/", inFlight: ErrLeaseLost, send: func(s *objectStore, run Run) error {
+			return s.cancelOwnedRun(ctx, run.token, errors.New("stop"))
+		}},
+		{name: "cancel", first: "PUT fsm/cancel/", refused: ErrShutdown, send: func(s *objectStore, run Run) error {
+			return s.requestCancel(ctx, run.StartVersion, errors.New("stop"))
+		}},
+		{name: "signal", first: "PUT fsm/signals/", refused: ErrShutdown, send: func(s *objectStore, run Run) error {
+			return s.recordSignal(ctx, run, &fsmv1.Signal{Id: "one", Name: "go"})
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			h := newNodeHarness(t)
+			run := startRun(t, h.self, "live")
+			name := tc.first + run.StartVersion.String()
+			if tc.name == "signal" {
+				name += "/one"
+			}
+			sending, release := make(chan struct{}), make(chan struct{})
+			h.next(name, after(func() { close(sending); <-release }))
+			sent, closed := make(chan error, 1), make(chan struct{})
+			go func() { sent <- tc.send(h.self, run) }()
+			within(t, sending, 5*time.Second, "the write")
+			go func() { defer close(closed); h.self.Close() }()
+			eventually(t, 5*time.Second, func() bool { return h.self.refusal() != nil }, "the store never retired")
+			time.Sleep(50 * time.Millisecond)
+			if h.node("self").live.GetFenced() {
+				t.Error("the node was fenced with the write in flight")
+			}
+			close(release)
+			if err := within(t, sent, 5*time.Second, "the write's answer"); !errors.Is(err, tc.inFlight) {
+				t.Errorf("the write in flight: %v, want %v", err, tc.inFlight)
+			}
+			within(t, closed, 5*time.Second, "the close")
+			if !h.node("self").live.GetFenced() {
+				t.Error("the node was not fenced once the write was answered")
+			}
+
+			if requests := h.sentBy(func() {
+				if err := tc.send(h.self, run); !errors.Is(err, tc.refused) {
+					t.Errorf("after Close: %v, want %v", err, tc.refused)
+				}
+			}); len(requests) != 0 {
+				t.Errorf("the closed store sent %q", requests)
+			}
+		})
+	}
+}
+
+// TestClosedStoreAnswersUnavailable verifies the RPC tells a client whose cancel or signal a closed
+// store refused that another worker can take it.
+func TestClosedStoreAnswersUnavailable(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	m, stop := newObjectBackendWith(t, quietLeases).newManager(nil)
+	start, _, err := m.Register[orderReq, orderResp]("closing").
+		Start("wait", func(ctx context.Context, _ *Request[orderReq, orderResp]) (*Response[orderResp], error) {
+			<-ctx.Done()
+			return nil, ctx.Err()
+		}).
+		End("done", acceptTestSignals()).
+		Build(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	version := startOrder(t, start, "live").String()
+	stop()
+
+	admin := &adminServer{m: m}
+	_, cancelErr := admin.Cancel(ctx, connect.NewRequest(&fsmv1.CancelRequest{Version: version}))
+	_, signalErr := admin.Signal(ctx, connect.NewRequest(&fsmv1.SignalRequest{Version: version, Name: "advance", Payload: []byte(`{"Stage":1}`)}))
+	for name, err := range map[string]error{"cancel": cancelErr, "signal": signalErr} {
+		if connect.CodeOf(err) != connect.CodeUnavailable {
+			t.Errorf("the %s was answered %v, want unavailable", name, err)
+		}
 	}
 }
 

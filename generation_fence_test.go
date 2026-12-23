@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -43,14 +44,10 @@ func TestNoWriteOverAnotherGeneration(t *testing.T) {
 			run := Run{ID: "changed", StartVersion: ulid.Make(), Action: "deploy", TypeName: "orderReq"}
 			landing(h, run, http.StatusPreconditionFailed, change)
 			start := &startRecord{Resource: []byte("{}"), Transitions: []string{"created", "done"}, Unowned: unowned}
-			err := appendStartedWith(h.self, &run, start)
-			switch {
-			case !unowned:
-				return run, err
-			case err != nil:
+			if err := appendStartedWith(h.self, &run, start); err != nil {
 				return run, fmt.Errorf("the run exists, and its start returned: %v", err)
 			}
-			return run, ErrLeaseLost // it had none to lose
+			return run, ErrLeaseLost // the slot tells, and it has no caller to
 		}
 	}
 
@@ -285,6 +282,56 @@ func TestOneBadReadCostsNothing(t *testing.T) {
 			}
 			if counted := h.violations(violationOwnership); counted != 0 {
 				t.Errorf("%d violations counted for one bad answer", counted)
+			}
+		})
+	}
+}
+
+// TestMissingManifestStopsTheRun verifies a run whose manifest is gone stops at its next write. That
+// write is all that finds it gone, since a node renews its registration and not its runs: taken for a
+// storage failure, a run would go on to its next transitions, and retry a failing one for good.
+func TestMissingManifestStopsTheRun(t *testing.T) {
+	t.Parallel()
+	for name, result := range map[string]error{
+		"a transition that completes": nil,
+		"a transition that fails":     errors.New("not yet"),
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			ctx := context.Background()
+			m, _ := newObjectBackendWith(t, quietLeases).newManager(map[string]int{"deploys": 1})
+			s := m.store.(*objectStore)
+
+			var executions atomic.Int32
+			start, _, err := m.Register[orderReq, orderResp]("vanishing").
+				Start("first", func(ctx context.Context, req *Request[orderReq, orderResp]) (*Response[orderResp], error) {
+					executions.Add(1)
+					if err := s.deleteObject(ctx, s.manifestKey(req.Run().StartVersion)); err != nil {
+						t.Errorf("failed to delete the manifest: %v", err)
+					}
+					return nil, result
+				}).
+				To("second", func(context.Context, *Request[orderReq, orderResp]) (*Response[orderResp], error) {
+					executions.Add(1)
+					return nil, nil
+				}).
+				End("done").
+				Build(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			version, err := start(ctx, "gone", NewRequest(&orderReq{}, &orderResp{}), WithQueue("deploys"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			m.claimPass(ctx, s)
+
+			eventually(t, 5*time.Second, func() bool { return executions.Load() > 0 && slot(s, version) == leaseFree }, "the run never stopped")
+			if got := executions.Load(); got != 1 {
+				t.Errorf("%d transitions executed, want the first, once", got)
+			}
+			if q, _, err := s.getQueue(ctx, "deploys"); err != nil || len(q.GetJobs()) != 0 {
+				t.Errorf("the roster keeps %v (err=%v)", q.GetJobs(), err)
 			}
 		})
 	}
