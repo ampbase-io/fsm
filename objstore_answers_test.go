@@ -21,9 +21,10 @@ import (
 	"github.com/ampbase-io/fsm/fsmtest/fake"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
-	awshttp "github.com/aws/aws-sdk-go-v2/aws/transport/http"
 	awsconfig "github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
+	"github.com/aws/aws-sdk-go-v2/service/s3/types"
+	"github.com/aws/smithy-go"
 	"github.com/oklog/ulid/v2"
 )
 
@@ -67,6 +68,9 @@ func (a wireAnswer) code() string {
 }
 
 func (a wireAnswer) String() string {
+	if a.status == 0 {
+		return "no answer"
+	}
 	if a.status < 300 {
 		return fmt.Sprint(a.status)
 	}
@@ -84,18 +88,43 @@ func (a wireAnswer) holds(elements ...string) string {
 	return fmt.Sprintf("%d with %s", a.status, strings.Join(held, ", "))
 }
 
-// answerRecorder keeps the last answer a client was given.
-type answerRecorder struct {
-	next s3.HTTPClient
-
-	mu   sync.Mutex
-	last wireAnswer
+// wireReply is what became of one request: its own answer on the wire, which is empty if none came, and what
+// the SDK made of it. Nothing in it is of any other request.
+type wireReply struct {
+	wireAnswer
+	etag string
+	err  error
 }
 
-func (r *answerRecorder) Do(req *http.Request) (*http.Response, error) {
+// answered reports whether storage answered, and the SDK could read it.
+func (r wireReply) answered() bool { return r.status != 0 && (r.err == nil || r.status >= 300) }
+
+// absent reports whether this very request was told there is no such object. A request that failed any
+// other way says nothing of the object.
+func (r wireReply) absent() bool {
+	refusal, ok := errors.AsType[smithy.APIError](r.err)
+	return ok && refusal.ErrorCode() == "NoSuchKey" && r.status == http.StatusNotFound
+}
+
+// wireKey is the context key under which a request carries the place for its answer.
+type wireKey struct{}
+
+// send makes one request, which must use the context it is given, and returns what became of it.
+func send(ctx context.Context, request func(context.Context) (etag *string, err error)) wireReply {
+	var r wireReply
+	etag, err := request(context.WithValue(ctx, wireKey{}, &r.wireAnswer))
+	r.etag, r.err = aws.ToString(etag), err
+	return r
+}
+
+// answerRecorder gives each request made through send its answer as it arrived.
+type answerRecorder struct{ next s3.HTTPClient }
+
+func (r answerRecorder) Do(req *http.Request) (*http.Response, error) {
 	resp, err := r.next.Do(req)
-	if err != nil {
-		return nil, err
+	answer, asked := req.Context().Value(wireKey{}).(*wireAnswer)
+	if err != nil || !asked {
+		return resp, err
 	}
 	body, err := io.ReadAll(resp.Body)
 	resp.Body.Close()
@@ -103,17 +132,8 @@ func (r *answerRecorder) Do(req *http.Request) (*http.Response, error) {
 		return nil, err
 	}
 	resp.Body = io.NopCloser(bytes.NewReader(body))
-
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.last = wireAnswer{status: resp.StatusCode, header: resp.Header, body: body}
+	*answer = wireAnswer{status: resp.StatusCode, header: resp.Header, body: body}
 	return resp, nil
-}
-
-func (r *answerRecorder) answer() wireAnswer {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return r.last
 }
 
 // interview asks one bucket what the backend rests on, under a prefix of its own, and tallies the
@@ -121,7 +141,6 @@ func (r *answerRecorder) answer() wireAnswer {
 type interview struct {
 	t      *testing.T
 	client *s3.Client
-	wire   *answerRecorder
 	bucket string
 	prefix string
 
@@ -138,9 +157,8 @@ type interview struct {
 // newInterview prepares to ask the bucket behind client, under a prefix nothing else uses, and
 // empties that prefix when the test ends.
 func newInterview(t *testing.T, client *s3.Client, bucket string) *interview {
-	wire := &answerRecorder{}
 	i := &interview{
-		t: t, wire: wire, bucket: bucket,
+		t: t, bucket: bucket,
 		prefix:   "fsm-check/" + ulid.Make().String() + "/",
 		answers:  map[string]map[string]int{},
 		recorded: map[string][]string{},
@@ -148,7 +166,7 @@ func newInterview(t *testing.T, client *s3.Client, bucket string) *interview {
 		client: s3.New(client.Options(), func(o *s3.Options) {
 			o.UsePathStyle, o.Retryer = true, aws.NopRetryer{}
 			o.DisableLogOutputChecksumValidationSkipped = true
-			wire.next, o.HTTPClient = o.HTTPClient, wire
+			o.HTTPClient = answerRecorder{next: o.HTTPClient}
 		}),
 	}
 	t.Cleanup(func() {
@@ -212,41 +230,64 @@ func (i *interview) tally(question, answer string) {
 	i.answers[question][answer]++
 }
 
-// ask notes the answer on the wire to the request just made, and fails the test unless it is one
-// of those the backend takes for what it is: a status alone where that is all the backend reads,
-// and a status and code where it reads both. With none given the answer is only noted.
-func (i *interview) ask(question string, err error, want ...string) {
+// ask notes the answer a request was given, and fails the test unless it is one of those the backend
+// takes for what it is: a status alone where that is all the backend reads, and a status and code where
+// it reads both. With none given the answer is only noted.
+func (i *interview) ask(question string, r wireReply, want ...string) {
 	i.t.Helper()
-	if _, answered := errors.AsType[*awshttp.ResponseError](err); err != nil && !answered {
-		i.t.Errorf("%s: no answer: %v", question, err)
+	if !r.answered() {
+		i.t.Errorf("%s (%s): %s: %v", question, i.routing, r, r.err)
 		return
 	}
-	got := i.wire.answer().String()
+	got := r.String()
 	i.note(question, got)
 	if len(want) > 0 && !slices.ContainsFunc(want, func(w string) bool { return got == w || strings.HasPrefix(got, w+" ") }) {
 		i.t.Errorf("%s (%s): answered %s, want one of %q", question, i.routing, got, want)
 	}
 }
 
-func (i *interview) put(name string, body []byte, conditions ...func(*s3.PutObjectInput)) (etag string, err error) {
+func (i *interview) put(name string, body []byte, conditions ...func(*s3.PutObjectInput)) wireReply {
 	in := &s3.PutObjectInput{Bucket: &i.bucket, Key: i.key(name), Body: bytes.NewReader(body)}
 	for _, condition := range conditions {
 		condition(in)
 	}
-	out, err := i.client.PutObject(i.t.Context(), in, i.opts...)
-	if err != nil {
-		return "", err
-	}
-	return aws.ToString(out.ETag), nil
+	return send(i.t.Context(), func(ctx context.Context) (*string, error) {
+		out, err := i.client.PutObject(ctx, in, i.opts...)
+		if err != nil {
+			return nil, err
+		}
+		return out.ETag, nil
+	})
+}
+
+func (i *interview) get(name string, opts ...func(*s3.Options)) wireReply {
+	return i.getFrom(i.bucket, *i.key(name), opts...)
+}
+
+func (i *interview) getFrom(bucket, key string, opts ...func(*s3.Options)) wireReply {
+	return send(i.t.Context(), func(ctx context.Context) (*string, error) {
+		out, err := i.client.GetObject(ctx, &s3.GetObjectInput{Bucket: &bucket, Key: &key}, opts...)
+		if err != nil {
+			return nil, err
+		}
+		return out.ETag, nil
+	})
+}
+
+func (i *interview) head(name string) wireReply {
+	return send(i.t.Context(), func(ctx context.Context) (*string, error) {
+		_, err := i.client.HeadObject(ctx, &s3.HeadObjectInput{Bucket: &i.bucket, Key: i.key(name)}, i.opts...)
+		return nil, err
+	})
 }
 
 func (i *interview) mustPut(name string, body []byte) string {
 	i.t.Helper()
-	etag, err := i.put(name, body)
-	if err != nil {
-		i.t.Fatalf("failed to write %s: %v", name, err)
+	wrote := i.put(name, body)
+	if wrote.err != nil {
+		i.t.Fatalf("failed to write %s: %v", name, wrote.err)
 	}
-	return etag
+	return wrote.etag
 }
 
 func onlyIf(etag string) func(*s3.PutObjectInput) {
@@ -255,9 +296,11 @@ func onlyIf(etag string) func(*s3.PutObjectInput) {
 
 func onlyIfAbsent(in *s3.PutObjectInput) { in.IfNoneMatch = aws.String("*") }
 
-func (i *interview) delete(name string, etag *string) error {
-	_, err := i.client.DeleteObject(i.t.Context(), &s3.DeleteObjectInput{Bucket: &i.bucket, Key: i.key(name), IfMatch: etag}, i.opts...)
-	return err
+func (i *interview) delete(name string, etag *string) wireReply {
+	return send(i.t.Context(), func(ctx context.Context) (*string, error) {
+		_, err := i.client.DeleteObject(ctx, &s3.DeleteObjectInput{Bucket: &i.bucket, Key: i.key(name), IfMatch: etag}, i.opts...)
+		return nil, err
+	})
 }
 
 // neverWritten is an ETag of the right form that no object here carries.
@@ -274,12 +317,9 @@ func (i *interview) missing(round int) {
 		{"never written", never, neverWritten},
 		{"deleted", deleted, held},
 	} {
-		_, err := i.client.GetObject(i.t.Context(), &s3.GetObjectInput{Bucket: &i.bucket, Key: i.key(object.name)}, i.opts...)
-		i.ask("GET, "+object.kind, err, "404 NoSuchKey")
-		_, err = i.client.HeadObject(i.t.Context(), &s3.HeadObjectInput{Bucket: &i.bucket, Key: i.key(object.name)}, i.opts...)
-		i.ask("HEAD, "+object.kind, err) // the backend sends none
-		_, err = i.put(object.name, []byte("new"), onlyIf(object.etag))
-		i.ask("PUT If-Match, "+object.kind, err, "404", "412")
+		i.ask("GET, "+object.kind, i.get(object.name, i.opts...), "404 NoSuchKey")
+		i.ask("HEAD, "+object.kind, i.head(object.name)) // the backend sends none
+		i.ask("PUT If-Match, "+object.kind, i.put(object.name, []byte("new"), onlyIf(object.etag)), "404", "412")
 		i.stillAbsent("a refused PUT If-Match, "+object.kind, object.name)
 		i.ask("DELETE If-Match, "+object.kind, i.delete(object.name, &object.etag), "204", "404", "412")
 		i.ask("DELETE, "+object.kind, i.delete(object.name, nil), "204")
@@ -289,8 +329,7 @@ func (i *interview) missing(round int) {
 // stillAbsent asks whether a write that was refused left nothing behind all the same.
 func (i *interview) stillAbsent(after, name string) {
 	i.t.Helper()
-	_, err := i.client.GetObject(i.t.Context(), &s3.GetObjectInput{Bucket: &i.bucket, Key: i.key(name)}, i.opts...)
-	i.ask("GET after "+after, err, "404 NoSuchKey")
+	i.ask("GET after "+after, i.get(name, i.opts...), "404 NoSuchKey")
 }
 
 // refused asks for conditional writes an existing object has to refuse, and reads it after each: an
@@ -298,19 +337,16 @@ func (i *interview) stillAbsent(after, name string) {
 func (i *interview) refused(round int) {
 	name := fmt.Sprintf("existing-%s-%d", i.routing, round)
 	first := []byte("first")
-	etag, err := i.put(name, first, onlyIfAbsent)
-	i.ask("PUT If-None-Match: *, never written", err, "200")
-	i.left("GET after a PUT If-None-Match, never written", name, first, etag)
-	_, err = i.put(name, []byte("second"), onlyIfAbsent)
-	i.ask("PUT If-None-Match: *, existing", err, "412")
-	i.readBack("after a refused PUT If-None-Match", name, first, etag)
-	_, err = i.put(name, []byte("second"), onlyIf(neverWritten))
-	i.ask("PUT If-Match, existing, another etag", err, "412")
-	i.readBack("after a refused PUT If-Match", name, first, etag)
+	created := i.put(name, first, onlyIfAbsent)
+	i.ask("PUT If-None-Match: *, never written", created, "200")
+	i.left("GET after a PUT If-None-Match, never written", name, first, created.etag)
+	i.ask("PUT If-None-Match: *, existing", i.put(name, []byte("second"), onlyIfAbsent), "412")
+	i.readBack("after a refused PUT If-None-Match", name, first, created.etag)
+	i.ask("PUT If-Match, existing, another etag", i.put(name, []byte("second"), onlyIf(neverWritten)), "412")
+	i.readBack("after a refused PUT If-Match", name, first, created.etag)
 	i.ask("DELETE If-Match, existing, another etag", i.delete(name, aws.String(neverWritten)), "412")
-	i.readBack("after a refused DELETE If-Match", name, first, etag)
-	_, err = i.client.HeadObject(i.t.Context(), &s3.HeadObjectInput{Bucket: &i.bucket, Key: i.key(name)}, i.opts...)
-	i.ask("HEAD, existing", err) // the backend sends none
+	i.readBack("after a refused DELETE If-Match", name, first, created.etag)
+	i.ask("HEAD, existing", i.head(name)) // the backend sends none
 }
 
 // askedListing is one listing to walk: the pages it asks for and the keys it must hold.
@@ -334,21 +370,25 @@ func (i *interview) walk(l askedListing) {
 	var keys []string
 	seen := map[string]bool{}
 	for n := 1; ; n++ {
-		page, err := i.client.ListObjectsV2(i.t.Context(), in, i.opts...)
-		if err != nil {
-			i.t.Errorf("LIST %s, page %d: %v", l.question, n, err)
+		var page *s3.ListObjectsV2Output
+		listed := send(i.t.Context(), func(ctx context.Context) (_ *string, err error) {
+			page, err = i.client.ListObjectsV2(ctx, in, i.opts...)
+			return nil, err
+		})
+		if listed.err != nil {
+			i.t.Errorf("LIST %s, page %d: %v", l.question, n, listed.err)
 			return
 		}
-		wire, more, token := i.wire.answer(), aws.ToBool(page.IsTruncated), aws.ToString(page.NextContinuationToken)
+		more, token := aws.ToBool(page.IsTruncated), aws.ToString(page.NextContinuationToken)
 		last := "last page"
 		if more {
 			last = "more to come"
 		}
-		i.note("LIST "+l.question+", "+last, wire.holds("KeyCount", "IsTruncated", "NextContinuationToken"))
-		if !wire.has("KeyCount") || !wire.has("IsTruncated") ||
+		i.note("LIST "+l.question+", "+last, listed.holds("KeyCount", "IsTruncated", "NextContinuationToken"))
+		if !listed.has("KeyCount") || !listed.has("IsTruncated") ||
 			int(aws.ToInt32(page.KeyCount)) != len(page.Contents) || more != (token != "") ||
 			(page.Name != nil && *page.Name != i.bucket) || (page.Prefix != nil && *page.Prefix != *in.Prefix) {
-			i.t.Errorf("LIST %s, page %d is not one the backend uses:\n%s", l.question, n, wire.body)
+			i.t.Errorf("LIST %s, page %d is not one the backend uses:\n%s", l.question, n, listed.body)
 		}
 		for _, object := range page.Contents {
 			keys = append(keys, strings.TrimPrefix(aws.ToString(object.Key), *in.Prefix))
@@ -397,8 +437,8 @@ func (i *interview) listings(round int) {
 		i.walk(l)
 	}
 
-	if err := i.delete(dir+"one/a", nil); err != nil {
-		i.t.Errorf("failed to delete the only key: %v", err)
+	if deleted := i.delete(dir+"one/a", nil); deleted.err != nil {
+		i.t.Errorf("failed to delete the only key: %v", deleted.err)
 	}
 	i.walk(askedListing{question: "prefix just emptied", under: dir + "one/"})
 }
@@ -409,20 +449,20 @@ func (i *interview) readsBack(kind string, size, round int) {
 	name := fmt.Sprintf("%s-%s-%d", kind, i.routing, round)
 	first, second := bytes.Repeat([]byte("1"), size), bytes.Repeat([]byte("2"), size+1)
 
-	created, err := i.put(name, first, onlyIfAbsent)
-	if err != nil {
-		i.t.Errorf("failed to create %s: %v", name, err)
+	created := i.put(name, first, onlyIfAbsent)
+	if created.err != nil {
+		i.t.Errorf("failed to create %s: %v", name, created.err)
 		return
 	}
-	i.derived(kind+", created", first, created)
-	i.readBack(kind+", after its create", name, first, created)
-	replaced, err := i.put(name, second, onlyIf(created))
-	if err != nil {
-		i.t.Errorf("failed to replace %s: %v", name, err)
+	i.derived(kind+", created", first, created.etag)
+	i.readBack(kind+", after its create", name, first, created.etag)
+	replaced := i.put(name, second, onlyIf(created.etag))
+	if replaced.err != nil {
+		i.t.Errorf("failed to replace %s: %v", name, replaced.err)
 		return
 	}
-	i.derived(kind+", replaced", second, replaced)
-	i.readBack(kind+", after an overwrite", name, second, replaced)
+	i.derived(kind+", replaced", second, replaced.etag)
+	i.readBack(kind+", after an overwrite", name, second, replaced.etag)
 }
 
 // derived notes whether an object's ETag is the MD5 of its body, which makes it repeat whenever
@@ -454,20 +494,21 @@ func (i *interview) rewritten(round int) {
 	i.mustPut(name, []byte("other"))
 	compare("after others")
 	late := []byte("late")
-	etag, err := i.put(name, late, onlyIf(first))
-	i.ask("PUT If-Match, its bytes back after others", err)
-	if err != nil {
+	replaced := i.put(name, late, onlyIf(first))
+	i.ask("PUT If-Match, its bytes back after others", replaced)
+	etag := replaced.etag
+	if replaced.err != nil {
 		late, etag = []byte("same"), first
 	}
 	i.left("GET after a PUT If-Match, its bytes back after others", name, late, etag)
-	if err := i.delete(name, nil); err != nil {
-		i.t.Errorf("failed to delete %s: %v", name, err)
+	if cleared := i.delete(name, nil); cleared.err != nil {
+		i.t.Errorf("failed to delete %s: %v", name, cleared.err)
 	}
 	compare("after a delete")
-	err = i.delete(name, &first)
-	i.ask("DELETE If-Match, its bytes back after a delete", err)
+	deleted := i.delete(name, &first)
+	i.ask("DELETE If-Match, its bytes back after a delete", deleted)
 	var kept []byte
-	if err != nil {
+	if deleted.err != nil {
 		kept = []byte("same")
 	}
 	i.left("GET after a DELETE If-Match, its bytes back after a delete", name, kept, first)
@@ -476,17 +517,16 @@ func (i *interview) rewritten(round int) {
 // racer is one request of a race. A put writes a body of its own, so what the object holds afterwards
 // says whose it is.
 type racer struct {
-	body []byte // nil for a delete
-	etag string // of what it wrote, if it was accepted
-	err  error
+	wireReply
+	mine []byte // what a put writes, and nil for a delete
 }
 
 // races has many requests contend for one object under one condition, of which storage may accept
 // exactly one: that is what makes a lock, a claim and a FINISH exclusive.
 func (i *interview) races(round int) {
-	create := func(name string, r *racer, _ string) { r.etag, r.err = i.put(name, r.body, onlyIfAbsent) }
-	swap := func(name string, r *racer, etag string) { r.etag, r.err = i.put(name, r.body, onlyIf(etag)) }
-	remove := func(name string, r *racer, etag string) { r.body, r.err = nil, i.delete(name, &etag) }
+	create := func(name string, r *racer, _ string) { r.wireReply = i.put(name, r.mine, onlyIfAbsent) }
+	swap := func(name string, r *racer, etag string) { r.wireReply = i.put(name, r.mine, onlyIf(etag)) }
+	remove := func(name string, r *racer, etag string) { r.mine, r.wireReply = nil, i.delete(name, &etag) }
 
 	for _, race := range []struct {
 		kind     string
@@ -504,7 +544,7 @@ func (i *interview) races(round int) {
 		racers := make([]racer, answersRacers)
 		var running sync.WaitGroup
 		for n := range racers {
-			racers[n].body = fmt.Appendf(nil, "racer %d", n)
+			racers[n].mine = fmt.Appendf(nil, "racer %d", n)
 			running.Go(func() { race.contends[n%len(race.contends)](name, &racers[n], etag) })
 		}
 		running.Wait()
@@ -514,75 +554,106 @@ func (i *interview) races(round int) {
 
 // raced notes how a race ended: how many requests were accepted, and whether the object is as the one
 // winner left it. The second is asked of the object, because a request that was refused may have
-// changed it all the same. Which refusal a loser gets depends on the order storage took them in, so
-// they count as one answer: 412, 409, or 404 once a delete won.
+// changed it all the same.
 func (i *interview) raced(question, name string, racers []racer) {
 	i.t.Helper()
-	var won []racer
-	for _, r := range racers {
-		switch {
-		case r.err == nil:
-			won = append(won, r)
-		case isPreconditionFailed(r.err), isConditionalConflict(r.err), isNotFound(r.err):
-		default:
-			i.t.Errorf("%s: %v", question, r.err)
-		}
+	won, err := winners(racers)
+	if err != nil {
+		i.t.Errorf("%s (%s): %v", question, i.routing, err)
 	}
 	i.note(question, fmt.Sprintf("%d accepted", len(won)))
 	if len(won) != 1 {
-		i.t.Errorf("%s: %d accepted, want one", question, len(won))
+		i.t.Errorf("%s (%s): %d accepted, want one", question, i.routing, len(won))
 		return
 	}
-	i.left("GET after "+question, name, won[0].body, won[0].etag)
+	i.left("GET after "+question, name, won[0].mine, won[0].etag)
 }
+
+// winners returns the requests of a race that were accepted. The error says which of the others were not
+// refused as a loser may be. Which refusal one gets depends on the order storage took them in, so they
+// count as one answer: 412, 409, or, only once a delete won, that there is no such object.
+func winners(racers []racer) (won []racer, err error) {
+	for _, r := range racers {
+		if r.err == nil {
+			won = append(won, r)
+		}
+	}
+	deleted := slices.ContainsFunc(won, func(r racer) bool { return r.mine == nil })
+	for n, r := range racers {
+		switch {
+		case r.err == nil, isPreconditionFailed(r.err), isConditionalConflict(r.err):
+		case deleted && r.absent():
+		default:
+			err = errors.Join(err, fmt.Errorf("request %d lost by %s, and a delete won: %t: %w", n, r, deleted, r.err))
+		}
+	}
+	return won, err
+}
+
+// asWritten is the answer of an object that is as the accepted write left it.
+const asWritten = "as the accepted write left it"
 
 // left asks whether an object is as an accepted write left it: these bytes under this ETag, or, with no
 // body, gone. The read is leader-routed however the writes were sent, as it is the state they left that
 // is asked for and not what an unrouted read may answer.
 func (i *interview) left(question, name string, body []byte, etag string) {
 	i.t.Helper()
-	out, err := i.client.GetObject(i.t.Context(), &s3.GetObjectInput{Bucket: &i.bucket, Key: i.key(name)}, leaderRouted)
-	wire := i.wire.answer()
-	got := "as the accepted write left it"
-	switch {
-	case body == nil && wire.String() == "404 NoSuchKey":
-	case body == nil:
-		got = "still there after an accepted delete: " + wire.String()
-	case err != nil:
-		got = wire.String()
-	case !bytes.Equal(wire.body, body):
-		got = "another write's body"
-	case aws.ToString(out.ETag) != etag:
-		got = "the accepted write's body, under another etag"
+	read := i.get(name, leaderRouted)
+	if !read.answered() {
+		i.t.Errorf("%s (%s): %s: %v", question, i.routing, read, read.err)
+		return
 	}
+	got := standing(read, body, etag)
 	i.note(question, got)
-	if got != "as the accepted write left it" {
+	if got != asWritten {
 		i.t.Errorf("%s (%s): %s", question, i.routing, got)
 	}
+}
+
+// standing says what a read found of an accepted write.
+func standing(read wireReply, body []byte, etag string) string {
+	switch {
+	case body == nil && read.absent():
+		return asWritten
+	case body == nil:
+		return "not seen to be gone after an accepted delete: " + read.String()
+	case read.err != nil:
+		return read.String()
+	case !bytes.Equal(read.body, body):
+		return "another write's body"
+	case read.etag != etag:
+		return "the accepted write's body, under another etag"
+	}
+	return asWritten
 }
 
 // noBucket reads from a bucket that does not exist, under a name nobody else has. The answers are
 // only noted: what the backend makes of one is not settled here.
 func (i *interview) noBucket() {
-	bucket := aws.String("fsm-check-" + strings.ToLower(ulid.Make().String()))
-	_, err := i.client.GetObject(i.t.Context(), &s3.GetObjectInput{Bucket: bucket, Key: aws.String("absent")}, i.opts...)
-	i.ask("GET, no such bucket", err)
-	_, err = i.client.ListObjectsV2(i.t.Context(), &s3.ListObjectsV2Input{Bucket: bucket}, i.opts...)
-	i.ask("LIST, no such bucket", err)
+	bucket := "fsm-check-" + strings.ToLower(ulid.Make().String())
+	i.ask("GET, no such bucket", i.getFrom(bucket, "absent", i.opts...))
+	i.ask("LIST, no such bucket", send(i.t.Context(), func(ctx context.Context) (*string, error) {
+		_, err := i.client.ListObjectsV2(ctx, &s3.ListObjectsV2Input{Bucket: &bucket}, i.opts...)
+		return nil, err
+	}))
 }
 
 func (i *interview) readBack(what, name string, want []byte, etag string) {
-	out, err := i.client.GetObject(i.t.Context(), &s3.GetObjectInput{Bucket: &i.bucket, Key: i.key(name)}, i.opts...)
-	wire := i.wire.answer()
+	i.t.Helper()
+	read := i.get(name, i.opts...)
+	if !read.answered() {
+		i.t.Errorf("GET %s (%s): %s: %v", what, i.routing, read, read.err)
+		return
+	}
 	got := "what was written"
 	switch {
-	case err != nil:
-		got = wire.String()
-	case len(wire.body) == 0:
+	case read.err != nil:
+		got = read.String()
+	case len(read.body) == 0:
 		got = "200 with no body"
-	case !bytes.Equal(wire.body, want):
-		got = fmt.Sprintf("another body, %d bytes for %d", len(wire.body), len(want))
-	case aws.ToString(out.ETag) != etag:
+	case !bytes.Equal(read.body, want):
+		got = fmt.Sprintf("another body, %d bytes for %d", len(read.body), len(want))
+	case read.etag != etag:
 		got = "what was written, under another etag"
 	}
 	i.note("GET "+what, got)
@@ -595,22 +666,38 @@ func (i *interview) readBack(what, name string, want []byte, etag string) {
 // settings reads what the bucket says of itself, and changes nothing. The answers depend on where the
 // bucket is and what the key may read, so no recording holds them.
 func (i *interview) settings() {
-	lifecycle, err := i.client.GetBucketLifecycleConfiguration(i.t.Context(), &s3.GetBucketLifecycleConfigurationInput{Bucket: &i.bucket}, i.opts...)
-	answer := i.wire.answer().String()
-	if err == nil {
-		answer = fmt.Sprintf("200 with %d rules", len(lifecycle.Rules))
+	var rules int
+	lifecycle := send(i.t.Context(), func(ctx context.Context) (*string, error) {
+		out, err := i.client.GetBucketLifecycleConfiguration(ctx, &s3.GetBucketLifecycleConfigurationInput{Bucket: &i.bucket}, i.opts...)
+		if err == nil {
+			rules = len(out.Rules)
+		}
+		return nil, err
+	})
+	answer := lifecycle.String()
+	if lifecycle.err == nil {
+		answer = fmt.Sprintf("200 with %d rules", rules)
 	}
 	i.tally("lifecycle configuration", answer)
 
-	location, err := i.client.GetBucketLocation(i.t.Context(), &s3.GetBucketLocationInput{Bucket: &i.bucket}, i.opts...)
-	answer = i.wire.answer().String()
-	if err == nil {
-		answer = fmt.Sprintf("200 with constraint %q", location.LocationConstraint)
+	var constraint types.BucketLocationConstraint
+	location := send(i.t.Context(), func(ctx context.Context) (*string, error) {
+		out, err := i.client.GetBucketLocation(ctx, &s3.GetBucketLocationInput{Bucket: &i.bucket}, i.opts...)
+		if err == nil {
+			constraint = out.LocationConstraint
+		}
+		return nil, err
+	})
+	answer = location.String()
+	if location.err == nil {
+		answer = fmt.Sprintf("200 with constraint %q", constraint)
 	}
 	i.tally("location", answer)
 
-	_, _ = i.client.HeadBucket(i.t.Context(), &s3.HeadBucketInput{Bucket: &i.bucket}, i.opts...)
-	head := i.wire.answer()
+	head := send(i.t.Context(), func(ctx context.Context) (*string, error) {
+		_, err := i.client.HeadBucket(ctx, &s3.HeadBucketInput{Bucket: &i.bucket}, i.opts...)
+		return nil, err
+	})
 	said := []string{head.String()}
 	for name, values := range head.header {
 		if lower := strings.ToLower(name); strings.Contains(lower, "region") || strings.Contains(lower, "tigris") {
@@ -803,6 +890,73 @@ func TestSweepDeletesOnlyItsOwn(t *testing.T) {
 			}
 			if len(left.Contents) != 1 || aws.ToString(left.Contents[0].Key) != stray {
 				t.Errorf("%d objects are left, want only %s", len(left.Contents), stray)
+			}
+		})
+	}
+}
+
+// cutGets fails every GET of an object in transport while cut is set.
+type cutGets struct {
+	next s3.HTTPClient
+	cut  *bool
+}
+
+func (c cutGets) Do(req *http.Request) (*http.Response, error) {
+	if *c.cut && req.Method == http.MethodGet {
+		return nil, errors.New("connection reset")
+	}
+	return c.next.Do(req)
+}
+
+// TestAbsenceIsTheReadsOwnAnswer covers a read after a delete that gets no answer, just after another
+// request was told 404 NoSuchKey: it says nothing of the object, which is still there.
+func TestAbsenceIsTheReadsOwnAnswer(t *testing.T) {
+	f, cut := fake.NewS3(t), false
+	client := s3.New(f.Client().Options(), func(o *s3.Options) { o.HTTPClient = cutGets{next: o.HTTPClient, cut: &cut} })
+	i := newInterview(t, client, f.Bucket())
+	i.mustPut("there", []byte("there"))
+	if never := i.get("never", leaderRouted); !never.absent() || standing(never, nil, "") != asWritten {
+		t.Fatalf("a read of a key never written: %s: %v, want it absent", never, never.err)
+	}
+
+	cut = true
+	read := i.get("there", leaderRouted)
+	cut = false
+	if read.answered() || read.absent() || read.String() != "no answer" {
+		t.Errorf("a read that failed in transport has the answer %s, want none", read)
+	}
+	if got := standing(read, nil, ""); got == asWritten {
+		t.Error("a read that failed in transport shows the object is gone")
+	}
+}
+
+// TestLosersOfARace covers what a refused request of a race may be told. That there is no such object
+// is a loser's answer only when a delete won.
+func TestLosersOfARace(t *testing.T) {
+	f := fake.NewS3(t)
+	i := newInterview(t, f.Client(), f.Bucket())
+	held := i.mustPut("held", []byte("held"))
+	put := racer{mine: []byte("new"), wireReply: i.put("held", []byte("new"), onlyIf(held))}
+	refused := racer{mine: []byte("late"), wireReply: i.put("held", []byte("late"), onlyIf(held))}
+	missing := racer{mine: []byte("late"), wireReply: i.put("never", []byte("late"), onlyIf(held))}
+	deleted := racer{wireReply: i.delete("held", &put.etag)}
+	unanswered := racer{mine: []byte("late"), wireReply: wireReply{err: errors.New("connection reset")}}
+
+	for _, tc := range []struct {
+		name   string
+		racers []racer
+		want   bool
+	}{
+		{name: "a put won, a loser is refused", racers: []racer{put, refused}, want: true},
+		{name: "a put won, a loser finds nothing", racers: []racer{missing, put}},
+		{name: "a delete won, a loser is refused", racers: []racer{deleted, refused}, want: true},
+		{name: "a delete won, a loser finds nothing", racers: []racer{missing, deleted}, want: true},
+		{name: "nobody won, all find nothing", racers: []racer{missing, missing}},
+		{name: "a loser has no answer", racers: []racer{deleted, unanswered}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := winners(tc.racers); (err == nil) != tc.want {
+				t.Errorf("winners: %v, want the losers accepted: %t", err, tc.want)
 			}
 		})
 	}
