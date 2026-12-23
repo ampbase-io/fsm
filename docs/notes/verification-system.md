@@ -354,7 +354,7 @@ run it waits for has finished, and its handlers return.
 | P5 | For every resource whose type a survivor scans, a new START succeeds once the earlier run is over | A lock over nothing |
 | P6 | One new run through each queue is admitted and finishes | A slot nobody gives back |
 | P7 | **By a later bound of its own**: every finished run is compact, every abort is collected, and no marker is left but one that the pass keeps on purpose (`missing`, `unknown`) | An archive pass that stops at one bad record |
-| P8 | **Open decision, below.** Every acknowledged signal is recorded as consumed or discarded, once its run has finished | A marker lost at a takeover |
+| P8 | Once its run has finished, every signal acknowledged **before the finisher began to list the unread ones** is recorded as consumed or discarded. One acknowledged later may be neither, as below | A marker lost at a takeover. A finisher that lists too little |
 
 **P3 is the one that matters most, and it is not enough by itself.** I put today's #104 case to the code at
 `2d881f2`. A cancel's claim is adopted at lease epoch 1, and its second write then lands at epoch 2:
@@ -385,11 +385,11 @@ node has archiving on. The scenario sets retention **longer than the first bound
 runs before their events are gone, and short enough that virtual time stays cheap: the defaults are 7 days
 and 10 minutes. A unit test, not the simulation, covers more than 10,000 markers.
 
-### Open decision: a signal accepted as its run finishes
+### Decided: a signal accepted as its run finishes
 
-**P8 as worded fails on today's code.** The finisher lists the unread signals, then writes its FINISH. A
-signal accepted between the two is acknowledged, never read and never listed. A throwaway test with a
-barrier at that point reproduced it at `2d881f2` on both backends:
+The finisher lists the unread signals, then writes its FINISH. A signal accepted between the two is
+acknowledged, never read and never listed. A throwaway test with a barrier at that point reproduced it at
+`2d881f2` on both backends:
 
 | | BoltDB | Object storage |
 |---|---|---|
@@ -398,18 +398,39 @@ barrier at that point reproduced it at `2d881f2` on both backends:
 | Left behind | the SIGNAL event, until the run is archived. The pending entry is deleted with the FINISH | the SIGNAL event and the marker, until the run is archived |
 
 `rfc-addendum-signals.md` allows this: "The list is best effort: a signal accepted in the moment the run
-finishes may be discarded without being listed." The README and `event.proto` say the same. But the
-addendum's next sentence is not qualified, and is not true: "A run canceled before it executes lists every
-signal sent to it." The same race was reproduced there, on both backends.
+finishes may be discarded without being listed." The README and `event.proto` say the same.
 
-**This is the owner's decision. Until it is made, the simulation does not assert P8.**
+**The owner's decision, 22 December 2026: narrow P8 to that contract, and change no code.** The addendum's
+next sentence was false in the same race ("A run canceled before it executes lists every signal sent to
+it"), and is corrected in a pull request of its own. Not taken:
 
-| Option | What it takes | What it costs |
+| Option | Why it was on the table | What it would cost |
 |---|---|---|
-| **1. Narrow P8** to the contract: an acknowledged signal is consumed, or listed, or was accepted between the finisher's listing and the flip | One sentence of the addendum corrected. The driver knows the window | Nothing at run time. A sender in the window is never told |
-| **2. Make the list exact on BoltDB only** | List inside the FINISH transaction | One short scan. The two backends then promise different things |
-| **3. Also make history exact on object storage** | List the markers again after the flip, and write the late ones to history. A marker is written before the sender's last read, so none is missed | One LIST for each finish of an FSM that accepts signals, after waiters are released. `History` read at once may not have them. It may name a signal whose sender was refused. The archive pass has to do the same after a crash. A new storage generation |
-| **4. Close the door first**: mark the manifest as closing, then list, then FINISH | A manifest field, which senders check | One more manifest write before waiters are released, for each such finish. A run refuses signals while it is not finished yet. A new storage generation |
+| Make the list exact on BoltDB only: list inside the FINISH transaction | One short scan | The two backends then promise different things |
+| Make history exact on object storage: list the markers again after the flip, and write the late ones to history | A marker is written before the sender's last read, so none is missed | One LIST for each finish of an FSM that accepts signals. `History` read at once may not have them, and may name a signal whose sender was refused. The archive pass has to do the same after a crash. A new storage generation |
+| Close the door first: mark the manifest as closing, then list, then FINISH | Senders are refused instead of not told | One more manifest write before waiters are released, for each such finish. A run refuses signals while it is not finished yet. A new storage generation |
+
+**The window P8 allows is the documented one, and no wider.**
+
+- It opens when the listing begins **whose result the recorded FINISH carries**, and closes with that
+  FINISH. An earlier attempt to finish opens nothing.
+- The driver sees it without asking the library: a wrapper round the `Store` stamps each
+  `unreadSignalIDs`, and on object storage the request record has its LIST under `signals/<v>/`. For a run
+  settled by a cancel on BoltDB, which has neither, it opens when `Cancel` is called.
+- A signal whose `SendSignal` returned before the window opened must be consumed or listed. A signal
+  whose call was still open then may be either.
+- **The checker is tested both ways.** A signal sent inside the window must pass. These must fail: a
+  finisher that lists nothing; one that leaves out one signal it found; one that lists as the last
+  transition begins, and not after it.
+
+**One case is outside the contract today, and P8 as worded reports it.** When the listing itself fails, the
+finisher logs a warning and records its FINISH with an empty list (`Manager.discardedSignals`, and
+`cancelPending` and `cancelOwnedRun` on their backends). Every unread signal is then missing, however long
+before it was accepted. Reproduced on object storage: a signal accepted before the cancel, a LIST that
+storage does not answer, and `Cancel` returns nil with nothing listed. The words "in the moment the run
+finishes" do not cover it. **Open for the owner**: say so in the addendum, and let P8 excuse a listing that
+was itself faulted; or have the finisher try again before it gives up the list. Until then P8 is asserted
+only where no fault was put on that LIST.
 
 **`Cancel` has the same shape, and P8 does not cover it.** Accepted in that window it returns nil and the run
 ends as a success. On object storage its sentinel stays until the run is archived; BoltDB keeps nothing.
@@ -706,8 +727,8 @@ and states explored say how much was tried. They do not say what would have been
 built straight after the fake, before the checker and the simulation, and each later layer has to catch
 its rows.
 
-- Each row is a small patch, kept in the repository and applied to a copy of the tree by a nightly job.
-- **A row passes when the layer named catches it.** A patch that no longer applies fails the job.
+- Each row is a small edit, kept in `internal/corpus` and compiled over the source with `go test -overlay`.
+- **A row passes when the layer named catches it.** An edit that no longer applies fails the plain `go test`.
 - On the first day each row's witness is the test named in the table, where there is one. A row's layer is
   a claim until the pull request that builds the layer shows it.
 
@@ -789,7 +810,7 @@ schedule reaches one person only. A message to a channel, or enabling issues, is
 | Conformance | `go test -run 'TestFakeAnswersLikeTigris\|TestBucketAnswers' .` (#129), the second with the bucket's variable set |
 | Checker | `go run ./cmd/fsmcheck -bucket B -prefix P`, or `-dump file` for an uploaded bucket |
 | Simulation | `go test -run TestSimulation -sim.seed=N .`, or `-sim.replay=file` |
-| Corpus | One command that takes a row's number, applies its patch to a copy of the tree and runs its layer |
+| Corpus | One command that takes a row's number, compiles its edit over the source and runs its layer |
 | Model | `docs/spec/check.sh <configuration>`, which prints the steps |
 
 ## Build plan
@@ -799,14 +820,14 @@ Each is one pull request. **From #3 on, each says which corpus rows it now catch
 | # | Pull request | Size | Needs |
 |---|---|---|---|
 | **1** | **Make the fake answer as Tigris does.** Done: #129. Approved, and not held by this revision | About 1,100 lines, almost all tests and records | #118, #128 |
-| **2** | **The regression corpus**: a patch for each fixed row, and the job that applies each to a copy of the tree and expects its test to fail. The unfixed #104 rows join with their fixes | 300 | 1, and the stack to #126 on `main`: most rows patch it |
+| **2** | **The regression corpus**: an edit for each fixed row, and the job that compiles each over the source with `go test -overlay` and expects its test to fail. #130, begun with the 14 rows whose fixes are on `main`. The others join with their fixes | 600 | 1, and the stack to #126 for the other ten rows |
 | 3 | `internal/fsck`: what the prefix is, then the identity and existence rules, **each with its `broken` and `midway` fixture** | 800 | Row 6b's records on `main` |
 | 4 | The checker at the end of every object-backend test | 50, plus what it finds | 3 |
 | 5 | The random, ULID and backoff seams, and the operation in each request's context | 150 | |
 | **6** | **The simulation**: the four phases, P1 to P3 and P5, the operation record with A1 to A3, the late-write rule, record and replay, the `simulate` job. Two scenarios, and the node that only cancels | 900 | 1, 2, 3, 5 |
 | 7 | `docs/spec`: START, abort, claim **with a second write**, fencing, FINISH; the `spec` job; the generation test | 450 | Nothing. **Begins alongside 5 and 6** |
 | 8 | Ownership, queue, orphan and between-states rules; `cmd/fsmcheck` | 350 | 3 |
-| 9 | The other scenarios: queue, child, signal, archive, damaged start, expired history. P4, P6 and P7, A4 to A6. P8 once it is decided | 500 | 6, 8 |
+| 9 | The other scenarios: queue, child, signal, archive, damaged start, expired history. P4 and P6 to P8, A4 to A6 | 500 | 6, 8 |
 | 10 | The operation record on BoltDB, with restarts, over ids that hold separators | 200 | 9 |
 | 11 | Nightly workflow: corpus, simulation, large TLC, conformance and soak on Tigris | 200 | 1, 6, 7, 8, a bucket and key |
 | 12 | Liveness with its assumptions, archive and generations in the model | 300 | 7 |
