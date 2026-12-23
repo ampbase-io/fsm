@@ -3,6 +3,7 @@ package fsm
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"net/http"
 	"slices"
 	"strings"
@@ -519,5 +520,45 @@ func TestOldestDueIsWhatAPassKnows(t *testing.T) {
 	s.runArchive(ctx)
 	if got := reported(); got != 0 {
 		t.Errorf("a whole round that met nothing reported %d, want 0", got)
+	}
+}
+
+// TestArchiveReportsAContradictionOncePerPass: a run kept because its records contradict each other is
+// counted and logged at Error by each pass that meets it, once, and stays in the backlog, also when a
+// FINISH that lost has left the run a second marker.
+func TestArchiveReportsAContradictionOncePerPass(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	s, _, reader := newLeaseHarness(t).countedStore("node-a")
+	logs := &logCapture{}
+	s.logger = slog.New(slog.NewTextHandler(logs, &slog.HandlerOptions{Level: slog.LevelError}))
+	run := dueRun(t, s, "due", time.Hour)
+	marker := markerOf(t, s, run.StartVersion)
+	history, err := s.History(ctx, run.StartVersion)
+	if err != nil {
+		t.Fatal(err)
+	}
+	history.LastEvent.State = "other"
+	storeHistory(t, s, run.StartVersion, history)
+	lost := s.archiveDueKey(s.parseMarker(marker).stamp+1, run.StartVersion)
+	if err := s.putIfAbsent(ctx, lost, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	for pass := int64(1); pass <= 3; pass++ {
+		s.runArchive(ctx)
+		metrics := collect(t, reader)
+		if got := counterValue(t, metrics, "fsm.object_storage.violations", attrViolation, violationRecord); got != pass {
+			t.Errorf("after %d passes it was counted %d times", pass, got)
+		}
+		if got := logs.lines(); len(got) != int(pass) {
+			t.Errorf("after %d passes it was logged %d times: %q", pass, len(got), got)
+		}
+		if got := metrics["fsm.archive.oldest_due"].Data.(metricdata.Gauge[int64]).DataPoints[0].Value; got < 3600 {
+			t.Errorf("the backlog is %d s old, want the run's marker in it", got)
+		}
+	}
+	if objectGone(t, s, marker) || isArchived(t, s, run.StartVersion) {
+		t.Error("the run was not kept")
 	}
 }

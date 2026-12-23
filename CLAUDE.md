@@ -152,7 +152,7 @@ backend's distributed-execution design is the active work.
   record whose active event is not the manifest's (`checkHistoryOf`) or whose FINISH is not the event
   (`checkRecordedFinish`), field for field, or an event that is not the manifest's (`checkFinishOf`), is
   `errRecordMismatch`, which
-  leaves the run whole and is never written over, nor served by `History` or `RunResult`. Read a
+  leaves the run whole, is counted (`violationRecord`) and is never written over, nor served by `History` or `RunResult`. Read a
   record only through these. Field 27, format 1's `completed_at`, is reserved: a format 1 archive loop must find nothing due.
   **No permanent record is made from a manifest alone where another record can contradict it**: a
   parent is held to the link or entry under it before a lost history is rebuilt (`checkParent`), and
