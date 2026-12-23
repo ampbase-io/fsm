@@ -24,7 +24,7 @@ found a violation:
 | `resume-run` | 1,019,514 | 30 | 40 s | 4 cores |
 | `resume-long` | 2,775,774 | 33 | 1 min 46 s | the same |
 
-A pull request runs both, and the two of *The rule of #143*. Nothing is said beyond these bounds.
+A pull request runs both, and the three of *The rule of #143*. Nothing is said beyond these bounds.
 
 ## What is checked
 
@@ -55,13 +55,14 @@ change comes to keep them:
 ## The rule of #143
 
 #143 is to hold a run until the end of its transition is recorded: no next transition, iteration, finalizer or FINISH
-before that. It is not in the code compared here. The model has it as a switch, `UntilRecorded`, checked in two
+before that. It is not in the code compared here. The model has it as a switch, `UntilRecorded`, checked in three
 configurations of its own:
 
 | Configuration | Transitions | Repeated | Lease epochs | Unanswered writes | Also | Distinct states | Time, 4 cores |
 |---|---|---|---|---|---|---|---|
 | `resume-recorded` | 2 | the second, twice | 3 | 2 | | 395,597 | 10 s |
 | `resume-refused` | 2 | the second, twice | 3 | 1 | storage refuses the COMPLETE of the first for good | 3,947 | 1 s |
+| `resume-late` | 2 | the second, twice | 3 | 2 | storage may refuse a COMPLETE that is sent again | 1,114,638 | 22 s |
 
 **The rule does what it is for, within those bounds.** Everything in the table above holds with it, and so do three more:
 
@@ -75,6 +76,11 @@ An append is sent again under the same key, and does nothing if the manifest nam
 for the record. When storage refuses a COMPLETE for good, a CANCEL is recorded in its place, and the run ends with that.
 If the CANCEL is refused too, the run is given back with no FINISH. The next owner then comes to the same transition and
 the same refusal: nothing in the rule ends that.
+
+**The CANCEL's own write has to ask whether the COMPLETE it stands in for was taken in after all.** An attempt that was
+not answered may have been, and may yet be. If so the transition is recorded, no CANCEL is written, and the run goes on.
+To ask once, when the refusal arrives, is not enough (`asks-only-once`). #143 at 340abf8 does not ask
+(`refusal-is-final`).
 **`events/` may still hold a COMPLETE twice.**
 
 When the rule is merged, `UntilRecorded` becomes what the code does, `unconfirmed-complete` goes, and the section above

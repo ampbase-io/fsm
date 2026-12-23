@@ -70,14 +70,16 @@ capacity-apart         F      loop         2 2 0 1 1 0 false 0 true'
 capacity_assumed='clocks no-pause prompt one-process no-edits loop'
 
 # The same columns, and the transitions whose COMPLETE storage refuses for good. These are of the rule that nothing
-# follows a transition until its end is recorded (#143), which the code compared with does not have.
+# follows a transition until its end is recorded (#143), which the code compared with does not have. late is a refusal
+# of a COMPLETE that is sent again.
 resume_recorded='
 resume-recorded 2         2       2          3      2          true  -
-resume-refused  2         2       2          3      1          true  1'
+resume-refused  2         2       2          3      1          true  1
+resume-late     2         2       2          3      2          true  late'
 
 pull_request='ownership resource
   queue-node queue-pair queue-exclusive queue-progress-node queue-progress-runs
-  resume-run resume-long resume-recorded resume-refused
+  resume-run resume-long resume-recorded resume-refused resume-late
   capacity-registration capacity-restart capacity-takeover capacity-margin capacity-follow
   capacity-progress capacity-apart'
 
@@ -157,9 +159,11 @@ unconfirmed-is-lost       1 - 1 2 1 false WinnerIsTold
 
 # The same, of the rule of #143.
 resume_recorded_broken='
-goes-on-unrecorded        1 - 1 1 1 false FinalizersAwaitTheRecord
-goes-on-unrecorded        2 - 1 2 1 false OneRunAgain
-records-again             1 - 1 1 1 false RecordedOnce
+goes-on-unrecorded        1 - 1 1 1 false FinalizersAwaitTheRecord recorded
+goes-on-unrecorded        2 - 1 2 1 false OneRunAgain recorded
+records-again             1 - 1 1 1 false RecordedOnce recorded
+refusal-is-final          1 - 1 1 1 false RecordedOnce late
+asks-only-once            1 - 1 1 1 false RecordedOnce late
 '
 
 # What the protocol does not keep, with no rule broken. The steps are held to controls.md as those above are, so
@@ -306,6 +310,8 @@ resume_config() {
     echo "  Halts = ${7^^}"
     [[ -n ${10:-} ]] && echo "  UntilRecorded = TRUE" || echo "  UntilRecorded = FALSE"
     local refused=${10:-}
+    [[ $refused == late ]] && echo "  RetryRefused = TRUE" || echo "  RetryRefused = FALSE"
+    [[ $refused != late ]] || refused=
     echo "  TooLarge = {${refused#-}}"
     echo "  Broken = {${1:+\"$1\"}}"
     echo "VIEW State"
@@ -484,12 +490,12 @@ while read -r rule columns; do
   check_broken "$rule" "$property" || status=1
 done <<<"$queue_broken"
 
-# check_resume rule <the columns of resume_holds and the property> [open|recorded], where open has no rule broken,
-# and recorded is of the rule of #143.
+# check_resume rule <the columns of resume_holds and the property> [open|recorded|late], where open has no rule
+# broken, and the other two are of the rule of #143, late with a refusal of a COMPLETE that is sent again.
 check_resume() {
   local rule=$1 property=$8 invariant="" action="" break=$1 refused=""
   [[ ${9:-} != open ]] || break=""
-  [[ ${9:-} != recorded ]] || refused=-
+  case ${9:-} in recorded) refused=- ;; late) refused=late ;; esac
   if [[ " $resume_properties " == *" $property "* ]]; then action=$property; else invariant=$property; fi
   resume_config "$break" "${@:2:6}" "$invariant" "$action" "$refused"
   check_broken "$rule" "$property"
@@ -506,7 +512,7 @@ while read -r rule columns; do
   [[ -n $rule ]] && { all_of resume || [[ $wanted == "$rule" ]]; } || continue
   found=yes
   # shellcheck disable=SC2086
-  check_resume "$rule" $columns recorded || status=1
+  check_resume "$rule" $columns || status=1
 done <<<"$resume_recorded_broken"
 
 while read -r rule columns; do

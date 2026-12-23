@@ -985,6 +985,38 @@ The same: a taker runs two transitions again, and not only the one that was in p
 | `Land COMPLETE 1` | storage | it arrives |
 | `Record 1 1 0` | `appendMidRun`, the CAS | execution 1 sends it again, and the COMPLETE of T1 is taken in a second time |
 
+## refusal-is-final: RecordedOnce
+
+**Of the same rule, as #143 had it at 340abf8,** and as a review of it found. A COMPLETE is taken in and its answer is
+lost. Sent again, it is refused before the manifest is read, and a CANCEL is recorded in its place. The run ends there,
+though its transition is recorded as done.
+
+| Step | In the code | |
+|---|---|---|
+| `Claim 1` | `claimReserved`, `resumeOne` | execution 1 begins |
+| `Body 1 1 0` | `execute` | execution 1 runs T1 |
+| `PutEvent 1 1 0` | `appendMidRun`, its PUT | its event is written |
+| `RecordUnanswered 1 1 0` | `appendMidRun`, the CAS | the write is sent, and its answer is lost |
+| `Land COMPLETE 1` | storage | it arrives |
+| `RetryIsRefused 1 1 0` | `recordEnd`, `haltOnRefusal` | the event is sent again and refused, and the run halts |
+| `PutEvent 1 1 0` | `appendMidRun`, its PUT | the event of the CANCEL is written |
+| `Record 1 1 0` | `appendMidRun`, the CAS | the CANCEL of T1 is taken in after its COMPLETE |
+
+## asks-only-once: RecordedOnce
+
+The same rule, where the manifest is read once, as the refusal arrives, and not by the write of the CANCEL.
+
+| Step | In the code | |
+|---|---|---|
+| `Claim 1` | `claimReserved`, `resumeOne` | execution 1 begins |
+| `Body 1 1 0` | `execute` | execution 1 runs T1 |
+| `PutEvent 1 1 0` | `appendMidRun`, its PUT | its event is written |
+| `RecordUnanswered 1 1 0` | `appendMidRun`, the CAS | the write is sent, and its answer is lost |
+| `RetryIsRefused 1 1 0` | `recordEnd`, `haltOnRefusal` | the event is sent again and refused. The manifest does not have it yet |
+| `PutEvent 1 1 0` | `appendMidRun`, its PUT | the event of the CANCEL is written |
+| `Land COMPLETE 1` | storage | the COMPLETE arrives |
+| `Record 1 1 0` | `appendMidRun`, the CAS | the CANCEL of T1 is taken in after it |
+
 ## unconfirmed-complete: EveryCompleteIsRecorded
 
 **No rule is broken here: this is what the code does.** `canceller` goes on when storage fails to record a

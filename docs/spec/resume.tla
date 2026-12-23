@@ -22,6 +22,8 @@ CONSTANTS
     UntilRecorded,      \* the rule of #143, which is not built here: nothing follows a transition until its end is
                         \* recorded, and the append is sent again until it is. FALSE is the code as compared
     TooLarge,           \* with that rule, the transitions whose COMPLETE storage refuses for good
+    RetryRefused,       \* with that rule, whether storage may refuse a COMPLETE that is sent again, for good, after
+                        \* an attempt that it did not answer
     Broken              \* rules that are not kept, for the configurations that must fail
 
 VARIABLES
@@ -169,10 +171,11 @@ PutEvent(e) ==
     /\ UNCHANGED <<manifest, flying, unanswered, applied, dropped, ran, wrong>>
 
 (* Where the execution goes once its event is recorded, or not known to be. *)
-Onward(e) ==
-    LET p == After(exec[e].place) IN
-    IF exec[e].halt # None \/ p.t > Transitions THEN [exec[e] EXCEPT !.at = "finalizers"]
-    ELSE [exec[e] EXCEPT !.at = "body", !.place = p]
+GoOn(x) ==
+    LET p == After(x.place) IN
+    IF x.halt # None \/ p.t > Transitions THEN [x EXCEPT !.at = "finalizers"]
+    ELSE [x EXCEPT !.at = "body", !.place = p]
+Onward(e) == GoOn(exec[e])
 
 (* The canceller goes on when storage failed. The run is executed further, and its record may lack this one. *)
 Drop(e) ==
@@ -201,6 +204,12 @@ MayRecord(e) ==
 (* The manifest names this event already, by an append that was not answered. *)
 IsLatest(e) == UntilRecorded /\ applied # <<>> /\ applied[Len(applied)] = EventOf(e)
 
+(* The CANCEL's own write finds that the COMPLETE it stands in for was taken in after all. *)
+CompleteWasRecorded(e) ==
+    /\ UntilRecorded /\ RetryRefused
+    /\ applied # <<>> /\ applied[Len(applied)] = Event("COMPLETE", e, exec[e].place)
+    /\ {"refusal-is-final", "asks-only-once"} \cap Broken = {}
+
 FoundRecorded(e) ==
     /\ exec[e].at = "record"
     /\ Ours(e)
@@ -213,6 +222,7 @@ Record(e) ==
     /\ exec[e].at = "record"
     /\ MayRecord(e)
     /\ ~IsLatest(e) \/ "records-again" \in Broken
+    /\ exec[e].halt = None \/ ~CompleteWasRecorded(e)
     /\ manifest' = Fold(manifest, EventOf(e), exec[e].halt)
     /\ applied' = Append(applied, EventOf(e))
     /\ exec' = [exec EXCEPT ![e] = Onward(e)]
@@ -223,6 +233,7 @@ RecordUnanswered(e) ==
     /\ exec[e].at = "record"
     /\ MayRecord(e)
     /\ ~IsLatest(e)
+    /\ exec[e].halt = None \/ ~CompleteWasRecorded(e)
     /\ Unanswered
     /\ flying' = flying \cup {[expect |-> manifest, new |-> Fold(manifest, EventOf(e), exec[e].halt),
                                event |-> EventOf(e)]}
@@ -253,6 +264,31 @@ CancelInstead(e) ==
     /\ exec[e].at = "event"
     /\ Refused(e)
     /\ exec' = [exec EXCEPT ![e].halt = [t |-> exec[e].place.t, by |-> e]]
+    /\ UNCHANGED <<manifest, events, flying, unanswered, applied, dropped, ran, wrong>>
+
+(* An attempt was not answered, and may have been taken in or may yet be. The next is refused where it puts the
+   event again, before it has read the manifest. The first alternative is not needed to break refusal-is-final, and
+   without it that is broken by the steps that a review of #143 gave. *)
+Tried(e) ==
+    \/ \E w \in flying : w.event = EventOf(e) /\ "refusal-is-final" \notin Broken
+    \/ IsLatest(e)
+
+RetryIsRefused(e) ==
+    /\ UntilRecorded /\ RetryRefused
+    /\ exec[e].at = "record"
+    /\ exec[e].halt = None
+    /\ Tried(e)
+    /\ exec' = [exec EXCEPT ![e] =
+         IF IsLatest(e) /\ "refusal-is-final" \notin Broken THEN Onward(e)
+         ELSE [@ EXCEPT !.at = "event", !.halt = [t |-> exec[e].place.t, by |-> e]]]
+    /\ UNCHANGED <<manifest, events, flying, unanswered, applied, dropped, ran, wrong>>
+
+FoundCompleted(e) ==
+    /\ exec[e].at = "record"
+    /\ exec[e].halt # None
+    /\ Ours(e)
+    /\ CompleteWasRecorded(e)
+    /\ exec' = [exec EXCEPT ![e] = GoOn([exec[e] EXCEPT !.halt = None])]
     /\ UNCHANGED <<manifest, events, flying, unanswered, applied, dropped, ran, wrong>>
 
 (* The CANCEL is refused too. The run is given back with no FINISH (giveUp). *)
@@ -329,6 +365,8 @@ Next ==
          \/ FoundRecorded(e) /\ Did(<<"FoundRecorded", e, exec[e].place.t, exec[e].place.i>>)
          \/ CancelWaits(e) /\ Did(<<"CancelWaits", e>>)
          \/ GiveUp(e) /\ Did(<<"GiveUp", e, exec[e].place.t, exec[e].place.i>>)
+         \/ RetryIsRefused(e) /\ Did(<<"RetryIsRefused", e, exec[e].place.t, exec[e].place.i>>)
+         \/ FoundCompleted(e) /\ Did(<<"FoundCompleted", e, exec[e].place.t, exec[e].place.i>>)
          \/ CancelInstead(e) /\ Did(<<"CancelInstead", e, exec[e].place.t, exec[e].place.i>>)
          \/ Finalize(e) /\ Did(<<"Finalize", e>>)
          \/ Finish(e) /\ Did(<<"Finish", e>>)
