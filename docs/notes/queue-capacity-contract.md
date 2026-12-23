@@ -247,15 +247,15 @@ owner itself wrote.
 
 ### What the model says
 
-`docs/spec/capacity.tla` in PR 144 (`995b39a`) models F, B and D: two nodes, capacity 1, and every
+`docs/spec/capacity.tla` in PR 144 (`82b5fc9`) models F, B and D: two nodes, capacity 1, and every
 handler that has not returned counted, under a dead registration too. All of these ran to their end.
 
 | Property (§5) | Result |
 |---|---|
 | F (i), (iii) | No violation: 2 runs, one node registering twice, one unanswered write, a lease lost under a live registration (12,156,238 states). Nor with 2 runs and a takeover, without the second registration and the unanswered write (139,281 states). All of these together were not run |
 | F (ii) | Each assumption dropped alone gives a counterexample: clocks, no pause, prompt handlers, one process per `NodeID`, no operator's edit |
-| F (iv) | Holds with one run, a takeover included. Two runs were not finished, so nothing is claimed for them |
-| F (v) | Rules 1 and 2 are both needed. Without 1, a fenced node registers again and v1's slot goes while its handler returns |
+| F (iv) | Holds with one run, a takeover included, and with two runs that are each one node's alone, with one unanswered write (54,574 states). Two runs with a takeover or a second registration: nothing is claimed |
+| F (v) | Rules 1 and 2 are both needed. Without 1, a fenced node registers again and v1's slot goes while its handler returns. If a node clears its orphans only when it admits again, a peer's run can wait for ever |
 | B | Holds only if roster refreshes are assumed to be in time, which is 2a |
 | D | Fails as this note first had it. The rule above holds: 2 runs, a takeover, no assumption about clocks, pauses or handlers. The blocked queue is confirmed |
 
@@ -299,7 +299,7 @@ non-interleaving at the price of a queue that can stop, which no consumer has as
 |---|---|---|---|
 | 139, merged | A: README, `Config.Queues`' comment, the base RFC's sentence, the reference's list of cases | none | R1 always: entries ≤ capacity. Traces 2a–2d stay reachable, so the text is not too strong |
 | a | C (the `until` check at dispatch waits for decision 6) | none | Nothing of the protocol changes |
-| b1 | A `Start` ends with its node's registration | none | Nothing: a START that stops part way is modelled already, to be confirmed |
+| b1 | A `Start` ends with its node's registration | none | What it leaves behind is modelled already, as a crash. What its caller is told is not: `fsm.tla` needs a step for it, held to `StartToldTheTruth`. Once the manifest's create may have been sent, any answer but `StartUnknownError` must fail |
 | b2 | F with its three rules | 1017 | (i) With clocks within `s`, handlers returning within the bound and no pause: executing handlers ≤ capacity. (ii) Drop each assumption in turn, one process per `NodeID` and no operator's edit included: a counterexample appears. (iii) An entry of a live registration is dropped only by its own node. (iv) Every entry with no run behind it goes eventually. (v) Without rule 1, (i) fails; without rule 2, (iv) fails |
 | – | D, if ever wanted | with F | With entries kept from admission to FINISH: distinct begun, unfinished runs ≤ capacity with no clock assumption; and the stuck run that blocks the queue |
 | – | E, if ever wanted | roster made permanent | At capacity 1, a resource that keeps the highest number accepts no write from an earlier admission after a later one's |
@@ -364,13 +364,14 @@ and it is spent exactly when storage does not answer, which is also what makes a
 drain time of 10 s does not cover it, and one that did would keep every crashed node's slots for a
 minute.
 
-So the `Start` has to end sooner, and `DrainTimeout` need not count it: **a `Start` under way ends when
-the registration it captured ends.** An owned one's run would belong to a dead registration in any case;
-a queued one's would not, and loses a START that might have gone through. It has to note the registration
-as well, which today only an owned one does. The registration carries a context that `loseRegistration` ends, and the writes and their settling run under
-it. The caller gets an error it already knows: `StartUnknownError` if the manifest's create was sent, else
-the one that says the resource may stay locked, which the claim scan aborts after two `L`. A lease lost
-alone does not end a `Start`: the node is alive, and F keeps the slot until the handler returns.
+So the `Start` has to end sooner, and `DrainTimeout` need not count it: **a `Start` under way ends
+when the registration it captured ends.** An owned one's run would belong to a dead registration in
+any case; a queued one's would not, and loses a START that might have gone through. It has to note the
+registration as well, which today only an owned one does. The registration carries a context that
+`loseRegistration` ends, and the writes and their settling run under it. The caller gets an error it
+already knows: `StartUnknownError` if the manifest's create was sent, else the one that says the
+resource may stay locked, which the claim scan aborts after two `L`. A lease lost alone does not end a
+`Start`: the node is alive, and F keeps the slot until the handler returns.
 
 - **Tests, each with a control:** a child's lock, event and manifest create, each held unanswered while
   the registration lapses: the `Start` returns, with the error its step calls for, and no later write is
