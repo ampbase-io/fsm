@@ -64,7 +64,7 @@ func TestStartNeedsARegistration(t *testing.T) {
 		want  error
 	}{
 		{name: "unregistered", want: ErrNodeUnregistered, enter: func(_ *testing.T, m *Manager, _ Config, _ func()) {
-			m.store.(*objectStore).loseRegistration()
+			loseRegistration(m.store.(*objectStore))
 		}},
 		{name: "superseded", want: ErrNodeSuperseded, enter: func(t *testing.T, m *Manager, cfg Config, _ func()) {
 			other, err := New(cfg)
@@ -141,7 +141,7 @@ func TestAdmittedStartOutlivesItsRegistration(t *testing.T) {
 				h := newNodeHarness(t)
 				run := run
 				h.next(request, func(req *http.Request, send sender) (*http.Response, error) {
-					h.self.loseRegistration()
+					loseRegistration(h.self)
 					return send(req)
 				})
 				start := &startRecord{Resource: []byte("{}"), Transitions: []string{"created", "done"}, Unowned: unowned}

@@ -1203,7 +1203,7 @@ func TestConfigIsCopied(t *testing.T) {
 func TestLostRegistrationMeetsASuccessor(t *testing.T) {
 	t.Parallel()
 	h := newNodeHarness(t)
-	h.self.loseRegistration()
+	loseRegistration(h.self)
 	successor := h.open(nil)
 	h.self.maintain(context.Background())
 	if err := h.self.refusal(); !errors.Is(err, ErrNodeSuperseded) {
@@ -1594,7 +1594,7 @@ func TestCancelSaysWhyItSettledNothing(t *testing.T) {
 		t.Parallel()
 		h := newNodeHarness(t)
 		run := h.unowned("waiting")
-		h.self.loseRegistration()
+		loseRegistration(h.self)
 		if err := h.self.cancelPending(ctx, run.StartVersion, errors.New("stop")); !errors.Is(err, ErrNodeUnregistered) {
 			t.Errorf("got %v, want ErrNodeUnregistered", err)
 		}
@@ -1603,7 +1603,7 @@ func TestCancelSaysWhyItSettledNothing(t *testing.T) {
 		t.Parallel()
 		h := newNodeHarness(t)
 		run := h.unowned("waiting")
-		h.next(getRun(run), after(func() { h.self.loseRegistration() }))
+		h.next(getRun(run), after(func() { loseRegistration(h.self) }))
 		if err := h.self.cancelPending(ctx, run.StartVersion, errors.New("stop")); !errors.Is(err, ErrNodeUnregistered) {
 			t.Errorf("got %v, want ErrNodeUnregistered", err)
 		}
@@ -1822,4 +1822,9 @@ func TestNodeIDMustFitItsKey(t *testing.T) {
 			t.Errorf("the refused node sent %q", sent)
 		}
 	}
+}
+
+// loseRegistration ends s's registration as its renewal does on finding its node fenced.
+func loseRegistration(s *objectStore) {
+	s.endRegistration(context.Background(), s.currentRegistration(), errNodeDead)
 }

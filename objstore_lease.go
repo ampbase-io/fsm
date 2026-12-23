@@ -360,6 +360,22 @@ func (s *objectStore) coordinationIntervals() (heartbeatEvery, claimEvery time.D
 	return s.cfg.heartbeatPeriod(), s.cfg.claimInterval()
 }
 
+// takenOver reports whether err is a manifest's refusal of its former holder because the run is
+// another's now. Only the end of the holder's registration lets anyone take it, so that is to be
+// checked (checkRegistration). A manifest with an ownership nobody writes says nothing of the kind.
+func takenOver(err error) bool {
+	_, invalid := errors.AsType[*errOwnershipInvalid](err)
+	return errors.Is(err, ErrLeaseLost) && !invalid
+}
+
+// heedOwner is for whoever reads the manifest of a run token has, with no write for it to refuse: one
+// that names another owner says as much as a refusal does.
+func (s *objectStore) heedOwner(ctx context.Context, token *acquisition, m *fsmv1.RunManifest) {
+	if takenOver(s.checkFence(m, token)) {
+		s.checkRegistration(ctx, token.registration)
+	}
+}
+
 // endFenced ends the lease of a run whose manifest refused this node's write with err. Its queue slot
 // is the next owner's, except that a run no node can take has none: this node gives it back.
 func (s *objectStore) endFenced(ctx context.Context, token *acquisition, err error) {
@@ -367,8 +383,14 @@ func (s *objectStore) endFenced(ctx context.Context, token *acquisition, err err
 		s.endSettled(ctx, token)
 		return
 	}
-	s.advance(token, leaseLost)
+	if s.advance(token, leaseLost) && takenOver(err) {
+		s.checkRegistration(ctx, token.registration)
+	}
 }
+
+// errLaterEpoch refuses a run owned by a later registration of this node's id than the claim's own:
+// another process has the id, if the node's record says so too.
+var errLaterEpoch = fmt.Errorf("%w: owned by a later registration of this node", errClaimLost)
 
 // maxLeaseEpoch is the last a claim may write, so that no claim raises one past what can be stored.
 const maxLeaseEpoch = math.MaxInt64 - 1
@@ -423,8 +445,7 @@ func (s *objectStore) claimable(version ulid.ULID, m *fsmv1.RunManifest, reg *re
 	case o == owner{}:
 		return nil
 	case o.node == s.node && o.epoch > reg.epoch:
-		// Another process has this node id now. Renewing will say so, and only it stands down.
-		return errClaimLost
+		return errLaterEpoch
 	case o.node == s.node:
 		// An earlier epoch is dead by this registration's existence.
 		return nil
@@ -450,7 +471,16 @@ func (s *objectStore) mayTake(ctx context.Context, version ulid.ULID, m *fsmv1.R
 		err = s.claimable(version, m, reg, seen)
 	}
 	s.reportOwnership(ctx, err)
+	s.heedLaterEpoch(ctx, reg, err)
 	return err == nil
+}
+
+// heedLaterEpoch asks this node's record whether its registration reg is over, if a claim made under
+// it was refused with errLaterEpoch.
+func (s *objectStore) heedLaterEpoch(ctx context.Context, reg *registration, err error) {
+	if errors.Is(err, errLaterEpoch) {
+		s.checkRegistration(ctx, reg)
+	}
 }
 
 // reportOwnership reports a run left alone because of what its manifest says of its owner.
@@ -609,6 +639,7 @@ func (s *objectStore) claimReserved(ctx context.Context, r *acquisition, queue s
 		manifest, err = claim()
 	}
 
+	s.heedLaterEpoch(ctx, r.registration, err)
 	switch _, invalid := errors.AsType[*errOwnershipInvalid](err); {
 	case invalid:
 		err = errClaimLost
@@ -873,12 +904,16 @@ func (s *objectStore) clearOwner(ctx context.Context, token *acquisition) releas
 	})
 	rel := release{began: true}
 	switch {
+	case takenOver(err):
+		// A claim given back that never landed is refused so too, with the node alive.
+		s.checkRegistration(ctx, token.registration)
 	case errors.Is(err, ErrLeaseLost), errors.Is(err, ErrFsmNotFound):
 	case err != nil:
 		s.logger.ErrorContext(ctx, "failed to release lease, trying again later", "error", err, versionAttr(token.version))
 		rel.unconfirmed = true
 	case manifestTerminal(manifest):
 		rel.settled = manifest
+		s.heedOwner(ctx, token, manifest)
 	}
 	return rel
 }

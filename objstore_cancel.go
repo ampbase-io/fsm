@@ -121,9 +121,11 @@ func (s *objectStore) cancelOwnedRun(ctx context.Context, token fenceable, cause
 	// and nothing else would end a lease on one that no goroutine here is running.
 	if manifestTerminal(manifest) {
 		s.endSettled(ctx, acquisitionOf(token))
+		s.heedOwner(ctx, acquisitionOf(token), manifest)
 		return nil
 	}
 	if manifest.GetStatus() != fsmv1.RunState_RUN_STATE_PENDING {
+		s.heedOwner(ctx, acquisitionOf(token), manifest)
 		return nil
 	}
 

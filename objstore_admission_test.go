@@ -475,7 +475,7 @@ func TestReadmissionMeetsLostLease(t *testing.T) {
 			h := newNodeHarness(t)
 			run := h.admitted("lost")
 			h.rewriteRoster(evict)
-			h.nth(putRoster, 2, tc.cross(func() { h.self.loseRegistration() }))
+			h.nth(putRoster, 2, tc.cross(func() { loseRegistration(h.self) }))
 
 			h.self.heartbeatQueues(context.Background())
 			if got := slot(h.self, run.StartVersion); got != leaseUnwinding {
@@ -501,7 +501,7 @@ func TestReadmissionAfterAFailedRemoval(t *testing.T) {
 	h.rewriteRoster(evict)
 	h.nth(putRoster, 2, func(req *http.Request, send sender) (*http.Response, error) {
 		resp, err := send(req)
-		h.self.loseRegistration()
+		loseRegistration(h.self)
 		h.next(getRoster, answers(unanswered, ""))
 		h.self.endExecution(run.token)
 		if jobs := h.roster(); len(jobs) != 1 {
@@ -583,7 +583,12 @@ func TestReadmissionAsksTheManifest(t *testing.T) {
 			disturb(h, run)
 			sent := h.sentBy(func() { h.self.heartbeatQueues(context.Background()) })
 			// The one write is the renewal's, which found the entry gone.
-			if want := []string{getRoster, putRoster, getRoster, getRun(run)}; !slices.Equal(sent, want) || len(h.roster()) != 0 {
+			want := []string{getRoster, putRoster, getRoster, getRun(run)}
+			if name == "taken" {
+				// Whoever took the run has fenced this node, if the protocol was kept.
+				want = append(want, getSelf)
+			}
+			if !slices.Equal(sent, want) || len(h.roster()) != 0 {
 				t.Errorf("the run was admitted again: %q, %v", sent, h.roster())
 			}
 			if counted := h.violations(violationOwnership) == 1; counted != (name == "invalid") {
@@ -714,8 +719,8 @@ func TestReadmissionGivesBackWhatAPeerTook(t *testing.T) {
 				if jobs := h.roster(); len(jobs) != 0 {
 					t.Errorf("a finished run has a slot: %v", jobs)
 				}
-				if got := h.queueMetrics().unadmitted; got != 1 {
-					t.Errorf("%d runs counted as unadmitted, want the one still executing here", got)
+				if h.self.holds(run.token) {
+					t.Error("the node found it was fenced, and holds the run")
 				}
 			})
 		}
@@ -877,7 +882,7 @@ func TestReadmissionStopsWithTheLease(t *testing.T) {
 	h := newNodeHarness(t)
 	run := h.admitted("lost")
 	h.rewriteRoster(evict)
-	h.next(getRun(run), after(func() { h.self.loseRegistration() }))
+	h.next(getRun(run), after(func() { loseRegistration(h.self) }))
 	sent := h.sentBy(func() { h.self.heartbeatQueues(context.Background()) })
 	if want := []string{getRoster, putRoster, getRoster, getRun(run)}; !slices.Equal(sent, want) {
 		t.Errorf("sent %q, want %q", sent, want)

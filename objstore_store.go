@@ -615,11 +615,19 @@ func (s *objectStore) startCommitted(ctx context.Context, run Run, lockKey strin
 		if err := s.releaseLock(ctx, lockKey, run.StartVersion); err != nil {
 			s.logger.ErrorContext(ctx, "failed to delete lock of completed run", "error", err, "key", lockKey)
 		}
+		if r != nil {
+			// Whoever finished the run had taken it from this node first.
+			s.checkRegistration(ctx, r.registration)
+		}
 		return
 	}
 	invalid := checkOwnership(run.StartVersion, manifest)
 	s.reportOwnership(ctx, invalid)
-	if r == nil || invalid != nil || ownerOf(manifest) != s.ownerUnder(r) || manifest.GetLeaseEpoch() != startLeaseEpoch {
+	switch {
+	case r == nil, invalid != nil:
+		return
+	case ownerOf(manifest) != s.ownerUnder(r), manifest.GetLeaseEpoch() != startLeaseEpoch:
+		s.checkRegistration(ctx, r.registration)
 		return
 	}
 	s.leaseStarted(ctx, r, startLeaseEpoch, admissionQueue(manifest))
