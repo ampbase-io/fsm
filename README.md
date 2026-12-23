@@ -443,7 +443,7 @@ event early, so a count here points at a lifecycle rule or a delete from outside
 `fsm.object_storage.violations` counts objects that break the storage protocol, each time one is
 met, and any count above zero needs an operator. `lock` is a resource lock that does not lead to its
 own run: its key or body does not parse, or the run's manifest does not decode or records another
-type, id, action or version. The library writes no such lock. The claim pass logs it at Error,
+type, id, action, version, parent or queueing than the lock does. The library writes no such lock. The claim pass logs it at Error,
 leaves it and claims the other runs; a `Start` on that resource, and a query that reads the lock,
 fail with an error until it is corrected. `ownership` is a manifest whose owner is invalid, or that
 the node running its run, or the archive pass, finds unusable, or that the archive pass finds to be of
@@ -458,6 +458,32 @@ signal is passed over; `Children` and `ActiveChildren` of that parent fail.
 `run_record` is a finished run whose own records contradict each other, such as a history record that is
 not of the FINISH its manifest names. Each archive pass that visits the run counts it and logs it at
 Error once, and keeps the run and its marker, so `fsm.archive.oldest_due` goes on growing.
+
+**Clearing a contradictory `lock`.** The Error line gives the lock's key and what disagrees; the lock's
+body and `runs/<version>` are protobuf (`fsmv1.ResourceLock`, `fsmv1.RunManifest`). Copy both before
+changing anything: the lock may be the only record of what the manifest lost.
+
+First make sure whose lock it is. Its key is `locks/<type>/<id>/<action>`, with the version after it for a
+queued run that is not exclusive. If the type, id or action differ from those in the manifest of the run
+the body names, or the body does not parse, the lock may be that of another run, still live, on the key's
+own resource. Then read the manifest of every version under `events/<id>/<action>/`, and leave the lock
+if any of them is not finished. What follows is for a lock whose key and body name one run.
+
+- *The run is finished* (`status` is `COMPLETE` or `ARCHIVED`), and the lock was left by a finisher that
+  crashed. Its resource is blocked until the lock goes. If `history/<date>/<version>` exists, delete the
+  lock, on the ETag you read: the resource is free, and the archive pass still holds the manifest to the
+  history. If there is no history, deleting the lock lets the pass archive the run as its manifest has it,
+  for good, so do that only if the manifest is right or the loss is acceptable.
+- *The run is not finished.* No node will run it or cancel it. Leave the lock: without it another run can
+  start on the resource beside this one. The library has no tool that repairs a manifest.
+
+**Clearing a `run_record` over a cancel event.** A run that lost both its history and its FINISH event is
+rebuilt only if every CANCEL event left under `events/<id>/<action>/<version>/` records the outcome its
+manifest does. One that does not may be a stray of a node that lost the run as it halted, or the truth
+that the manifest lost, and nothing in the bucket tells which: look at the application's own logs or at
+what the run did. If the manifest is right, copy the disagreeing event and delete it, and the next pass
+archives the run. If the event is right, leave the run: `Wait` and `RunResult` answer from a wrong
+manifest, and archiving it would make that permanent. A run left so costs a few requests a pass.
 
 A transition can run for hours, so the duration histograms carry explicit bucket advice up to
 4 h for an SDK with no View. The recommended configuration is a base-2 exponential histogram,
