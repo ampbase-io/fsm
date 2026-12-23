@@ -452,7 +452,7 @@ OutcomeIsTheFinishers == Finished => manifest.outcome = exec[manifest.end].halt
 
 (* No finalizer runs, and nothing is finished, before the end of every body that the execution ran is recorded. *)
 FinalizersAwaitTheRecord ==
-    \A e \in 1..MaxLease : exec[e].at \in {"finalizers", "finish", "reconcile", "finished"} =>
+    \A e \in 1..MaxLease : exec[e].at \in {"finalizers", "finish", "reconcile", "releasing", "finished", "won unknown"} =>
         \A p \in Bodies : <<e, p>> \in ran => Recorded(p, 1..MaxLease)
 
 (* An execution runs again one body at most that an earlier one had run: the one it resumed at. *)

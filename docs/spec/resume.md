@@ -64,9 +64,9 @@ configurations of its own:
 
 | Configuration | Transitions | Repeated | Lease epochs | Unanswered writes | Also | Distinct states | Time, 4 cores |
 |---|---|---|---|---|---|---|---|
-| `resume-recorded` | 2 | the second, twice | 3 | 2 | | 395,597 | 10 s |
+| `resume-recorded` | 2 | the second, twice | 3 | 2 | | 406,243 | 10 s |
 | `resume-refused` | 2 | the second, twice | 3 | 1 | storage refuses the COMPLETE of the first for good | 3,947 | 1 s |
-| `resume-late` | 2 | the second, twice | 3 | 2 | storage may refuse a COMPLETE that is sent again | 1,809,745 | 37 s |
+| `resume-late` | 2 | the second, twice | 3 | 2 | storage may refuse a COMPLETE that is sent again | 1,824,421 | 38 s |
 
 **The rule does what it is for, within those bounds.** Everything in the table above holds with it, and so do three more:
 
