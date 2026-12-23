@@ -421,3 +421,5 @@ backend's distributed-execution design is the active work.
 ## Pull requests
 - Branch off `main` (or stack on a parent PR's branch); PRs are squash-merged. Run the full
   verify loop before opening. Keep PRs scoped — stacked PRs are fine for a large slice.
+- Fill in `.github/pull_request_template.md`. GitHub prefills it only in the web form: a PR opened through
+  the API starts empty, so copy the headings.
