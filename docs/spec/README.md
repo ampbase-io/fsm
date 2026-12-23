@@ -42,7 +42,7 @@ holds as well. Its use is that it needs no large machine.
 
 **The model holds for these bounds, and this says nothing beyond them.** A defect that needs a third node, or a
 third unanswered write, is not found. TLC tells states apart by a 64-bit fingerprint: its own estimate of the
-chance that it took two for one, and so left some unchecked, is at most 3% for `wide`, and far less for the others.
+chance that it took two for one, and so left some unchecked, is about 3% for `wide`, and far less for the others.
 
 **An earlier form of the model held for the same bounds, and those results are withdrawn.** It let a node claim
 a run it was still starting, which the code refuses, so two of the broken rules were found by steps the code
