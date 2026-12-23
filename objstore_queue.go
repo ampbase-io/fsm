@@ -378,7 +378,7 @@ func (s *objectStore) readmitAll(ctx context.Context, byName map[string][]*acqui
 	deadline := time.Now().Add(s.cfg.heartbeatPeriod())
 	for name, tokens := range byName {
 		for _, token := range tokens {
-			if s.admissionOf(token) != nil {
+			if s.admissionOf(token) != nil || !s.holds(token) {
 				continue
 			}
 			if ctx.Err() != nil || time.Now().After(deadline) {
@@ -448,7 +448,9 @@ func (s *objectStore) renewAdmissions(ctx context.Context, name string, tokens [
 // the roster is read, and the node's own record once the entry may be on the roster. Whoever takes the
 // run, or cancels it, has fenced that record first. A takeover the manifest does not show, and that
 // changes no roster either, is therefore found there, and the entry is given back: a cancel's, or
-// that of a peer whose own admission was reclaimed as stale before it claimed the run.
+// that of a peer whose own admission was reclaimed as stale before it claimed the run. Finding
+// the node fenced ends its registration, and with it every lease, not this run's alone
+// (checkRegistration).
 //
 // So an entry added here is that of a run whose owner had not been fenced once it was there. If the
 // node is fenced later, or its record cannot be read, the entry goes as that of any lost lease does:
@@ -461,6 +463,14 @@ func (s *objectStore) renewAdmissions(ctx context.Context, name string, tokens [
 // It reports false when the queue had no room.
 func (s *objectStore) readmit(ctx context.Context, name string, token *acquisition) bool {
 	verdict, err := s.admit(ctx, name, token, func() error { return s.stillOurs(ctx, token) })
+	if verdict == admissionOccupied {
+		// Only one that took this run from this node was admitted for it.
+		signal(s.renewSoon)
+	}
+	if s.holds(token) && s.admissionOf(token) != nil && s.checkRegistration(ctx, token.registration) {
+		s.leaveUnclaimed(name, token)
+		return true
+	}
 	if !s.holds(token) {
 		if s.executing(token) {
 			// The run may be at work yet, and keeps the slot until its goroutine returns, which
@@ -469,11 +479,6 @@ func (s *objectStore) readmit(ctx context.Context, name string, token *acquisiti
 		}
 		// Nothing to do if the goroutine gave the admission back. If that failed the entry may be
 		// there, and is removed here.
-		s.leaveUnclaimed(name, token)
-		return true
-	}
-	if s.admissionOf(token) != nil && s.fenced(ctx, token.registration) {
-		s.logger.WarnContext(ctx, "node was fenced, giving back a run's queue slot", versionAttr(token.version), "queue", name)
 		s.leaveUnclaimed(name, token)
 		return true
 	}
@@ -496,26 +501,18 @@ func (s *objectStore) readmit(ctx context.Context, name string, token *acquisiti
 // stillOurs reports, as an error when not, whether the run's manifest names token's lease.
 func (s *objectStore) stillOurs(ctx context.Context, token *acquisition) error {
 	manifest, _, err := s.getManifest(ctx, token.version)
-	switch {
-	case err != nil:
+	if err != nil {
 		return fmt.Errorf("read the run's manifest: %w", err)
-	case manifestTerminal(manifest):
+	}
+	// Asked first: a run another has finished was taken from this node before that.
+	if err := s.checkFence(manifest, token); err != nil {
+		s.reportOwnership(ctx, err)
+		return err
+	}
+	if manifestTerminal(manifest) {
 		return errRunSettled
 	}
-	err = s.checkFence(manifest, token)
-	s.reportOwnership(ctx, err)
-	return err
-}
-
-// fenced reports whether this node's record says its registration reg has ended. A record that cannot
-// be read says nothing, and is the renewal's to judge.
-func (s *objectStore) fenced(ctx context.Context, reg *registration) bool {
-	record, err := s.readNode(ctx, s.node)
-	if err != nil {
-		s.logger.ErrorContext(ctx, "failed to read this node's record", "error", err)
-		return false
-	}
-	return record.live.GetEpoch() > reg.epoch || record.live.GetFenced()
+	return nil
 }
 
 // reportUnadmitted records how many of the runs held are not known to have an

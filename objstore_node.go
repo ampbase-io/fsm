@@ -22,6 +22,10 @@ var (
 	// errNodeDead reports that this node's registration is over and another may follow.
 	errNodeDead = errors.New("node registration lost")
 
+	// errNodeLapsed reports that this node's registration was not renewed for as long as the node may
+	// count on it. It is no word of the record, and another registration may follow.
+	errNodeLapsed = errors.New("node registration not renewed in time")
+
 	// errRunsReturning puts off the next registration while runs of the last one are still returning.
 	errRunsReturning = errors.New("runs of the last registration are still returning")
 
@@ -332,23 +336,7 @@ func (s *objectStore) extendRegistration(until time.Time) {
 // fails says nothing about the record, so with storage out of reach nothing else would stop the
 // node's runs, and a peer whose clock says the record has expired may fence it and run them too.
 func (s *objectStore) lapse(reg *registration) {
-	leases, ended := s.endLapsed(reg)
-	if !ended {
-		return
-	}
-	ctx := context.Background()
-	s.instruments.leaseRenewal(ctx, "lost")
-	s.logger.WarnContext(ctx, "node registration not renewed in time, stopping its runs", "epoch", reg.epoch, "leases", len(leases))
-}
-
-func (s *objectStore) endLapsed(reg *registration) (leases []*acquisition, ended bool) {
-	s.leaseMu.Lock()
-	defer s.leaseMu.Unlock()
-	if s.registration != reg || time.Now().Before(reg.until) {
-		// Over already, or renewed as the timer fired.
-		return nil, false
-	}
-	return s.loseRegistrationLocked(), true
+	s.endRegistration(context.Background(), reg, errNodeLapsed)
 }
 
 // returning reports whether a run begun under the registration at epoch, which has ended, is still
@@ -375,14 +363,8 @@ func (s *objectStore) currentRegistration() *registration {
 // loseRegistration ends the registration and everything held or being claimed under it, in one
 // step, and returns the leases it ended. Nothing begun under it can install a lease or start an
 // execution afterwards: both are events on a slot this has taken away. A goroutine still running
-// a run keeps its slot until it returns. The Manager is told, to stop those.
+// a run keeps its slot until it returns. The Manager is told, to stop those. The caller holds leaseMu.
 func (s *objectStore) loseRegistration() []*acquisition {
-	s.leaseMu.Lock()
-	defer s.leaseMu.Unlock()
-	return s.loseRegistrationLocked()
-}
-
-func (s *objectStore) loseRegistrationLocked() []*acquisition {
 	if s.registration != nil {
 		s.registration.lapse.Stop()
 	}
@@ -395,10 +377,7 @@ func (s *objectStore) loseRegistrationLocked() []*acquisition {
 		}
 		s.advanceLocked(l.token, claimAbandoned)
 	}
-	select {
-	case s.lost <- struct{}{}:
-	default:
-	}
+	signal(s.lost)
 	return ended
 }
 
@@ -406,10 +385,86 @@ func (s *objectStore) loseRegistrationLocked() []*acquisition {
 func (s *objectStore) retire(why error) []*acquisition {
 	s.leaseMu.Lock()
 	defer s.leaseMu.Unlock()
+	return s.retireLocked(why)
+}
+
+func (s *objectStore) retireLocked(why error) []*acquisition {
 	if s.retired == nil {
 		s.retired = why
 	}
-	return s.loseRegistrationLocked()
+	return s.loseRegistration()
+}
+
+// endRegistration is what this node does on learning that its registration reg is over, whoever
+// learned it: why is errNodeDead or errNodeLapsed, after which the renewal registers again, or
+// ErrNodeSuperseded, after which the node stands down for good. One that has ended already is left
+// alone, and so is its successor: the news may be late, and a lapse that of one renewed since. A nil reg is the node between registrations.
+func (s *objectStore) endRegistration(ctx context.Context, reg *registration, why error) {
+	leases, ended := s.invalidate(reg, why)
+	if !ended {
+		return
+	}
+	s.instruments.leaseRenewal(ctx, "lost")
+	if errors.Is(why, ErrNodeSuperseded) {
+		s.logger.ErrorContext(ctx, "another process registered this node id, standing down for good", "error", why, "leases", len(leases))
+		return
+	}
+	s.logger.WarnContext(ctx, "node registration lost, stopping its runs", "error", why, "epoch", reg.epoch, "leases", len(leases))
+}
+
+func (s *objectStore) invalidate(reg *registration, why error) (leases []*acquisition, ended bool) {
+	s.leaseMu.Lock()
+	defer s.leaseMu.Unlock()
+	switch {
+	case s.registration != reg:
+		return nil, false
+	case errors.Is(why, errNodeLapsed) && time.Now().Before(reg.until):
+		// Renewed as the timer fired.
+		return nil, false
+	case errors.Is(why, ErrNodeSuperseded):
+		return s.retireLocked(ErrNodeSuperseded), true
+	}
+	return s.loseRegistration(), true
+}
+
+// checkRegistration reads this node's record for whoever holds a run by its registration reg and
+// cannot wait for the next renewal to judge it. It reports whether the record says reg is over, and
+// then has ended it. The renewal is asked to run now, to register again.
+//
+// A record that was not returned, is missing or is unusable ends nothing here: the renewal is asked to
+// judge it, which believes it only once storage has refused its write as well.
+func (s *objectStore) checkRegistration(ctx context.Context, reg *registration) bool {
+	ctx, cancel := context.WithTimeout(ctx, min(leaseReleaseTimeout, s.renewalTimeout()))
+	defer cancel()
+	found, err := s.readNode(ctx, s.node)
+	switch {
+	case s.currentRegistration() != reg:
+		// Ended by another meanwhile, and the record found may be the next registration's.
+		return false
+	case err != nil:
+		s.logger.ErrorContext(ctx, "failed to read this node's record", "error", err)
+		signal(s.renewSoon)
+		return false
+	}
+	if err := s.superseded(ctx, reg.epoch, found.live); err != nil {
+		s.endRegistration(ctx, reg, err)
+		signal(s.renewSoon)
+		return true
+	}
+	return false
+}
+
+// signal leaves word on a channel with room for one, for a receiver that needs no count.
+func signal(ch chan struct{}) {
+	select {
+	case ch <- struct{}{}:
+	default:
+	}
+}
+
+// registrationOver reports whether err is an answer, rather than storage's failure to give one.
+func registrationOver(err error) bool {
+	return errors.Is(err, errNodeDead) || errors.Is(err, ErrNodeSuperseded)
 }
 
 // refusal is why the store takes no new run: it retired, or is between registrations.
@@ -431,7 +486,7 @@ func (s *objectStore) refusalLocked() error {
 
 func (s *objectStore) leasesLost() <-chan struct{} { return s.lost }
 
-// startRenewing renews the registration every heartbeat period, apart from the coordination loop:
+// startRenewing renews the registration every heartbeat period, and when asked to (renewSoon), apart from the coordination loop:
 // a claim pass can outlast the lease.
 func (s *objectStore) startRenewing() {
 	ctx, cancel := context.WithCancel(context.Background())
@@ -445,6 +500,8 @@ func (s *objectStore) startRenewing() {
 			case <-stop:
 				return
 			case <-ticker.C:
+				s.maintain(ctx)
+			case <-s.renewSoon:
 				s.maintain(ctx)
 			}
 		}
@@ -466,8 +523,21 @@ func (s *objectStore) startRenewing() {
 // maintain is one tick: renew the registration, or replace one that was lost, unless that has to wait
 // for its runs.
 func (s *objectStore) maintain(ctx context.Context) {
-	if s.currentRegistration() != nil && !s.renewalLost(ctx) {
-		return
+	if reg := s.currentRegistration(); reg != nil {
+		err := s.renewOnce(ctx)
+		switch {
+		case s.currentRegistration() == nil:
+			// It was found to be over meanwhile, whatever the answer. Registering again reads the record.
+		case err == nil:
+			s.instruments.leaseRenewal(ctx, "extended")
+			return
+		case !registrationOver(err):
+			// Storage failed, which says nothing about the registration. The next tick tries again, and
+			// the registration lapses if none is answered in time.
+			s.logger.ErrorContext(ctx, "failed to renew node liveness", "error", err)
+			return
+		}
+		s.endRegistration(ctx, reg, err)
 	}
 	if !errors.Is(s.refusal(), ErrNodeUnregistered) {
 		return
@@ -476,44 +546,12 @@ func (s *objectStore) maintain(ctx context.Context) {
 	defer cancel()
 	switch err := s.register(ctx); {
 	case errors.Is(err, ErrNodeSuperseded):
-		s.standDown(ctx, err)
+		s.endRegistration(ctx, nil, err)
 	case errors.Is(err, errRunsReturning):
 		s.logger.DebugContext(ctx, "node not registered yet", "reason", err)
 	case err != nil && !errors.Is(err, ErrShutdown):
 		s.logger.ErrorContext(ctx, "failed to register node", "error", err)
 	}
-}
-
-// renewalLost renews the registration and reports whether it is over, for another to follow.
-func (s *objectStore) renewalLost(ctx context.Context) bool {
-	err := s.renewOnce(ctx)
-	switch {
-	case s.currentRegistration() == nil:
-		// It lapsed meanwhile, whatever the answer. Registering again reads the record.
-		return true
-	case err == nil:
-		s.instruments.leaseRenewal(ctx, "extended")
-		return false
-	case errors.Is(err, ErrNodeSuperseded):
-		s.standDown(ctx, err)
-		return false
-	case !errors.Is(err, errNodeDead):
-		// Storage failed, which says nothing about the registration. The next tick tries again, and
-		// the registration lapses if none is answered in time.
-		s.logger.ErrorContext(ctx, "failed to renew node liveness", "error", err)
-		return false
-	}
-	leases := s.loseRegistration()
-	s.instruments.leaseRenewal(ctx, "lost")
-	s.logger.WarnContext(ctx, "node registration lost, stopping its runs", "error", err, "epoch", s.liveness.live.GetEpoch(), "leases", len(leases))
-	return true
-}
-
-// standDown retires a node whose id another process has registered since.
-func (s *objectStore) standDown(ctx context.Context, err error) {
-	leases := s.retire(ErrNodeSuperseded)
-	s.instruments.leaseRenewal(ctx, "lost")
-	s.logger.ErrorContext(ctx, "another process registered this node id, standing down for good", "error", err, "leases", len(leases))
 }
 
 // warnLateHeartbeat says so when no renewal can be in time. It is not refused: a test may want a
@@ -529,9 +567,13 @@ func (s *objectStore) warnLateHeartbeat(ctx context.Context) {
 // renewOnce bounds a tick's renewal, retries included, to a part of the lease: a request that hangs
 // is given up for the next tick's while the record has yet to expire.
 func (s *objectStore) renewOnce(ctx context.Context) error {
-	ctx, cancel := context.WithTimeout(ctx, min(s.cfg.heartbeatPeriod(), s.cfg.leaseTimeout()/2))
+	ctx, cancel := context.WithTimeout(ctx, s.renewalTimeout())
 	defer cancel()
 	return s.renew(ctx)
+}
+
+func (s *objectStore) renewalTimeout() time.Duration {
+	return min(s.cfg.heartbeatPeriod(), s.cfg.leaseTimeout()/2)
 }
 
 // renew extends the registration. It reports errNodeDead or ErrNodeSuperseded when the record no
@@ -555,7 +597,7 @@ func (s *objectStore) renew(ctx context.Context) error {
 		if err != nil {
 			return backoff.Permanent(s.lostRecord(ctx, err))
 		}
-		if err := s.superseded(ctx, found.live); err != nil {
+		if err := s.superseded(ctx, s.liveness.live.GetEpoch(), found.live); err != nil {
 			return backoff.Permanent(err)
 		}
 		s.liveness = found
@@ -585,10 +627,9 @@ func (s *objectStore) lostRecord(ctx context.Context, err error) error {
 	return fmt.Errorf("%w: %w", errNodeDead, err)
 }
 
-// superseded compares the record found with the one this node holds: nil when it is still this
-// registration's.
-func (s *objectStore) superseded(ctx context.Context, found *fsmv1.NodeLiveness) error {
-	held := s.liveness.live.GetEpoch()
+// superseded compares the record found with the registration held at epoch held: nil when it is still
+// that one's.
+func (s *objectStore) superseded(ctx context.Context, held int64, found *fsmv1.NodeLiveness) error {
 	switch epoch := found.GetEpoch(); {
 	case epoch > held && !s.wroteRecord(found):
 		return fmt.Errorf("%w: epoch %d, held %d", ErrNodeSuperseded, epoch, held)
