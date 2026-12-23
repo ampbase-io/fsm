@@ -50,6 +50,21 @@
   "ETag, same bytes over themselves": [
     "the first one again"
   ],
+  "GET after a refused DELETE If-Match": [
+    "what was written"
+  ],
+  "GET after a refused PUT If-Match": [
+    "what was written"
+  ],
+  "GET after a refused PUT If-Match, deleted": [
+    "404 NoSuchKey"
+  ],
+  "GET after a refused PUT If-Match, never written": [
+    "404 NoSuchKey"
+  ],
+  "GET after a refused PUT If-None-Match": [
+    "what was written"
+  ],
   "GET manifest, after an overwrite": [
     "what was written"
   ],
