@@ -25,6 +25,7 @@ import (
 // any node may take them.
 func loseNode(t *testing.T, s *objectStore) {
 	t.Helper()
+	driveRenewal(s)
 	before := s.currentRegistration()
 	declareDead(t, s)
 	s.maintain(context.Background())
