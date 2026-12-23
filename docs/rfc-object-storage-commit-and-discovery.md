@@ -272,8 +272,11 @@ a permanent refusal.
 
 Also decided on 2026-12-22 and 23: how generations are numbered; the fields the abort and compact
 records keep; what a START that failed answers, and that it gives up its version at once; a halted
-run's result is its last recorded response; a node that cannot renew stops its own runs; the list of
-signals a run left unread stays best effort. *Reference: Decided on 2026-12-22 and 23.*
+run's result is its last recorded response; the list of signals a run left unread stays best effort.
+*Reference: Decided on 2026-12-22 and 23.*
+
+Accepted by the lead and awaiting JP's review: a node that cannot renew its registration stops its own
+runs (#121).
 
 Deferred on 2026-12-22: a check in v0.1 for the format record. Work on v0.1.x has stopped and no
 v0.1.1 is planned; #102 is parked as a draft until the migration tool is designed.
