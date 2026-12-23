@@ -137,6 +137,12 @@ type acquisition struct {
 	registration *registration
 	leaseEpoch   int64
 	queue        string
+
+	// admission is the identity of the run's entry on its queue's roster, or nil when it has none
+	// and no write that would add one can still land. It is recorded before that write is sent, and
+	// admitted once the entry has been seen on the roster. leaseMu guards both.
+	admission []byte
+	admitted  bool
 }
 
 func (a *acquisition) fence() FencingToken {
@@ -208,9 +214,21 @@ func (s *objectStore) checkFence(m *fsmv1.RunManifest, token *acquisition) error
 		}
 	}
 	if ownerOf(m) != s.ownerUnder(token) || m.GetLeaseEpoch() != token.leaseEpoch {
+		s.heedOwner(m, token)
 		return ErrLeaseLost
 	}
 	return nil
+}
+
+// heedOwner has the renewal run now if the manifest of a run token took names another owner. Only the
+// end of the registration lets anyone take the run, and it ends for every run of this node's, not for
+// this one alone. A manifest is evidence of that and no more: the renewal asks the node's record, and
+// nothing here waits for it. An owner nobody writes says nothing, and an archived record names none.
+func (s *objectStore) heedOwner(m *fsmv1.RunManifest, token *acquisition) {
+	if manifestArchived(m) || invalidOwnership(m) != "" || ownerOf(m) == s.ownerUnder(token) {
+		return
+	}
+	signal(s.renewSoon)
 }
 
 // ownerUnder is the owner a manifest names for a run token acquired.
@@ -231,6 +249,15 @@ func (s *objectStore) holds(f fenceable) bool {
 	s.leaseMu.Lock()
 	defer s.leaseMu.Unlock()
 	return token != nil && s.leases[token.version].holds(token)
+}
+
+// executing reports whether the goroutine running token's run has yet to return, whether or not the
+// lease is still held.
+func (s *objectStore) executing(token *acquisition) bool {
+	s.leaseMu.Lock()
+	defer s.leaseMu.Unlock()
+	l := s.leases[token.version]
+	return l.token == token && l.state.running()
 }
 
 func acquisitionFor(run Run) *acquisition {
@@ -295,17 +322,38 @@ func (s *objectStore) forgetDeletedSignals(token *acquisition, ids []string) {
 // hold or whose run a goroutine is already executing.
 func (s *objectStore) beginExecution(f fenceable) bool {
 	token := acquisitionOf(f)
-	return token != nil && s.advance(token, executionBegun)
+	if token == nil {
+		return false
+	}
+	if s.advance(token, executionBegun) {
+		return true
+	}
+	s.leaveLost(token)
+	return false
 }
 
 // endExecution gives the goroutine's hold back. A lease still held stays held: the goroutine of
-// a run stopped at shutdown returns before Close releases it.
+// a run stopped at shutdown returns before Close releases it. One that was lost has kept its queue
+// slot until now, while the run could still be executing.
 func (s *objectStore) endExecution(f fenceable) {
 	token := acquisitionOf(f)
 	if token == nil {
 		return
 	}
 	s.advance(token, executionEnded)
+	// After the event, not before: a lease lost in between would be taken for one still held.
+	s.leaveLost(token)
+}
+
+// leaveLost gives back the queue admission of a lease that ended with nobody to release it. This
+// node's own next claim of the run would otherwise be refused by the entry until it is stale, which
+// is still what bounds it when the write fails or the store has retired.
+func (s *objectStore) leaveLost(token *acquisition) {
+	if token.queue == "" || s.admissionOf(token) == nil || s.holds(token) || s.begin() != nil {
+		return
+	}
+	defer s.end()
+	s.leaveUnclaimed(token.queue, token)
 }
 
 func (s *objectStore) snapshotOwned() map[ulid.ULID]*acquisition {
@@ -387,7 +435,8 @@ func (s *objectStore) claimable(version ulid.ULID, m *fsmv1.RunManifest, reg *re
 	case o == owner{}:
 		return nil
 	case o.node == s.node && o.epoch > reg.epoch:
-		// Another process has this node id now. Renewing will say so, and only it stands down.
+		// Another process has this node id now, if the node's record says so too.
+		signal(s.renewSoon)
 		return errClaimLost
 	case o.node == s.node:
 		// An earlier epoch is dead by this registration's existence.
@@ -464,6 +513,13 @@ func (s *objectStore) reserved(r *acquisition) bool {
 	defer s.leaseMu.Unlock()
 	l := s.leases[r.version]
 	return l.state == leaseClaiming && l.token == r
+}
+
+// hasSlot reports whether token still has its run's slot, claiming it or holding the lease. The
+// caller holds leaseMu.
+func (s *objectStore) hasSlot(token *acquisition) bool {
+	l := s.leases[token.version]
+	return l.token == token && (l.state == leaseClaiming || l.state.held())
 }
 
 func (s *objectStore) installLease(r *acquisition, leaseEpoch int64, queue string) bool {
@@ -659,6 +715,10 @@ func (s *objectStore) claimLocks(ctx context.Context, typeName string, registere
 	// At most one claim per lock, so the scan bounds the result exactly.
 	claimed := make([]claimedRun, 0, len(entries))
 	for _, e := range entries {
+		if ctx.Err() != nil {
+			// What was won is still returned, for the Manager to run or give back.
+			break
+		}
 		key := fsmKey{typeName: typeName, action: e.action}
 		if _, ok := registered[key]; !ok {
 			continue
@@ -727,14 +787,17 @@ func (s *objectStore) claimQueued(ctx context.Context, key fsmKey, e lockEntry, 
 		return claimedRun{}, false
 	}
 
-	// Keep the slot reserved through compensation so a local successor cannot
-	// be admitted while the old roster release is in flight.
+	// Keep the slot reserved through compensation so a local successor does not
+	// ask for an admission the entry being released would refuse it.
 	defer s.advance(r, claimAbandoned)
-	switch admitted, err := s.admitQueued(ctx, queue, e.version); {
+	switch verdict, err := s.admitQueued(ctx, queue, r); {
+	case errors.Is(err, ErrLeaseLost):
+		return claimedRun{}, false // the slot went with the node's registration, and no entry was added
 	case err != nil:
 		s.logger.ErrorContext(ctx, "failed to admit queued run", "error", err, versionAttr(e.version), "queue", queue)
+		s.leaveUnclaimed(queue, r)
 		return claimedRun{}, false
-	case !admitted:
+	case verdict != admissionGranted:
 		return claimedRun{}, false
 	}
 
@@ -744,21 +807,25 @@ func (s *objectStore) claimQueued(ctx context.Context, key fsmKey, e lockEntry, 
 		resource.token = r
 		return claimedRun{key: key, resource: resource}, true
 	}
-	if !s.reserved(r) {
-		return claimedRun{}, false
-	}
-	// Shutdown can cancel the claim, so release the slot on a fresh context.
-	releaseCtx, cancel := context.WithTimeout(context.Background(), leaseReleaseTimeout)
-	defer cancel()
-	s.releaseQueued(releaseCtx, queue, e.version)
+	s.leaveUnclaimed(queue, r)
 	if !errors.Is(err, errClaimLost) && !errors.Is(err, ErrFsmNotFound) {
 		s.logger.ErrorContext(ctx, "failed to claim queued run", "error", err, versionAttr(e.version))
 	}
 	return claimedRun{}, false
 }
 
-// Keep the local slot through both releases so a successor cannot reuse
-// a roster admission while this operation can still remove it.
+// leaveUnclaimed gives back the admission of an acquisition that does not hold its run: a claim that
+// did not take it, or may have been admitted without knowing it, or a lease that was lost. It has a context of its own: a shutdown can be what ended the claim.
+func (s *objectStore) leaveUnclaimed(queue string, r *acquisition) {
+	ctx, cancel := context.WithTimeout(context.Background(), leaseReleaseTimeout)
+	defer cancel()
+	if err := s.releaseQueued(ctx, queue, r); err != nil {
+		s.logger.ErrorContext(ctx, "failed to release queue slot", "error", err, versionAttr(r.version), "queue", queue)
+	}
+}
+
+// Keep the local slot through both releases, so a successor does not ask for an admission the old
+// entry would refuse it.
 func (s *objectStore) beginRelease(token *acquisition) bool {
 	return s.advance(token, releaseBegun)
 }
@@ -809,6 +876,8 @@ func (s *objectStore) clearOwner(ctx context.Context, token *acquisition) releas
 		// way. Raising the epoch in its place leaves it an ETag that no longer matches.
 		pending := m.GetLeaseEpoch() == token.leaseEpoch-1
 		if !ours && !pending {
+			// A claim given back that never landed is refused so too, with the node alive.
+			s.heedOwner(m, token)
 			return ErrLeaseLost
 		}
 		if pending {
@@ -825,16 +894,17 @@ func (s *objectStore) clearOwner(ctx context.Context, token *acquisition) releas
 		rel.unconfirmed = true
 	case manifestTerminal(manifest):
 		rel.settled = manifest
+		s.heedOwner(manifest, token)
 	}
 	return rel
 }
 
 // endRelease ends a release that releaseManifest began: the captured queue admission is freed
-// before the slot, so a local retry cannot reuse it, and the slot is kept for retryAfter. A
+// before the slot, so it does not refuse a local retry, and the slot is kept for retryAfter. A
 // settled run is claimable by nobody, so there is no retry to pace.
 func (s *objectStore) endRelease(ctx context.Context, token *acquisition, rel release, retryAfter time.Duration) {
 	if token.queue != "" {
-		if err := s.releaseQueued(ctx, token.queue, token.version); err != nil {
+		if err := s.releaseQueued(ctx, token.queue, token); err != nil {
 			s.logger.ErrorContext(ctx, "failed to release queue slot", "error", err, versionAttr(token.version), "queue", token.queue)
 		}
 	}
@@ -900,7 +970,7 @@ func (s *objectStore) endSettled(ctx context.Context, token *acquisition) {
 	if !s.advance(token, leaseLost) || token.queue == "" {
 		return
 	}
-	if err := s.releaseQueued(ctx, token.queue, token.version); err != nil {
+	if err := s.releaseQueued(ctx, token.queue, token); err != nil {
 		s.logger.ErrorContext(ctx, "failed to release queue slot", "error", err, versionAttr(token.version), "queue", token.queue)
 	}
 }
