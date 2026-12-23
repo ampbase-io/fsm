@@ -976,12 +976,21 @@ func (s *objectStore) cleanUpFinished(ctx context.Context, run Run, manifest *fs
 	// either way, and a slot held back by a failed history write blocks the next run on a
 	// capacity-one queue until the roster entry goes stale. Until the archive loop rewrites a
 	// record that failed here, History answers from the terminal manifest (terminalHistory).
-	if err := s.writeHistory(ctx, run.StartVersion, historyFromManifest(manifest, event)); err != nil {
+	//
+	// Until the completion entry is there a finished child is found by its link and its terminal
+	// manifest.
+	//
+	// Both are for good, so the parent is the run's own and not whatever the manifest has come to say.
+	// Where the two differ, a cleared one included, the history says the run's, which has the archive
+	// pass find that it contradicts the manifest and keep the run whole, and the link stays.
+	history := historyFromManifest(manifest, event)
+	history.ActiveEvent.Options.Parent = optionalVersionBytes(run.Parent)
+	if err := s.writeHistory(ctx, run.StartVersion, history); err != nil {
 		failed(cleanupHistory, "failed to write history record", err)
 	}
-
-	// Until this succeeds a finished child is found by its link and its terminal manifest.
-	if step, err := s.completeChild(ctx, run.StartVersion, manifest); err != nil {
+	if err := checkRunParent(run, manifest); err != nil {
+		failed(cleanupCompletionEntry, "not recording a finished child whose manifest names another parent", err)
+	} else if step, err := s.completeChild(ctx, run.StartVersion, manifest); err != nil {
 		failed(step, "failed to record finished child under its parent", err)
 	}
 
@@ -1001,6 +1010,14 @@ func (s *objectStore) cleanUpFinished(ctx context.Context, run Run, manifest *fs
 			s.publishControl(subjectPending, fsmv1.RunEventKind_RUN_EVENT_KIND_PENDING, run.StartVersion, "")
 		}
 	}
+}
+
+// checkRunParent refuses a manifest that names another parent than the run was started or resumed with.
+func checkRunParent(run Run, m *fsmv1.RunManifest) error {
+	if bytes.Equal(m.GetParent(), optionalVersionBytes(run.Parent)) {
+		return nil
+	}
+	return fmt.Errorf("%w: manifest names parent %q, the run has %s", errRecordMismatch, m.GetParent(), run.Parent)
 }
 
 func appendUniqueState(states []string, state string) []string {
@@ -1045,12 +1062,41 @@ func historyFromManifest(m *fsmv1.RunManifest, finishEvent *fsmv1.StateEvent) *f
 }
 
 // checkHistoryOf refuses a history record that checkHistory passed and that does not tell what the
-// finished run's manifest, or its compact record, tells.
+// finished run's manifest tells, field for field, or its compact record, as far as that goes.
 func checkHistoryOf(m *fsmv1.RunManifest, he *fsmv1.HistoryEvent) error {
-	if !bytes.Equal(he.GetActiveEvent().GetEndEvent(), m.GetEndEventKey()) {
-		return fmt.Errorf("%w: history of %s is of the finish %q", errRecordMismatch, m.GetRunVersion(), he.GetActiveEvent().GetEndEvent())
+	recorded := he.GetActiveEvent()
+	if manifestArchived(m) {
+		recorded = archivedActiveEvent(recorded)
+	}
+	if !proto.Equal(recorded, activeEventFromManifest(m)) {
+		return fmt.Errorf("%w: history of %s disagrees with its manifest on how it was started or which event ended it", errRecordMismatch, m.GetRunVersion())
 	}
 	return checkFinishOf(m, he.GetLastEvent())
+}
+
+// archivedActiveEvent is what of a history record's active event the run's compact record keeps too.
+func archivedActiveEvent(ae *fsmv1.ActiveEvent) *fsmv1.ActiveEvent {
+	return &fsmv1.ActiveEvent{
+		StartVersion: ae.GetStartVersion(),
+		EndEvent:     ae.GetEndEvent(),
+		Action:       ae.GetAction(),
+		ResourceId:   ae.GetResourceId(),
+		Options: &fsmv1.EventOptions{
+			Queue:     ae.GetOptions().GetQueue(),
+			Exclusive: ae.GetOptions().GetExclusive(),
+			Parent:    ae.GetOptions().GetParent(),
+		},
+	}
+}
+
+// checkRecordedFinish refuses a history record whose FINISH is not, field for field, the event. The
+// manifest does not keep all of one, so while the event is there it is what the record answers to, and
+// a record that says it was made without the event is not this one's.
+func checkRecordedFinish(he *fsmv1.HistoryEvent, finish *fsmv1.StateEvent) error {
+	if he.GetReconstructed() || !proto.Equal(he.GetLastEvent(), finish) {
+		return fmt.Errorf("%w: history of %s does not hold the finish event its manifest names", errRecordMismatch, finish.GetRunVersion())
+	}
+	return nil
 }
 
 // checkFinishOf refuses an event that is not the FINISH of the manifest's run, ending as it did.
