@@ -36,7 +36,7 @@ model, the layouts or the migration's conversion changes.
 | Generations are numbered by JP's rule, and the numbers in use are listed | *The storage format record* |
 | `main` has no rule for a format 1 lock. Row 11 must convert or remove every one | *Ownership*, *Quiescence* |
 | `lease_expiry` is gone from the schema, so the migration needs its own definition of format 1 | *Ownership*, *Implementation Plan* |
-| What JP decided on 2026-12-22 and 23, and one design awaiting JP's review | *Decisions* |
+| What JP decided on 2026-12-22 and 23 | *Decisions* |
 | Cross-region LIST is no longer listed as unmeasured, which contradicted *What storage must provide* | *Open* |
 
 ## Changes in revision 7
@@ -1627,14 +1627,10 @@ decision is written down, or built.
 | `Cancel` and `SendSignal` for an aborted version | `ErrFsmNotFound`. Only `Start` and `Wait` answer `ErrStartAborted` | #122; built in #124, in review |
 | A halted run's `RunResult` | The last response it recorded, on both backends, before and after archival | #94, open; merged in #117 |
 | `RunResult` of a run nothing is recorded of | `ErrFsmNotFound` | #94, open; merged in #120 |
+| A node that cannot renew its registration | Stops its own runs when the registration's expiry passes without a renewal. Decided on 2026-12-22 | #121, in review |
 | The list of signals a run left unread | Stays best effort: a signal accepted as the run finishes may be missing from it | #127, open; the wording in #131, open |
 | The same, when the listing itself fails | Documented, not changed: once the listing's own attempts have failed, the FINISH is recorded with an empty list and a warning | #131, open |
 | v0.1.x | Work has stopped, and no v0.1.1 is planned. #98, #102, #108 and #114 stay drafts | Row 4's design note, on `main`; #94, open |
-
-**Lane designs accepted by the lead, awaiting JP's review:**
-
-- A node that cannot renew its registration stops its own runs before a peer can take them (#121, in
-  review).
 
 ### Answered
 
