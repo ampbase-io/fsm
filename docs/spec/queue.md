@@ -43,8 +43,13 @@ A pull request runs the first five. Seven have been run to their end, on 23 Dece
 | `queue-shared` | 6,622,928 | 41 | 7 min, with other work running | the same |
 | `queue-takeover` | 16,627,816 | 55 | 24 min, with other work running | the same |
 
-`queue-wide` has not been run to its end yet. Every state of `queue-shared` and `queue-takeover` is one of it. The
-three are for a nightly run.
+**`queue-wide` has not been run to its end, so it shows no more than that nothing was found so far.** It was stopped
+after 2 h 35 min on 16 cores with 32 GB, when 49 GB of disk were full: 648,755,515 distinct states with no violation,
+at depth 27, and 161,868,993 more on the queue, a number that was still growing. `queue-takeover` alone is 55 deep.
+That run was of `edcb0cf`, before `NothingAfterSupersession` and `FinishedRunHasNoEntry`, which are parts of two
+properties it did check. To end it needs a larger disk, or smaller bounds.
+
+Every state of `queue-shared` and `queue-takeover` is one of it. Those two are for a nightly run.
 
 ## What is checked
 
