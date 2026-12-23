@@ -78,7 +78,8 @@ It needs one of two things, and has neither:
    Here: %s.
 
 2. If the change means nothing to the models, write a line of this form in the pull request's description,
-   outside code blocks and comments, with your reason:
+   with your reason. It has to be a paragraph of its own, with a blank line before it, outside code blocks
+   and comments:
 
 Model: unaffected — the reason
 
@@ -186,21 +187,18 @@ var (
 	fence     = regexp.MustCompile("^ {0,3}(```+|~~~+)")
 	statement = regexp.MustCompile(`^Model: unaffected (?:—|–|-) (.*)$`)
 	letter    = regexp.MustCompile(`\pL`)
-	backticks = regexp.MustCompile("`+")
 )
 
-// unaffected returns the reason a description gives for the models being unaffected, or "". A line in a
-// comment or in code is somebody showing the form, and so is the form with nothing filled in.
+// unaffected returns the reason a description gives for the models being unaffected, or "". The line has to
+// begin a paragraph, after a blank line: below other text it may be part of a quotation or of inline code. In
+// a comment or a code block it is somebody showing the form, and so is the form with nothing filled in.
 func unaffected(body string) string {
 	body = comment.ReplaceAllString(strings.ReplaceAll(body, "\r\n", "\n"), "")
-	open := ""      // the fence of the code block the line is in
-	paragraph := "" // what comes before the line in its paragraph
+	open := ""     // the fence of the code block the line is in
+	previous := "" // the line before
 	for line := range strings.SplitSeq(body, "\n") {
-		before := paragraph
-		paragraph += line + "\n"
-		if strings.TrimSpace(line) == "" {
-			paragraph = ""
-		}
+		begins := strings.TrimSpace(previous) == ""
+		previous = line
 		if m := fence.FindStringSubmatch(line); m != nil {
 			switch {
 			case open == "":
@@ -208,10 +206,9 @@ func unaffected(body string) string {
 			case strings.HasPrefix(m[1], open) && strings.Trim(line, " "+open[:1]) == "":
 				open = ""
 			}
-			paragraph = ""
 			continue
 		}
-		if open != "" || inCode(before) {
+		if open != "" || !begins {
 			continue
 		}
 		m := statement.FindStringSubmatch(strings.TrimRight(line, " \t"))
@@ -225,20 +222,6 @@ func unaffected(body string) string {
 		return reason
 	}
 	return ""
-}
-
-// inCode reports whether a text leaves an inline code span open: one ends at as many backticks as began it.
-func inCode(text string) bool {
-	open := ""
-	for _, ticks := range backticks.FindAllString(text, -1) {
-		switch open {
-		case "":
-			open = ticks
-		case ticks:
-			open = ""
-		}
-	}
-	return open != ""
 }
 
 // repo is a clone, by its directory.

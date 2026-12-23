@@ -18,7 +18,7 @@ backend's distributed-execution design is the active work.
   change to one of those with it. A raised `storageGeneration` fails `TestSpecIsOfThisGeneration` until the
   model has been looked at and says the same.
   A pull request that changes a file in `docs/spec/watched.txt` moves the README's "Last compared with" commit,
-  or says `Model: unaffected — <why>` in its description; the `fresh` check fails otherwise.
+  or says `Model: unaffected — <why>` in its description, in a paragraph of its own; the `fresh` check fails otherwise.
 
 ## Hard constraints
 - **Object storage is the only required dependency.** No broker/queue/DB in `go.mod`. The
