@@ -55,6 +55,7 @@ All have two nodes and a queue of one place, and nothing is said beyond the boun
 |---|---|---|---|---|---|---|
 | `capacity-registration` | F | `loop` | 2 | none | 1 | none |
 | `capacity-restart` | F | `loop` | 2 | 1 | 1 | none |
+| `capacity-takeover` | F | `loop` | 2 | none | 2 | none |
 | `capacity-wide` | F | `loop` | 2 | 1 | 1 | 1 |
 | `capacity-progress` | F, for liveness alone | `loop` | 1 | none | 2 | none |
 | `capacity-margin` | B | nothing | 2 | none | 1 | none |
@@ -66,6 +67,7 @@ Run to their end on 23 December 2026, and none found a violation:
 |---|---|---|---|---|
 | `capacity-registration` | 36,149 | 27 | 10 s | 4 cores |
 | `capacity-restart` | 1,065,373 | 33 | 1 min 16 s | the same |
+| `capacity-takeover` | 139,281 | 35 | 4 s | the same |
 | `capacity-wide` | 12,156,238 | 37 | 14 min, on two of them | the same |
 | `capacity-progress` | 8,599 | 22 | 5 s | the same |
 | `capacity-margin` | 18,455 | 24 | 5 s | the same |

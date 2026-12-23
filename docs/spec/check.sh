@@ -59,6 +59,7 @@ resume-long     3         2       2          3      2          true
 capacity_holds='
 capacity-registration  F      loop         2 2 0 1 0 0 true  0
 capacity-restart       F      loop         2 2 1 1 0 0 true  0
+capacity-takeover      F      loop         2 2 0 2 0 0 true  0
 capacity-wide          F      loop         2 2 1 1 1 0 true  0
 capacity-margin        B      -            2 2 0 1 0 0 false 0
 capacity-follow        D      clocks,no-pause,prompt,loop 2 2 0 2 0 0 false 0'
@@ -75,7 +76,7 @@ resume-refused  2         2       2          3      1          true  1'
 pull_request='ownership resource
   queue-node queue-pair queue-exclusive queue-progress-node queue-progress-runs
   resume-run resume-long resume-recorded resume-refused
-  capacity-registration capacity-restart capacity-margin capacity-follow capacity-progress'
+  capacity-registration capacity-restart capacity-takeover capacity-margin capacity-follow capacity-progress'
 
 # Each has to be found by the steps that controls.md gives, and no others.
 #
