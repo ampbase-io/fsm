@@ -232,7 +232,7 @@ Every operation that can end with this node owning a run — a start, a claim, a
 Two states have to be told apart, which the earlier drafts ran together:
 
 - **Fenced but unnoticed.** The node still believes its epoch is current. Its writes are indistinguishable from a healthy node's, and they are safe: each is a conditional write, so a takeover either precedes it and refuses it, or follows it and reads what it wrote. This is the overlap window of assumption 3, bounded by one heartbeat period, and nothing here narrows it.
-- **Fenced and detected.** The node has seen a refused renewal and invalidated its epoch locally. From that instant peers may act on its death, so nothing that began under the invalidated epoch may install a lease or dispatch execution, whatever its storage round trip returns.
+- **Fenced and detected.** The node has read on its own record that its registration is over, and invalidated its epoch locally. A refused renewal is one way to come to read it. A run's manifest or queue entry that names another holder is the other: nobody takes a run before its owner is fenced, so whoever meets one has the node renew at once, rather than at its next tick, and the refusal is then acted on for the whole node, not for that run alone. From that instant peers may act on its death, so nothing that began under the invalidated epoch may install a lease or dispatch execution, whatever its storage round trip returns.
 
 The protocol:
 
@@ -369,7 +369,7 @@ The current backend still uses per-run leases. These changes belong to the share
 
 **Concurrent epoch invalidation.** Use the existing lease mutex for both registration invalidation and checked installation. No storage call runs under that lock.
 
-**Adoption.** In the new format, reconcile a START against the specific creation attempt and its captured incarnation. The current owner-name check alone would allow a restarted node to adopt an earlier incarnation’s lease.
+**Adoption.** In the new format, reconcile a START against the specific creation attempt and its captured incarnation. The current owner-name check alone would allow a restarted node to adopt an earlier incarnation’s lease. That decides only who executes the run: the manifest under the START's own version was written by that START, so the START has succeeded whoever owns the run by the time it is read.
 
 **Dispatch.** `claimPass` (`coordinate.go`) claims a batch and then calls `f.resumeOne` per run, and the run's registration in `m.running` happens inside `runFn` (`fsm.go`). The dispatch-time re-check belongs between them, atomic with that registration, which is also where the local guard of *One execution per run per process* is decided.
 
@@ -424,7 +424,7 @@ The following scenarios specify regression coverage for the proposed protocol. F
 - A cancellation claim in flight across the fence installs no lease and settles nothing. *Control: as above, on `claimPending`.*
 - A completion that began **before** the fence landed and returns **before** the node notices still installs its lease and executes — the accepted overlap — and its first append after detection is refused.
 - Invalidation and installation are serialized: with the two driven concurrently under the race detector, the lease table never ends with an entry at an invalidated epoch, in either order.
-- A restart under a fixed node id does not adopt a previous incarnation's lease through the start path. *Control: `adoptRunManifest` admits on `owner_node` alone.*
+- A restart under a fixed node id does not adopt a previous incarnation's lease through the start path. *Control: `startCommitted` admits on `owner_node` alone.*
 
 **Ownership and write protection**
 

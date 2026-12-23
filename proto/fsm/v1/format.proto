@@ -1,0 +1,26 @@
+syntax = "proto3";
+
+package fsm.v1;
+
+// StorageFormat is the one object, at format under a store's key prefix, that says which layout
+// the prefix is on. A worker reads it once, at start-up, and refuses any it does not run. Unknown
+// fields are ignored, so a change a worker must not ignore needs a new generation.
+message StorageFormat {
+  enum State {
+    // STATE_UNSPECIFIED is what an empty object reads as, and is refused.
+    STATE_UNSPECIFIED = 0;
+    // STATE_MIGRATING is a prefix part way through a conversion. No worker may start on it.
+    STATE_MIGRATING = 1;
+    // STATE_ACTIVE is a prefix workers may use.
+    STATE_ACTIVE = 2;
+  }
+
+  // generation is the layout. Format 1 never had a record.
+  int32 generation = 1;
+
+  State state = 2;
+
+  // migration identifies the conversion that wrote the record, and stays once it is active. It is
+  // empty for a prefix that began on this generation.
+  string migration = 3;
+}

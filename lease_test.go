@@ -55,6 +55,22 @@ func mustManifest(t *testing.T, s *objectStore, version ulid.ULID) *fsmv1.RunMan
 	return manifest
 }
 
+// claimVersion claims a run as a claim pass does that found its lock agreeing with its manifest.
+func claimVersion(ctx context.Context, s *objectStore, version ulid.ULID, seen verdicts) (*activeResource, error) {
+	m, _, err := s.getManifest(ctx, version)
+	if err != nil {
+		return nil, err
+	}
+	parent, err := manifestParent(m)
+	if err != nil {
+		return nil, err
+	}
+	held := lockRecord{version: version, parent: parent}
+	return s.claimManifest(ctx, lockEntry{key: s.lockKey(lockedRun(version, m)), held: held, version: version, manifest: m}, seen)
+}
+
+func anyStatus(*fsmv1.RunManifest) bool { return true }
+
 // asymmetricTimings gives the first manager a backend creates a lapsing lease (slow or
 // suppressed heartbeat, no claim loop) and every later manager aggressive claim timings, so
 // the second manager deterministically takes over the first's runs.
@@ -169,13 +185,35 @@ func finishRun(t *testing.T, s *objectStore, run Run) {
 // putLock plants a resource lock recording version as its holder.
 func putLock(t *testing.T, s *objectStore, key string, version ulid.ULID) {
 	t.Helper()
-	versionBytes, err := version.MarshalText()
+	body, err := lockBody(Run{StartVersion: version})
 	if err != nil {
-		t.Fatalf("failed to marshal version: %v", err)
+		t.Fatalf("failed to marshal lock: %v", err)
 	}
-	if err := s.putIfAbsent(context.Background(), key, versionBytes); err != nil {
+	if err := s.putIfAbsent(context.Background(), key, body); err != nil {
 		t.Fatalf("failed to create lock: %v", err)
 	}
+}
+
+// releaseAll gives every lease s holds back, as failed resumes would.
+func releaseAll(ctx context.Context, s *objectStore) {
+	for _, token := range s.snapshotOwned() {
+		s.releaseLease(ctx, token, 0)
+	}
+}
+
+// declareDead fences s's registration, as a peer that found its lease run out does.
+func declareDead(t *testing.T, s *objectStore) {
+	t.Helper()
+	self := owner{node: s.node, epoch: s.currentRegistration().epoch}
+	dead, err := s.fence(context.Background(), self, nodeRecord{}, func(*fsmv1.NodeLiveness) bool { return true })
+	if err != nil || !dead {
+		t.Errorf("failed to fence %v: dead=%v err=%v", self, dead, err)
+	}
+}
+
+// nodeOwner is the owner a manifest names for a run s holds now.
+func nodeOwner(s *objectStore) owner {
+	return owner{node: s.node, epoch: s.currentRegistration().epoch}
 }
 
 func runLockKey(s *objectStore, run Run) string {
@@ -189,14 +227,11 @@ func TestLeaseStampedAtStart(t *testing.T) {
 	run := startRun(t, s, "lease-1")
 
 	manifest := mustManifest(t, s, run.StartVersion)
-	if manifest.GetOwnerNode() != "node-a" {
-		t.Fatalf("expected owner node-a, got %q", manifest.GetOwnerNode())
+	if ownerOf(manifest) != nodeOwner(s) || manifest.GetGeneration() != storageGeneration {
+		t.Fatalf("expected owner %v of generation %d, got %v of %d", nodeOwner(s), storageGeneration, ownerOf(manifest), manifest.GetGeneration())
 	}
 	if manifest.GetLeaseEpoch() != 1 {
 		t.Fatalf("expected lease epoch 1, got %d", manifest.GetLeaseEpoch())
-	}
-	if manifest.GetLeaseExpiry() <= time.Now().UnixMilli() {
-		t.Fatalf("expected lease expiry in the future, got %d", manifest.GetLeaseExpiry())
 	}
 	if epoch, ok := s.ownedEpoch(run.StartVersion); !ok || epoch != 1 {
 		t.Fatalf("expected lease tracked at epoch 1, got %d (tracked=%v)", epoch, ok)
@@ -242,37 +277,6 @@ func TestFencedAppendAfterSteal(t *testing.T) {
 	// without a lease cancels the local run.
 	if owns(a, run.StartVersion) {
 		t.Fatal("expected the fenced lease dropped")
-	}
-}
-
-func TestExtendLeases(t *testing.T) {
-	h := newLeaseHarness(t)
-	ctx := context.Background()
-	a := h.store("node-a", 50*time.Millisecond)
-	b := h.store("node-b", 10*time.Second)
-
-	run := startRun(t, a, "extend-1")
-	before := mustManifest(t, a, run.StartVersion)
-
-	time.Sleep(5 * time.Millisecond)
-	a.extendLeases(ctx)
-	if !owns(a, run.StartVersion) {
-		t.Fatal("expected the heartbeat to keep a healthy lease")
-	}
-
-	after := mustManifest(t, a, run.StartVersion)
-	if after.GetLeaseExpiry() <= before.GetLeaseExpiry() {
-		t.Fatalf("expected the heartbeat to advance lease expiry: %d -> %d", before.GetLeaseExpiry(), after.GetLeaseExpiry())
-	}
-
-	// A steal discovered during the heartbeat drops the lease from the local set.
-	time.Sleep(120 * time.Millisecond)
-	if claimed, err := b.claimRuns(ctx, []fsmKey{deployKey}); err != nil || len(claimed) != 1 {
-		t.Fatalf("expected node-b to claim the expired run, got %v (err=%v)", claimed, err)
-	}
-	a.extendLeases(ctx)
-	if owns(a, run.StartVersion) {
-		t.Fatal("expected the stolen lease to be dropped")
 	}
 }
 
@@ -355,7 +359,7 @@ func TestClaimPassDispatchesDespiteScanFailure(t *testing.T) {
 	h := newLeaseHarness(t)
 	s := h.resendingStore("worker")
 	run := startRun(t, s, "first")
-	s.releaseLeases(t.Context())
+	releaseAll(t.Context(), s)
 
 	// Resource types are scanned in order. Fail the second scan after the
 	// first has committed its claim, before the pass can dispatch anything.
@@ -387,10 +391,9 @@ func TestClaimPassDispatchesDespiteScanFailure(t *testing.T) {
 	if !bytes.Contains(logs.Bytes(), []byte("claim pass failed")) {
 		t.Errorf("scan failure was not reported: %s", &logs)
 	}
-	s.extendLeases(t.Context())
 	manifest := mustManifest(t, s, run.StartVersion)
 	if !manifestTerminal(manifest) || owns(s, run.StartVersion) {
-		t.Fatalf("earlier claim stranded after heartbeat: status=%v owner=%q epoch=%d", manifest.Status, manifest.OwnerNode, manifest.LeaseEpoch)
+		t.Fatalf("earlier claim stranded: status=%v owner=%q epoch=%d", manifest.Status, manifest.OwnerNode, manifest.LeaseEpoch)
 	}
 }
 
@@ -398,7 +401,7 @@ func TestShutdownDuringClaimPass(t *testing.T) {
 	h := newLeaseHarness(t)
 	peer := h.store("peer", time.Hour)
 	run := startRun(t, peer, "first")
-	peer.releaseLeases(t.Context())
+	releaseAll(t.Context(), peer)
 
 	// The second LIST cannot start until the first type's claim has committed.
 	scanning := make(chan struct{})
@@ -432,10 +435,10 @@ func TestShutdownDuringClaimPass(t *testing.T) {
 
 	shutdown()
 	manifest := mustManifest(t, peer, run.StartVersion)
-	if manifest.Status != fsmv1.RunState_RUN_STATE_PENDING || manifest.OwnerNode != "" {
-		t.Fatalf("expected released pending run, got status=%v owner=%q", manifest.Status, manifest.OwnerNode)
+	if manifest.Status != fsmv1.RunState_RUN_STATE_PENDING {
+		t.Fatalf("expected a pending run, got status=%v", manifest.Status)
 	}
-	if _, err := peer.claimManifest(t.Context(), run.StartVersion); err != nil {
+	if _, err := claimVersion(t.Context(), peer, run.StartVersion, verdicts{}); err != nil {
 		t.Fatalf("peer could not recover the run: %v", err)
 	}
 }
@@ -520,10 +523,9 @@ func TestClaimRaceSameStore(t *testing.T) {
 }
 
 // TestClaimSurvivesLostResponse covers the lost-200 replay on the claim path: the claim's
-// manifest CAS succeeds server-side but its response is lost, so the retry re-reads its own
-// half-acknowledged claim (owner == self, which claimable accepts) and bumps the epoch again.
-// The double bump is harmless only if nothing retains the older epoch — the tracked lease
-// must match the manifest as written, and the claimer must not fence itself.
+// manifest CAS succeeds server-side but its response is lost, so the client sends it again, is
+// refused, and reads its own claim back. It has the run then, at the epoch it wrote, and the
+// claimer must not fence itself.
 func TestClaimSurvivesLostResponse(t *testing.T) {
 	h := newLeaseHarness(t)
 	ctx := context.Background()
@@ -531,16 +533,17 @@ func TestClaimSurvivesLostResponse(t *testing.T) {
 	run := startRun(t, a, "lost-1")
 	time.Sleep(120 * time.Millisecond)
 
-	b := h.store("node-b", 10*time.Second)
-	h.s3.LostPuts = 1 // the next conditional PUT is b's claim CAS
+	wire := newFormatWire(h.s3)
+	b := h.storeWith("node-b", 10*time.Second, wire.client())
+	wire.on("PUT "+b.manifestKey(run.StartVersion), 1, losesAnswer(http.StatusInternalServerError))
 	claimed, err := b.claimRuns(ctx, []fsmKey{deployKey})
 	if err != nil || len(claimed) != 1 {
 		t.Fatalf("expected the claim to survive a lost response, got %v (err=%v)", claimed, err)
 	}
 
 	manifest := mustManifest(t, b, run.StartVersion)
-	if got := manifest.GetLeaseEpoch(); got != 3 {
-		t.Fatalf("expected the lost response to double-bump the epoch to 3, got %d", got)
+	if got := manifest.GetLeaseEpoch(); got != 2 {
+		t.Fatalf("expected the one claim to raise the epoch to 2, got %d", got)
 	}
 	if epoch, ok := b.ownedEpoch(run.StartVersion); !ok || epoch != manifest.GetLeaseEpoch() {
 		t.Fatalf("expected the tracked epoch to match the manifest's %d, got %d (tracked=%v)", manifest.GetLeaseEpoch(), epoch, ok)
@@ -621,40 +624,92 @@ func TestForgetRunDefersReclaim(t *testing.T) {
 	}
 }
 
-// TestAdoptRunManifest exercises crash-retry adoption through START: a START whose
-// earlier attempt already created the manifest adopts the lease at the manifest's recorded
-// epoch when this node owns it, and is fenced when another node does.
-func TestAdoptRunManifest(t *testing.T) {
+// TestStartOfACommittedRun exercises what a START makes of a manifest its run already has. The START
+// did commit, whoever has the run. The lease is taken with the manifest it would have written, under
+// the registration it captured. Any other lease is somebody else's, an earlier process of the same
+// node id included.
+func TestStartOfACommittedRun(t *testing.T) {
 	h := newLeaseHarness(t)
-	ctx := context.Background()
-	a1 := h.store("node-a", 10*time.Second)
+	a := h.store("node-a", 10*time.Second)
+	run := startRun(t, a, "adopt-1")
 
-	run := startRun(t, a1, "adopt-1")
-	// Move the epoch off its initial value so adoption provably reads the manifest rather
-	// than assuming a fresh lease.
-	if _, err := a1.casManifest(ctx, run.StartVersion, func(m *fsmv1.RunManifest) error {
+	// The attempt whose answer was lost left no lease.
+	forget := func() { a.advance(acquisitionOf(run.token), leaseLost) }
+	forget()
+	if err := appendStarted(a, &run); err != nil {
+		t.Fatalf("expected the node to adopt its own manifest, got %v", err)
+	}
+	if epoch, ok := a.ownedEpoch(run.StartVersion); !ok || epoch != startLeaseEpoch {
+		t.Fatalf("expected the lease adopted at epoch %d, got %d (tracked=%v)", startLeaseEpoch, epoch, ok)
+	}
+
+	unleased := func(who string, s *objectStore) {
+		t.Helper()
+		again := run
+		if err := appendStarted(s, &again); err != nil {
+			t.Errorf("%s: the run exists, and its START returned %v", who, err)
+		}
+		if owns(s, run.StartVersion) {
+			t.Errorf("%s: the START took a lease that is not its own", who)
+		}
+	}
+	unleased("another node", h.store("node-b", 10*time.Second))
+	unleased("a later process of the node", h.store("node-a", 10*time.Second))
+
+	if _, err := a.casManifest(t.Context(), run.StartVersion, func(m *fsmv1.RunManifest) error {
 		m.LeaseEpoch = 7
 		return nil
 	}); err != nil {
-		t.Fatalf("failed to bump lease epoch: %v", err)
+		t.Fatalf("failed to raise the lease epoch: %v", err)
 	}
+	forget()
+	unleased("a later acquisition of the same registration", a)
+}
 
-	// A restarted incarnation of the owning node adopts the existing lease.
-	a2 := h.store("node-a", 10*time.Second)
-	if err := appendStarted(a2, &run); err != nil {
-		t.Fatalf("expected the owning node to adopt its manifest, got %v", err)
-	}
-	if epoch, ok := a2.ownedEpoch(run.StartVersion); !ok || epoch != 7 {
-		t.Fatalf("expected the manifest's epoch 7 adopted, got %d (tracked=%v)", epoch, ok)
-	}
-
-	// A foreign node is fenced.
-	b := h.store("node-b", 10*time.Second)
-	if err := appendStarted(b, &run); !errors.Is(err, ErrLeaseLost) {
-		t.Fatalf("expected a foreign adopter fenced with ErrLeaseLost, got %v", err)
-	}
-	if owns(b, run.StartVersion) {
-		t.Fatal("expected no lease tracked by the fenced adopter")
+// TestCommittedStartOutlivesItsOwner has a START's create land unanswered, and its node fenced and a
+// peer take the run before the client sends the create again. The run exists and executes, so the
+// START has succeeded; what it has lost is the right to run it here.
+func TestCommittedStartOutlivesItsOwner(t *testing.T) {
+	t.Parallel()
+	for _, finished := range []bool{false, true} {
+		t.Run(fmt.Sprintf("finished=%t", finished), func(t *testing.T) {
+			t.Parallel()
+			h := newNodeHarness(t)
+			run := Run{ID: "taken", StartVersion: ulid.Make(), Action: "deploy", TypeName: "orderReq"}
+			var taken Run
+			h.next(putRun(run), func(req *http.Request, send sender) (*http.Response, error) {
+				if resp, err := send(req); err != nil || resp.StatusCode != http.StatusOK {
+					t.Errorf("the create: %v %v", resp, err)
+				}
+				declareDead(t, h.self)
+				claimed, err := h.peer.claimRuns(context.Background(), []fsmKey{deployKey})
+				if err != nil || len(claimed) != 1 {
+					t.Errorf("the peer claimed %v: %v", claimed, err)
+					return reply(req, http.StatusInternalServerError, ""), nil
+				}
+				taken = run
+				taken.token = claimed[0].resource.token
+				if finished {
+					finishRun(t, h.peer, taken)
+				}
+				return reply(req, http.StatusInternalServerError, ""), nil
+			})
+			if err := appendStarted(h.self, &run); err != nil {
+				t.Fatalf("the committed START: %v", err)
+			}
+			if owns(h.self, run.StartVersion) || h.self.beginExecution(run.token) {
+				t.Error("the START took the run back")
+			}
+			if finished {
+				if !objectGone(t, h.peer, h.peer.lockKey(run)) {
+					t.Error("the finished run's lock is back")
+				}
+				return
+			}
+			if err := appendComplete(h.peer, taken); err != nil {
+				t.Errorf("the successor's write: %v", err)
+			}
+		})
 	}
 }
 
@@ -709,9 +764,9 @@ func TestStartLinksParentBeforeManifest(t *testing.T) {
 	}
 }
 
-// TestStartRetryAfterFinishRejected covers the manifest-adopt path: a crash-retry of a START
-// whose run already completed must not re-execute the run, and must leave no lock behind.
-func TestStartRetryAfterFinishRejected(t *testing.T) {
+// TestStartRetryAfterFinish covers a START sent again whose run already completed: it did commit, and
+// must not re-execute the run or leave a lock behind.
+func TestStartRetryAfterFinish(t *testing.T) {
 	h := newLeaseHarness(t)
 	ctx := context.Background()
 	a := h.store("node-a", 10*time.Second)
@@ -719,8 +774,8 @@ func TestStartRetryAfterFinishRejected(t *testing.T) {
 	run := startRun(t, a, "replay-1")
 	finishRun(t, a, run)
 
-	if _, ok := errors.AsType[*AlreadyRunningError](appendStarted(a, &run)); !ok {
-		t.Fatal("expected AlreadyRunningError for a finished run's START retry")
+	if err := appendStarted(a, &run); err != nil {
+		t.Fatalf("a finished run's START sent again = %v, want it committed", err)
 	}
 
 	if _, tracked := a.ownedEpoch(run.StartVersion); tracked {
@@ -815,7 +870,7 @@ func TestStartRefusesLockOfAnotherRun(t *testing.T) {
 	}
 }
 
-// TestStartSurvivesEveryResentCreate lands every create of a START — lock, event, index,
+// TestStartSurvivesEveryResentCreate lands every create of a START — lock, event,
 // manifest — behind an error, so each re-send meets its own object. A leased start adopts its
 // own manifest's lease; an unowned one has no lease to adopt.
 func TestStartSurvivesEveryResentCreate(t *testing.T) {
@@ -825,7 +880,7 @@ func TestStartSurvivesEveryResentCreate(t *testing.T) {
 			s := h.resendingStore("node-a")
 
 			run := Run{ID: "resent-all", StartVersion: ulid.Make(), Action: "deploy", TypeName: "orderReq"}
-			h.s3.ErroredPuts = 4
+			h.s3.ErroredPuts = 3
 			start := &startRecord{Resource: []byte("{}"), Transitions: []string{"created", "done"}, Unowned: unowned}
 			if err := appendStartedWith(s, &run, start); err != nil {
 				t.Fatalf("failed to start: %v", err)
@@ -966,7 +1021,7 @@ func TestFinishDropsLease(t *testing.T) {
 	}
 }
 
-func TestCloseReleasesLeases(t *testing.T) {
+func TestCloseHandsOverRuns(t *testing.T) {
 	h := newLeaseHarness(t)
 	ctx := context.Background()
 	a := h.store("node-a", 10*time.Second)
@@ -977,8 +1032,8 @@ func TestCloseReleasesLeases(t *testing.T) {
 		t.Fatalf("failed to close store: %v", err)
 	}
 
-	if owner := mustManifest(t, b, run.StartVersion).GetOwnerNode(); owner != "" {
-		t.Fatalf("expected ownership released at close, still owned by %q", owner)
+	if record, err := b.readNode(ctx, "node-a"); err != nil || !record.live.GetFenced() {
+		t.Fatalf("expected the closed node fenced, got %v (err=%v)", record.live, err)
 	}
 
 	// Peers claim immediately instead of waiting out the lease timeout.
@@ -1343,7 +1398,7 @@ func TestSetRunningReleasesRunOnFailedWrite(t *testing.T) {
 	if owner := mustManifest(t, a, run.StartVersion).GetOwnerNode(); owner != "" {
 		t.Fatalf("expected the manifest released, still owned by %q", owner)
 	}
-	if _, err := b.claimManifest(context.Background(), run.StartVersion); err != nil {
+	if _, err := claimVersion(context.Background(), b, run.StartVersion, verdicts{}); err != nil {
 		t.Fatalf("expected a peer to claim the released run, got %v", err)
 	}
 }
@@ -1426,7 +1481,7 @@ func TestClaimReservationReplaced(t *testing.T) {
 	s := h.store("worker", time.Minute)
 	run := startRun(t, s, "replacement")
 	version := run.StartVersion
-	s.releaseLeases(t.Context())
+	releaseAll(t.Context(), s)
 
 	// Replace the reservation while the old CAS is in flight. The write can
 	// still commit, but the old caller must receive nothing to dispatch.
@@ -1440,7 +1495,7 @@ func TestClaimReservationReplaced(t *testing.T) {
 		s.advance(old, claimAbandoned)
 		next <- s.reserveClaim(version)
 	})
-	m, err := s.claimReserved(t.Context(), old, "", s.claimable)
+	m, err := s.claimReserved(t.Context(), old, "", anyStatus, verdicts{})
 	s.advance(old, claimAbandoned)
 	if m != nil || !errors.Is(err, errClaimLost) {
 		t.Fatalf("stale claim returned manifest=%v err=%v", m, err)
@@ -1454,14 +1509,14 @@ func TestClaimReservationReplaced(t *testing.T) {
 	}
 	// A late lease loss must not remove the new reservation either.
 	s.advance(old, leaseLost)
-	if _, err := s.claimReserved(t.Context(), current, "", s.claimable); err != nil {
+	if _, err := s.claimReserved(t.Context(), current, "", anyStatus, verdicts{}); err != nil {
 		t.Fatal(err)
 	}
 	if epoch, ok := s.ownedEpoch(version); !ok || epoch != 3 {
 		t.Fatalf("replacement lease epoch=%d held=%t", epoch, ok)
 	}
 	// A retry seeing the same node as owner must not bump the successor's epoch.
-	if _, err := s.claimReserved(t.Context(), old, "", s.claimable); !errors.Is(err, errClaimLost) {
+	if _, err := s.claimReserved(t.Context(), old, "", anyStatus, verdicts{}); !errors.Is(err, errClaimLost) {
 		t.Fatalf("stale retry returned %v", err)
 	}
 	if got := mustManifest(t, s, version).LeaseEpoch; got != 3 {
@@ -1476,7 +1531,7 @@ func TestDispatchLosesLeaseBeforeResponse(t *testing.T) {
 	var replaced atomic.Bool
 	replace := func() {
 		s.advance(acquisitionFor(run), leaseLost)
-		if _, err := s.claimManifest(t.Context(), run.StartVersion); err != nil {
+		if _, err := claimVersion(t.Context(), s, run.StartVersion, verdicts{}); err != nil {
 			t.Errorf("reclaim: %v", err)
 		}
 	}

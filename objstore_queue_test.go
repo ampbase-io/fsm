@@ -31,14 +31,47 @@ func (h *leaseHarness) queueStore(nodeID string, leaseTimeout time.Duration, que
 	return store
 }
 
+// tokenOf returns the acquisition that has v's slot in s, or nil.
+func tokenOf(s *objectStore, v ulid.ULID) *acquisition {
+	s.leaseMu.Lock()
+	defer s.leaseMu.Unlock()
+	return s.leases[v].token
+}
+
+// tryAdmit admits v to the queue under the slot s has for it, or one reserved for it as a claim
+// would, and which a refusal gives up.
+func tryAdmit(ctx context.Context, s *objectStore, queue string, v ulid.ULID) (bool, error) {
+	token := tokenOf(s, v)
+	if token == nil {
+		token = s.reserveClaim(v)
+	}
+	verdict, err := s.admitQueued(ctx, queue, token)
+	if verdict != admissionGranted {
+		s.advance(token, claimAbandoned)
+	}
+	return verdict == admissionGranted, err
+}
+
 func mustAdmit(t *testing.T, s *objectStore, queue string, v ulid.ULID, want bool) {
 	t.Helper()
-	got, err := s.admitQueued(context.Background(), queue, v)
+	got, err := tryAdmit(context.Background(), s, queue, v)
 	if err != nil {
-		t.Fatalf("admitQueued(%s): %v", v, err)
+		t.Fatalf("admitting %s: %v", v, err)
 	}
 	if got != want {
-		t.Fatalf("admitQueued(%s) = %v, want %v", v, got, want)
+		t.Fatalf("admitting %s: admitted=%v, want %v", v, got, want)
+	}
+}
+
+// mustLeave gives back v's admission, as a claim that lost its run does.
+func mustLeave(t *testing.T, s *objectStore, queue string, v ulid.ULID) {
+	t.Helper()
+	token := tokenOf(s, v)
+	if err := s.releaseQueued(context.Background(), queue, token); err != nil {
+		t.Fatalf("releasing %s: %v", v, err)
+	}
+	if token != nil {
+		s.advance(token, claimAbandoned)
 	}
 }
 
@@ -47,42 +80,40 @@ func mustAdmit(t *testing.T, s *objectStore, queue string, v ulid.ULID, want boo
 func TestAdmitQueuedCapacity(t *testing.T) {
 	h := newLeaseHarness(t)
 	s := h.queueStore("node-a", 30*time.Second, map[string]int{"q": 2})
-	ctx := context.Background()
 
 	v1, v2, v3 := ulid.Make(), ulid.Make(), ulid.Make()
 	mustAdmit(t, s, "q", v1, true)
 	mustAdmit(t, s, "q", v2, true)
 	mustAdmit(t, s, "q", v3, false) // full at capacity 2
 
-	if err := s.releaseQueued(ctx, "q", v1); err != nil {
-		t.Fatalf("releaseQueued: %v", err)
-	}
+	mustLeave(t, s, "q", v1)
 	mustAdmit(t, s, "q", v3, true) // the freed slot admits v3
 }
 
-// TestAdmitQueuedIdempotentAndOwnerChecked verifies that re-admitting a run this node already holds
-// is a no-op success, and that a release is owner-checked so a peer cannot free another node's slot.
-func TestAdmitQueuedIdempotentAndOwnerChecked(t *testing.T) {
+// TestAdmissionIsItsIdentity verifies a roster entry is used and removed by the admission that made
+// it alone: not by a peer's, and not by a later one of the same node, as a restarted process's is.
+func TestAdmissionIsItsIdentity(t *testing.T) {
 	h := newLeaseHarness(t)
-	a := h.queueStore("node-a", 30*time.Second, map[string]int{"q": 1})
-	b := h.queueStore("node-b", 30*time.Second, map[string]int{"q": 1})
+	a := h.queueStore("node-a", 30*time.Second, map[string]int{"q": 2})
 	ctx := context.Background()
 
 	v := ulid.Make()
 	mustAdmit(t, a, "q", v, true)
-	mustAdmit(t, a, "q", v, true) // idempotent: already ours
+	id := a.admissionOf(tokenOf(a, v))
 
-	mustAdmit(t, b, "q", v, false) // held by node-a with a live heartbeat
-	if err := b.releaseQueued(ctx, "q", v); err != nil {
-		t.Fatalf("releaseQueued: %v", err)
-	}
-
-	q, _, err := a.getQueue(ctx, "q")
-	if err != nil {
-		t.Fatalf("getQueue: %v", err)
-	}
-	if len(q.GetJobs()) != 1 || q.GetJobs()[0].GetOwnerNode() != "node-a" {
-		t.Fatalf("expected v still owned by node-a after node-b's release, got %+v", q.GetJobs())
+	for _, node := range []string{"node-b", "node-a"} {
+		other := h.queueStore(node, 30*time.Second, map[string]int{"q": 2})
+		token := other.reserveClaim(v)
+		if verdict, err := other.admitQueued(ctx, "q", token); verdict != admissionOccupied || err != nil {
+			t.Errorf("%s was admitted over the entry: %v (err=%v)", node, verdict, err)
+		}
+		if err := other.releaseQueued(ctx, "q", token); err != nil {
+			t.Fatalf("releaseQueued: %v", err)
+		}
+		q, _, err := a.getQueue(ctx, "q")
+		if err != nil || len(q.GetJobs()) != 1 || findAdmission(q, id) == nil {
+			t.Fatalf("after another %s released its own, the roster is %v (err=%v)", node, q.GetJobs(), err)
+		}
 	}
 }
 
@@ -110,9 +141,9 @@ func TestAdmitQueuedCASRetryLosesLastSlot(t *testing.T) {
 			return
 		}
 		h.s3.SetPrePut(nil) // one interposition only, so the peer's own write is not intercepted
-		switch admitted, err := peer.admitQueued(ctx, "q", ulid.Make()); {
+		switch admitted, err := tryAdmit(ctx, peer, "q", ulid.Make()); {
 		case err != nil:
-			t.Errorf("peer admitQueued: %v", err)
+			t.Errorf("peer admission: %v", err)
 		case !admitted:
 			t.Error("peer failed to take the last slot; the CAS window was not exercised")
 		}
@@ -158,28 +189,6 @@ func TestReclaimStaleJobs(t *testing.T) {
 	}
 }
 
-// TestHeartbeatQueuesReAddsMissing exercises the self-healing upsert: a run this node holds the
-// lease on but whose roster slot is missing (a takeover-race miscount) is re-added by the heartbeat.
-func TestHeartbeatQueuesReAddsMissing(t *testing.T) {
-	h := newLeaseHarness(t)
-	s := h.queueStore("node-a", 30*time.Second, map[string]int{"q": 2})
-	ctx := context.Background()
-
-	v := ulid.Make()
-	if !s.installLease(s.reserveClaim(v), 1, "q") {
-		t.Fatal("failed to install queued lease")
-	}
-	s.heartbeatQueues(ctx)
-
-	q, _, err := s.getQueue(ctx, "q")
-	if err != nil {
-		t.Fatalf("getQueue: %v", err)
-	}
-	if job := findJob(q, v); job == nil || job.GetOwnerNode() != "node-a" {
-		t.Fatalf("expected the heartbeat to re-add v for node-a, got %+v", q.GetJobs())
-	}
-}
-
 // TestAdmitQueuedUnconfiguredDefersToRoster confirms a node missing the queue from its own config
 // still honors the cluster limit: with no roster it defers (does not admit ungated, creates no
 // roster), and once a configured node seeds the roster it gates against that authoritative capacity.
@@ -203,9 +212,7 @@ func TestAdmitQueuedUnconfiguredDefersToRoster(t *testing.T) {
 	mustAdmit(t, unconfigured, "q", ulid.Make(), false) // roster full → not admitted
 
 	// Freeing the slot lets the unconfigured node admit, still within the roster's capacity.
-	if err := configured.releaseQueued(ctx, "q", v); err != nil {
-		t.Fatalf("releaseQueued: %v", err)
-	}
+	mustLeave(t, configured, "q", v)
 	mustAdmit(t, unconfigured, "q", ulid.Make(), true)
 }
 
@@ -339,7 +346,13 @@ func TestQueueSlotReclaimedAfterNodeDeath(t *testing.T) {
 // admit and claim it. It returns the Run whose lock the claim scan will surface.
 func startQueuedRun(t *testing.T, s *objectStore, id, queue string) Run {
 	t.Helper()
-	run := Run{ID: id, StartVersion: ulid.Make(), Action: "deploy", TypeName: "orderReq", Queue: queue}
+	return startQueuedChild(t, s, id, queue, ulid.ULID{})
+}
+
+// startQueuedChild is startQueuedRun for a run with a parent, when parent is not zero.
+func startQueuedChild(t *testing.T, s *objectStore, id, queue string, parent ulid.ULID) Run {
+	t.Helper()
+	run := Run{ID: id, StartVersion: ulid.Make(), Action: "deploy", TypeName: "orderReq", Queue: queue, Parent: parent}
 	_, err := s.Start(context.Background(), run, &fsmv1.StateEvent{
 		Type:         fsmv1.EventType_EVENT_TYPE_START,
 		Id:           run.ID,
@@ -376,11 +389,11 @@ func TestClaimQueuedSkipsHeldRun(t *testing.T) {
 	startQueuedRun(t, a, "app-1", "deploys")
 	e := scanOne(t, a)
 
-	if _, won := a.claimEntry(ctx, deployKey, e); !won {
+	if _, won := a.claimEntry(ctx, deployKey, e, verdicts{}); !won {
 		t.Fatal("expected node-a to win the first queued claim")
 	}
 	// A second claim of the same run on the same store falls out at reserveClaim without re-admitting.
-	if _, won := a.claimEntry(ctx, deployKey, e); won {
+	if _, won := a.claimEntry(ctx, deployKey, e, verdicts{}); won {
 		t.Fatal("expected the repeat claim of a held run to be skipped")
 	}
 
@@ -406,7 +419,7 @@ func TestClaimQueuedReleasesSlotOnLostRace(t *testing.T) {
 	e := scanOne(t, a) // a's claimable snapshot, captured before b takes the manifest
 
 	// b wins the manifest first, so a's later claimReserved loses the race.
-	if _, err := b.claimManifest(ctx, run.StartVersion); err != nil {
+	if _, err := claimVersion(ctx, b, run.StartVersion, verdicts{}); err != nil {
 		t.Fatalf("node-b claim: %v", err)
 	}
 
@@ -418,12 +431,12 @@ func TestClaimQueuedReleasesSlotOnLostRace(t *testing.T) {
 			return
 		}
 		h.s3.SetPrePut(nil)
-		b.releaseLeases(ctx)
-		if _, won := a.claimEntry(ctx, deployKey, e); won {
+		releaseAll(ctx, b)
+		if _, won := a.claimEntry(ctx, deployKey, e, verdicts{}); won {
 			t.Error("successor claimed during roster release")
 		}
 	})
-	if _, won := a.claimEntry(ctx, deployKey, e); won {
+	if _, won := a.claimEntry(ctx, deployKey, e, verdicts{}); won {
 		t.Fatal("expected node-a to lose the queued claim after b took the manifest")
 	}
 
@@ -434,7 +447,7 @@ func TestClaimQueuedReleasesSlotOnLostRace(t *testing.T) {
 	if findJob(q, run.StartVersion) != nil {
 		t.Fatalf("expected node-a's admitted slot released after losing the claim, got %+v", q.GetJobs())
 	}
-	if _, won := a.claimEntry(ctx, deployKey, e); !won {
+	if _, won := a.claimEntry(ctx, deployKey, e, verdicts{}); !won {
 		t.Fatal("successor could not claim after roster release")
 	}
 }
@@ -449,7 +462,7 @@ func TestReleaseLeaseFreesQueueSlot(t *testing.T) {
 
 	run := startQueuedRun(t, a, "app-1", "deploys")
 	entry := scanOne(t, a)
-	claimed, won := a.claimEntry(ctx, deployKey, entry)
+	claimed, won := a.claimEntry(ctx, deployKey, entry, verdicts{})
 	if !won {
 		t.Fatal("expected node-a to claim the queued run")
 	}
@@ -461,7 +474,7 @@ func TestReleaseLeaseFreesQueueSlot(t *testing.T) {
 			return
 		}
 		h.s3.SetPrePut(nil)
-		if _, won := a.claimEntry(ctx, deployKey, entry); won {
+		if _, won := a.claimEntry(ctx, deployKey, entry, verdicts{}); won {
 			t.Error("claimed before roster release completed")
 		}
 	})

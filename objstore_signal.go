@@ -2,6 +2,7 @@ package fsm
 
 import (
 	"context"
+	"fmt"
 	"slices"
 	"strings"
 
@@ -38,6 +39,11 @@ func (s *objectStore) liveRun(ctx context.Context, version ulid.ULID) (Run, erro
 // run that finished meanwhile would never deliver the signal, nor remove what was written if its
 // reap had already run, so both are deleted and the send is refused with ErrFsmNotFound.
 func (s *objectStore) recordSignal(ctx context.Context, run Run, sig *fsmv1.Signal) error {
+	if err := s.begin(); err != nil {
+		return err
+	}
+	defer s.end()
+
 	event, err := signalEvent(run, sig)
 	if err != nil {
 		return err
@@ -79,7 +85,7 @@ func (s *objectStore) withdrawSignal(ctx context.Context, eventKey, markerKey st
 
 // pendingSignalIDs returns the IDs of the run's pending signal markers, from a keys-only listing
 // of its signals/<version>/ prefix. A marker whose signal was consumed but whose delete failed is
-// listed too; the run's consumed IDs filter it.
+// listed too; the run's consumed IDs filter it. A key that is no signal's is reported and left out.
 func (s *objectStore) pendingSignalIDs(ctx context.Context, version ulid.ULID) ([]string, error) {
 	keys, err := s.listKeys(ctx, s.signalPrefix(version))
 	if err != nil {
@@ -87,7 +93,12 @@ func (s *objectStore) pendingSignalIDs(ctx context.Context, version ulid.ULID) (
 	}
 	ids := make([]string, 0, len(keys))
 	for _, key := range keys {
-		ids = append(ids, strings.TrimPrefix(key, s.signalPrefix(version)))
+		id := strings.TrimPrefix(key, s.signalPrefix(version))
+		if _, err := canonicalVersion(id); err != nil {
+			s.reportMalformedKey(ctx, key, err)
+			continue
+		}
+		ids = append(ids, id)
 	}
 	return ids, nil
 }
@@ -108,7 +119,8 @@ func (s *objectStore) unreadSignalIDs(ctx context.Context, version ulid.ULID) ([
 	}), nil
 }
 
-// signal reads one pending signal's marker.
+// signal reads one pending signal's marker, which has to be the signal its key names: a consumed
+// signal's marker is deleted by its ID.
 func (s *objectStore) signal(ctx context.Context, version ulid.ULID, id string) (*fsmv1.Signal, error) {
 	body, _, err := s.getObject(ctx, s.signalKey(version, id))
 	if err != nil {
@@ -117,6 +129,9 @@ func (s *objectStore) signal(ctx context.Context, version ulid.ULID, id string) 
 	var sig fsmv1.Signal
 	if err := proto.Unmarshal(body, &sig); err != nil {
 		return nil, err
+	}
+	if sig.GetId() != id {
+		return nil, fmt.Errorf("the marker of signal %s holds signal %q", id, sig.GetId())
 	}
 	return &sig, nil
 }

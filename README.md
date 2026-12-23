@@ -110,7 +110,7 @@ A transition's context ends for one of three reasons, and `context.Cause(ctx)` n
 |---|---|---|
 | `*fsm.CancelError` | `Manager.Cancel` was called; `Reason` carries its cause. | Stop. The run halts, skips its remaining transitions, and runs its finalizers. |
 | `fsm.ErrShutdown` | This `Manager` is shutting down. | Return promptly and record nothing; the run resumes on the next start or claim. |
-| `fsm.ErrLeaseLost` | Another node now owns the run (object storage backend only). | Return promptly and record nothing; the new owner is already running it. |
+| `fsm.ErrLeaseLost` | This node no longer owns the run (object storage backend only). | Return promptly and record nothing; another node may already be running it. |
 
 ```go
 <-ctx.Done()
@@ -246,6 +246,42 @@ A consumer that already operates an S3 client — with its own credentials, retr
 middleware — passes it as `ObjectStorageConfig.Client` and the library uses it as is; `Endpoint`
 and `Region` are then the client's. The client must address the bucket path-style.
 
+`New` reads the prefix's format record before it starts, and gives an empty prefix one. It returns
+an error matching `fsm.ErrStorageFormat` for a prefix on another storage format, one being
+converted, and one that holds objects and no record; trying again finds the same. Any other error
+from the check means storage failed, did not answer or gave an answer that cannot be used, and may
+pass. The record is the object `format` under the prefix, written once: no S3 lifecycle rule may
+expire it. v0.1.x does not read the record, and neither does v0.2.0-alpha.0, so nothing stops
+either running on a newer version's prefix: never let one share it.
+
+Each `Manager` registers its `Config.NodeID` under the prefix and renews that one record for all of
+its runs; peers take them once the record has expired and they have fenced it, or at once after a
+clean `Shutdown`. **No two live processes may share a `NodeID`** — leave it empty for one of the
+process's own. If two do, the later to start takes the id over: the earlier stops its runs, and
+from then on refuses starts with `fsm.ErrNodeSuperseded` until it is restarted under another id. A
+`Start` returns `fsm.ErrNodeUnregistered` in the moments a node declared dead takes to register
+again; it is safe to retry. Both refuse every start alike, queued ones and those over the RPC
+included, before anything is written. The RPC answers them, and a start on a `Manager` that has shut
+down, with `unavailable`, and another worker can take the same request. A cancel or a signal is
+refused alike on a `Manager` that has shut down or lost its id. The records are the objects
+under `nodes/` and `nodes-epoch`, and no S3 lifecycle rule may expire them: with `nodes-epoch` gone,
+a node whose own record is not there does not start. `fsm.object_storage.violations` counts objects
+no version of the library writes, which it leaves alone for an operator. A run whose manifest is
+one is stopped with `fsm.ErrLeaseLost` by the node executing it, and no
+node takes it until the object is repaired: until then it stays active, waits on it do not end, a
+cancel is not applied, and a run that holds its id goes on holding it.
+
+An id's finished runs, and a parent's finished children, are listed from the objects under
+`runs-by-resource/` and `runs-by-parent/`. The library never deletes them, and no S3 lifecycle rule
+may expire them. The same goes for `runs/`, where an archived run leaves a compact record of how it
+ended, and for `archive-due/` and `events/`, which the archive pass empties itself: at least one node
+must run it (`ArchiveDisabled` unset). A rule on `history/` must keep objects for longer than
+`ArchiveRetention`.
+
+`Start` refuses a run any of whose keys would exceed S3's 1,024 bytes, over its
+whole life and with the configured prefix counted, with `fsm.ErrIDTooLong`; trying again with the
+same id is refused again.
+
 A run whose persisted request no longer decodes with the registered definition cannot be
 resumed. The node that fails it releases the run and leaves it for ten lease timeouts (five
 minutes at the default) before trying again, while peers try on their own schedules; a restart
@@ -275,12 +311,46 @@ bus := natsbus.New(nc, logger, natsbus.WithSubjectPrefix("org.acme"))
 - **"Start this child unless I already did" needs more than that error.** Transitions and
   finalizers run at least once, so a parent re-enters the code that starts its children.
   `AlreadyRunningError` covers only a child still running: a finished child's id can be started
-  again, and a plain queued start stacks. Check `Runs(id)` before starting.
+  again, and a plain queued start stacks. Check `Runs(id)` before starting, without a limit:
+  `WithNewest(n)` can leave out the run you are looking for.
 
 ## Queues and exclusivity
 
 `Config.Queues` gives a queue a cluster-wide capacity, and `fsm.WithQueue(name)` starts a run
 under it: the run is persisted immediately and the claim loop admits it when the queue has room.
+
+**Capacity limits how many runs are admitted at once, and that limit is exact. A queue is not a
+mutex.** What it says of handlers executing depends on the backend.
+
+On the object storage backend an admitted run's node refreshes its place in the queue at every
+heartbeat, and a place not refreshed for `LeaseTimeout` goes to another run. No more handlers than
+the capacity execute at once as long as every node refreshes in time, the nodes' clocks agree and
+their `LeaseTimeout` is the same, and a handler returns promptly once its context has ended. A run
+can execute beside the one admitted in its place when:
+
+- its node is cut off from storage, paused, or held up by a slow claim pass for that long, though
+  its handler does nothing wrong;
+- its node has lost it and its handler has not returned: nothing refreshes its place from then on;
+- another node has a shorter `LeaseTimeout`, or a clock that runs ahead, and so gives the place away
+  early.
+
+So use a queue to limit load, not to protect data, and return on `ctx.Done()`. For one run at a time
+on a resource, use `WithExclusiveQueue` (below). That does not stop a replaced node's handler either,
+so pass `req.FencingToken()` to whatever the handler writes to and have it refuse a token with a lower
+`LeaseEpoch` for the same run. The token orders the executors of one run, not two different runs. A
+node that finds a run of its own without a place goes on executing it and asks for a new one:
+`fsm.queue.admissions.lost` and `fsm.queue.unadmitted` count these.
+
+On BoltDB, which one process owns, a run keeps its place until its handlers have returned, so capacity
+does limit how many execute.
+
+- **A delay or a run-after skips the queue,** on both backends. A run started with `WithQueue` and
+  also `WithDelayedStart` or `WithRunAfter` executes when its time comes or that run finishes, without
+  waiting for the queue's capacity or counting against it.
+- **On object storage the stored capacity is the one that counts.** `Config.Queues` sets it when the
+  queue is first used. Changing the setting later does not change it.
+- **A queue missing from `Config.Queues`** limits nothing on BoltDB, which logs a warning. On object
+  storage its runs wait until a node that has it configured has first used it.
 
 A run started with no queue holds its resource — its type, id and action — so a second start
 while it is live gets an `*AlreadyRunningError` naming it. Queued runs stack behind one another
@@ -368,10 +438,16 @@ come from the global tracer provider.
 | `fsm.transition.duration` (s) | histogram | same |
 | `fsm.object_storage.operation.duration` (s) | histogram | `fsm.storage.op`, `fsm.storage.outcome` |
 | `fsm.object_storage.cas.retries` | counter | `fsm.cas.kind` |
-| `fsm.lease.renewals` | counter | `fsm.lease.result` |
+| `fsm.object_storage.violations` | counter | `fsm.violation` (`ownership`, `lock`, `resource_entry`, `key`, `run_record`, `node_liveness`, `epoch_counter`) |
+| `fsm.lease.renewals` | counter | `fsm.lease.result` (`extended`, `lost`: the node's registration; `claimed`, `claim_lost`: a run) |
 | `fsm.queue.depth` | gauge | `fsm.queue` |
 | `fsm.queue.commits` | counter | `fsm.queue` |
-| `fsm.run.cleanup.failures` | counter | `fsm.cleanup.step` (`lock`, `cancel_sentinel`, `history`, `queue_slot`) |
+| `fsm.archive.markers` | counter | `fsm.archive.result` (`compacted`, `redundant`, `live`, `contended`, `missing`, `unknown`, `failed`) |
+| `fsm.archive.oldest_due` (s) | gauge | |
+| `fsm.queue.unadmitted` | gauge | `fsm.queue` |
+| `fsm.queue.admissions.lost` | counter | `fsm.queue` |
+| `fsm.queue.readmissions.refused` | counter | `fsm.queue` |
+| `fsm.run.cleanup.failures` | counter | `fsm.cleanup.step` (`lock`, `cancel_sentinel`, `history`, `completion_entry`, `child_link`, `queue_slot`) |
 
 A run is recorded once, when its finisher returns, by the node that finishes it. Its duration
 runs from submission through its finalizers, whether it succeeded or halted. A run resumed after a
@@ -381,6 +457,32 @@ On the object backend a run is finished once its manifest says so. What follows 
 lock and cancel sentinel, writing its history record, freeing its queue slot — cannot fail the
 run: a step that fails is logged, counted in `fsm.run.cleanup.failures`, and repaired later by the
 same passes that repair a crash at that point.
+
+The object backend's archive pass counts every marker of a finished run that is past
+`ArchiveRetention` by what it made of it. `compacted` is a run archived; `redundant` a marker that
+was no longer needed. The rest stay and are visited again: `live` and `contended` settle by
+themselves, and `missing`, `unknown` and `failed` are logged as errors. `fsm.archive.oldest_due` is how long the
+oldest marker has been due; one that keeps growing means the pass is behind, or cannot process it. A pass
+that ends before it reaches the oldest marker leaves the gauge as it was.
+
+`fsm.object_storage.violations` counts objects that break the storage protocol, each time one is
+met, and any count above zero needs an operator. `lock` is a resource lock that does not lead to its
+own run: its key or body does not parse, or the run's manifest does not decode or records another
+type, id, action or version. The library writes no such lock. The claim pass logs it at Error,
+leaves it and claims the other runs; a `Start` on that resource, and a query that reads the lock,
+fail with an error until it is corrected. `ownership` is a manifest whose owner is invalid, or that
+the node running its run, or the archive pass, finds unusable, or that the archive pass finds to be of
+another storage generation. `node_liveness` and `epoch_counter` are a record under
+`nodes/` and `nodes-epoch`.
+`resource_entry` is a finished run's entry under its resource whose key does not parse, or that
+names a run another entry already names. A query that reads it logs it at Error, leaves it and
+fails: `Runs` of that id, with or without a limit, and `WaitByID`.
+`key` is a cancel sentinel, a signal marker, or a child's link or completion entry whose key is not one
+the library writes, such as a version in lower case. It is logged at Error and left. A sentinel or a
+signal is passed over; `Children` and `ActiveChildren` of that parent fail.
+`run_record` is a finished run whose own records contradict each other, such as a history record that is
+not of the FINISH its manifest names. Each archive pass that visits the run counts it and logs it at
+Error once, and keeps the run and its marker, so `fsm.archive.oldest_due` goes on growing.
 
 A transition can run for hours, so the duration histograms carry explicit bucket advice up to
 4 h for an SDK with no View. The recommended configuration is a base-2 exponential histogram,

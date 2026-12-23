@@ -477,7 +477,7 @@ func (f *fsm) key() fsmKey {
 // resume drives every resumable run of f through resumeOne. Which runs are resumable is
 // backend-defined: a lease-coordinated backend hands out only runs this node claimed. Every
 // run is dispatched even when another fails — the claims are already this node's, and an
-// undispatched claimed run would stay heartbeat-extended but never execute.
+// undispatched claimed run would stay this live node's but never execute.
 func (m *Manager) resume(ctx context.Context, f *fsm) error {
 	resources, errs := m.resumable(ctx, f)
 	for _, resource := range resources {
@@ -637,7 +637,8 @@ func WithRunAfter(version ulid.ULID) StartOptionsFn {
 }
 
 // WithQueue will attempt to run the FSM if there is capacity in the queue, otherwise it will queue
-// the FSM to be run until capacity is available.
+// the FSM to be run until capacity is available. A run that also has WithDelayedStart or WithRunAfter
+// neither waits for the queue's capacity nor counts against it.
 func WithQueue(queue string) StartOptionsFn {
 	return func(opts *startOptions) {
 		opts.queue = queue
@@ -757,6 +758,8 @@ func (m *Manager) start[R, W any](f *fsm) func(ctx context.Context, id string, r
 			return ulid.ULID{}, err
 		}
 		request.run = startedRun
+		// A caller may start another run with the same request, which holds the last one's response.
+		request.setResponse(nil)
 
 		run(ctx, request, m, r, &runInstance{initializers: f.initializers, transitions: transitions, signals: f.signals})
 

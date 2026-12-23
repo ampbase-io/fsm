@@ -54,10 +54,11 @@ func TestObjectStoreUsesInjectedClient(t *testing.T) {
 	ctx := context.Background()
 	store, s3 := newTestObjectStore(t)
 
+	puts := s3.Puts()
 	if err := store.putIfAbsent(ctx, "fsm/injected/key", []byte("a")); err != nil {
 		t.Fatalf("write through the injected client failed: %v", err)
 	}
-	if s3.Puts() == 0 {
+	if s3.Puts() == puts {
 		t.Fatal("the write did not reach the fake through the injected client")
 	}
 }
@@ -82,10 +83,11 @@ func TestObjectStoreBuildsClientFromEndpoint(t *testing.T) {
 	}
 	t.Cleanup(func() { store.Close() })
 
+	puts := s3.Puts()
 	if err := store.putIfAbsent(ctx, "fsm/endpoint/key", []byte("a")); err != nil {
 		t.Fatalf("write through the built client failed: %v", err)
 	}
-	if s3.Puts() == 0 {
+	if s3.Puts() == puts {
 		t.Fatal("the write did not reach the fake through the built client")
 	}
 }
@@ -106,11 +108,12 @@ func TestPutIfAbsentRetriesConflict(t *testing.T) {
 	store, s3 := newTestObjectStore(t)
 	ctx := context.Background()
 
+	puts := s3.Puts()
 	s3.Conflicts = 2
 	if err := store.putIfAbsent(ctx, "fsm/test/conflict", []byte("a")); err != nil {
 		t.Fatalf("expected write to succeed after 409 retries, got %v", err)
 	}
-	if got := s3.Puts(); got != 3 {
+	if got := s3.Puts() - puts; got != 3 {
 		t.Fatalf("expected 3 put attempts (2 conflicts + success), got %d", got)
 	}
 }
@@ -167,6 +170,7 @@ func TestEventRoundTrip(t *testing.T) {
 	ctx := context.Background()
 
 	runVersion := testULID(t, 1)
+	consistent := s3.ConsistentReads()
 	var eventVersions []ulid.ULID
 	for i := range 3 {
 		ev := testULID(t, uint64(10+i))
@@ -202,7 +206,7 @@ func TestEventRoundTrip(t *testing.T) {
 	if got := s3.NonConsistentReads(); got > 0 {
 		t.Fatalf("expected all reads to set X-Tigris-Consistent, %d did not", got)
 	}
-	if s3.ConsistentReads() == 0 {
+	if s3.ConsistentReads() == consistent {
 		t.Fatal("expected consistent reads to be recorded")
 	}
 }
@@ -236,7 +240,10 @@ func TestHistoryRoundTrip(t *testing.T) {
 
 	runVersion := testULID(t, 42)
 	history := &fsmv1.HistoryEvent{
-		LastEvent: &fsmv1.StateEvent{Type: fsmv1.EventType_EVENT_TYPE_FINISH, Id: "app-1"},
+		ActiveEvent: &fsmv1.ActiveEvent{StartVersion: []byte(runVersion.String()), ResourceId: "app-1"},
+		LastEvent: &fsmv1.StateEvent{
+			Type: fsmv1.EventType_EVENT_TYPE_FINISH, Id: "app-1", RunVersion: []byte(runVersion.String()),
+		},
 	}
 
 	if err := store.writeHistory(ctx, runVersion, history); err != nil {

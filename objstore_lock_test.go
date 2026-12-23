@@ -1,0 +1,433 @@
+package fsm
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"regexp"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	fsmv1 "github.com/ampbase-io/fsm/gen/fsm/v1"
+
+	"github.com/oklog/ulid/v2"
+	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
+)
+
+// countedStore is a wired node whose metrics can be read.
+func (h *leaseHarness) countedStore(nodeID string) (*objectStore, *formatWire, *sdkmetric.ManualReader) {
+	h.t.Helper()
+	reader := sdkmetric.NewManualReader()
+	instruments, err := newInstruments(sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader)).Meter("fsm"))
+	if err != nil {
+		h.t.Fatalf("failed to create instruments: %v", err)
+	}
+	wire := newFormatWire(h.s3)
+	cfg := wire.config()
+	cfg.LeaseTimeout = 10 * time.Second
+	s, err := newObjectStore(context.Background(), slog.New(slog.DiscardHandler), instruments, cfg, nodeID, nil, map[string]int{"jobs": 4})
+	if err != nil {
+		h.t.Fatalf("failed to create object store: %v", err)
+	}
+	h.t.Cleanup(func() { s.Close() })
+	return s, wire, reader
+}
+
+func lockViolations(t *testing.T, reader *sdkmetric.ManualReader) int64 {
+	t.Helper()
+	return counterValue(t, collect(t, reader), "fsm.object_storage.violations", "fsm.violation", "lock")
+}
+
+// contradiction is a lock naming a run that is not the one its key is for.
+type contradiction struct {
+	name string
+	// lock is where the lock is, given the run it names.
+	lock func(*objectStore, Run) string
+}
+
+var contradictions = []contradiction{
+	{"another type", func(s *objectStore, run Run) string { run.TypeName = "aaa"; return s.lockKey(run) }},
+	{"another action", func(s *objectStore, run Run) string { run.Action = "aaa"; return s.lockKey(run) }},
+	{"another id", func(s *objectStore, run Run) string { run.ID = "aaa"; return s.lockKey(run) }},
+	{"the form of a queued run", func(s *objectStore, run Run) string { run.Queue = "jobs"; return s.lockKey(run) }},
+	{"another version", func(s *objectStore, run Run) string {
+		run.Queue, run.StartVersion = "jobs", ulid.Make()
+		return s.lockKey(run)
+	}},
+}
+
+// TestContradictoryLockClaimsNothing: a claim scan that meets a lock naming a run of another identity
+// claims that run once, by its own lock and for its own FSM, whichever lock is listed first. The
+// contradictory lock is reported, and left for an operator.
+func TestContradictoryLockClaimsNothing(t *testing.T) {
+	t.Parallel()
+	for _, tc := range contradictions {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			s, wire, reader := newLeaseHarness(t).countedStore("node-a")
+			ctx := context.Background()
+			run := startQueuedRun(t, s, "good-1", "") // no queue: only unowned
+			lock := tc.lock(s, run)
+			putLock(t, s, lock, run.StartVersion)
+
+			sent := len(wire.requests())
+			registered := []fsmKey{{typeName: "aaa", action: "deploy"}, {typeName: "orderReq", action: "aaa"}, deployKey}
+			claimed, err := s.claimRuns(ctx, registered)
+			if err != nil || len(claimed) != 1 || claimed[0].key != deployKey || claimed[0].resource.version != run.StartVersion {
+				t.Fatalf("claimed %v, %v; want the run once, as %v", claimed, err, deployKey)
+			}
+			if n := countRequests(wire.since(sent)); n.deletes != 0 {
+				t.Errorf("the scan deleted a lock: %q", wire.since(sent))
+			}
+			if n := lockViolations(t, reader); n != 1 {
+				t.Errorf("%d violations counted, want 1", n)
+			}
+
+			run.token = claimed[0].resource.token
+			finishRun(t, s, run)
+			if objectGone(t, s, s.runEntryKey(run.TypeName, run.ID, run.Action, run.StartVersion)) {
+				t.Error("the finished run has no entry under its own resource")
+			}
+			// The run is finished now, which is no reason to delete a lock that is not its own.
+			if _, err := s.scanLocks(ctx, s.locksPrefix()); err != nil {
+				t.Fatal(err)
+			}
+			if objectGone(t, s, lock) {
+				t.Error("the contradictory lock was deleted")
+			}
+		})
+	}
+}
+
+// TestStaleOwnerFreesNoOtherLock: a queued run's lock carries its version in its key. When its body
+// names an old run that never was, the lock is not a stale one to delete: it is the live run's.
+func TestStaleOwnerFreesNoOtherLock(t *testing.T) {
+	t.Parallel()
+	s, _, reader := newLeaseHarness(t).countedStore("node-a")
+	run := startQueuedRun(t, s, "live-1", "jobs")
+	old := testULID(t, uint64(time.Now().Add(-time.Hour).UnixMilli()))
+	ctx := context.Background()
+	_, etag, err := s.lockOwner(ctx, s.lockKey(run))
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, err := lockBody(Run{StartVersion: old})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.putIfMatch(ctx, s.lockKey(run), body, etag); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := s.scanLocks(ctx, s.locksPrefix()); err != nil {
+		t.Fatal(err)
+	}
+	if objectGone(t, s, s.lockKey(run)) {
+		t.Error("the scan deleted a live run's lock")
+	}
+	if n := lockViolations(t, reader); n != 1 {
+		t.Errorf("%d violations counted, want 1", n)
+	}
+}
+
+// TestContradictoryLockRefusesStart: a START that finds its lock naming a run of another identity
+// fails with the contradiction, whether that run is live or finished. It neither says the resource
+// is running nor takes the lock.
+func TestContradictoryLockRefusesStart(t *testing.T) {
+	t.Parallel()
+	for _, finished := range []bool{false, true} {
+		t.Run(fmt.Sprintf("finished %t", finished), func(t *testing.T) {
+			t.Parallel()
+			s, wire, reader := newLeaseHarness(t).countedStore("node-a")
+			other := startRun(t, s, "other-1")
+			if finished {
+				finishRun(t, s, other)
+			}
+			run := Run{ID: "blocked-1", StartVersion: ulid.Make(), Action: "deploy", TypeName: "orderReq"}
+			lock := s.lockKey(run)
+			putLock(t, s, lock, other.StartVersion)
+
+			sent := len(wire.requests())
+			err := appendStarted(s, &run)
+			if _, running := errors.AsType[*AlreadyRunningError](err); err == nil || running {
+				t.Errorf("START = %v, want the contradiction", err)
+			}
+			if n := countRequests(wire.since(sent)); n.puts != 1 || n.deletes != 0 {
+				t.Errorf("the refused START sent %q, want no write but its attempt at the lock", wire.since(sent))
+			}
+			if owner, _, err := s.lockOwner(context.Background(), lock); err != nil || owner != other.StartVersion {
+				t.Errorf("the lock names %v, %v; want it left as it was", owner, err)
+			}
+			if n := lockViolations(t, reader); n != 1 {
+				t.Errorf("%d violations counted, want 1", n)
+			}
+		})
+	}
+}
+
+// TestStartAdoptsNoOtherRun: a START whose version already has a manifest adopts it as its own earlier
+// attempt, and must not when that manifest is of another resource.
+func TestStartAdoptsNoOtherRun(t *testing.T) {
+	t.Parallel()
+	h := newLeaseHarness(t)
+	run := startRun(t, h.store("node-a", 10*time.Second), "first-1")
+	// The same node restarted, so the lease it finds is its own.
+	s, _, reader := h.countedStore("node-a")
+
+	other := run
+	other.ID, other.token = "second-1", nil
+	if err := appendStarted(s, &other); !errors.Is(err, errLockMismatch) {
+		t.Errorf("START = %v, want errLockMismatch", err)
+	}
+	if owns(s, run.StartVersion) {
+		t.Error("the START took the lease of another resource's run")
+	}
+	if n := lockViolations(t, reader); n != 1 {
+		t.Errorf("%d violations counted, want 1", n)
+	}
+}
+
+// TestContradictoryLockRunsNoOtherFSM: the same through a Manager, to the execution. The FSM of the
+// type a contradictory lock is filed under never runs the run it names. That type's locks are scanned
+// first, so its FSM would have the run before the run's own could.
+func TestContradictoryLockRunsNoOtherFSM(t *testing.T) {
+	h := newLeaseHarness(t)
+	s := h.store("submitter", 10*time.Second)
+	run := startQueuedRun(t, s, "good-1", "")
+	wrong := run
+	wrong.TypeName = "gadgetReq"
+	if wrong.TypeName >= run.TypeName {
+		t.Fatalf("type %s is not scanned before %s", wrong.TypeName, run.TypeName)
+	}
+	putLock(t, s, s.lockKey(wrong), run.StartVersion)
+
+	m := h.manager("worker", claimsFast)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	ran := make(chan string, 8)
+	if _, _, err := m.Register[gadgetReq, gadgetResp](run.Action).Start("created", func(context.Context, *Request[gadgetReq, gadgetResp]) (*Response[gadgetResp], error) {
+		ran <- wrong.TypeName
+		return nil, nil
+	}).End("done").Build(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := m.Register[orderReq, orderResp](run.Action).Start("created", func(context.Context, *Request[orderReq, orderResp]) (*Response[orderResp], error) {
+		ran <- run.TypeName
+		return nil, nil
+	}).End("done").Build(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Wait(ctx, run.StartVersion); err != nil {
+		t.Fatalf("Wait: %v", err)
+	}
+	if got := <-ran; got != run.TypeName || len(ran) != 0 {
+		t.Errorf("the FSM of type %q ran the run, and %d more; want only that of %q", got, len(ran), run.TypeName)
+	}
+}
+
+// TestClaimScanPassesAnUnusableLock: what will read the same again costs a claim scan that lock
+// alone, on its own type and on the ones after it, and is reported and left. The queries refuse it.
+func TestClaimScanPassesAnUnusableLock(t *testing.T) {
+	t.Parallel()
+	bad := Run{ID: "bad-1", Action: "deploy", TypeName: "orderReq", StartVersion: ulid.Make()}
+	version, err := lockBody(bad)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name           string
+		lock, manifest []byte
+	}{
+		{name: "a manifest that does not decode", lock: version, manifest: []byte{0xff}},
+		{name: "a manifest that names no run", lock: version, manifest: []byte{}},
+		{name: "a lock that names no run", lock: []byte("not a version")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			h := newLeaseHarness(t)
+			s, _, reader := h.countedStore("node-a")
+			ctx := context.Background()
+			good := startQueuedRun(t, s, "good-1", "")
+			next := Run{ID: "next-1", StartVersion: ulid.Make(), Action: "send", TypeName: "shipment"}
+			if err := appendStartedWith(s, &next, &startRecord{Resource: []byte("{}"), Transitions: []string{"created", "done"}, Unowned: true}); err != nil {
+				t.Fatal(err)
+			}
+			seed(t, h.s3, s.lockKey(bad), tc.lock)
+			if tc.manifest != nil {
+				seed(t, h.s3, s.manifestKey(bad.StartVersion), tc.manifest)
+			}
+
+			claimed, err := s.claimRuns(ctx, []fsmKey{deployKey, {typeName: "shipment", action: "send"}})
+			if err != nil || len(claimed) != 2 || claimed[0].resource.version != good.StartVersion || claimed[1].resource.version != next.StartVersion {
+				t.Errorf("claimRuns = %v, %v; want the two good runs", claimed, err)
+			}
+			if n := lockViolations(t, reader); n != 1 {
+				t.Errorf("%d violations counted, want 1", n)
+			}
+			if objectGone(t, s, s.lockKey(bad)) {
+				t.Error("the claim scan freed the resource of a run it could not read")
+			}
+			if active, err := s.ListActive(ctx); err == nil {
+				t.Errorf("ListActive = %v and no error", active)
+			}
+			if runs, err := s.ActiveRuns(ctx, bad.TypeName, bad.ID); err == nil {
+				t.Errorf("ActiveRuns = %v and no error", runs)
+			}
+		})
+	}
+}
+
+// TestClaimScanReportsStorageFailure: a manifest storage did not answer for may be fine, so the scan
+// fails, as it always has, and nothing is called a violation.
+func TestClaimScanReportsStorageFailure(t *testing.T) {
+	t.Parallel()
+	s, wire, reader := newLeaseHarness(t).countedStore("node-a")
+	run := startQueuedRun(t, s, "unread-1", "")
+	wire.refuse("GET " + s.manifestKey(run.StartVersion))
+
+	if claimed, err := s.claimRuns(context.Background(), []fsmKey{deployKey}); err == nil {
+		t.Errorf("claimRuns = %v and no error", claimed)
+	}
+	if n := lockViolations(t, reader); n != 0 {
+		t.Errorf("%d violations counted for a refused read", n)
+	}
+	wire.allow()
+	if claimed, err := s.claimRuns(context.Background(), []fsmKey{deployKey}); err != nil || len(claimed) != 1 {
+		t.Errorf("claimRuns = %v, %v once storage answers; want the run", claimed, err)
+	}
+}
+
+// TestStartChecksEveryKeyOfTheRun: a run is refused before anything is sent when any key it will ever
+// need is over storage's limit, whichever of them is the longest, and runs to its end when that one
+// is exactly at the limit.
+func TestStartChecksEveryKeyOfTheRun(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name string
+		run  Run
+		// longest is the key that meets the limit first.
+		longest func(*objectStore, Run) string
+	}{
+		{"the event", Run{TypeName: "t", Action: "a"}, func(s *objectStore, r Run) string {
+			return s.eventKey(r.ID, r.Action, r.StartVersion, r.StartVersion)
+		}},
+		{"the event of a child", Run{ID: "a-longer-id", TypeName: "t", Action: "a", Parent: ulid.Make()}, func(s *objectStore, r Run) string {
+			return s.eventKey(r.ID, r.Action, r.StartVersion, r.StartVersion)
+		}},
+		{"the completion entry of a child", Run{ID: "i", TypeName: "t", Action: "a", Parent: ulid.Make()}, func(s *objectStore, r Run) string {
+			return s.completionKey(r.Parent, r.StartVersion)
+		}},
+		{"the resource entry", Run{TypeName: "a/type/whose/name/is/longer/than/a/version", Action: "a"}, func(s *objectStore, r Run) string {
+			return s.runEntryKey(r.TypeName, r.ID, r.Action, r.StartVersion)
+		}},
+		{"the queue", Run{ID: "i", TypeName: "t", Action: "a", Queue: strings.Repeat("q", 70)}, func(s *objectStore, r Run) string {
+			return s.queueKey(r.Queue)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			h := newLeaseHarness(t)
+			run := tc.run
+			run.StartVersion = ulid.Make()
+
+			// The prefix is what takes the key to the limit, so a short name can meet it.
+			open := func(over int) (*objectStore, *formatWire) {
+				t.Helper()
+				wire := newFormatWire(h.s3)
+				cfg := wire.config()
+				cfg.Prefix = "p"
+				short := len(tc.longest(&objectStore{cfg: cfg}, run))
+				cfg.Prefix = strings.Repeat("p", 1+maxKeyBytes-short+over)
+				s, err := newObjectStore(context.Background(), slog.New(slog.DiscardHandler), testInstruments(t), cfg, "node-a", nil, map[string]int{run.Queue: 1})
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { s.Close() })
+				return s, wire
+			}
+
+			s, wire := open(1)
+			sent := len(wire.requests())
+			long := run
+			if err := appendStarted(s, &long); !errors.Is(err, ErrIDTooLong) {
+				t.Errorf("START one byte over = %v, want ErrIDTooLong", err)
+			}
+			if got := wire.since(sent); len(got) != 0 {
+				t.Errorf("the refused START sent %q", got)
+			}
+
+			s, _ = open(0)
+			if key := tc.longest(s, run); len(key) != maxKeyBytes {
+				t.Fatalf("the key is %d bytes, want the limit", len(key))
+			}
+			if err := appendStarted(s, &run); err != nil {
+				t.Fatalf("START at the limit: %v", err)
+			}
+			finishRun(t, s, run)
+			if run.Parent != (ulid.ULID{}) && objectGone(t, s, s.completionKey(run.Parent, run.StartVersion)) {
+				t.Error("the finished child has no completion entry")
+			}
+			ageRun(t, s, run.StartVersion, pastRetention)
+			s.runArchive(context.Background())
+			if !isArchived(t, s, run.StartVersion) {
+				t.Error("the finished run was not archived")
+			}
+		})
+	}
+}
+
+var (
+	versionInKey = regexp.MustCompile(`[0-9A-HJKMNP-TV-Z]{26}`)
+	dateInKey    = regexp.MustCompile(`\d{4}-\d{2}-\d{2}`)
+	stampInKey   = regexp.MustCompile(`/\d{10}/`)
+)
+
+// TestRunKeysAreEveryKeyWritten holds the list START checks to what a run writes over its life: a
+// queued child that is signaled, canceled, finished and archived.
+func TestRunKeysAreEveryKeyWritten(t *testing.T) {
+	t.Parallel()
+	s, wire, _ := newLeaseHarness(t).countedStore("node-a")
+	ctx := context.Background()
+	shape := func(key string) string {
+		key = stampInKey.ReplaceAllString(key, "/<stamp>/")
+		return dateInKey.ReplaceAllString(versionInKey.ReplaceAllString(key, "<version>"), "<date>")
+	}
+
+	sent := len(wire.requests())
+	run := startQueuedChild(t, s, "all-1", "jobs", ulid.Make())
+	claimed, won := s.claimEntry(ctx, deployKey, scanOne(t, s), verdicts{})
+	if !won {
+		t.Fatal("the run was not claimed")
+	}
+	run.token = claimed.resource.token
+	if err := s.recordSignal(ctx, run, &fsmv1.Signal{Id: ulid.Make().String(), Name: "poke"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.requestCancel(ctx, run.StartVersion, errors.New("stop")); err != nil {
+		t.Fatal(err)
+	}
+	finishRun(t, s, run)
+	ageRun(t, s, run.StartVersion, pastRetention)
+	s.runArchive(ctx)
+
+	var listed, written []string
+	for _, key := range s.runKeys(run) {
+		listed = append(listed, shape(key))
+	}
+	for _, request := range wire.since(sent) {
+		if key, put := strings.CutPrefix(request, http.MethodPut+" "); put {
+			written = append(written, shape(key))
+		}
+	}
+	for _, keys := range []*[]string{&listed, &written} {
+		slices.Sort(*keys)
+		*keys = slices.Compact(*keys)
+	}
+	if !slices.Equal(listed, written) {
+		t.Errorf("START checks\n%s\nand the run wrote\n%s", strings.Join(listed, "\n"), strings.Join(written, "\n"))
+	}
+}

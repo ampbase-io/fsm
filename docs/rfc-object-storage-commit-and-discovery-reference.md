@@ -147,7 +147,7 @@ Defects 6 and 8–10 are from reading the code, not from a reproduction.
 
 ### Lessons from the two references
 
-**The Ampbase configuration design** (immutable versions, one reference moved by a conditional
+**A versioned configuration store** (immutable versions, one reference moved by a conditional
 write). The reference move is the only commit; a pointer with two meanings is split; derived
 records are written from the commit and repaired from it; an entry leaves the tail only once its
 copy is confirmed.
@@ -225,7 +225,7 @@ and it cannot stop a binary that predates it.
 | `children/` | `<parent>/<child>` | child START, before the commit | after the completion entry is durable; or with its abort |
 | `archive-due/` | `<stamp>/<version>` | FINISH, before the flip; an abort | the archive pass |
 | `nodes/<node_id>`, `nodes-epoch` | as the liveness addendum | registration, renewal, fence | never |
-| `queues/` | as today; **each admission entry carries an admission identity** (see *Queues*) | admission, heartbeat, release | — |
+| `queues/` | as today; **each admission entry carries an admission identity** (see *Queues*), and every write raises the roster's `revision`, so its ETag never returns | admission, heartbeat, release | — |
 | `events/`, `history/`, `cancel/`, `signals/` | unchanged | unchanged | `events/` only by the archive pass |
 
 `<~version>` is the version with all 128 bits inverted, written as a ULID: an ascending listing
@@ -670,7 +670,8 @@ conditional delete of a lock, or idempotent delete of a record whose key can nev
 fencing token, so it never moves backwards and never repeats. The conversion does not change it
 on any manifest. Source validation (step 5) is fatal on a negative token and on one at the
 maximum value, which no acquisition could increment; a format 2 claim that meets a token at the
-maximum refuses the run as a protocol violation.
+maximum refuses the run as a protocol violation. It refuses one short of the maximum too, before it
+writes: the token it would take is one that no owner's write accepts.
 
 **Experimental registrations.** A bucket that ran the liveness experiment holds `nodes/` records
 and `nodes-epoch`. Source validation is fatal, before step 7, on: a `nodes/` record with no
@@ -747,7 +748,10 @@ carrying that identity. The entry's exact shape is the liveness workstream's to 
 heartbeats stay independent of node renewal.
 
 **Capacity bounds admissions, not execution.** A paused worker keeps its manifest ownership
-while a peer reclaims its stale roster entry and admits another run; both then execute. Format
+while a peer reclaims its stale roster entry and admits another run; both then execute. The same
+follows for a worker cut off from storage or whose claim pass outlasts the lease timeout, for a run
+whose lease is lost and whose handler has yet to return, and for a peer with a shorter lease timeout
+or a clock that runs ahead, since staleness is judged by the reader's. Format
 1's refresh puts a missing entry back without looking at `capacity`. Format 2 does not. A
 heartbeat renews an entry carrying its own identity and does nothing else to the roster. When
 that identity is gone, **the heartbeat creates nothing**; the holder goes back through the
@@ -757,8 +761,16 @@ ordinary admission path, under three rules:
    is still current: the slot is held by the acquisition the heartbeat started from, not
    released, deferred or replaced. The manifest is **not terminal**. And the manifest's owner
    tuple and `lease_epoch` are the ones it captured. A holder that has been superseded, or whose
-   run has finished, stops there. The local condition is checked again inside the roster CAS, on
-   every attempt, and the new identity is recorded on the acquisition before the CAS is sent.
+   run has finished, stops there. All three are checked inside the roster CAS, on every attempt and
+   after the roster is read, and the new identity is recorded on the acquisition before the CAS is
+   sent. The order has most takeovers refused: a peer adds its own admission to the roster before
+   it claims a queued run. Two change no roster between the read and the CAS: a cancel, which claims
+   a run that has not started without a slot, and a claim whose own admission was meanwhile
+   reclaimed as stale. So **once the entry may be on the roster, the holder reads its own node
+   record, and if it was fenced gives the entry back and ends its registration** (E.1), as whoever takes or cancels its run has to do
+   first. A holder fenced only after that read, or that could not read its record, is a holder that
+   has lost its lease and does not know yet: its entry goes when it has learned so and the run has
+   returned, or once stale.
    FINISH gives up the local acquisition at the flip, before its cleanup releases the roster
    entry, so a re-admission racing a FINISH either is refused inside its CAS or lands first and
    is removed by that release. It cannot recreate a finished run's admission.
@@ -770,8 +782,10 @@ ordinary admission path, under three rules:
    the run keeps executing unadmitted until a slot frees or the run ends.
 
 **Unadmitted execution is measured.** Required, per queue: a gauge of runs this node is executing
-with no admission, a counter of admissions found gone at heartbeat, and a counter of
-re-admissions refused for capacity. Without them the soft limit cannot be seen to be exceeded. A durable identity stops stale roster mutations; it cannot stop the original workflow
+with no admission it has seen on the roster (an attempt that failed or was not answered is none), a counter of admissions found gone at heartbeat, and a counter of
+re-admissions refused for capacity. Without them the soft limit
+cannot be seen to be exceeded. What a roster read shows is recorded whether or not the write that
+follows it succeeds. A durable identity stops stale roster mutations; it cannot stop the original workflow
 from running. Queue capacity is therefore a soft limit on concurrent execution, as it is today,
 and that is the documented guarantee. A hard limit would need the owner to stop at its next
 transition boundary on losing admission, which is a protocol this RFC does not adopt.

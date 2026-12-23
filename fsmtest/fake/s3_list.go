@@ -46,11 +46,12 @@ func (f *S3) list(w http.ResponseWriter, bucket string, query url.Values) {
 	result := struct {
 		XMLName               xml.Name   `xml:"ListBucketResult"`
 		Name                  string     `xml:"Name"`
+		Prefix                string     `xml:"Prefix"`
 		IsTruncated           bool       `xml:"IsTruncated"`
 		KeyCount              int        `xml:"KeyCount"`
 		NextContinuationToken string     `xml:"NextContinuationToken,omitempty"`
 		Contents              []contents `xml:"Contents"`
-	}{Name: bucket}
+	}{Name: bucket, Prefix: prefix}
 
 	// A page that may hold nothing has no last key to continue from, so it is empty and final.
 	limit := f.pageLimit(query.Get("max-keys"))
