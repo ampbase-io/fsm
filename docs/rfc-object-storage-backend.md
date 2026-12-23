@@ -280,7 +280,7 @@ Transitions SHOULD be idempotent. If a node crashes mid-transition and another n
 
 ### Brokered Queue (Distributed Queued Runs)
 
-The queued runner provides concurrency-limited execution: "only N runs of this queue can execute simultaneously." Distributing this requires a shared, consistent view of inflight count across all nodes.
+The queued runner provides concurrency-limited execution: within one process, only N runs of a queue execute at once. Across nodes, capacity bounds how many runs are *admitted*, not how many handlers are executing: a node that is paused, cut off from storage or slow to return can still be executing a run whose slot has gone to another. Distributing this requires a shared, consistent view of inflight count across all nodes.
 
 Following turbopuffer's pattern, each queue gets a single JSON file on object storage managed by a stateless broker process.
 
