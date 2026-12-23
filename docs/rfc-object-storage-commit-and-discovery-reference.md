@@ -670,7 +670,8 @@ conditional delete of a lock, or idempotent delete of a record whose key can nev
 fencing token, so it never moves backwards and never repeats. The conversion does not change it
 on any manifest. Source validation (step 5) is fatal on a negative token and on one at the
 maximum value, which no acquisition could increment; a format 2 claim that meets a token at the
-maximum refuses the run as a protocol violation.
+maximum refuses the run as a protocol violation. It refuses one short of the maximum too, before it
+writes: the token it would take is one that no owner's write accepts.
 
 **Experimental registrations.** A bucket that ran the liveness experiment holds `nodes/` records
 and `nodes-epoch`. Source validation is fatal, before step 7, on: a `nodes/` record with no

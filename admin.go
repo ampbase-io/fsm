@@ -170,6 +170,9 @@ func (s *adminServer) Cancel(ctx context.Context, req *connect.Request[fsmv1.Can
 	switch err := s.m.Cancel(ctx, version, req.Msg.GetCause()); {
 	case errors.Is(err, ErrFsmNotFound):
 		return nil, connect.NewError(connect.CodeNotFound, err)
+	case errors.Is(err, ErrNodeSuperseded), errors.Is(err, ErrShutdown):
+		// Nothing was written: another worker can take the same request.
+		return nil, connect.NewError(connect.CodeUnavailable, err)
 	case err != nil:
 		return nil, connect.NewError(connect.CodeInternal, err)
 	}
@@ -191,6 +194,9 @@ func (s *adminServer) Signal(ctx context.Context, req *connect.Request[fsmv1.Sig
 		return nil, connect.NewError(connect.CodeNotFound, err)
 	case errors.Is(err, errSignalNotDeclared), errors.Is(err, errInvalidSignal):
 		return nil, connect.NewError(connect.CodeInvalidArgument, err)
+	case errors.Is(err, ErrNodeSuperseded), errors.Is(err, ErrShutdown):
+		// Nothing was written: another worker can take the same request.
+		return nil, connect.NewError(connect.CodeUnavailable, err)
 	case err != nil:
 		return nil, connect.NewError(connect.CodeInternal, err)
 	}
