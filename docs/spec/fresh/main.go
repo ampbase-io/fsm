@@ -186,14 +186,21 @@ var (
 	fence     = regexp.MustCompile("^ {0,3}(```+|~~~+)")
 	statement = regexp.MustCompile(`^Model: unaffected (?:—|–|-) (.*)$`)
 	letter    = regexp.MustCompile(`\pL`)
+	backticks = regexp.MustCompile("`+")
 )
 
 // unaffected returns the reason a description gives for the models being unaffected, or "". A line in a
-// comment or a code block is somebody showing the form, and so is the form with nothing filled in.
+// comment or in code is somebody showing the form, and so is the form with nothing filled in.
 func unaffected(body string) string {
 	body = comment.ReplaceAllString(strings.ReplaceAll(body, "\r\n", "\n"), "")
-	open := ""
+	open := ""      // the fence of the code block the line is in
+	paragraph := "" // what comes before the line in its paragraph
 	for line := range strings.SplitSeq(body, "\n") {
+		before := paragraph
+		paragraph += line + "\n"
+		if strings.TrimSpace(line) == "" {
+			paragraph = ""
+		}
 		if m := fence.FindStringSubmatch(line); m != nil {
 			switch {
 			case open == "":
@@ -201,9 +208,10 @@ func unaffected(body string) string {
 			case strings.HasPrefix(m[1], open) && strings.Trim(line, " "+open[:1]) == "":
 				open = ""
 			}
+			paragraph = ""
 			continue
 		}
-		if open != "" {
+		if open != "" || inCode(before) {
 			continue
 		}
 		m := statement.FindStringSubmatch(strings.TrimRight(line, " \t"))
@@ -217,6 +225,20 @@ func unaffected(body string) string {
 		return reason
 	}
 	return ""
+}
+
+// inCode reports whether a text leaves an inline code span open: one ends at as many backticks as began it.
+func inCode(text string) bool {
+	open := ""
+	for _, ticks := range backticks.FindAllString(text, -1) {
+		switch open {
+		case "":
+			open = ticks
+		case ticks:
+			open = ""
+		}
+	}
+	return open != ""
 }
 
 // repo is a clone, by its directory.
