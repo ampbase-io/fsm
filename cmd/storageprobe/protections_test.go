@@ -1,6 +1,7 @@
 package main
 
 import (
+	"io"
 	"maps"
 	"net/http"
 	"slices"
@@ -560,6 +561,8 @@ func TestSummaryKeepsTheThreeFailingVerdictsApart(t *testing.T) {
 			d := &driver{
 				cfg:         settings{mode: "verify"},
 				eligibility: outcome{verdict: passes},
+				sides:       knownSides(),
+				out:         io.Discard,
 				outcomes:    []outcome{{check: "a", routed: true, verdict: passes}, {check: "b", routed: true, verdict: v}},
 			}
 			err := d.summarize()
@@ -579,6 +582,8 @@ func TestSummaryKeepsTheThreeFailingVerdictsApart(t *testing.T) {
 			d := &driver{
 				cfg:         settings{mode: "verify"},
 				eligibility: outcome{verdict: v, detail: "bent"},
+				sides:       knownSides(),
+				out:         io.Discard,
 				outcomes:    []outcome{{check: "a", routed: true, verdict: passes}},
 			}
 			err := d.summarize()

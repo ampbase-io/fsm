@@ -176,7 +176,13 @@ func testDelayedResume(t *testing.T, opts ...StartOptionsFn) {
 	second, history := finishedAndSucceeded(t, m, start, entered, first, opts...)
 	started(second)
 
-	// The Resume dispatches what it read.
+	// The Resume dispatches what it read, once the first run's goroutine is gone: a finished run is
+	// waited for before its goroutine returns, and until then its registration refuses the dispatch
+	// ahead of the store.
+	eventually(t, 10*time.Second, func() bool {
+		_, executing := m.executing(first.run.StartVersion)
+		return !executing
+	}, "the first run's goroutine never returned")
 	close(gate.proceed)
 	if err := within(t, resumed, 10*time.Second, "the resume"); err != nil {
 		t.Fatalf("resume: %v", err)
@@ -247,8 +253,8 @@ func testStaleFinishLeavesSuccessor(t *testing.T, b *backend) {
 }
 
 // TestStaleFinishReleasesItsWaiters verifies what a stale FINISH does on BoltDB with the row its
-// dispatch left behind: it records nothing and reports no error, since a finisher retries one,
-// and the row goes, so a waiter parked on it gets the outcome the run's own FINISH archived.
+// dispatch left behind: it records nothing and reports the run settled, which a finisher does not
+// retry, and the row goes, so a waiter parked on it gets the outcome the run's own FINISH archived.
 func TestStaleFinishReleasesItsWaiters(t *testing.T) {
 	t.Run("holding the id", func(t *testing.T) { testStaleFinishReleasesItsWaiters(t) })
 	// A stacking run's FINISH deleted a key of its own, so its stale FINISH finds none.
@@ -278,8 +284,8 @@ func testStaleFinishReleasesItsWaiters(t *testing.T, opts ...StartOptionsFn) {
 	waited := make(chan error, 1)
 	go func() { waited <- m.Wait(waitCtx, first.run.StartVersion) }()
 
-	if _, err := s.Append(ctx, first.run, finishEvent(first.run, "done")); err != nil {
-		t.Errorf("stale FINISH: got %v, want it to record nothing and report no error", err)
+	if _, err := s.Append(ctx, first.run, finishEvent(first.run, "done")); !errors.Is(err, errRunSettled) {
+		t.Errorf("stale FINISH: got %v, want errRunSettled", err)
 	}
 	if err := within(t, waited, 10*time.Second, "the waiter on the stale row"); err != nil {
 		t.Errorf("waiter on the stale row: %v", err)

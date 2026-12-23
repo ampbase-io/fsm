@@ -130,8 +130,9 @@ The procedure:
    anything, take both again.
 4. Run `apply`: it validates, converts every record, and stops on anything it cannot resolve.
 5. Set the new worker credentials and bucket protections. A worker key is Allow-only and holds
-   no bucket role: a `Deny` was measured not to override one. `storageprobe` must approve the
-   bucket with protections required, from two regions.
+   no bucket role: a `Deny` was measured not to override one. `storageprobe` must approve this
+   bucket, the one being activated, with protections required, from two regions, and its report
+   is kept. The two-region run on the test bucket validated that configuration only.
 6. Run `verify`: a separate, read-only check of every record in both directions, and of every
    fencing token against the inventory. Without the inventory it refuses.
 7. Activate, revoke the migration credential, start one worker, check it, start the rest.

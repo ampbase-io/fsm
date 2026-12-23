@@ -385,6 +385,10 @@ type transition struct {
 	// repeats is set for a RepeatWhile transition: the run loop iterates it until its gate
 	// answers RepeatDone.
 	repeats bool
+
+	// finishes is set for the finisher, always the last transition, on a fresh start and on a
+	// resume alike: once it returns without error the run's FINISH is recorded.
+	finishes bool
 }
 
 type TransitionFunc func(context.Context, AnyRequest) (AnyResponse, error)
@@ -473,7 +477,7 @@ func (f *fsm) key() fsmKey {
 // resume drives every resumable run of f through resumeOne. Which runs are resumable is
 // backend-defined: a lease-coordinated backend hands out only runs this node claimed. Every
 // run is dispatched even when another fails — the claims are already this node's, and an
-// undispatched claimed run would stay heartbeat-extended but never execute.
+// undispatched claimed run would stay this live node's but never execute.
 func (m *Manager) resume(ctx context.Context, f *fsm) error {
 	resources, errs := m.resumable(ctx, f)
 	for _, resource := range resources {
@@ -753,6 +757,8 @@ func (m *Manager) start[R, W any](f *fsm) func(ctx context.Context, id string, r
 			return ulid.ULID{}, err
 		}
 		request.run = startedRun
+		// A caller may start another run with the same request, which holds the last one's response.
+		request.setResponse(nil)
 
 		run(ctx, request, m, r, &runInstance{initializers: f.initializers, transitions: transitions, signals: f.signals})
 
@@ -941,18 +947,15 @@ func run(ctx context.Context, request AnyRequest, m *Manager, r runner, ri *runI
 		finalizerCtx, release := finalizerContext(ctx, runCtx)
 		defer release()
 
-		// The finisher is always the last transition, on a fresh start and on a resume alike.
-		finisher := ri.transitions.Len() - 1
-
 		iter := ri.transitions.Iterator()
 		for !iter.Done() {
-			idx, t := iter.Next()
-			if idx != finisher && request.Run().fsmErr.Err != nil {
+			_, t := iter.Next()
+			if !t.finishes && request.Run().fsmErr.Err != nil {
 				// A halted run goes straight to its finisher.
 				continue
 			}
 			transitionCtx := ctx
-			if idx == finisher {
+			if t.finishes {
 				transitionCtx = finalizerCtx
 			}
 			if !iterate(runCtx, transitionCtx, request, t, int(ri.iterations[t.name])) {
@@ -1039,6 +1042,14 @@ func execute(runCtx, ctx context.Context, req AnyRequest, t *transition, iterati
 
 	logger.DebugContext(ctx, "running transition")
 	_, err := t.impl(ctx, req)
+
+	if t.finishes && err == nil {
+		// A nil from the finisher means this execution's FINISH is the run's outcome: a store
+		// answers any other FINISH with an error (appendFinish, boltStore.record). A stop that
+		// arrived behind it, from a sweep that found the lease the FINISH ended or from a
+		// shutdown, has nothing left to stop.
+		return stepNext
+	}
 
 	if stopped(runCtx, logger) {
 		return stepStop

@@ -225,7 +225,7 @@ and it cannot stop a binary that predates it.
 | `children/` | `<parent>/<child>` | child START, before the commit | after the completion entry is durable; or with its abort |
 | `archive-due/` | `<stamp>/<version>` | FINISH, before the flip; an abort | the archive pass |
 | `nodes/<node_id>`, `nodes-epoch` | as the liveness addendum | registration, renewal, fence | never |
-| `queues/` | as today; **each admission entry carries an admission identity** (see *Queues*) | admission, heartbeat, release | — |
+| `queues/` | as today; **each admission entry carries an admission identity** (see *Queues*), and every write raises the roster's `revision`, so its ETag never returns | admission, heartbeat, release | — |
 | `events/`, `history/`, `cancel/`, `signals/` | unchanged | unchanged | `events/` only by the archive pass |
 
 `<~version>` is the version with all 128 bits inverted, written as a ULID: an ascending listing
@@ -561,7 +561,7 @@ the format, counts, an estimate of the window, and any conflict visible. `apply`
 | 6 | Resolve what step 5 reported; repeat step 5 until clean. **If anything in the source was changed** to resolve it, an administrative `settle` above all, repeat step 4 as well: a fresh recovery point and a fresh inventory, under the same identifier, replacing the earlier ones | A `settle` turns a non-terminal run terminal and adds its FINISH event. An inventory from before it would have verification reject a correct conversion, after the point of no return; a recovery point from before it would restore the conflict |
 | 7 | `verify` confirms the source still matches the inventory, record for record. Then `apply` creates `2 / MIGRATING` with the migration identifier chosen at step 4 | The source check is read-only and is the last thing before the first write; a difference sends the operator back to step 4. Conditional create. **The point of no return for format 1** |
 | 8 | `apply` converts | *Conversion* |
-| 9 | Issue format 2 worker credentials, Allow-only and with no bucket role; set bucket protections and lifecycle exclusions; `storageprobe` approves the bucket under `FSM_PROBE_PROTECTIONS=require`, one process in each of two regions | Before verification, so verification covers the bucket workers will meet |
+| 9 | Issue format 2 worker credentials, Allow-only and with no bucket role; set bucket protections and lifecycle exclusions; `storageprobe` approves the deployment bucket itself under `FSM_PROBE_PROTECTIONS=require`, one process in each of two regions, and its report is kept with the recovery point. An approval of another bucket, or of this one before its keys, key prefix, lifecycle rules or location type changed, does not carry over | Before verification, so verification covers the bucket workers will meet |
 | 10 | `verify` | Read-only, independent of the conversion |
 | 11 | The operator acknowledges the reported limitations by count | |
 | 12 | `apply` replaces the record with `2 / ACTIVE` under `If-Match` | The activation |
@@ -670,7 +670,8 @@ conditional delete of a lock, or idempotent delete of a record whose key can nev
 fencing token, so it never moves backwards and never repeats. The conversion does not change it
 on any manifest. Source validation (step 5) is fatal on a negative token and on one at the
 maximum value, which no acquisition could increment; a format 2 claim that meets a token at the
-maximum refuses the run as a protocol violation.
+maximum refuses the run as a protocol violation. It refuses one short of the maximum too, before it
+writes: the token it would take is one that no owner's write accepts.
 
 **Experimental registrations.** A bucket that ran the liveness experiment holds `nodes/` records
 and `nodes-epoch`. Source validation is fatal, before step 7, on: a `nodes/` record with no
@@ -757,8 +758,16 @@ ordinary admission path, under three rules:
    is still current: the slot is held by the acquisition the heartbeat started from, not
    released, deferred or replaced. The manifest is **not terminal**. And the manifest's owner
    tuple and `lease_epoch` are the ones it captured. A holder that has been superseded, or whose
-   run has finished, stops there. The local condition is checked again inside the roster CAS, on
-   every attempt, and the new identity is recorded on the acquisition before the CAS is sent.
+   run has finished, stops there. All three are checked inside the roster CAS, on every attempt and
+   after the roster is read, and the new identity is recorded on the acquisition before the CAS is
+   sent. The order has most takeovers refused: a peer adds its own admission to the roster before
+   it claims a queued run. Two change no roster between the read and the CAS: a cancel, which claims
+   a run that has not started without a slot, and a claim whose own admission was meanwhile
+   reclaimed as stale. So **once the entry may be on the roster, the holder reads its own node
+   record, and if it was fenced gives the entry back and ends its registration** (E.1), as whoever takes or cancels its run has to do
+   first. A holder fenced only after that read, or that could not read its record, is a holder that
+   has lost its lease and does not know yet: its entry goes when it has learned so and the run has
+   returned, or once stale.
    FINISH gives up the local acquisition at the flip, before its cleanup releases the roster
    entry, so a re-admission racing a FINISH either is refused inside its CAS or lands first and
    is removed by that release. It cannot recreate a finished run's admission.
@@ -770,8 +779,10 @@ ordinary admission path, under three rules:
    the run keeps executing unadmitted until a slot frees or the run ends.
 
 **Unadmitted execution is measured.** Required, per queue: a gauge of runs this node is executing
-with no admission, a counter of admissions found gone at heartbeat, and a counter of
-re-admissions refused for capacity. Without them the soft limit cannot be seen to be exceeded. A durable identity stops stale roster mutations; it cannot stop the original workflow
+with no admission it has seen on the roster (an attempt that failed or was not answered is none), a counter of admissions found gone at heartbeat, and a counter of
+re-admissions refused for capacity. Without them the soft limit
+cannot be seen to be exceeded. What a roster read shows is recorded whether or not the write that
+follows it succeeds. A durable identity stops stale roster mutations; it cannot stop the original workflow
 from running. Queue capacity is therefore a soft limit on concurrent execution, as it is today,
 and that is the documented guarantee. A hard limit would need the owner to stop at its next
 transition boundary on losing admission, which is a protocol this RFC does not adopt.
@@ -998,7 +1009,8 @@ that plan on paper and touches neither the addendum nor the pull request.
 - LIST behaviour across regions, key-scoped delete denial and revocation have each been measured
   from two regions once, on 2026-12-21, against a Single-region bucket made for the purpose and
   since destroyed. That validates the probe and the location type. No bucket fsm is deployed on
-  has been approved, and the probe's run against the one format 2 activates on is still owed.
+  has been approved, and the probe's run against the one format 2 activates on is still owed: the
+  two-region run validated the configuration it tested and approves no other bucket.
 - A `Deny` in a worker key's policy protects nothing where the key also holds a bucket role. A
   policy written from AWS habit reads as correct and is not; only the probe's refusals are
   evidence (see *Storage verification*).
@@ -1273,6 +1285,81 @@ refused if it leaves one out. Requests that ask what a key is allowed are sent i
 key prefix, where a correctly scoped key works: outside it a working key is refused as well, and
 would read as revoked. As controls, the worker key must write and delete beside the permanent
 prefixes, list under each of them and read each permanent key before a refused delete counts.
+
+#### The probe report
+
+Every run writes one JSON report, approved or not, to `FSM_PROBE_REPORT` or, with none given, to
+`storageprobe-<run id>.<result>.json` in the working directory, where the result is
+`approved-format-2`, `approved-deployment-only` or `not-approved`. Every run that begins leaves
+one: a run whose peer was never ready stops there, and its report is `NOT APPROVED`, refused as
+`INCONCLUSIVE`, with the peer's side unidentified. Settings the probe refuses, no bucket name, or
+an AWS configuration that cannot be loaded end it before there is a run to describe, with no
+report; so does killing the process. A run whose report cannot be written exits non-zero whatever
+it found, and nothing that reads as an approval is printed until the report is stored. The report is the record an activation keeps: it names the bucket, the
+keys by role and fingerprint, the prefix and the build, so an approval can be matched to the
+bucket and the worker key it was given for. It approves that bucket as it was during the run, with
+those keys and that prefix, and nothing else. The tests of the report run the probe against
+`fake.S3`; they show what the probe records, never what a bucket does.
+
+A report approves only when the probe on both sides was built with `go build` from one clean
+commit. `go run` records no commit, and a checkout with uncommitted changes, an untracked file
+included, records one that is not what ran; either leaves the result without a known origin, so
+the run is refused as `INCONCLUSIVE`, as it is when the two sides are different builds, name
+different buckets, key prefixes or permanent prefixes, sign with different keys in the same role,
+or carry one region label. The checks still run and are reported in full. No access key id or secret is written: each side replaces every credential it holds
+with `[redacted]` in whatever it prints, answers, writes or exits with, in every field, before it
+leaves that side, since the other cannot recognise a credential it does not hold. A side refuses
+to start when a variable it reads holds one of its credentials, naming the variable and not the
+value, or when its endpoint carries a user or password. If a field of `sides` arrives redacted all
+the same, the run is refused as `INCONCLUSIVE`, naming the field: what it said is gone, and two
+redacted fields that read alike are no match. The probe can only recognise the credentials it was
+given: any other secret put in a setting is written as it is.
+
+What a side says of itself is asked once, and describes one process. Each process of the probe
+mints a random instance id when it starts and puts it on every answer, and the driver compares
+every answer from the far side to the first. If another process answers, because the peer was
+restarted or replaced or because two machines share its address, the run is refused once as
+`INCONCLUSIVE`, naming the step it was seen in; the checks still run and are reported, and
+`replaced` records what took over, as that process describes itself. That is for the reader and
+approves nothing, and a first process that answers again does not undo it. A peer built before
+instance ids existed names no process, and its run is refused the same way. A request that got no
+answer names no process and is judged as silence, not as a replacement.
+
+Each side retrieves its credentials once, when it starts, and signs every request with those, so
+the key a report fingerprints is the key that was used. They are pinned rather than watched for a
+change because a watch would have to cover every request, and the SDK refreshes between requests
+unseen. Credentials that expire during a run are not refreshed: its requests are refused, and it
+is not approved. Start both processes with credentials that will outlast the run.
+
+A key is identified by a fingerprint: the first 16 hex digits of the SHA-256 of its access key id,
+taken from the credential the probe signs with. 64 bits is far more than it takes to tell apart
+every key that will ever be issued, and short enough to compare by eye. Nothing is derived from a
+secret. To check which worker key a report is about, recompute it from the id:
+
+```sh
+printf %s "$ACCESS_KEY_ID" | sha256sum | cut -c1-16
+```
+
+Schema `fsm.storageprobe.report/v1`. Verdicts are the printed strings: `PASS`, `FAIL`,
+`NOT-CONFIGURED`, `INCONCLUSIVE`.
+
+| Field | Meaning |
+|---|---|
+| `schema` | The report's shape. Removing or renaming a field changes it |
+| `result` | `NOT APPROVED`; `APPROVED: cross-region deployment only, not storage format 2`; or `APPROVED: storage format 2` |
+| `approves_format_2` | **The activation gate.** True only when `approves` is `storage format 2`. A script deciding on activation reads this and nothing else |
+| `approves_deployment` | Whether the bucket may be deployed across regions, on today's format or on format 2: true when there is no refusal. It does not permit activation |
+| `approves` | `nothing`; `cross-region deployment on today's storage format`; or `storage format 2`. Only the last permits activation, and only a run with `FSM_PROBE_PROTECTIONS=require` and no unproven protection can say it |
+| `refusals` | Every reason the run is not approved, one line each, naming its verdict. Empty when approved |
+| `does_not_establish` | What the report must not be read as showing, by what it approves |
+| `run` | The run: `id`; `label`, the operator's `FSM_PROBE_LABEL`, one line of at most 200 bytes; `started` and `finished`, UTC, from the driver's clock; `mode`; `rounds`; `burst`; `lead_ms`; `abort_ms`; `protections`; `key_prefix`; `permanent_prefixes`; `run_prefix`, where the probe's own objects went |
+| `sides` | The two sides, the driver first, each as it described itself: `identified`, false for a side that never did, whose region is then all that is known: its other text fields read `unknown`, and `modified`, `permanent_prefixes` and `keys` are null; `instance`, the process that said it; `region`; `bucket`; `endpoint`; `location_constraint`; `key_prefix`; `permanent_prefixes`; `revision`, `revision_time` and `modified` from the build, with `go` the toolchain; `keys`, by role (`probe`, `worker`, `revoked`), each with whether it was `given` and its fingerprint, `access_key_id_sha256_prefix` |
+| `replaced` | Empty, or the first change of the far side's process, which is also a refusal: `region`; `during`, the check or step it was seen in; `instance_before` and `instance_after`, the latter empty for a process that names none; and `replaced_by`, the process that took over, in the shape of a side, with `identified` false if it never said |
+| `location_type` | The eligibility check, in the shape of a check |
+| `checks` | Every check in the order it ran. `name`; `kind`: `verification`, `protection`, `control` (an unrouted run, which decides nothing) or `eligibility`; `counted`, whether it decides the result; `verdict` and its `meaning`; `detail`; `findings`, each with a `class` of `broken`, `misconfigured` or `unanswered`, what it is `about` and its `text`; `notes`, for a check that does not sort its observations; `controls`; `measures` |
+| `controls` | What a protection check established before trusting a refusal, each with a `name`, whether it `held` and what it `saw`. One that held is recorded too. The revocation check has none |
+| `measures` | The numbers behind a check that injects a failure: for the counter, increments sent and acknowledged per side, the highest acknowledged value, the final counter and the abort in milliseconds; for the ambiguous write, how many were interrupted, landed, were left untouched or finished first |
+| `summary` | `counted` and `uncounted`, the checks by verdict; `unproven`, each protection with no recorded pass from a side, which are also refusals |
 
 ### Benchmark acceptance
 

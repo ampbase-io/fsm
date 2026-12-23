@@ -10,7 +10,7 @@ import (
 )
 
 // The format 2 approval, by the words only it uses.
-const approvesFormat2 = "for storage format 2"
+const format2Words = "for storage format 2"
 
 // runProtections is the protection pass as a run makes it: the storage check a permanent key's
 // delete waits on, from both sides, then every protection from both.
@@ -242,12 +242,22 @@ func TestRequireApprovesNothingUnproven(t *testing.T) {
 			}
 			run(d, here, there)
 			err := d.summarize()
+			report := d.document()
+			if len(report.Summary.Unproven) > 0 && (report.ApprovesDeployment || report.Approves != approvesNothing) {
+				t.Fatalf("a report with unproven protections %q says approves_deployment=%t, approves %q", report.Summary.Unproven, report.ApprovesDeployment, report.Approves)
+			}
+			if (err == nil) != report.ApprovesDeployment {
+				t.Fatalf("the report says approves_deployment=%t and the run's error is %v", report.ApprovesDeployment, err)
+			}
 
 			if tc.check == "" {
 				if err != nil {
 					t.Fatalf("a run with nothing missing was not approved: %v", err)
 				}
-				if got := d.approval(); !strings.Contains(got, approvesFormat2) {
+				if report.Approves != approvesFormat2 || !report.ApprovesFormat2 || report.Result != resultFormat2 {
+					t.Fatalf("the report of a full run says %q, approves %q", report.Result, report.Approves)
+				}
+				if got := d.approval(); !strings.Contains(got, format2Words) {
 					t.Fatalf("the approval of a full run does not approve format 2: %s", got)
 				}
 				return
@@ -255,8 +265,11 @@ func TestRequireApprovesNothingUnproven(t *testing.T) {
 			if err == nil {
 				t.Fatalf("the run was approved: %s", d.approval())
 			}
-			if strings.Contains(err.Error(), approvesFormat2) {
+			if strings.Contains(err.Error(), format2Words) {
 				t.Fatalf("the refusal reads as an approval: %v", err)
+			}
+			if report.Approves != approvesNothing || report.ApprovesFormat2 || report.Result != resultRefused {
+				t.Fatalf("the report of a refused run says %q, approves %q", report.Result, report.Approves)
 			}
 
 			at := slices.IndexFunc(d.outcomes, func(o outcome) bool { return o.check == tc.check })

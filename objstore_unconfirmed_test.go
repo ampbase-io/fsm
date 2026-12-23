@@ -111,7 +111,7 @@ func TestUnconfirmedFinishRelinquishes(t *testing.T) {
 	b := h.store("node-b", 10*time.Second)
 
 	run := executingRun(t, a, "unconfirmed-1")
-	failManifestPut(h.s3, 1)
+	failManifestPut(h.s3)
 	err := finishWith(a, run, Abort(errors.New("not recorded")))
 	h.s3.SetPrePut(nil)
 	h.s3.SetFailPut("")
@@ -153,9 +153,9 @@ func TestUnconfirmedFinishRelinquishes(t *testing.T) {
 // the cause the FINISH carried and the append's error.
 func committedFinish(h *leaseHarness, s *objectStore, reads *manifestReads, run Run, at func(n int) (refuse bool)) (cause, err error) {
 	cause = Abort(errors.New("the original outcome"))
-	// Both the event PUT and the manifest CAS land and lose their responses. The CAS reads the
-	// manifest once before its PUT; every read after that comes after the commit.
-	h.s3.LostPuts = 2
+	// The event, the resource entry and the manifest CAS all land and lose their responses. The
+	// CAS reads the manifest once before its PUT; every read after that comes after the commit.
+	h.s3.LostPuts = 3
 	reads.arm(func(n int) bool {
 		if n == 1 {
 			return false
@@ -243,7 +243,7 @@ func TestUnconfirmedFinishFindsItCommitted(t *testing.T) {
 func executingQueuedRun(t *testing.T, s *objectStore, id, queue string) Run {
 	t.Helper()
 	run := startQueuedRun(t, s, id, queue)
-	claimed, won := s.claimEntry(context.Background(), deployKey, scanOne(t, s))
+	claimed, won := s.claimEntry(context.Background(), deployKey, scanOne(t, s), verdicts{})
 	if !won {
 		t.Fatal("expected the queued run claimed")
 	}
@@ -374,7 +374,7 @@ func TestDecidedFinishFreesRoster(t *testing.T) {
 		{
 			name: "a run given back",
 			arrange: func(_ *testing.T, h *leaseHarness, a *objectStore, _ *manifestReads, run Run) (*objectStore, Run) {
-				failManifestPut(h.s3, 1)
+				failManifestPut(h.s3)
 				return a, run
 			},
 			want: ErrLeaseLost,
@@ -387,6 +387,7 @@ func TestDecidedFinishFreesRoster(t *testing.T) {
 				}
 				return a, run
 			},
+			want:   errRunSettled,
 			waited: ErrFsmNotFound,
 		},
 	} {
@@ -494,13 +495,13 @@ func TestUnconfirmedFinishGivesUp(t *testing.T) {
 	}
 }
 
-// TestHeartbeatBeforeFinishConfirmed verifies a heartbeat that ends the lease of a run it finds
-// finished, between a FINISH's commit and its confirmation, does not cost the FINISH its
+// TestRegistrationLostBeforeFinishConfirmed verifies a registration lost, and the run's lease with
+// it, between a FINISH's commit and its confirmation, does not cost the FINISH its
 // cleanup: the winner is known by its event key, not by the slot.
-func TestHeartbeatBeforeFinishConfirmed(t *testing.T) {
+func TestRegistrationLostBeforeFinishConfirmed(t *testing.T) {
 	for _, tc := range []struct {
 		name string
-		// refuse fails the confirming read, after the heartbeat has run.
+		// refuse fails the confirming read, after the registration is lost.
 		refuse bool
 	}{
 		{name: "the CAS re-reads", refuse: false},
@@ -516,7 +517,7 @@ func TestHeartbeatBeforeFinishConfirmed(t *testing.T) {
 			observer := h.store("observer", 10*time.Second)
 
 			queued := startQueuedRun(t, s, "heartbeat-1", "deploys")
-			claimed, won := s.claimEntry(ctx, deployKey, scanOne(t, s))
+			claimed, won := s.claimEntry(ctx, deployKey, scanOne(t, s), verdicts{})
 			if !won {
 				t.Fatal("expected the queued run claimed")
 			}
@@ -537,7 +538,7 @@ func TestHeartbeatBeforeFinishConfirmed(t *testing.T) {
 				if n != 1 {
 					return false
 				}
-				s.extendLeases(ctx)
+				loseNode(t, s)
 				during = slot(s, run.StartVersion)
 				committed = mustManifest(t, observer, run.StartVersion)
 				return tc.refuse
@@ -546,7 +547,7 @@ func TestHeartbeatBeforeFinishConfirmed(t *testing.T) {
 				t.Fatalf("the committed FINISH returned %v", err)
 			}
 			if during != leaseUnwinding {
-				t.Fatalf("slot was %v after the heartbeat, want leaseUnwinding", during)
+				t.Fatalf("slot was %v after the registration was lost, want leaseUnwinding", during)
 			}
 
 			checkWon(t, s, bus, run, cause)
@@ -716,12 +717,9 @@ func TestFinishRetryInterval(t *testing.T) {
 	}
 }
 
-// TestRosterReleaseOutlivingItsCall pins a limit of today's roster format, not a rule. A slot is
-// kept through its own release call, so the node cannot admit the run again while that call
-// runs (TestReleaseLeaseFreesQueueSlot). A release request that outlives its call is not
-// covered: it lands after the node has claimed the run again, whose admission found the entry
-// present and wrote nothing, and removes the entry the new acquisition relies on. The lease is
-// still held, and the next queue heartbeat puts the entry back.
+// TestRosterReleaseOutlivingItsCall covers a release request that lands after its call has given up
+// and the node has claimed the run again. It removes the entry it was sent for: the claim made
+// while that entry stood was refused rather than let use it, and one made after has its own.
 func TestRosterReleaseOutlivingItsCall(t *testing.T) {
 	h := newLeaseHarness(t)
 	ctx := context.Background()
@@ -729,7 +727,7 @@ func TestRosterReleaseOutlivingItsCall(t *testing.T) {
 
 	run := startQueuedRun(t, a, "outlived-1", "deploys")
 	entry := scanOne(t, a)
-	claimed, won := a.claimEntry(ctx, deployKey, entry)
+	claimed, won := a.claimEntry(ctx, deployKey, entry, verdicts{})
 	if !won {
 		t.Fatal("expected node-a to claim the queued run")
 	}
@@ -761,26 +759,22 @@ func TestRosterReleaseOutlivingItsCall(t *testing.T) {
 		t.Fatalf("slot is %v after the release call returned, want leaseFree", got)
 	}
 
-	if _, won := a.claimEntry(ctx, deployKey, entry); !won {
-		t.Fatal("expected node-a to claim the run again after its release call returned")
+	if _, won := a.claimEntry(ctx, deployKey, entry, verdicts{}); won {
+		t.Fatal("node-a claimed the run on the admission being released")
 	}
 	held.Release()
 
+	var again claimedRun
 	eventually(t, 5*time.Second, func() bool {
-		q, _, err := a.getQueue(ctx, "deploys")
-		return err == nil && findJob(q, run.StartVersion) == nil
-	}, "the late roster release did not land")
-	if !owns(a, run.StartVersion) {
-		t.Fatal("the new acquisition lost its lease to the late roster release")
-	}
-
-	a.heartbeatQueues(ctx)
+		again, won = a.claimEntry(ctx, deployKey, entry, verdicts{})
+		return won
+	}, "the run was never claimed again after its late release landed")
 	q, _, err := a.getQueue(ctx, "deploys")
 	if err != nil {
 		t.Fatalf("getQueue: %v", err)
 	}
-	if findJob(q, run.StartVersion) == nil {
-		t.Error("the queue heartbeat did not restore the held run's roster entry")
+	if id := a.admissionOf(acquisitionOf(again.resource.token)); len(q.GetJobs()) != 1 || findAdmission(q, id) == nil {
+		t.Errorf("the roster is %v, want the new admission alone", q.GetJobs())
 	}
 }
 
@@ -810,7 +804,7 @@ func TestUnconfirmedFinishUnderEndedContext(t *testing.T) {
 			defer cancel()
 
 			run := executingRun(t, s, "ended-1")
-			failManifestPut(h.s3, 1)
+			failManifestPut(h.s3)
 			_, err := s.Append(ctx, run, finishEvent(run, "done"))
 			h.s3.SetPrePut(nil)
 			h.s3.SetFailPut("")

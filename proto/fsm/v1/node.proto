@@ -1,0 +1,28 @@
+syntax = "proto3";
+
+package fsm.v1;
+
+// NodeLiveness is the one record, at nodes/<node_id>, that says whether a node of the object
+// storage backend is alive. It stands for every run the node owns, and is never deleted.
+message NodeLiveness {
+  // epoch names one registration of the node id. It only grows for an id, and is never below 1.
+  int64 epoch = 1;
+
+  // expiry is Unix milliseconds. Past it a claimant may try to fence the node; it is not dead
+  // until that write lands.
+  int64 expiry = 2;
+
+  // fenced declares the node dead at this epoch, and is never cleared within one.
+  bool fenced = 3;
+
+  // registrant is the process that registered. With epoch it names one registration attempt, so a
+  // process whose write went unanswered can tell whether the record is its own. Renewing and
+  // fencing keep it. A record an operator wrote for a dead node has none.
+  bytes registrant = 4;
+}
+
+// NodeEpoch is the counter, at nodes-epoch, every registration takes its epoch from.
+message NodeEpoch {
+  // last is the highest epoch issued under the prefix.
+  int64 last = 1;
+}

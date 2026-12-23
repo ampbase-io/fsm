@@ -20,29 +20,17 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-// peerTakesOver rewrites the manifest as a peer's claim would.
-func peerTakesOver(t *testing.T, s *objectStore, version ulid.ULID) {
+// loseNode has a peer declare s's node dead, as a claim of a run whose owner's lease ran out does,
+// and s find out on its next renewal and register again. The runs s held then name a dead owner, so
+// any node may take them.
+func loseNode(t *testing.T, s *objectStore) {
 	t.Helper()
-	_, err := s.casManifest(context.Background(), version, func(m *fsmv1.RunManifest) error {
-		m.OwnerNode = "peer"
-		m.LeaseEpoch++
-		return nil
-	})
-	if err != nil {
-		t.Fatalf("failed to take the run over: %v", err)
-	}
-}
-
-// peerHandsBack rewrites the manifest as a peer's release would.
-func peerHandsBack(t *testing.T, s *objectStore, version ulid.ULID) {
-	t.Helper()
-	_, err := s.casManifest(context.Background(), version, func(m *fsmv1.RunManifest) error {
-		m.OwnerNode = ""
-		m.LeaseExpiry = 0
-		return nil
-	})
-	if err != nil {
-		t.Fatalf("failed to hand the run back: %v", err)
+	driveRenewal(s)
+	before := s.currentRegistration()
+	declareDead(t, s)
+	s.maintain(context.Background())
+	if now := s.currentRegistration(); now == nil || now == before {
+		t.Errorf("the node did not register again: %v after %v", now, before)
 	}
 }
 
@@ -157,10 +145,8 @@ func TestUnwindingRunIsNotClaimed(t *testing.T) {
 	}
 	within(t, entered, 5*time.Second, "the run's first execution")
 
-	peerTakesOver(t, s, version)
-	s.extendLeases(ctx)
+	loseNode(t, s)
 	m.cancelUnleased(s)
-	peerHandsBack(t, s, version)
 	released := mustManifest(t, s, version)
 
 	m.claimPass(ctx, s)
@@ -201,9 +187,7 @@ func TestLeaseLostBeforeStartIsNotClaimed(t *testing.T) {
 	loseLease := func() {
 		<-started
 		s := m.store.(*objectStore)
-		peerTakesOver(t, s, version)
-		s.extendLeases(ctx)
-		peerHandsBack(t, s, version)
+		loseNode(t, s)
 		released := mustManifest(t, s, version)
 
 		m.claimPass(ctx, s)
@@ -216,7 +200,7 @@ func TestLeaseLostBeforeStartIsNotClaimed(t *testing.T) {
 		cfg.ClaimInterval = time.Hour
 		cfg.Client = s3.New(cfg.Client.Options(), func(o *s3.Options) {
 			o.HTTPClient = smithyhttp.ClientDoFunc(func(req *http.Request) (*http.Response, error) {
-				if req.Method == http.MethodPut && req.Header.Get("If-Match") != "" && staged.CompareAndSwap(false, true) {
+				if req.Method == http.MethodPut && req.Header.Get("If-Match") != "" && strings.Contains(req.URL.Path, "/runs/") && staged.CompareAndSwap(false, true) {
 					loseLease()
 				}
 				return http.DefaultClient.Do(req)
@@ -346,9 +330,7 @@ func TestRefusedDispatchGivesBackItsClaim(t *testing.T) {
 	within(t, entered, 5*time.Second, "the run's first execution")
 	first, _ := m.executing(version)
 
-	peerTakesOver(t, s, version)
-	s.extendLeases(ctx)
-	peerHandsBack(t, s, version)
+	loseNode(t, s)
 	s.endExecution(first.token)
 
 	claimed, err := s.claimRuns(ctx, m.registeredKeys())
@@ -601,10 +583,8 @@ func TestUnwindingRunIsNotClaimedThroughSpanEnd(t *testing.T) {
 	}
 	within(t, entered, 5*time.Second, "the run's first execution")
 
-	peerTakesOver(t, s, version)
-	s.extendLeases(ctx)
+	loseNode(t, s)
 	m.cancelUnleased(s)
-	peerHandsBack(t, s, version)
 	released := mustManifest(t, s, version)
 
 	close(unblock)

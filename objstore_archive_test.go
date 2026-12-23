@@ -69,9 +69,6 @@ func TestArchiveReapsCompletedRun(t *testing.T) {
 	ctx := context.Background()
 
 	run := startRun(t, s, "arch-reap")
-	if err := s.writeChild(ctx, run.StartVersion, ulid.Make()); err != nil {
-		t.Fatalf("failed to write child: %v", err)
-	}
 	finishRun(t, s, run)
 	plantSentinel(t, s, run.StartVersion, "inert")
 	ageRun(t, s, run.StartVersion, pastRetention)
@@ -90,9 +87,6 @@ func TestArchiveReapsCompletedRun(t *testing.T) {
 	if keys, _ := s.listKeys(ctx, eventPrefix); len(keys) != 0 {
 		t.Fatalf("expected events deleted, %d remain", len(keys))
 	}
-	if children, _ := s.listChildren(ctx, run.StartVersion); len(children) != 0 {
-		t.Fatalf("expected children deleted, %d remain", len(children))
-	}
 	if !objectGone(t, s, s.cancelKey(run.StartVersion)) {
 		t.Fatal("expected the cancel sentinel deleted")
 	}
@@ -101,12 +95,12 @@ func TestArchiveReapsCompletedRun(t *testing.T) {
 	if _, err := s.History(ctx, run.StartVersion); err != nil {
 		t.Fatalf("history must survive archival, got %v", err)
 	}
-	runs, err := s.Runs(ctx, run.TypeName, run.ID)
+	runs, err := s.Runs(ctx, run.TypeName, run.ID, 0)
 	if err != nil {
 		t.Fatalf("Runs failed: %v", err)
 	}
 	if len(runs) != 1 || runs[0] != run.StartVersion {
-		t.Fatalf("index must survive archival, got %v", runs)
+		t.Fatalf("the resource entry must survive archival, got %v", runs)
 	}
 }
 
@@ -169,15 +163,12 @@ func TestArchiveDeletesManifestLast(t *testing.T) {
 	ctx := context.Background()
 
 	run := startRun(t, s, "arch-order")
-	if err := s.writeChild(ctx, run.StartVersion, ulid.Make()); err != nil {
-		t.Fatalf("failed to write child: %v", err)
-	}
 	finishRun(t, s, run)
 	plantSentinel(t, s, run.StartVersion, "inert")
 	ageRun(t, s, run.StartVersion, pastRetention)
 
 	// Fail the manifest delete: a reap that crashes at its last step. Its earlier deletes still
-	// ran, proving the manifest is deleted after the events, children, and cancel sentinel.
+	// ran, proving the manifest is deleted after the events and the cancel sentinel.
 	h.s3.SetFailDelete(s.manifestKey(run.StartVersion))
 	if err := s.reapRun(ctx, run.StartVersion, mustManifest(t, s, run.StartVersion)); err == nil {
 		t.Fatal("expected reapRun to fail when the manifest delete fails")
@@ -185,9 +176,6 @@ func TestArchiveDeletesManifestLast(t *testing.T) {
 
 	if keys, _ := s.listKeys(ctx, s.eventPrefix(run.ID, run.Action, run.StartVersion)); len(keys) != 0 {
 		t.Fatalf("events must be deleted before the manifest, %d remain", len(keys))
-	}
-	if children, _ := s.listChildren(ctx, run.StartVersion); len(children) != 0 {
-		t.Fatalf("children must be deleted before the manifest, %d remain", len(children))
 	}
 	if !objectGone(t, s, s.cancelKey(run.StartVersion)) {
 		t.Fatal("the cancel sentinel must be deleted before the manifest")
