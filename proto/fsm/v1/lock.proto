@@ -1,0 +1,12 @@
+syntax = "proto3";
+
+package fsm.v1;
+
+// ResourceLock is the body of a resource lock, under locks/ in the object storage backend.
+message ResourceLock {
+  // run_version is the run holding the lock, a textual ULID. A body without one is unreadable.
+  bytes run_version = 1;
+
+  // parent is that run's parent, a textual ULID, or empty.
+  bytes parent = 2;
+}

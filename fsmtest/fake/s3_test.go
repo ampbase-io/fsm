@@ -694,3 +694,36 @@ func TestHoldIsReleasedAtCleanup(t *testing.T) {
 		t.Fatal("the hold outlived the test that made it")
 	}
 }
+
+// TestMissingKey pins the fake to what Tigris and AWS S3 answer about an object that is not there: 404
+// NoSuchKey, to a read and to an update under an ETag alike, and 412 only on request. Nothing is
+// written either way.
+func TestMissingKey(t *testing.T) {
+	ctx := context.Background()
+	f := NewS3(t)
+	bucket, key, etag := f.Bucket(), "gone", `"etag"`
+	code := func(err error) string {
+		apiErr, ok := errors.AsType[smithy.APIError](err)
+		if !ok {
+			t.Fatalf("got %v, want an answer from storage", err)
+		}
+		return apiErr.ErrorCode()
+	}
+	update := func() error {
+		_, err := f.Client().PutObject(ctx, &s3.PutObjectInput{Bucket: &bucket, Key: &key, Body: strings.NewReader("x"), IfMatch: &etag})
+		return err
+	}
+	if _, err := f.Client().GetObject(ctx, &s3.GetObjectInput{Bucket: &bucket, Key: &key}); code(err) != "NoSuchKey" {
+		t.Errorf("a read answered %v, want NoSuchKey", err)
+	}
+	if err := update(); code(err) != "NoSuchKey" || status(err) != http.StatusNotFound {
+		t.Errorf("an update answered %v, want 404 NoSuchKey", err)
+	}
+	f.MissingFailsPrecondition = true
+	if err := update(); status(err) != http.StatusPreconditionFailed {
+		t.Errorf("an update answered %v, want 412", err)
+	}
+	if _, err := f.Client().GetObject(ctx, &s3.GetObjectInput{Bucket: &bucket, Key: &key}); err == nil {
+		t.Error("a refused update wrote the object")
+	}
+}
