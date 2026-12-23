@@ -62,7 +62,7 @@ configurations of its own:
 |---|---|---|---|---|---|---|---|
 | `resume-recorded` | 2 | the second, twice | 3 | 2 | | 395,597 | 10 s |
 | `resume-refused` | 2 | the second, twice | 3 | 1 | storage refuses the COMPLETE of the first for good | 3,947 | 1 s |
-| `resume-late` | 2 | the second, twice | 3 | 2 | storage may refuse a COMPLETE that is sent again | 1,114,638 | 22 s |
+| `resume-late` | 2 | the second, twice | 3 | 2 | storage may refuse a COMPLETE that is sent again | 1,809,745 | 37 s |
 
 **The rule does what it is for, within those bounds.** Everything in the table above holds with it, and so do three more:
 
@@ -79,8 +79,10 @@ the same refusal: nothing in the rule ends that.
 
 **The CANCEL's own write has to ask whether the COMPLETE it stands in for was taken in after all.** An attempt that was
 not answered may have been, and may yet be. If so the transition is recorded, no CANCEL is written, and the run goes on.
-To ask once, when the refusal arrives, is not enough (`asks-only-once`). #143 at 340abf8 does not ask
-(`refusal-is-final`).
+To ask once, when the refusal arrives, is not enough (`asks-only-once`). #143 does both since 7d460e4, and before it did
+neither (`refusal-is-final`).
+A response that does not encode, and a failure that ends the retries, are a body that halts here, as they are recorded.
+
 **`events/` may still hold a COMPLETE twice.**
 
 When the rule is merged, `UntilRecorded` becomes what the code does, `unconfirmed-complete` goes, and the section above

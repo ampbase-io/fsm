@@ -204,7 +204,7 @@ MayRecord(e) ==
 (* The manifest names this event already, by an append that was not answered. *)
 IsLatest(e) == UntilRecorded /\ applied # <<>> /\ applied[Len(applied)] = EventOf(e)
 
-(* The CANCEL's own write finds that the COMPLETE it stands in for was taken in after all. *)
+(* The CANCEL's own write finds that the COMPLETE it stands in for was taken in after all (errReplacedRecorded). *)
 CompleteWasRecorded(e) ==
     /\ UntilRecorded /\ RetryRefused
     /\ applied # <<>> /\ applied[Len(applied)] = Event("COMPLETE", e, exec[e].place)
@@ -273,13 +273,14 @@ Tried(e) ==
     \/ \E w \in flying : w.event = EventOf(e) /\ "refusal-is-final" \notin Broken
     \/ IsLatest(e)
 
+(* A refusal stands only once a read of the manifest does not find the event there (confirmRefusal). *)
 RetryIsRefused(e) ==
     /\ UntilRecorded /\ RetryRefused
     /\ exec[e].at = "record"
     /\ exec[e].halt = None
     /\ Tried(e)
     /\ exec' = [exec EXCEPT ![e] =
-         IF IsLatest(e) /\ "refusal-is-final" \notin Broken THEN Onward(e)
+         IF IsLatest(e) /\ Ours(e) /\ "refusal-is-final" \notin Broken THEN Onward(e)
          ELSE [@ EXCEPT !.at = "event", !.halt = [t |-> exec[e].place.t, by |-> e]]]
     /\ UNCHANGED <<manifest, events, flying, unanswered, applied, dropped, ran, wrong>>
 
@@ -295,7 +296,7 @@ FoundCompleted(e) ==
 GiveUp(e) ==
     /\ UntilRecorded
     /\ exec[e].at = "event"
-    /\ exec[e].place.t \in TooLarge
+    /\ exec[e].place.t \in TooLarge \/ RetryRefused
     /\ exec[e].halt # None
     /\ manifest' = IF Ours(e) THEN [manifest EXCEPT !.owner = 0, !.writes = @ + 1] ELSE manifest
     /\ At(e, "stopped")
