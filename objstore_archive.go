@@ -377,7 +377,7 @@ func compactRecord(m *fsmv1.RunManifest) *fsmv1.RunManifest {
 // is left to tell what the pass deletes next. Every field of it is held to the manifest or to the
 // FINISH event. When a finish that crashed after the manifest flip left it missing, one is written as
 // that finish would have, from those two. Only when storage says that event does not exist is it built
-// from the manifest alone, and says so (reconstructed). An error leaves the run whole for a later pass:
+// from the manifest alone, and says so (HISTORY_ORIGIN_MANIFEST). An error leaves the run whole for a later pass:
 // storage failed, or what is stored of the run contradicts itself, which is never written over.
 func (s *objectStore) ensureHistory(ctx context.Context, version ulid.ULID, manifest *fsmv1.RunManifest) error {
 	history, err := s.readHistoryOf(ctx, version, manifest)
@@ -476,7 +476,7 @@ func (s *objectStore) reconstructHistory(ctx context.Context, version ulid.ULID,
 		return err
 	}
 	history := historyFromManifest(manifest, reconstructedFinish(manifest))
-	history.Reconstructed = true
+	history.Origin = fsmv1.HistoryOrigin_HISTORY_ORIGIN_MANIFEST
 
 	switch err := s.createHistory(ctx, version, history); {
 	case errors.Is(err, errPreconditionFailed):

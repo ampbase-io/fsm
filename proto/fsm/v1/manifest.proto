@@ -114,8 +114,9 @@ message RunManifest {
   // the archive loop finds the run by. Set once, by the CAS that makes the manifest terminal.
   int64 completion_stamp = 34;
 
-  // final_state is the state the run's FINISH recorded, for a history record rebuilt without that
-  // event. It cannot be worked out: a run canceled before it began ends in a state of the library's
-  // naming, which an FSM may also have given a transition.
+  // final_state is the name of the state the run's FINISH recorded, a transition's own as in
+  // StateEvent.state, for a history record rebuilt without that event. It cannot be worked out: a run
+  // canceled before it began ends in a state of the library's naming, which an FSM may also have given
+  // a transition.
   string final_state = 36;
 }

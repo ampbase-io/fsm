@@ -57,7 +57,7 @@ func TestReconstructedHistoryIsTheRecordLost(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		want.Reconstructed = true
+		want.Origin = fsmv1.HistoryOrigin_HISTORY_ORIGIN_MANIFEST
 		want.LastEvent.DiscardedSignals = nil
 		if !proto.Equal(got, want) {
 			t.Errorf("rebuilt\n%v\nwant\n%v", got, want)
@@ -176,8 +176,8 @@ func TestHistoryUnavailable(t *testing.T) {
 
 	ageRun(t, s, run.StartVersion, pastRetention)
 	s.runArchive(ctx)
-	if resp, err := admin.History(ctx, request); err != nil || !resp.Msg.GetReconstructed() {
-		t.Errorf("after the pass the RPC answered %v, %v; want a record marked reconstructed", resp, err)
+	if resp, err := admin.History(ctx, request); err != nil || resp.Msg.GetOrigin() != fsmv1.HistoryOrigin_HISTORY_ORIGIN_MANIFEST {
+		t.Errorf("after the pass the RPC answered %v, %v; want a record rebuilt from the manifest", resp, err)
 	}
 
 	// The compact record outlives the history rule, and then there is no record to wait for.
@@ -222,7 +222,7 @@ func TestReconstructsOnlyWhatIsAbsent(t *testing.T) {
 			if result, err := visit(s, marker); result != archiveCompacted || err != nil {
 				t.Fatalf("the next pass made %q of the marker, %v; want %q", result, err, archiveCompacted)
 			}
-			if he, err := s.readHistory(context.Background(), run.StartVersion); err != nil || he.GetReconstructed() {
+			if he, err := s.readHistory(context.Background(), run.StartVersion); err != nil || he.GetOrigin() != fsmv1.HistoryOrigin_HISTORY_ORIGIN_UNSPECIFIED {
 				t.Errorf("history = %v, %v; want the whole record", he, err)
 			}
 		})
@@ -251,7 +251,7 @@ func TestReconstructionYieldsToARecord(t *testing.T) {
 	if result, err := visit(s, marker); result != archiveContended || err != nil {
 		t.Fatalf("the pass made %q of the marker, %v; want %q", result, err, archiveContended)
 	}
-	if he, err := s.readHistory(ctx, run.StartVersion); err != nil || he.GetReconstructed() {
+	if he, err := s.readHistory(ctx, run.StartVersion); err != nil || he.GetOrigin() != fsmv1.HistoryOrigin_HISTORY_ORIGIN_UNSPECIFIED {
 		t.Errorf("history = %v, %v; want the peer's record", he, err)
 	}
 }
@@ -414,8 +414,33 @@ func TestReconstructionYieldsToAPassUnderWay(t *testing.T) {
 	if result, err := visit(s, markerOf(t, s, run.StartVersion)); result != archiveCompacted || err != nil {
 		t.Fatalf("the pass made %q of the marker, %v; want %q", result, err, archiveCompacted)
 	}
-	if he, err := s.readHistory(ctx, run.StartVersion); err != nil || he.GetReconstructed() {
+	if he, err := s.readHistory(ctx, run.StartVersion); err != nil || he.GetOrigin() != fsmv1.HistoryOrigin_HISTORY_ORIGIN_UNSPECIFIED {
 		t.Errorf("history = %v, %v; want the peer's record", he, err)
+	}
+}
+
+// TestArchiveRefusesARecordOfAnotherOrigin: while the FINISH event is there, a record that says it was
+// written from anything else is not the run's, even if it holds that event and even if this version does
+// not know what it was written from.
+func TestArchiveRefusesARecordOfAnotherOrigin(t *testing.T) {
+	t.Parallel()
+	for name, origin := range map[string]fsmv1.HistoryOrigin{
+		"the manifest": fsmv1.HistoryOrigin_HISTORY_ORIGIN_MANIFEST,
+		"unknown":      99,
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			s := newLeaseHarness(t).store("node-a", time.Minute)
+			run := dueRun(t, s, "due", time.Hour)
+			history, err := s.readHistory(context.Background(), run.StartVersion)
+			if err != nil {
+				t.Fatal(err)
+			}
+			history.Origin = origin
+			storeHistory(t, s, run.StartVersion, history)
+
+			assertWhole(t, s, run, markerOf(t, s, run.StartVersion), 3)
+		})
 	}
 }
 
@@ -686,7 +711,7 @@ func TestReconstructionOutlivesTheRegistration(t *testing.T) {
 					if !isArchived(t, h.peer, run.StartVersion) {
 						t.Errorf("%s was not archived", run.ID)
 					}
-					if record, err := h.peer.History(ctx, run.StartVersion); err != nil || !record.GetReconstructed() {
+					if record, err := h.peer.History(ctx, run.StartVersion); err != nil || record.GetOrigin() != fsmv1.HistoryOrigin_HISTORY_ORIGIN_MANIFEST {
 						t.Errorf("history of %s = %v, %v; want one rebuilt from the manifest", run.ID, record, err)
 					}
 				}

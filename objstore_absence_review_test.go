@@ -39,7 +39,7 @@ func TestReview116UnknownLock(t *testing.T) {
 			result, err := visit(s, marker)
 			if err == nil || isArchived(t, s, v) || objectGone(t, s, marker) {
 				he, readErr := s.History(ctx, v)
-				t.Errorf("result %s err %v marker gone %v history err %v reconstructed %t parent %q want %s", result, err, objectGone(t, s, marker), readErr, he.GetReconstructed(), he.GetActiveEvent().GetOptions().GetParent(), run.Parent)
+				t.Errorf("result %s err %v marker gone %v history err %v reconstructed %t parent %q want %s", result, err, objectGone(t, s, marker), readErr, he.GetOrigin() == fsmv1.HistoryOrigin_HISTORY_ORIGIN_MANIFEST, he.GetActiveEvent().GetOptions().GetParent(), run.Parent)
 			}
 		})
 	}

@@ -468,8 +468,8 @@ that ends before it reaches the oldest marker leaves the gauge as it was.
 
 A finished run that lost both its history record and its FINISH event answers `History` with
 `fsm.ErrHistoryUnavailable` (`FailedPrecondition` over the RPC); `Wait` and `RunResult` still answer.
-Once the run is past `ArchiveRetention` the pass rebuilds the record from the manifest, marks it
-`reconstructed`, and counts it in `fsm.archive.reconstructed`. How the run ended, and its response,
+Once the run is past `ArchiveRetention` the pass rebuilds the record from the manifest, gives it
+the origin `HISTORY_ORIGIN_MANIFEST`, and counts it in `fsm.archive.reconstructed`. How the run ended, and its response,
 are exact in it; the list of signals the run left unread is lost. Nothing in the library loses an
 event early, so a count here points at a lifecycle rule or a delete from outside.
 
