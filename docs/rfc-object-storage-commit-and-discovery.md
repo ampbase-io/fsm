@@ -4,9 +4,9 @@
 |---------------|--------------------------------------------------------------------------|
 |**Created**    |2026-12-19                                                                |
 |**Revision**   |8, condensed                                                              |
-|**Status**     |Draft, for review. Rows 1 to 3 of the plan are merged                      |
+|**Status**     |Draft, for review. Rows 1 to 5b, 7 and 8 of the plan are merged            |
 |**Owner**      |JP                                                                        |
-|**Baseline**   |`main` at `6435a1a`. #54, #59 and #64 are open and are not baseline       |
+|**Baseline**   |`main` at `85f3e1f`. Open pull requests are not baseline                    |
 |**Detail**     |[Reference](rfc-object-storage-commit-and-discovery-reference.md): every table, case, test and cost figure|
 
 This is the whole proposal at reading length. Each section ends with the name of the reference
@@ -19,8 +19,8 @@ development generation until the release. The model and the offline migration ar
 
 ## Overview
 
-Today a run's index marker and parent link are written *before* the manifest that commits the
-run. When a START fails partway, those records describe a run that never existed, and every
+On format 1, which v0.1.x runs, a run's index marker and parent link are written *before* the
+manifest that commits the run. When a START fails partway, those records describe a run that never existed, and every
 query has to either trust them or read one object per run in history to check.
 
 This RFC defines **storage format 2**, which fixes that by making one object decide whether a
@@ -79,7 +79,7 @@ What stays in storage:
 
 ### What callers see
 
-| | Today | Format 2 |
+| | Format 1 | Format 2 |
 |---|---|---|
 | `Runs(id)`, `Children` | can include failed starts | only runs that exist; optional "newest n" |
 | `WaitByID(id)` | can return a failed start; slower as history grows | a real run; cost does not grow |
@@ -95,7 +95,7 @@ twice. Preventing that needs an idempotency key, which is a separate proposal.
 
 ### What it costs
 
-| | `main` | Format 2 |
+| | Format 1 | Format 2 |
 |---|---|---|
 | START | 4 writes, 4 round trips | 3 writes, 3 round trips |
 | FINISH | 3 writes | 5 writes, same round trips |
@@ -154,7 +154,7 @@ Add the stop, the backup and the start. The number of records is bounded by your
 lifecycle rule; `inspect` reports it.
 
 **Effect on node liveness:** its mixed-version rollout, sentinel value and rollback preflight
-are no longer needed. #64 would be reworked by its owner onto the single representation.
+are no longer needed. #64 was closed, and #104 built the single representation instead.
 
 *Reference: Migration (Procedure, Quiescence, Conversion, Queues, Verification, Recovery
 boundaries, Node liveness).*
@@ -209,23 +209,23 @@ Risks that remain and are accepted or need a decision:
 
 ## Implementation Plan
 
-Each row is one or more pull requests, separate from the others. As of 2026-12-22, rows 1 to 3 are
-merged and row 4 is in review.
+Each row is one or more pull requests, separate from the others. As of 2026-12-23, rows 1 to 5b, 7
+and 8 are merged, and rows 6 and 9 are in review.
 
 | # | Row | State |
 |---|---|---|
 | 1 | Storage probe checks for LIST, delete denial, revocation | Merged: #73, #84. A small fix, #87, is open |
 | 2 | Local execution identity (with the liveness workstream) | Merged: #71, #75 |
 | 3 | FINISH outcome and recovery | Merged: #72 (design note), #80, #81, #83, #85, #86, #88, #89 |
-| 4 | The format record | In review: #91 (design note), #92 |
-| 5 | Node-epoch ownership (liveness workstream) | |
-| 5b | Durable queue admission identity (liveness workstream) | |
-| 6 | Permanent occupation and START arbitration | |
-| 7 | Committed discovery | |
-| 8 | Bounded `Runs` | |
-| 9 | Archive | |
+| 4 | The format record | Merged: #91 (design note), #92 |
+| 5 | Node-epoch ownership (liveness workstream) | Merged: #104, without the rule for format 1 locks. A follow-up, #121, is in review |
+| 5b | Durable queue admission identity (liveness workstream) | Merged: #110 |
+| 6 | Permanent occupation and START arbitration | In review: #122 (design note), #124, #125 |
+| 7 | Committed discovery | Merged: #96. A follow-up, #126, is in review |
+| 8 | Bounded `Runs` | Merged: #105 |
+| 9 | Archive | Merged in preparation: #97, #103, #117, #120. In review: #111, #116 |
 | 10 | Administrative `settle` (`release` accepted, may be left out) | |
-| 11 | Migration tool, verification, runbook | |
+| 11 | Migration tool, verification, runbook. Must leave no format 1 lock behind | |
 | 12 | Release: the format 2 generation becomes 2. Approved jointly | |
 
 **Two lines.** v0.1.0 was cut from `main` with rows 1 to 3 in it, except #84. v0.1.0 is what
@@ -233,9 +233,12 @@ anyone with data on object storage runs until the migration tool exists. `releas
 for fixes to it; no further release is planned. `main` is format 2 under construction.
 
 **One store, changed in place.** From row 4 on, `main` refuses a format 1 bucket. Until the
-release its format record carries a development generation, counted from 1001 and raised by every
-change to what is stored, so two builds with different layouts refuse each other's buckets. 2 is
-reserved for the release. A development bucket is thrown away, never converted.
+release its format record carries a development generation, counted from 1001 and changed by every
+change to what is stored, so two builds with different layouts refuse each other's buckets. JP's rule:
+"Assign generations in merge order, never reusing a generation previously assigned to a different
+storage layout, including unmerged branches."
+`main` is at 1013, and the next unused
+number is 1017. 2 is reserved for the release. A development bucket is thrown away, never converted.
 
 **The two lines never share a prefix.** `main` refuses a v0.1.x store. v0.1.0 does not read the
 record, and a check for it is deferred to the design of the cutover (#102, a parked draft).
@@ -258,7 +261,7 @@ Accepted on 2026-12-21, from revision 7: fencing tokens preserved through conver
 incremented only by an acquisition; a durable queue admission identity as its own row, with
 execution capacity a soft limit and unadmitted execution measured; an independent source
 inventory required for verification, checked in both directions; a narrow recovery rule for late
-format 1 locks; the shared lock, manifest and roster schema reviewed jointly before START
+format 1 locks (not built; see below); the shared lock, manifest and roster schema reviewed jointly before START
 arbitration; joint approval of activation.
 
 Decided on 2026-12-22: v0.1.0 is released first, and format 2 is then built in place on `main`; a
@@ -267,7 +270,16 @@ record after a listing that is not empty; a deadline on the start-up check; an e
 `ErrStorageFormat`; a format record that is empty or does not parse is an error that may pass, not
 a permanent refusal.
 
-Deferred on 2026-12-22: a check in v0.1 for the format record. No v0.1.1 is planned; #102 is parked
-as a draft until the migration tool is designed.
+Also decided on 2026-12-22 and 23: how generations are numbered; the fields the abort and compact
+records keep; what a START that failed answers, and that it gives up its version at once; a halted
+run's result is its last recorded response; a node that cannot renew stops its own runs; the list of
+signals a run left unread stays best effort. *Reference: Decided on 2026-12-22 and 23.*
 
-Open: whether Tigris answers a listing with every field the start-up check requires.
+Deferred on 2026-12-22: a check in v0.1 for the format record. Work on v0.1.x has stopped and no
+v0.1.1 is planned; #102 is parked as a draft until the migration tool is designed.
+
+Answered on 2026-12-22: Tigris answers a listing with every field the start-up check requires, as
+measured on one bucket (#118, in review).
+
+Open: what happens to a format 1 lock that lands after activation, now that the rule for it is not
+built; and how storage pages over delete markers.
