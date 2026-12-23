@@ -5,7 +5,8 @@ resource. TLC tries every order in which the storage requests of a few nodes can
 unanswered, and checks that the rules below hold in each.
 
 `queue.tla` extends it with queue admission. **`queue.md` is its README**: its bounds, results and properties, and
-what it leaves out. All but *Running it* below is about `fsm.tla`.
+what it leaves out. `resume.tla` is a model of its own, of a run's progress and what a taker resumes, and
+`resume.md` is its README. All but *Running it* below is about `fsm.tla`.
 
 They find a protocol that is wrong however it is coded. They do not check the code: that is what the tests are
 for, and nothing here notices when the two differ but a person. See *Keeping it in step*.
@@ -18,6 +19,7 @@ have, which is checked too.
 ```
 docs/spec/check.sh               # what a pull request runs: the small configurations and every broken rule
 docs/spec/check.sh queue-node    # one configuration of the queue; queue.md has the others
+docs/spec/check.sh resume        # all that a pull request runs of one model: fsm, queue or resume
 docs/spec/check.sh two-writes    # one configuration; so for one-restart and wide, which no job runs yet
 docs/spec/check.sh second-claim  # one broken rule, and the states that show it
 ```
@@ -166,7 +168,7 @@ another way:
 | STARTs that leave the run unowned | The model reaches an unowned run by a release |
 | A START's event and link, and an abort's marker | What a stopped START leaves behind (#124, #125) |
 | Unanswered writes of `nodes/<node>`, and the epoch counter | A registration, a fence or a renewal that lands late, and a counter that is lost. An epoch is always the record's and one more |
-| Transitions between START and FINISH | A FINISH stands for every write an owner makes |
+| Transitions between START and FINISH | `resume.tla` has them. A FINISH stands for every write an owner makes |
 | Two processes with one node id | `queue.tla` has a little of it. `ErrNodeSuperseded`, after which a node registers no more. One that was fenced, or whose registration lapsed, may register again, and does in the model |
 | Records that contradict each other | The refusals of `ensureHistory`, `checkParent` and `checkLeftEvents`, which keep a run whole |
 | The format record, and other generations | `openFormat` |

@@ -1,6 +1,6 @@
 # The broken rules, step by step
 
-Each rule below is broken on purpose (`Broken` in `fsm.tla` and `queue.tla`), and TLC has to find the property named beside it
+Each rule below is broken on purpose (`Broken` in the model), and TLC has to find the property named beside it
 broken, **by exactly these steps**: `check.sh` compares them, and a rule that is found by any others fails. So
 a model that comes to allow a shorter way, through something the code cannot do, is caught here.
 
@@ -685,3 +685,219 @@ for ever, and refuses its own run too. The steps go round: from state 7, the las
 | `Reserve n1 v1` | `claimQueued`, `reserveClaim` | n1 asks again |
 | `Refused n1 v1` | `admit` | n1 is refused: another entry of the run is there |
 | `back to state 7` |  | the one after that `Reserve`. State 1 is the empty bucket |
+
+# Resume after a crash
+
+Of `resume.tla`, which `resume.md` describes. `Claim 2` begins execution 2, at lease epoch 2. The other steps name
+their execution first, and then the transition and the index of its iteration. A run has the one or two
+transitions that the steps name, and T1 is repeated only where a step says so.
+
+## complete-without-if-match: RecordOnlyGrows
+
+The COMPLETE is written without its `If-Match`. One that storage was slow with arrives after a takeover, and
+puts the manifest back as its sender read it: the owner, the lease epoch and all.
+
+| Step | In the code | |
+|---|---|---|
+| `Claim 1` | `claimReserved`, `resumeOne` | execution 1 begins |
+| `Body 1 1 0` | `execute` | execution 1 runs T1 |
+| `PutEvent 1 1 0` | `appendMidRun`, its PUT | its event is written |
+| `RecordUnanswered 1 1 0` | `appendMidRun`, the CAS | the write is sent, and is slow |
+| `Claim 2` | `claimReserved`, `resumeOne` | another node takes the run |
+| `Land COMPLETE 1` | storage | the write arrives, and execution 1 owns the run again |
+
+## unfenced-complete: RecordOnlyGrows
+
+`appendMidRun` does not ask whose the run is (`checkFence` left out). A `412` has it read again, so the
+`If-Match` alone does not refuse it.
+
+| Step | In the code | |
+|---|---|---|
+| `Claim 1` | `claimReserved`, `resumeOne` | execution 1 begins |
+| `Claim 2` | `claimReserved`, `resumeOne` | another node takes the run |
+| `Body 1 1 0` | `execute` | execution 1 runs T1 |
+| `PutEvent 1 1 0` | `appendMidRun`, its PUT | its event is written |
+| `Record 1 1 0` | `appendMidRun`, the CAS | execution 1 records its COMPLETE all the same |
+
+## unfenced-complete: RecordedOnce
+
+The same, until both have recorded the transition.
+
+| Step | In the code | |
+|---|---|---|
+| `Claim 1` | `claimReserved`, `resumeOne` | execution 1 begins |
+| `Claim 2` | `claimReserved`, `resumeOne` | another node takes the run |
+| `Body 1 1 0` | `execute` | execution 1 runs T1 |
+| `PutEvent 1 1 0` | `appendMidRun`, its PUT | its event is written |
+| `Record 1 1 0` | `appendMidRun`, the CAS | execution 1 records its COMPLETE all the same |
+| `Body 2 1 0` | `execute` | execution 2 runs T1 |
+| `PutEvent 2 1 0` | `appendMidRun`, its PUT | its event is written |
+| `Record 2 1 0` | `appendMidRun`, the CAS | the manifest takes in a second COMPLETE of T1 |
+
+## manifest-first: RecordedEventExists
+
+The manifest is written before the event it names.
+
+| Step | In the code | |
+|---|---|---|
+| `Claim 1` | `claimReserved`, `resumeOne` | execution 1 begins |
+| `Body 1 1 0` | `execute` | execution 1 runs T1 |
+| `PutEvent 1 1 0` | `appendMidRun`, its PUT | the event is still to write |
+| `Record 1 1 0` | `appendMidRun`, the CAS | the manifest names an event that is not there, and a crash here leaves it so |
+
+## resume-from-earlier-read: NoneRunAgain
+
+A taker resumes from a manifest that it read before its claim, and not from the one its claim wrote.
+
+| Step | In the code | |
+|---|---|---|
+| `Claim 1` | `claimReserved`, `resumeOne` | execution 1 begins |
+| `Body 1 1 0` | `execute` | execution 1 runs T1 |
+| `PutEvent 1 1 0` | `appendMidRun`, its PUT | its event is written |
+| `Record 1 1 0` | `appendMidRun`, the CAS | T1 is recorded, after the taker read the manifest |
+| `Claim 2` | `claimReserved`, `resumeOne` | the claim lands, and execution 2 goes by the earlier read |
+| `Body 2 1 0` | `execute` | it runs T1 again, which is recorded |
+
+## resume-past-iterations: NoneSkipped
+
+`resumeAt` takes a repeated transition that recorded an iteration for one that is done.
+
+| Step | In the code | |
+|---|---|---|
+| `Claim 1` | `claimReserved`, `resumeOne` | execution 1 begins |
+| `Body 1 1 0` | `execute` | execution 1 runs the first iteration of T1, of two |
+| `PutEvent 1 1 0` | `appendMidRun`, its PUT | its event is written |
+| `Record 1 1 0` | `appendMidRun`, the CAS | the manifest counts one iteration |
+| `Claim 2` | `claimReserved`, `resumeOne` | execution 2 begins |
+| `Body 2 2 0` | `execute` | it runs T2, and the second iteration of T1 never ran |
+
+## resume-past-iterations: FinishedAfterLast
+
+The same of the last transition: the run finishes without it.
+
+| Step | In the code | |
+|---|---|---|
+| `Claim 1` | `claimReserved`, `resumeOne` | execution 1 begins |
+| `Body 1 1 0` | `execute` | execution 1 runs the first iteration of T1, of two |
+| `PutEvent 1 1 0` | `appendMidRun`, its PUT | its event is written |
+| `Record 1 1 0` | `appendMidRun`, the CAS | the manifest counts one iteration |
+| `Claim 2` | `claimReserved`, `resumeOne` | execution 2 begins |
+| `Finalize 2` | `finisher` | execution 2 runs the finalizers |
+| `Finish 2` | `commitFinish` | the run has succeeded, and its second iteration never ran |
+
+## append-tried-again: OncePerExecution
+
+A COMPLETE that storage did not confirm is taken for a failure of the transition, so `retry` runs the body
+again. This is what `canceller` goes on to avoid.
+
+| Step | In the code | |
+|---|---|---|
+| `Claim 1` | `claimReserved`, `resumeOne` | execution 1 begins |
+| `Body 1 1 0` | `execute` | execution 1 runs T1 |
+| `PutEventFails 1 1 0` | `appendMidRun`, its PUT | storage fails |
+| `Body 1 1 0` | `execute` | execution 1 runs T1 a second time, though it succeeded |
+
+## refusal-ignored: RefusalStops
+
+An append that is refused is logged as one that storage failed (`ErrLeaseLost` not told apart in `canceller`),
+and the execution goes on.
+
+| Step | In the code | |
+|---|---|---|
+| `Claim 1` | `claimReserved`, `resumeOne` | execution 1 begins |
+| `Claim 2` | `claimReserved`, `resumeOne` | another node takes the run |
+| `Body 1 1 0` | `execute` | execution 1 runs T1 |
+| `PutEvent 1 1 0` | `appendMidRun`, its PUT | its event is written |
+| `RecordRefused 1 1 0` | `checkFence`, `canceller` | execution 1 is refused |
+| `Body 1 2 0` | `execute` | it runs T2, beside the owner |
+
+## outcome-ignored: HaltIsFinal
+
+A taker does not read the outcome the manifest has (`recordedRunErr` left out of `manifestResource`).
+
+| Step | In the code | |
+|---|---|---|
+| `Claim 1` | `claimReserved`, `resumeOne` | execution 1 begins |
+| `Body 1 1 0` | `execute` | execution 1 runs T1, which halts the run |
+| `PutEvent 1 1 0` | `appendMidRun`, its PUT | its CANCEL is written |
+| `Record 1 1 0` | `appendMidRun`, the CAS | the manifest has the outcome |
+| `Claim 2` | `claimReserved`, `resumeOne` | execution 2 begins |
+| `Body 2 2 0` | `execute` | it runs T2 of a run that was aborted |
+
+## outcome-ignored: OutcomeIsTheFinishers
+
+The same when nothing is left to run: the taker finishes the run as one that succeeded, and the manifest says
+that it failed.
+
+| Step | In the code | |
+|---|---|---|
+| `Claim 1` | `claimReserved`, `resumeOne` | execution 1 begins |
+| `Body 1 1 0` | `execute` | execution 1 runs T1 |
+| `PutEvent 1 1 0` | `appendMidRun`, its PUT | its event is written |
+| `Record 1 1 0` | `appendMidRun`, the CAS | the manifest has it |
+| `Body 1 2 0` | `execute` | it runs T2, which halts the run |
+| `PutEvent 1 2 0` | `appendMidRun`, its PUT | its CANCEL is written |
+| `Record 1 2 0` | `appendMidRun`, the CAS | the manifest has the outcome |
+| `Claim 2` | `claimReserved`, `resumeOne` | execution 2 begins |
+| `Finalize 2` | `finisher` | execution 2 runs the finalizers |
+| `Finish 2` | `commitFinish` | its FINISH has no error, and the manifest has one |
+
+## wins-by-status: FinishedOnce
+
+A FINISH that finds the run finished takes that for its own, and does not ask whose event the manifest names
+(`end_event_key`).
+
+| Step | In the code | |
+|---|---|---|
+| `Claim 1` | `claimReserved`, `resumeOne` | execution 1 begins |
+| `Body 1 1 0` | `execute` | execution 1 runs T1 |
+| `PutEvent 1 1 0` | `appendMidRun`, its PUT | its event is written |
+| `Record 1 1 0` | `appendMidRun`, the CAS | the manifest has it |
+| `Claim 2` | `claimReserved`, `resumeOne` | execution 2 begins |
+| `Finalize 1` | `finisher` | execution 1 runs the finalizers |
+| `Finalize 2` | `finisher` | execution 2 runs the finalizers |
+| `Finish 2` | `commitFinish` | its FINISH is the run's |
+| `FinishRefused 1` | `commitFinish` | execution 1 finds the run finished, and reports that it won |
+
+## unconfirmed-is-lost: WinnerIsTold
+
+A FINISH that was not answered is taken for lost when the manifest does not name it, without giving the run
+back (`reconcileFinish` without its release).
+
+| Step | In the code | |
+|---|---|---|
+| `Claim 1` | `claimReserved`, `resumeOne` | execution 1 begins |
+| `Body 1 1 0` | `execute` | execution 1 runs T1 |
+| `PutEvent 1 1 0` | `appendMidRun`, its PUT | its event is written |
+| `Record 1 1 0` | `appendMidRun`, the CAS | the manifest has it |
+| `Finalize 1` | `finisher` | execution 1 runs the finalizers |
+| `FinishUnanswered 1` | `commitFinish` | the flip is sent, and its answer is lost |
+| `Reconcile 1` | `reconcileFinish` | the manifest does not name it, and execution 1 reports that it lost |
+| `Land FINISH 1` | storage | the flip arrives. Its FINISH is the outcome, and nobody cleans up after it |
+
+## unconfirmed-complete: EveryCompleteIsRecorded
+
+**No rule is broken here: this is what the code does.** `canceller` goes on when storage fails to record a
+COMPLETE. The run succeeds, and its manifest has no COMPLETE of T1.
+
+| Step | In the code | |
+|---|---|---|
+| `Claim 1` | `claimReserved`, `resumeOne` | execution 1 begins |
+| `Body 1 1 0` | `execute` | execution 1 runs T1 |
+| `PutEventFails 1 1 0` | `appendMidRun`, its PUT | storage fails |
+| `Finalize 1` | `finisher` | execution 1 runs the finalizers |
+| `Finish 1` | `commitFinish` | its FINISH is the run's |
+
+## orphan-event: OneEventEach
+
+**No rule is broken here: this is what the code does.** The event is written before the manifest is asked
+whose the run is. An owner that lost the run leaves an event that no manifest took in.
+
+| Step | In the code | |
+|---|---|---|
+| `Claim 1` | `claimReserved`, `resumeOne` | execution 1 begins |
+| `Claim 2` | `claimReserved`, `resumeOne` | another node takes the run |
+| `Body 1 1 0` | `execute` | execution 1 runs T1 |
+| `PutEvent 1 1 0` | `appendMidRun`, its PUT | the first COMPLETE of T1. Its write of the manifest will be refused |
+| `Body 2 1 0` | `execute` | execution 2 runs T1 |
+| `PutEvent 2 1 0` | `appendMidRun`, its PUT | the second |
