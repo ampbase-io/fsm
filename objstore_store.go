@@ -603,56 +603,47 @@ func (s *objectStore) startManifest(ctx context.Context, run Run, event *fsmv1.S
 }
 
 // createRunManifest writes the run's initial manifest and tracks its lease. An unowned START
-// carries no lease, so nothing is tracked — the claim loop leases it on pickup. A manifest that
-// already exists belongs to a crashed earlier attempt of this same run and is adopted instead.
+// carries no lease, so nothing is tracked — the claim loop leases it on pickup. A manifest of this
+// very run that is there already is an earlier send of the same create: the START has committed.
+// An abort record there is ErrStartAborted, and its lock is left to whoever finishes the abort.
 func (s *objectStore) createRunManifest(ctx context.Context, run Run, lockKey string, manifestBytes []byte, r *acquisition) error {
 	switch err := s.putIfAbsent(ctx, s.manifestKey(run.StartVersion), manifestBytes); {
 	case err == nil:
 		s.leaseStarted(ctx, r, startLeaseEpoch, "")
 		return nil
 	case errors.Is(err, errPreconditionFailed):
-		return s.adoptRunManifest(ctx, run, lockKey, r)
+		manifest, err := s.lockHolder(ctx, lockHold{key: lockKey, typeName: run.TypeName, id: run.ID, action: run.Action, version: run.StartVersion})
+		if unusableRecord(err) {
+			s.reportUnusableLock(ctx, lockKey, err)
+		}
+		if err != nil {
+			return err
+		}
+		s.startCommitted(ctx, run, lockKey, manifest, r)
+		return nil
 	default:
 		return err
 	}
 }
 
-// adoptRunManifest resumes a START whose earlier attempt already created the manifest; the
-// existing manifest is authoritative. Its lease is adopted if it is the one this START would have
-// written, under the registration it captured: an earlier process of this node id shares its name
-// and not its epoch. But never from a terminal manifest: a START retry arriving after the run
-// finished must not re-execute it, and the lock the retry re-acquired is undone so the duplicate
-// leaves no trace. An abort record there is ErrStartAborted for any START, and its lock is left to
-// whoever finishes the abort. An unowned START has no lease to adopt: the run is persisted, whoever
-// has claimed it, and even if its manifest has since become one that nobody may.
-func (s *objectStore) adoptRunManifest(ctx context.Context, run Run, lockKey string, r *acquisition) error {
-	existing, err := s.lockHolder(ctx, lockHold{key: lockKey, typeName: run.TypeName, id: run.ID, action: run.Action, version: run.StartVersion})
-	switch {
-	case unusableRecord(err):
-		s.reportUnusableLock(ctx, lockKey, err)
-		return err
-	case err != nil:
-		return err
-	}
-
-	if manifestTerminal(existing) {
+// startCommitted takes the lease of a run whose START learned of its commit by reading its manifest.
+// It is this node's if the manifest names the owner this START would have written, under the
+// registration it captured: an earlier process of this node id shares its name and not its epoch.
+// Otherwise the run has since become someone else's, which takes nothing from the START's success:
+// its dispatch here is refused. A finished run's lock may be one this START took again.
+func (s *objectStore) startCommitted(ctx context.Context, run Run, lockKey string, manifest *fsmv1.RunManifest, r *acquisition) {
+	if manifestTerminal(manifest) {
 		if err := s.releaseLock(ctx, lockKey, run.StartVersion); err != nil {
 			s.logger.ErrorContext(ctx, "failed to delete lock of completed run", "error", err, "key", lockKey)
 		}
-		return &AlreadyRunningError{Version: run.StartVersion}
+		return
 	}
-	invalid := checkOwnership(run.StartVersion, existing)
+	invalid := checkOwnership(run.StartVersion, manifest)
 	s.reportOwnership(ctx, invalid)
-	switch {
-	case r == nil:
-		return nil
-	case invalid != nil:
-		return fmt.Errorf("%w: %w", ErrLeaseLost, invalid)
-	case ownerOf(existing) != s.ownerUnder(r), existing.GetLeaseEpoch() != startLeaseEpoch:
-		return ErrLeaseLost
+	if r == nil || invalid != nil || ownerOf(manifest) != s.ownerUnder(r) || manifest.GetLeaseEpoch() != startLeaseEpoch {
+		return
 	}
-	s.leaseStarted(ctx, r, startLeaseEpoch, admissionQueue(existing))
-	return nil
+	s.leaseStarted(ctx, r, startLeaseEpoch, admissionQueue(manifest))
 }
 
 // leaseStarted installs the lease of a run whose START is durable, if the START was an owned one.
@@ -731,6 +722,14 @@ func (s *objectStore) appendMidRun(ctx context.Context, run Run, event *fsmv1.St
 		defer cancel()
 		s.releaseLease(releaseCtx, token, 0)
 		return fmt.Errorf("%w: %w", ErrLeaseLost, err)
+	}
+	if errors.Is(err, ErrFsmNotFound) {
+		// As for a FINISH: nothing here deletes a manifest, so something outside removed this one.
+		// Nothing but its own writes finds a run gone, and one that took this for a storage failure
+		// would go on executing.
+		s.logger.WarnContext(ctx, "manifest not found, stopping the run", versionAttr(run.StartVersion))
+		s.endSettled(ctx, token)
+		return errRunSettled
 	}
 	if errors.Is(err, ErrLeaseLost) || errors.Is(err, errRunSettled) {
 		s.endFenced(ctx, token, err)
