@@ -283,7 +283,8 @@ func TestCancelLeavesExpiredStartedRunToTakeover(t *testing.T) {
 
 // TestCancelLeavesResumedStartedRunToItsContext verifies BoltDB's counterpart: a run that had
 // started before a restart, and is resumed behind a queue with no free slot, is not settled by a
-// cancel. It is left to its own context, so once it runs again its finalizers run.
+// cancel. The cancel is kept, so once the run is executed again, here after another restart, its
+// finalizers run and no transition does.
 func TestCancelLeavesResumedStartedRunToItsContext(t *testing.T) {
 	ctx := context.Background()
 	b := newBoltBackend(t)
@@ -305,15 +306,12 @@ func TestCancelLeavesResumedStartedRunToItsContext(t *testing.T) {
 	if err := resumeHeld(ctx); err != nil {
 		t.Fatalf("resume: %v", err)
 	}
-	switch err := held.Cancel(ctx, version, "stop it"); {
-	case err == nil, errors.Is(err, ErrFsmNotFound):
-	default:
+	if err := held.Cancel(ctx, version, "stop it"); err != nil {
 		t.Fatalf("cancel: %v", err)
 	}
 	pendingRun(t, held, version) // still active: not settled
 	stopHeld()
 
-	// With a slot it runs again, so a cancel reaches it through its context.
 	after, _ := b.newManager(map[string]int{"q": 1})
 	second := make(chan struct{}, 1)
 	finalized := make(chan RunErr, 1)
@@ -321,12 +319,11 @@ func TestCancelLeavesResumedStartedRunToItsContext(t *testing.T) {
 	if err := resumeAfter(ctx); err != nil {
 		t.Fatalf("resume: %v", err)
 	}
-	within(t, second, 10*time.Second, "the resumed run's second transition")
-	if err := after.Cancel(ctx, version, "stop it"); err != nil {
-		t.Fatalf("cancel: %v", err)
-	}
 	outcome := within(t, finalized, 10*time.Second, "the resumed run's finalizers")
 	mustCancelError(t, outcome.Err, "stop it", "the outcome the finalizer saw")
+	if !noSignal(second) {
+		t.Error("a transition ran after the cancel")
+	}
 }
 
 func testCancelPendingUnknownRun(t *testing.T, b *backend) {

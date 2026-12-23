@@ -77,7 +77,7 @@ backend's distributed-execution design is the active work.
   and the loop's only store *write*. It must stay between the `m.running` registration (so a cancel
   arriving in that window reaches the run's context instead of being lost) and the first
   transition. A run that had an owner before (lease epoch above 1) is then asked for a recorded cancel
-  (`applyRecordedCancel`), once per dispatch and only with a transition left: a read that fails is no
+  (`applyRecordedCancel`; on BoltDB, any run, from the `requested_halt` of its ACTIVE entry), once per dispatch and only with a transition left: a read that fails is no
   answer. One with none left is past canceling, and the finisher never asks. That registration is `Manager.register`, which refuses a run whose earlier dispatch
   has not returned — one goroutine per run per process, on both backends — so the entry a goroutine
   removes as it returns (`deregister`) is always its own. It is BoltDB's only guard. On the object
@@ -96,8 +96,8 @@ backend's distributed-execution design is the active work.
   progress (`resumedState`) — because a started run's cancel must reach its context so its
   finalizers run. A backend may also
   satisfy narrow capability views, each declared at its own call site: `appender`
-  (interceptor.go), `runClaimer`, `fencer`, `cancelSweeper` (coordinate.go), `cancelRecorder`
-  (manager.go), `nodeIdentified` (fsm.go). BoltDB implements none of the lease-shaped ones, so it
+  (interceptor.go), `runClaimer`, `fencer`, `cancelSweeper` (coordinate.go),
+  `nodeIdentified` (fsm.go). BoltDB implements none of the lease-shaped ones, so it
   is excluded structurally rather than by a nil check.
 - `store.go` — the BoltDB implementation. `boltStore` is memdb-backed and private; the object
   impl is `objectStore`. A dispatch can be stale — a Resume's scan outlived the run — so `SetRunning`

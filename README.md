@@ -126,11 +126,11 @@ the run was canceled meanwhile, its outcome is the cancel.
 
 If storage refuses the record of that failure too, the run is given up without an outcome, and whoever
 resumes it runs the handler again into the same refusal. A cancel ends that if storage takes the run's
-FINISH; on BoltDB it must also reach the run while it is executing. Otherwise it needs an operator, to
+FINISH. Otherwise it needs an operator, to
 have storage take the record.
 
 A BoltDB file that takes no more writes at all, closed, read-only or no longer mapped, can record neither
-result nor error. The run then stops without an outcome, `Cancel` cannot reach it and `Wait` goes on
+result nor error. The run then stops without an outcome, `Cancel` returns an error and `Wait` goes on
 waiting, until the process restarts and resumes it.
 
 ## Cancellation
@@ -158,9 +158,9 @@ first, however long storage takes to answer, and then the run halts and its fina
 takes effect when it reaches the run. On BoltDB that is at once. On the object backend it is at once in
 the process that runs it, and from any other node at the owner's next heartbeat, or sooner with an
 `EventBus`. A run that finishes before then finishes with its own outcome, and one that has completed its
-last transition is past canceling, also when it is resumed after a crash. If the owner stops before the
-cancel reaches the run, the node that takes the run over applies it before another transition runs.
-BoltDB keeps the cancel of a running run in memory only, so a crash loses it. Read the outcome from `Wait`.
+last transition is past canceling, also when it is resumed after a crash. If the process that executes
+the run stops before the cancel reaches it, whoever resumes the run applies it before another transition
+runs. An error means the cancel was not taken, and the run goes on. Read the outcome from `Wait`.
 
 Those three are every cause the library sets. A later version may add one — always an exported
 value, never an anonymous error — so treat a cause you do not recognize as a reason to stop, not
@@ -183,10 +183,9 @@ needs finalizing. A cancel that races the run starting resolves to exactly one o
 either starts and is canceled through its context, or is settled and never starts.
 
 Only a run that has never started is settled this way. One that has — taken over from a node that
-lost its lease, or resumed after a restart and waiting for a slot again — is canceled through its
-context once it runs, so its finalizers run. On the object backend the cancel is recorded, and the
-node that resumes the run applies it before running a transition; BoltDB keeps no durable cancel, so there `Cancel` reports
-`ErrFsmNotFound` for such a run until it is executing. BoltDB knows a run has started only from
+lost its lease, or resumed after a restart and waiting for a slot again — keeps the cancel until it
+is executed, and then runs its finalizers and no transition. After a restart BoltDB does not know a run
+until `Resume` has found it, and `Cancel` reports `ErrFsmNotFound` until then. BoltDB knows a run has started only from
 what it recorded, so a run that crashed partway through its first transition, before recording
 anything, resumes as never started, and a cancel before it runs again settles it.
 

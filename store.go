@@ -974,6 +974,52 @@ func runRow(txn *memdb.Txn, version ulid.ULID) (runSnapshot, error) {
 	return rs, nil
 }
 
+// requestCancel records the cancel on the run's ACTIVE entry, which goes when the run finishes. A run no
+// Resume has found since a restart is unknown here, as it is to every query of this store.
+func (s *boltStore) requestCancel(_ context.Context, version ulid.ULID, cause error) error {
+	rs, err := runRow(s.memDB.Txn(false), version)
+	if err != nil {
+		return err
+	}
+	if rs.State == fsmv1.RunState_RUN_STATE_COMPLETE {
+		return ErrFsmNotFound
+	}
+	return s.db.Update(func(tx *bbolt.Tx) error {
+		ae, err := activeEntry(tx, rs.Run)
+		switch {
+		case err != nil:
+			return err
+		case ae == nil:
+			return ErrFsmNotFound
+		case ae.GetRequestedHalt() != fsmv1.HaltKind_HALT_KIND_UNSPECIFIED:
+			return nil
+		}
+		ae.RequestedHalt, ae.RequestedHaltReason = fsmv1.HaltKind_HALT_KIND_CANCELED, errorText(cause)
+		value, err := proto.Marshal(ae)
+		if err != nil {
+			return err
+		}
+		key, err := activeKey(rs.Run)
+		if err != nil {
+			return err
+		}
+		return tx.Bucket(activeBucket).Put(key, value)
+	})
+}
+
+// recordedCancel is asked at every dispatch, a fresh start's included: a cancel that found the run neither
+// executing nor waiting any longer is on its entry alone.
+func (s *boltStore) recordedCancel(_ context.Context, run Run) (canceled *CancelError, err error) {
+	err = s.db.View(func(tx *bbolt.Tx) error {
+		ae, err := activeEntry(tx, run)
+		if ae.GetRequestedHalt() == fsmv1.HaltKind_HALT_KIND_CANCELED {
+			canceled = &CancelError{Reason: ae.GetRequestedHaltReason()}
+		}
+		return err
+	})
+	return canceled, err
+}
+
 // cancelPending settles a run this node has not started executing — queued behind a full queue, or
 // waiting out a delay — so its waiters resolve and its resource frees instead of the cancel waiting
 // for a slot that may never come. takePending takes the run first, which is what makes this and a
