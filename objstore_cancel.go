@@ -93,6 +93,18 @@ func (s *objectStore) pendingCancellations(ctx context.Context) (map[fenceable]e
 	return cancels, nil
 }
 
+// recordedCancel reads the run's own sentinel.
+func (s *objectStore) recordedCancel(ctx context.Context, run Run) (*CancelError, error) {
+	body, _, err := s.getObject(ctx, s.cancelKey(run.StartVersion))
+	switch {
+	case errors.Is(err, ErrFsmNotFound):
+		return nil, nil
+	case err != nil:
+		return nil, err
+	}
+	return &CancelError{Reason: string(body)}, nil
+}
+
 // cancelOwnedRun drives a run this node owns but is not executing — pending, delayed, or queued
 // when the cancel arrived — to a terminal canceled state, so its waiters resolve instead of
 // polling to their deadline. It reuses the finish path: a single FINISH append records the

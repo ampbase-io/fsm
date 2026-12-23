@@ -14,6 +14,7 @@ import (
 	fsmv1 "github.com/ampbase-io/fsm/gen/fsm/v1"
 
 	"github.com/benbjohnson/immutable"
+	"github.com/cenkalti/backoff/v4"
 	"github.com/oklog/ulid/v2"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/propagation"
@@ -594,6 +595,7 @@ func (m *Manager) resumeOne[R, W any](f *fsm) func(ctx context.Context, resource
 			initializers:    f.initializers,
 			transitions:     remainingTransitions,
 			iterations:      resource.iterations,
+			takenOver:       resource.takenOver,
 			signals:         f.signals,
 			consumedSignals: resource.consumedSignals,
 		})
@@ -865,6 +867,9 @@ type runInstance struct {
 	// completed. Nil on a fresh start.
 	iterations map[string]uint32
 
+	// takenOver is activeResource's.
+	takenOver bool
+
 	// signals are the signals the run's FSM accepts, and consumedSignals the IDs its transitions
 	// have already consumed, where the backend keeps them.
 	signals         map[string]AnySignal
@@ -962,6 +967,9 @@ func run(ctx context.Context, request AnyRequest, m *Manager, r runner, ri *runI
 			stop(err)
 			return
 		}
+		if ri.takenOver {
+			m.applyRecordedCancel(ctx, request, ri.transitions)
+		}
 
 		logger.InfoContext(ctx, "starting fsm")
 
@@ -1046,6 +1054,43 @@ func (m *Manager) beginRun(ctx context.Context, request AnyRequest) error {
 		m.logger.ErrorContext(ctx, "failed to record run started", "error", err, runAttr(run))
 	}
 	return nil
+}
+
+// cancelReader is a backend that keeps a cancel until the run finishes.
+type cancelReader interface {
+	// recordedCancel returns the cancel accepted for the run, nil if there is none.
+	recordedCancel(ctx context.Context, run Run) (*CancelError, error)
+}
+
+// errCancelUnread has applyRecordedCancel's backoff try again. It carries nothing of what the store said.
+var errCancelUnread = errors.New("recorded cancel unread")
+
+// applyRecordedCancel halts a run that was canceled before this execution, so that it goes straight to
+// its finisher. A run with no transition left is past canceling, and is not asked about. Storage that
+// fails has not said there is no cancel: it is asked until it answers, or ctx ends. That is a cancel that
+// reached this execution meanwhile, or a stop, which the first transition then finds.
+func (m *Manager) applyRecordedCancel(ctx context.Context, request AnyRequest, left *immutable.List[*transition]) {
+	reader, ok := m.store.(cancelReader)
+	if !ok || left.Len() == 0 || left.Get(0).finishes || request.Run().fsmErr.Err != nil {
+		return
+	}
+	run := request.Run()
+	var canceled *CancelError
+	backoff.Retry(func() (err error) {
+		if canceled, err = reader.recordedCancel(ctx, run); err != nil {
+			m.logger.WarnContext(ctx, "failed to read whether the run was canceled, holding it until that is known", "error", err, runAttr(run))
+			return errCancelUnread
+		}
+		return nil
+	}, backoff.WithContext(expBackoff(100*time.Millisecond, 5*time.Second), ctx))
+	if canceled == nil {
+		canceled, _ = errors.AsType[*CancelError](context.Cause(ctx))
+	}
+	if canceled == nil {
+		return
+	}
+	m.logger.InfoContext(ctx, "run was canceled before it went on here", "reason", canceled.Reason, runAttr(run))
+	request.withError(RunErr{Err: halt(canceled), State: left.Get(0).name})
 }
 
 // iterate runs a transition's iterations from first until the run moves on, and reports whether

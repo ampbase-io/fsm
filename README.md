@@ -158,8 +158,9 @@ first, however long storage takes to answer, and then the run halts and its fina
 takes effect when it reaches the run. On BoltDB that is at once. On the object backend it is at once in
 the process that runs it, and from any other node at the owner's next heartbeat, or sooner with an
 `EventBus`. A run that finishes before then finishes with its own outcome, and one that has completed its
-last transition is past canceling, also when it is resumed after a crash. BoltDB keeps the cancel of a
-running run in memory only, so a crash loses it. Read the outcome from `Wait`.
+last transition is past canceling, also when it is resumed after a crash. If the owner stops before the
+cancel reaches the run, the node that takes the run over applies it before another transition runs.
+BoltDB keeps the cancel of a running run in memory only, so a crash loses it. Read the outcome from `Wait`.
 
 Those three are every cause the library sets. A later version may add one — always an exported
 value, never an anonymous error — so treat a cause you do not recognize as a reason to stop, not
@@ -184,7 +185,7 @@ either starts and is canceled through its context, or is settled and never start
 Only a run that has never started is settled this way. One that has — taken over from a node that
 lost its lease, or resumed after a restart and waiting for a slot again — is canceled through its
 context once it runs, so its finalizers run. On the object backend the cancel is recorded, and the
-node that resumes the run applies it at its next heartbeat; BoltDB keeps no durable cancel, so there `Cancel` reports
+node that resumes the run applies it before running a transition; BoltDB keeps no durable cancel, so there `Cancel` reports
 `ErrFsmNotFound` for such a run until it is executing. BoltDB knows a run has started only from
 what it recorded, so a run that crashed partway through its first transition, before recording
 anything, resumes as never started, and a cancel before it runs again settles it.

@@ -289,7 +289,7 @@ If the fence cannot be confirmed — storage unreachable, retries exhausted — 
 
 Unchanged. The heartbeat tick remains; only what it writes changes. On every tick, and on a cancel broadcast, the owner lists `cancel/` once and intersects it with the runs it holds — an in-memory set, as now — canceling an executing run through its context and settling an owned-but-idle one directly.
 
-A cancel for a run whose owner is dead waits, as today, for the takeover: the sentinel is durable, and the new owner's first sweep finds it. A cancel for a run no node has started (`cancelPending`) claims it under the same rules as above, restricted to a `PENDING` manifest, so a cancel and an admission still cannot both win, and a run that has started is never settled past its finalizers because its owner happened to be fenced.
+A cancel for a run whose owner is dead waits, as today, for the takeover: the sentinel is durable, and the new owner reads it before it runs another transition. A cancel for a run no node has started (`cancelPending`) claims it under the same rules as above, restricted to a `PENDING` manifest, so a cancel and an admission still cannot both win, and a run that has started is never settled past its finalizers because its owner happened to be fenced.
 
 The signal sweep rides the same tick and is likewise unchanged.
 
@@ -463,7 +463,7 @@ The following scenarios specify regression coverage for the proposed protocol. F
 
 - A cancel and a claim race for a never-started run whose owner is dead: exactly one wins the manifest.
 - A `RUNNING` run whose owner was fenced is not settled by a cancel; the node that takes it over applies the cancel through its context and its finalizers run. *Control: let `cancelPending` claim any claimable run.*
-- A cancel sentinel written while a run's owner is dead is applied by the new owner's first sweep.
+- A cancel sentinel written while a run's owner is dead is applied by the new owner before it runs another transition.
 
 ## Implementation plan
 

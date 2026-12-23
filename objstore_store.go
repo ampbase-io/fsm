@@ -1449,6 +1449,7 @@ func manifestResource(version ulid.ULID, m *fsmv1.RunManifest) *activeResource {
 		response:             m.GetLatestResponse(),
 		retryCount:           m.GetRetryCount(),
 		fsmError:             recordedRunErr(m),
+		takenOver:            m.GetLeaseEpoch() > 1, // each claim raises it, and an owned START's is 1
 	}
 }
 

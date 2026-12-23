@@ -76,7 +76,9 @@ backend's distributed-execution design is the active work.
   once, through `beginRun` (fsm.go): the one place a run is refused before its first side effect,
   and the loop's only store *write*. It must stay between the `m.running` registration (so a cancel
   arriving in that window reaches the run's context instead of being lost) and the first
-  transition. That registration is `Manager.register`, which refuses a run whose earlier dispatch
+  transition. A run that had an owner before (`takenOver`) is then asked for a recorded cancel
+  (`applyRecordedCancel`), once per dispatch and only with a transition left: a read that fails is no
+  answer. One with none left is past canceling, and the finisher never asks. That registration is `Manager.register`, which refuses a run whose earlier dispatch
   has not returned — one goroutine per run per process, on both backends — so the entry a goroutine
   removes as it returns (`deregister`) is always its own. It is BoltDB's only guard. On the object
   backend the lease slot refuses such a run at claim time (`executionHolder`, coordinate.go): the
