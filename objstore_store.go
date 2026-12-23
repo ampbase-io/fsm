@@ -398,14 +398,34 @@ func (s *objectStore) checkLock(lockKey string, held lockRecord, m *fsmv1.RunMan
 	return nil
 }
 
+// lockOf finds the lock that names a run: under the key its manifest gives, or else under the other
+// form of it, stacked or not, where a manifest whose queue options changed would leave it.
+// ErrFsmNotFound means there is none. An unusable lock met on the way is an error: it may be the
+// run's, and may tell another story than the manifest.
+func (s *objectStore) lockOf(ctx context.Context, version ulid.ULID, m *fsmv1.RunManifest) (string, lockRecord, error) {
+	recorded := lockedRun(version, m)
+	other := recorded
+	other.Queue, other.Exclusive = "any", recorded.stacks()
+
+	for _, form := range []Run{recorded, other} {
+		lockKey := s.lockKey(form)
+		switch held, _, err := s.readLockRecord(ctx, lockKey); {
+		case errors.Is(err, ErrFsmNotFound):
+		case err != nil:
+			return "", lockRecord{}, err
+		case held.version == version:
+			return lockKey, held, nil
+		}
+	}
+	return "", lockRecord{}, fmt.Errorf("no lock names run %s: %w", version, ErrFsmNotFound)
+}
+
 // checkOwnLock holds an unfinished run's manifest to the lock its START took, for a caller about to
-// act on the manifest alone. A manifest whose identity changed leads to a key the run has no lock at,
-// and so does a run that has none, so the other records decide there.
+// act on the manifest alone.
 func (s *objectStore) checkOwnLock(ctx context.Context, version ulid.ULID, m *fsmv1.RunManifest) error {
-	lockKey := s.lockKey(lockedRun(version, m))
-	held, _, err := s.readLockRecord(ctx, lockKey)
+	lockKey, held, err := s.lockOf(ctx, version, m)
 	switch {
-	case errors.Is(err, ErrFsmNotFound), err == nil && held.version != version:
+	case errors.Is(err, ErrFsmNotFound):
 		return s.checkUnlocked(ctx, version, m)
 	case err != nil:
 		return err
@@ -413,27 +433,11 @@ func (s *objectStore) checkOwnLock(ctx context.Context, version ulid.ULID, m *fs
 	return s.checkLock(lockKey, held, m)
 }
 
-// checkUnlocked holds the manifest of an unfinished run with no lock where it says to what else its
-// START wrote. A START that stalled between its lock and its manifest leaves such a run, its lock
-// reaped as stale: no claim finds it, so a cancel is all that can end it. Its resource has no lock of
-// the run under another key, which a changed queue option would leave; its START event says which run
-// it is; and the parent it names, if any, has it as a child. A parent the manifest has lost shows in
-// none of them.
+// checkUnlocked holds the manifest of an unfinished run that no lock names to what else its START
+// wrote. A START that stalled between its lock and its manifest leaves such a run, its lock reaped as
+// stale: no claim finds it, so a cancel is all that can end it. Its START event says which run it is,
+// and the parent it names, if any, has it as a child. A parent the manifest has lost shows in neither.
 func (s *objectStore) checkUnlocked(ctx context.Context, version ulid.ULID, m *fsmv1.RunManifest) error {
-	keys, err := s.listKeys(ctx, s.lockResourcePrefix(m.GetResourceType(), m.GetResourceId()))
-	if err != nil {
-		return err
-	}
-	for _, key := range keys {
-		switch held, _, err := s.readLockRecord(ctx, key); {
-		case errors.Is(err, ErrFsmNotFound):
-		case err != nil:
-			return err
-		case held.version == version:
-			return fmt.Errorf("%w: run %s holds %s, not the lock its manifest says", errLockMismatch, version, key)
-		}
-	}
-
 	body, _, err := s.getObject(ctx, string(m.GetStartEventKey()))
 	switch {
 	case errors.Is(err, ErrFsmNotFound):

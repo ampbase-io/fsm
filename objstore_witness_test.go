@@ -148,6 +148,10 @@ func TestCancelOfARunWithNoLock(t *testing.T) {
 			if tc.taken {
 				putLock(t, s, s.lockKey(run), ulid.Make())
 			}
+			// A bad lock of another action's is no concern of this run.
+			if err := s.putIfAbsent(ctx, s.lockResourcePrefix(run.TypeName, run.ID)+"another", []byte("no lock")); err != nil {
+				t.Fatal(err)
+			}
 			if tc.change != nil {
 				setManifest(t, s, run.StartVersion, tc.change)
 			}
@@ -167,6 +171,42 @@ func TestCancelOfARunWithNoLock(t *testing.T) {
 			if tc.taken && objectGone(t, s, s.lockKey(run)) {
 				t.Error("the other run's lock is gone")
 			}
+		})
+	}
+}
+
+// TestCancelNeedsItsLockReadable: a lock nobody can read, under the run's own key or under one that
+// names its version, may contradict the manifest, so the run is not settled.
+func TestCancelNeedsItsLockReadable(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	for name, tc := range map[string]struct {
+		queue     string
+		exclusive bool
+		change    func(*fsmv1.RunManifest)
+	}{
+		"its key":                {change: func(*fsmv1.RunManifest) {}},
+		"its version":            {queue: "jobs", change: func(*fsmv1.RunManifest) {}},
+		"its version, unqueued":  {queue: "jobs", change: startedAs["no queue"].change},
+		"its key, queued":        {change: startedAs["a queue"].change},
+		"its key, stacked":       {queue: "jobs", exclusive: true, change: startedAs["not exclusive"].change},
+		"its version, exclusive": {queue: "jobs", change: startedAs["exclusive"].change},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			s := newLeaseHarness(t).store("node-a", time.Minute)
+			run := startWaiting(t, s, Run{Queue: tc.queue, Exclusive: tc.exclusive}, false)
+			if err := s.deleteObject(ctx, s.lockKey(run)); err != nil {
+				t.Fatal(err)
+			}
+			if err := s.putIfAbsent(ctx, s.lockKey(run), []byte("no lock")); err != nil {
+				t.Fatal(err)
+			}
+			setManifest(t, s, run.StartVersion, tc.change)
+			if err := s.cancelOwnedRun(ctx, run.token, errors.New("stop")); !errors.Is(err, errLockMalformed) {
+				t.Errorf("the cancel answered %v, want errLockMalformed", err)
+			}
+			assertUntouched(t, s, run)
 		})
 	}
 }
@@ -259,17 +299,32 @@ func TestClaimHoldsTheManifestToTheLock(t *testing.T) {
 	}
 }
 
-// TestArchiveAsksTheLockForALostParent: a finisher that crashed before its cleanup left no history
-// and the run's lock. The lock is then what tells that the manifest has lost its parent.
-func TestArchiveAsksTheLockForALostParent(t *testing.T) {
+// TestArchiveAsksALockThatIsLeft: a finisher that crashed before its cleanup left no history and the
+// run's lock, which is then all that contradicts a manifest that lost its parent or a queue option. A
+// lock nobody can read may do so too, and keeps the run.
+func TestArchiveAsksALockThatIsLeft(t *testing.T) {
 	t.Parallel()
-	for name, lost := range map[string]bool{"kept": false, "lost": true} {
+	ctx := context.Background()
+	for name, tc := range map[string]struct {
+		queue  string
+		change func(*fsmv1.RunManifest)
+		broken bool // the run's own lock is unreadable
+		shared bool // an unreadable lock is under the key of a run that does not stack
+		want   archiveResult
+	}{
+		"agrees":                        {want: archiveCompacted},
+		"no parent":                     {change: startedAs["no parent"].change, want: archiveFailed},
+		"no queue":                      {queue: "jobs", change: startedAs["no queue"].change, want: archiveFailed},
+		"exclusive":                     {queue: "jobs", change: startedAs["exclusive"].change, want: archiveFailed},
+		"unreadable":                    {broken: true, want: archiveFailed},
+		"unreadable, under its version": {queue: "jobs", broken: true, want: archiveFailed},
+		"unreadable, under its version, no queue": {queue: "jobs", broken: true, change: startedAs["no queue"].change, want: archiveFailed},
+		"behind an unreadable one, with no queue": {queue: "jobs", shared: true, change: startedAs["no queue"].change, want: archiveFailed},
+	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			ctx := context.Background()
 			s := newLeaseHarness(t).store("node-a", time.Minute)
-			parent := ulid.Make()
-			run := startChild(t, s, "child", parent)
+			run := startWaiting(t, s, Run{Queue: tc.queue, Parent: ulid.Make()}, false)
 			finishRun(t, s, run)
 			ageRun(t, s, run.StartVersion, pastRetention)
 			if err := s.deleteObject(ctx, s.historyKey(historyDate(run.StartVersion), run.StartVersion)); err != nil {
@@ -279,20 +334,29 @@ func TestArchiveAsksTheLockForALostParent(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			if tc.broken {
+				body = []byte("no lock")
+			}
 			if err := s.putIfAbsent(ctx, s.lockKey(run), body); err != nil {
 				t.Fatal(err)
 			}
-			if !lost {
-				if result, err := visit(s, markerOf(t, s, run.StartVersion)); result != archiveCompacted {
-					t.Errorf("the pass made %q of the run (%v), want it archived", result, err)
+			if tc.shared {
+				if err := s.putIfAbsent(ctx, s.lockKey(Run{ID: run.ID, TypeName: run.TypeName, Action: run.Action}), []byte("no lock")); err != nil {
+					t.Fatal(err)
 				}
-				return
 			}
-			setManifest(t, s, run.StartVersion, func(m *fsmv1.RunManifest) { m.Parent = nil })
-			if _, err := visit(s, markerOf(t, s, run.StartVersion)); !errors.Is(err, errRecordMismatch) {
-				t.Errorf("the pass answered %v, want errRecordMismatch", err)
+			if tc.change != nil {
+				setManifest(t, s, run.StartVersion, tc.change)
 			}
-			assertWhole(t, s, run, markerOf(t, s, run.StartVersion), 3)
+
+			marker := markerOf(t, s, run.StartVersion)
+			result, err := visit(s, marker)
+			if result != tc.want || (tc.want == archiveFailed) != errors.Is(err, errRecordMismatch) {
+				t.Errorf("the pass made %q of the run (%v), want %q", result, err, tc.want)
+			}
+			if tc.want == archiveFailed {
+				assertWhole(t, s, run, marker, 3)
+			}
 		})
 	}
 }

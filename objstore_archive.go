@@ -396,6 +396,10 @@ func (s *objectStore) ensureHistory(ctx context.Context, version ulid.ULID, mani
 		return checkRecordedFinish(history, finishEvent)
 	}
 
+	// The history and the completion entry made from the manifest are for good.
+	if err := s.checkLockLeft(ctx, version, manifest); err != nil {
+		return err
+	}
 	if err := s.checkParent(ctx, version, manifest); err != nil {
 		return err
 	}
@@ -410,24 +414,27 @@ func (s *objectStore) ensureHistory(ctx context.Context, version ulid.ULID, mani
 	return err
 }
 
-// checkParent holds the parent of a run with no history record to what else tells it. The manifest is
-// otherwise the only record of it, and both the history and the entry made from it are for good. The
-// run's lock is one, if the finisher crashed before deleting it, and the only one a manifest that
-// lost its parent can be told by. What its START or its finish wrote under the parent is the other:
-// the link, or the completion entry that took over from it. The link is read first, because it goes
-// only once the entry is there.
-func (s *objectStore) checkParent(ctx context.Context, version ulid.ULID, manifest *fsmv1.RunManifest) error {
-	lockKey := s.lockKey(lockedRun(version, manifest))
-	switch held, _, err := s.readLockRecord(ctx, lockKey); {
-	case errors.Is(err, ErrFsmNotFound):
-	case err != nil:
-		return err
-	case held.version == version:
-		if err := s.checkLock(lockKey, held, manifest); err != nil {
-			return fmt.Errorf("%w: %w", errRecordMismatch, err)
-		}
+// checkLockLeft holds a run with no history record to its lock, if its finisher crashed before
+// deleting it. Nothing else tells of a parent or a queue option that the manifest has lost, so a lock
+// nobody can read keeps the run too: waiting for its repair costs a marker, and compaction is for good.
+func (s *objectStore) checkLockLeft(ctx context.Context, version ulid.ULID, manifest *fsmv1.RunManifest) error {
+	lockKey, held, err := s.lockOf(ctx, version, manifest)
+	if errors.Is(err, ErrFsmNotFound) {
+		return nil
 	}
+	if err == nil {
+		err = s.checkLock(lockKey, held, manifest)
+	}
+	if unusableRecord(err) {
+		return fmt.Errorf("%w: %w", errRecordMismatch, err)
+	}
+	return err
+}
 
+// checkParent holds the parent a manifest names to what the run's START or its finish wrote under
+// that parent: the link, or the completion entry that took over from it. The link is read first,
+// because it goes only once the entry is there.
+func (s *objectStore) checkParent(ctx context.Context, version ulid.ULID, manifest *fsmv1.RunManifest) error {
 	parent, err := manifestParent(manifest)
 	if err != nil || parent == (ulid.ULID{}) {
 		return err

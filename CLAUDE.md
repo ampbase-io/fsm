@@ -155,8 +155,8 @@ backend's distributed-execution design is the active work.
   leaves the run whole, is counted (`violationRecord`) and is never written over, nor served by `History` or `RunResult`. Read a
   record only through these. Field 27, format 1's `completed_at`, is reserved: a format 1 archive loop must find nothing due.
   **No permanent record is made from a manifest alone where another record can contradict it**: a
-  parent is held to the run's lock, if it is still there, and to the link or entry under it before a lost
-  history is rebuilt (`checkParent`), and the finisher records the run's own parent and queue options in
+  parent is held to the run's lock, if it is still there (`checkLockLeft`), and to the link or entry under
+  it before a lost history is rebuilt (`checkParent`), and the finisher records the run's own parent and queue options in
   history, never the manifest's (`checkRunParent`). A manifest that lost its parent, of a run whose lock
   went and whose history was never written, has nothing to contradict it. A test changes every field the archive keeps, by
   descriptor, so a new manifest field is checked or listed there as not kept.
@@ -252,7 +252,7 @@ backend's distributed-execution design is the active work.
   **`checkLock` alone decides whether a lock is that of the run it names**, by its key (type, id,
   action, whether the run stacks) and its body (the parent): go from a lock to a manifest only through
   `lockHolder`, which asks it. **A run rebuilt from its manifest has been held to its lock first**:
-  the claim asks again in its CAS (`underLock`), and a settle reads the lock (`checkOwnLock`). A START
+  the claim asks again in its CAS (`underLock`), and a settle reads the lock (`checkOwnLock`, found by `lockOf`). A START
   that stalled until its lock was reaped leaves a run that has none and that only a cancel can end: what
   else its START wrote is asked instead (`checkUnlocked`). The queue's name is the one lock option neither key nor body holds. A lock or manifest unusable for good (`unusableRecord`: undecodable,
   malformed, or of another run) is an error to a query and to a START, and costs a claim scan that
