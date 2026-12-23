@@ -98,8 +98,11 @@ leave-by-run             1 1 1 2 1 1 false false 0 false 0 ExecutingIsAdmitted
 own-entry-reclaimed      1 1 0 1 0 1 true  false 0 false 0 ExecutingIsAdmitted
 left-while-executing     2 2 0 1 0 1 true  false 0 false 0 ExecutingWithinLimit
 readmit-on-belief        2 1 0 2 0 1 true  false 0 false 0 KeptEntryIsOurs
+readmit-on-belief        2 1 0 2 0 1 true  false 0 false 0 FinishedRunHasNoEntry
 readmit-without-record   2 1 0 2 0 1 true  true  0 false 0 KeptEntryIsOurs
+readmit-without-record   2 1 0 2 0 1 true  false 0 false 0 FinishedRunHasNoEntry
 one-lease-ended          2 1 0 1 0 1 true  false 0 false 0 NothingAfterLoss
+one-lease-ended          2 1 0 1 0 1 true  false 1 false 0 NothingAfterSupersession
 registers-early          1 1 1 1 0 1 false false 0 false 0 RunsReturnFirst
 late-news                2 1 1 1 0 1 true  false 0 false 0 SuccessorIsSpared
 superseded-returns       1 1 0 1 0 1 false false 1 false 0 SupersededStaysDown

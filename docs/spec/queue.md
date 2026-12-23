@@ -31,7 +31,7 @@ one place.
 *Late heartbeats* let the entry of a run that a live node holds be taken for stale. *Superseded* lets another process
 register a node's id. *Generation* lets a manifest become one of another storage generation.
 
-A pull request runs the first five. Six have been run to their end, on 23 December 2026, and none found a violation:
+A pull request runs the first five. Seven have been run to their end, on 23 December 2026, and none found a violation:
 
 | Configuration | Distinct states | Depth | Time | On |
 |---|---|---|---|---|
@@ -41,9 +41,10 @@ A pull request runs the first five. Six have been run to their end, on 23 Decemb
 | `queue-progress-node` | 156,188 | 38 | 20 s | the same |
 | `queue-progress-runs` | 384,099 | 49 | 40 s | the same |
 | `queue-shared` | 6,622,928 | 41 | 7 min, with other work running | the same |
+| `queue-takeover` | 16,627,816 | 55 | 24 min, with other work running | the same |
 
-`queue-takeover` and `queue-wide` have not been run to their end yet. Every state of `queue-shared` and
-`queue-takeover` is one of `queue-wide`. They are for a nightly run.
+`queue-wide` has not been run to its end yet. Every state of `queue-shared` and `queue-takeover` is one of it. The
+three are for a nightly run.
 
 ## What is checked
 
@@ -55,9 +56,9 @@ A pull request runs the first five. Six have been run to their end, on 23 Decemb
 | `ExecutingIsAdmitted` | What gives that: such a run has its entry on the roster |
 | `FewAreOwed` | While heartbeats arrive in time, the only exceptions are runs whose lease was lost and whose handler is slow to return |
 | `NoStrandedEntry` | Every entry is one that some node will give back, or one that nobody will because its node crashed or its removal went unanswered. The second kind goes stale |
-| `NothingAfterLoss` | A node that has acted on the end of its registration reserves, admits, claims and dispatches nothing under it |
+| `NothingAfterLoss` | A node that has acted on the end of its registration reserves, admits, claims and dispatches nothing under it. `NothingAfterSupersession` is the part of it where another process has its id |
 | `DispatchedByItsOwner` | No run is dispatched whose manifest does not name the lease |
-| `KeptEntryIsOurs` | A re-admission that has asked everything does not leave an entry for a run another node has |
+| `KeptEntryIsOurs` | A re-admission that has asked everything does not leave an entry for a run another node has. `FinishedRunHasNoEntry` is the part of it where that node has finished the run |
 | `SuccessorIsSpared` | News of one registration does not end the next |
 | `SupersededStaysDown` | A node whose id another process has registered registers no more |
 | `LiveRegistrationIsKept` | A manifest that names another owner ends no registration by itself |
@@ -117,9 +118,9 @@ no unanswered write.
 |---|---|
 | A re-admission under way when the lease was lost took the place of a run still at work | `left-while-executing` |
 | An admission nobody waited for landed on a roster that had come back to the bytes it expected | `no-revision`, `leave-writes-nothing` |
-| A re-admission went by what it had read of the manifest before the roster | `readmit-on-belief` |
-| A takeover that writes no roster was not seen | `readmit-without-record` |
-| A node that read of its own fencing in a re-admission went on claiming and dispatching | `one-lease-ended` |
+| A re-admission went by what it had read of the manifest before the roster, and put back a run that a peer had taken, or taken and finished | `readmit-on-belief` |
+| A takeover that writes no roster was not seen: a cancel's, or that of a peer whose entry was dropped before its claim | `readmit-without-record` |
+| A node that read of its own fencing, or that another process had its id, in a re-admission went on claiming and dispatching | `one-lease-ended` |
 | Late news of a registration ended its successor | `late-news` |
 | A node whose id was taken by another process registered again | `superseded-returns` |
 | An owner wrote over a manifest of another generation | `generation-ignored` |
