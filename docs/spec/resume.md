@@ -152,6 +152,7 @@ These rules were written from the guards, and not from defects found in this rep
 | The kinds of outcome | The triple is one value: where the run halted, and which execution said so. That it is written and read whole is `stamp` and `recordedRunErr`'s |
 | What finalizers do | They run once in each execution that comes to them, before its FINISH, and so more than once for a run |
 | A change of the FSM between owners | `missing`: a recorded transition that is not declared any more |
+| How a cancel travels | The sweep, the broadcast and how long they take, a sentinel that cannot be read, and a cancel of a run that never started, which `queue.tla` has. A cancel accepted once the finisher has begun may be lost, and `CancelIsKept` does not say otherwise |
 | BoltDB, but for a second dispatch | One process, and one transaction for the event and the entry. A cancel is in memory alone there, and a crash loses it |
 | Liveness | That a run finishes |
 
