@@ -256,83 +256,82 @@ func TestReconstructionYieldsToARecord(t *testing.T) {
 	}
 }
 
-// TestReconstructionAfterAHalt: with the FINISH event alone lost, the CANCEL events left have to agree
+// TestReconstructionAfterAHalt: with the FINISH event alone lost, every CANCEL event left has to agree
 // with the manifest, whatever the kind of halt and whether or not the run was resumed before its
-// FINISH. One that did not stand, since the run got past its transition or halted there again, holds
-// nothing up, wherever its key sorts.
+// FINISH. Nothing discounts one: not a COMPLETE of the same transition, which can be a fenced owner's
+// as well, nor another CANCEL. Such a run is kept whole and counted, a healthy one included.
 func TestReconstructionAfterAHalt(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
-	boom := Abort(errors.New("boom"))
+	boom, again, stop := Abort(errors.New("boom")), Abort(errors.New("again")), &CancelError{Reason: "stop"}
+	handoff := Handoff(ulid.Make())
 	type event = *fsmv1.StateEvent
-	of := func(run Run, kind fsmv1.EventType) event {
-		return &fsmv1.StateEvent{Type: kind, Id: run.ID, ResourceType: run.TypeName, Action: run.Action, State: "created"}
+	complete := func(iterations uint32) event {
+		return &fsmv1.StateEvent{Type: fsmv1.EventType_EVENT_TYPE_COMPLETE, State: "created", IterationsCompleted: iterations}
 	}
-	cancel := func(run Run, err error) event {
-		e := of(run, fsmv1.EventType_EVENT_TYPE_CANCEL)
+	cancel := func(err error) event {
+		e := &fsmv1.StateEvent{Type: fsmv1.EventType_EVENT_TYPE_CANCEL, State: "created"}
 		RunErr{Err: halt(err), State: "created"}.stamp(e)
 		return e
 	}
 	for name, tc := range map[string]struct {
-		halt       error // how the run ended, nil for a success
-		resumed    bool  // the FINISH is that of a run resumed after the halt
-		orphan     error // a halt whose CANCEL event never reached the manifest
-		late       bool  // the orphan's key sorts after every other
-		iterations uint32
-		lost       bool // the manifest lost its outcome
-		want       archiveResult
+		before  event   // of a fenced owner: it never reached the manifest
+		events  []event // of the execution that finished the run
+		after   event   // as before, by a clock that runs ahead
+		end     error   // how the run ended, nil for a success
+		resumed bool    // the FINISH is that of a run resumed after the halt
+		lost    bool    // the manifest lost its outcome
+		want    archiveResult
 	}{
-		"abort":                       {halt: boom, want: archiveCompacted},
-		"abort, resumed":              {halt: boom, resumed: true, want: archiveCompacted},
-		"handoff":                     {halt: Handoff(ulid.Make()), want: archiveCompacted},
-		"handoff, resumed":            {halt: Handoff(ulid.Make()), resumed: true, want: archiveCompacted},
-		"passed":                      {orphan: boom, want: archiveCompacted},
-		"passed, by a slower clock":   {orphan: boom, late: true, want: archiveCompacted},
-		"halted again":                {halt: Abort(errors.New("again")), orphan: boom, want: archiveCompacted},
-		"outcome lost":                {halt: boom, lost: true, want: archiveFailed},
-		"outcome lost, in iterations": {halt: boom, lost: true, iterations: 1, want: archiveFailed},
+		"success":          {events: []event{complete(0)}, want: archiveCompacted},
+		"abort":            {events: []event{cancel(boom)}, end: boom, want: archiveCompacted},
+		"abort, resumed":   {events: []event{cancel(boom)}, end: boom, resumed: true, want: archiveCompacted},
+		"handoff":          {events: []event{cancel(handoff)}, end: handoff, want: archiveCompacted},
+		"handoff, resumed": {events: []event{cancel(handoff)}, end: handoff, resumed: true, want: archiveCompacted},
+
+		"outcome lost":                         {events: []event{cancel(boom)}, end: boom, lost: true, want: archiveFailed},
+		"outcome lost, in an iteration":        {events: []event{complete(1), cancel(boom)}, end: boom, lost: true, want: archiveFailed},
+		"outcome lost, behind a stray success": {before: complete(0), events: []event{cancel(boom)}, end: boom, lost: true, want: archiveFailed},
+
+		"stray halt, then a success":                     {before: cancel(boom), events: []event{complete(0)}, want: archiveFailed},
+		"stray halt, by a clock ahead":                   {after: cancel(boom), events: []event{complete(0)}, want: archiveFailed},
+		"stray halt, then another":                       {before: cancel(boom), events: []event{cancel(again)}, end: again, want: archiveFailed},
+		"stray halt, then a cancel as an iteration ends": {before: cancel(boom), events: []event{complete(1)}, end: stop, want: archiveFailed},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			s := newLeaseHarness(t).store("node-a", 10*time.Second)
+			s, _, reader := newLeaseHarness(t).countedStore("node-a")
 			run := startRun(t, s, "halted")
-			add := func(e event) {
-				t.Helper()
-				if _, err := s.Append(ctx, run, e); err != nil {
-					t.Fatal(err)
-				}
+			of := func(e event) event {
+				e.Id, e.ResourceType, e.Action = run.ID, run.TypeName, run.Action
+				return e
 			}
-			orphan := func() {
+			stray := func(e event) {
 				t.Helper()
-				if tc.orphan == nil {
+				if e == nil {
 					return
 				}
-				if err := s.appendEvent(ctx, run.ID, run.Action, run.StartVersion, ulid.Make(), cancel(run, tc.orphan)); err != nil {
+				if err := s.appendEvent(ctx, run.ID, run.Action, run.StartVersion, ulid.Make(), of(e)); err != nil {
 					t.Fatal(err)
 				}
 			}
 
-			if !tc.late {
-				orphan()
+			stray(tc.before)
+			for _, e := range tc.events {
+				if _, err := s.Append(ctx, run, of(e)); err != nil {
+					t.Fatal(err)
+				}
 			}
-			if tc.iterations != 0 {
-				e := of(run, fsmv1.EventType_EVENT_TYPE_COMPLETE)
-				e.IterationsCompleted = tc.iterations
-				add(e)
-			}
-			if tc.halt == nil {
-				add(of(run, fsmv1.EventType_EVENT_TYPE_COMPLETE))
-			} else {
-				add(cancel(run, tc.halt))
-				run.fsmErr = RunErr{Err: halt(tc.halt), State: "created"}
+			if tc.end != nil {
+				run.fsmErr = RunErr{Err: halt(tc.end), State: "created"}
 			}
 			if tc.resumed {
 				run.fsmErr = recordedRunErr(mustManifest(t, s, run.StartVersion))
 			}
-			add(finishEvent(run, "created"))
-			if tc.late {
-				orphan()
+			if _, err := s.Append(ctx, run, finishEvent(run, "created")); err != nil {
+				t.Fatal(err)
 			}
+			stray(tc.after)
 
 			ageRun(t, s, run.StartVersion, pastRetention)
 			deleteHistory(t, s, run.StartVersion)
@@ -342,10 +341,23 @@ func TestReconstructionAfterAHalt(t *testing.T) {
 			if tc.lost {
 				setManifest(t, s, run.StartVersion, func(m *fsmv1.RunManifest) { m.Error, m.HaltKind, m.ErrorState = "", 0, "" })
 			}
-			result, err := visit(s, markerOf(t, s, run.StartVersion))
-			if result != tc.want || (tc.want == archiveFailed) != errors.Is(err, errRecordMismatch) {
-				t.Errorf("the pass made %q of the marker, %v; want %q", result, err, tc.want)
+			marker := markerOf(t, s, run.StartVersion)
+			events := len(listed(t, s, s.eventPrefix(run.ID, run.Action, run.StartVersion)))
+
+			s.runArchive(ctx)
+			if archived := isArchived(t, s, run.StartVersion); archived != (tc.want == archiveCompacted) {
+				t.Fatalf("archived = %t, want the run %s", archived, tc.want)
 			}
+			if tc.want == archiveCompacted {
+				return
+			}
+			if got := counterValue(t, collect(t, reader), "fsm.object_storage.violations", attrViolation, violationRecord); got != 1 {
+				t.Errorf("counted %d violations, want 1", got)
+			}
+			if _, err := s.readHistory(ctx, run.StartVersion); !errors.Is(err, ErrFsmNotFound) {
+				t.Errorf("history: %v, want none written", err)
+			}
+			assertWhole(t, s, run, marker, events)
 		})
 	}
 }

@@ -5,7 +5,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -515,19 +514,16 @@ func (s *objectStore) checkResourceEntry(ctx context.Context, version ulid.ULID,
 	return err
 }
 
-// checkLeftEvents holds a manifest whose FINISH event is gone to the run's other events that tell an
-// end: any FINISH, and the CANCELs of transitions the run did not get past. One that tells the end the
-// manifest does may be of an attempt that lost. One that does not may be of the attempt that ended the
-// run, which the manifest then misnames, so nobody can tell which is right.
+// checkLeftEvents holds a manifest whose FINISH event is gone to every other event of the run that
+// tells an end: a FINISH, or the CANCEL of a halted transition. One that tells another end than the
+// manifest may be of an attempt that lost, or of the one that ended the run, which the manifest then
+// misnames. Nothing left tells which: a COMPLETE of the same transition can be a fenced owner's as well
+// as the CANCEL can. So none is discounted, and the run is kept.
 func (s *objectStore) checkLeftEvents(ctx context.Context, version ulid.ULID, manifest *fsmv1.RunManifest) error {
 	events, err := s.listRunEvents(ctx, manifest.GetResourceId(), manifest.GetAction(), version)
 	if err != nil {
 		return fmt.Errorf("read what is left of the events of %s: %w", version, err)
 	}
-	var (
-		halts  []*fsmv1.StateEvent
-		passed = map[string]bool{}
-	)
 	for _, event := range events {
 		switch event.GetType() {
 		case fsmv1.EventType_EVENT_TYPE_FINISH:
@@ -535,21 +531,10 @@ func (s *objectStore) checkLeftEvents(ctx context.Context, version ulid.ULID, ma
 				return fmt.Errorf("the finish event of %s is gone and another is left: %w", version, err)
 			}
 		case fsmv1.EventType_EVENT_TYPE_CANCEL:
-			halts = append(halts, event)
-		case fsmv1.EventType_EVENT_TYPE_COMPLETE:
-			// One of an iteration does not end a repeated transition, which can halt in the next.
-			if event.GetIterationsCompleted() == 0 {
-				passed[event.GetState()] = true
+			if !haltedAs(event, manifest) {
+				return fmt.Errorf("%w: the finish event of %s is gone and a cancel event of %q records another outcome", errRecordMismatch, version, event.GetState())
 			}
 		}
-	}
-
-	// An owner fenced as it halted leaves a CANCEL that did not stand, and the next one ran the
-	// transition again. Two nodes' clocks differ, so the order of the events does not tell.
-	halts = slices.DeleteFunc(halts, func(halt *fsmv1.StateEvent) bool { return passed[halt.GetState()] })
-	agrees := func(halt *fsmv1.StateEvent) bool { return haltedAs(halt, manifest) }
-	if len(halts) != 0 && !slices.ContainsFunc(halts, agrees) {
-		return fmt.Errorf("%w: the finish event of %s is gone and its cancel events record another outcome", errRecordMismatch, version)
 	}
 	return nil
 }
