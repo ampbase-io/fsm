@@ -6,6 +6,7 @@
 package fake
 
 import (
+	"crypto/md5"
 	"encoding/xml"
 	"fmt"
 	"io"
@@ -55,9 +56,20 @@ type S3 struct {
 	// removal that succeeds server-side while its response is lost.
 	LostDeletes int
 
+	// MissingFailsPrecondition answers an If-Match PUT of a key that does not exist with 412, as some
+	// S3-compatible stores do, instead of the 404 NoSuchKey of Tigris and AWS S3. Either way nothing
+	// is written.
+	MissingFailsPrecondition bool
+
 	// PageSize caps how many keys one listing page returns, whatever max-keys asks for, so a test
 	// can make a handful of objects span several pages. Zero leaves S3's own cap of 1000.
 	PageSize int
+
+	// ContentETags makes an ETag the MD5 of the object's body, as Tigris's and S3's are for a
+	// single PUT: writing the same bytes again brings the old ETag back, and a write or delete
+	// conditional on it goes through. By default every accepted write gets an ETag of its own, which
+	// hides that. Set it before the first request.
+	ContentETags bool
 
 	denied    map[string][]string
 	confined  map[string]string
@@ -203,8 +215,6 @@ func (f *S3) firePrePut(key string) {
 	}
 }
 
-// etag returns the current ETag for a key; it changes on every accepted write so If-Match
-// detects concurrent modification. Callers hold f.mu.
 func (f *S3) firePreDelete(key string) {
 	f.mu.Lock()
 	fn := f.preDelete
@@ -214,7 +224,12 @@ func (f *S3) firePreDelete(key string) {
 	}
 }
 
+// etag returns the current ETag for a key. It changes on every accepted write, so If-Match detects
+// concurrent modification, unless ContentETags has it follow the body. Callers hold f.mu.
 func (f *S3) etag(key string) string {
+	if f.ContentETags {
+		return fmt.Sprintf("%q", fmt.Sprintf("%x", md5.Sum(f.objects[key])))
+	}
 	return fmt.Sprintf("%q", fmt.Sprintf("%s#%d", key, f.revs[key]))
 }
 
@@ -257,6 +272,9 @@ func (f *S3) Handler(bucket string) http.Handler {
 	})
 }
 
+// MaxKeyBytes is the longest key S3 takes. A write of a longer one is refused.
+const MaxKeyBytes = 1024
+
 // PermanentPrefixes is what storage format 2 never deletes from, relative to a store's key prefix.
 // The source is the object layout in docs/rfc-object-storage-commit-and-discovery-reference.md;
 // this list and cmd/storageprobe's are two copies of it, because neither package may import the
@@ -297,6 +315,10 @@ func (f *S3) put(w http.ResponseWriter, r *http.Request, key string) {
 		return
 	}
 	f.puts++
+	if len(key) > MaxKeyBytes {
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
 	if f.failPut != "" && key == f.failPut {
 		w.WriteHeader(http.StatusForbidden) // a client error: the SDK's retryer does not stretch the test
 		return
@@ -310,6 +332,10 @@ func (f *S3) put(w http.ResponseWriter, r *http.Request, key string) {
 	_, exists := f.objects[key]
 	if ifNoneMatch && exists {
 		w.WriteHeader(http.StatusPreconditionFailed)
+		return
+	}
+	if ifMatch != "" && !exists && !f.MissingFailsPrecondition {
+		noSuchKey(w)
 		return
 	}
 	if ifMatch != "" && (!exists || ifMatch != f.etag(key)) {
@@ -388,7 +414,7 @@ func (f *S3) get(w http.ResponseWriter, r *http.Request, bucket, key string) {
 	}
 	body, ok := f.objects[key]
 	if !ok {
-		w.WriteHeader(http.StatusNotFound)
+		noSuchKey(w)
 		return
 	}
 	w.Header().Set("ETag", f.etag(key))
@@ -501,4 +527,11 @@ func (f *S3) countRead(r *http.Request) {
 		return
 	}
 	f.nonConsistentReads++
+}
+
+// noSuchKey answers a request for an object that is not there.
+func noSuchKey(w http.ResponseWriter) {
+	w.Header().Set("Content-Type", "application/xml")
+	w.WriteHeader(http.StatusNotFound)
+	io.WriteString(w, "<Error><Code>NoSuchKey</Code><Message>The specified key does not exist.</Message></Error>")
 }
