@@ -24,8 +24,9 @@ docs/spec/check.sh second-claim  # one broken rule, and the steps that show it
 | `resource` | 2 | 2 | 1 | 2 | 1 |
 | `wide` | 2 | 2 | 2 | 3 | 1 |
 
-**It holds for these bounds and says nothing beyond them.** A defect that needs a third node, or a third
-unanswered write, is not found.
+**`ownership` and `resource` hold for these bounds, and say nothing beyond them.** A defect that needs a third
+node, or a third unanswered write, is not found. **`wide` has never been run to its end**: stopped after 50
+minutes on 4 cores, it had found no violation, which is not a result for its bounds.
 
 ## What is checked
 
