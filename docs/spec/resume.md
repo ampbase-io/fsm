@@ -21,9 +21,10 @@ found a violation:
 
 | Configuration | Distinct states | Depth | Time | On |
 |---|---|---|---|---|
-@RESULTS@
+| `resume-run` | 1,019,514 | 30 | 40 s | 4 cores |
+| `resume-long` | 2,775,774 | 33 | 1 min 46 s | the same |
 
-A pull request runs `resume-run`. Nothing is said beyond these bounds.
+A pull request runs both. Nothing is said beyond these bounds.
 
 ## What is checked
 

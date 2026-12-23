@@ -54,7 +54,7 @@ resume-long   3           2       2          3      2          true
 
 pull_request='ownership resource
   queue-node queue-pair queue-exclusive queue-progress-node queue-progress-runs
-  resume-run'
+  resume-run resume-long'
 
 # Each has to be found by the steps that controls.md gives, and no others.
 #
