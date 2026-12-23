@@ -319,6 +319,7 @@ Dispatch(n, v) ==
     /\ owed' = IF token[n][v].id # 0 /\ TokenEntry(n, v) \subseteq roster THEN owed ELSE
                IF "unadmitted-claim" \in Broken THEN owed ELSE owed \cup {<<n, v>>}
     /\ wrong' = wrong \cup (IF AfterLoss(n) THEN {"after loss"} ELSE {})
+                      \cup (IF AfterLoss(n) /\ n \in other THEN {"after supersession"} ELSE {})
                       \cup (IF Ours(n, v) THEN {} ELSE {"dispatched another's run"})
     /\ UNCHANGED <<State, roster, rosterFlying, token, leaving, news, known, other, excused>>
 
@@ -501,8 +502,9 @@ ReadmitUnanswered(n, v) ==
    given back by the write of the run that finds it so (endSettled). *)
 Kept(n, v) ==
     /\ token' = Now(n, v, "run")
-    /\ Wrong("kept another's entry",
-             TokenEntry(n, v) \subseteq roster /\ ~Ours(n, v) /\ runs[v].status # "regenerated")
+    /\ LET stale == TokenEntry(n, v) \subseteq roster /\ ~Ours(n, v) /\ runs[v].status # "regenerated" IN
+       wrong' = wrong \cup (IF stale THEN {"kept another's entry"} ELSE {})
+                      \cup (IF stale /\ Terminal(runs[v]) THEN {"kept a finished run's entry"} ELSE {})
 
 Unchecked == "readmit-on-belief" \in Broken \/ "readmit-without-record" \in Broken
 
@@ -783,11 +785,13 @@ ExclusiveRunsAlone ==
     \A a, b \in Exclusive : runs[a].status = "live" /\ runs[b].status = "live" => a = b
 
 NothingAfterLoss == "after loss" \notin wrong
+NothingAfterSupersession == "after supersession" \notin wrong   \* the part of it where another has the id
 SuccessorIsSpared == "ended a successor" \notin wrong
 LiveRegistrationIsKept == "ended a live registration" \notin wrong
 SupersededStaysDown == "registered over another" \notin wrong
 RunsReturnFirst == "registered over its own run" \notin wrong
 KeptEntryIsOurs == "kept another's entry" \notin wrong
+FinishedRunHasNoEntry == "kept a finished run's entry" \notin wrong   \* the part of it after a FINISH
 DispatchedByItsOwner == "dispatched another's run" \notin wrong
 StartedRunIsNotSettled == "settled a started run" \notin wrong
 OtherGenerationIsLeft == "wrote over another generation" \notin wrong
