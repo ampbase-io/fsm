@@ -255,9 +255,9 @@ used again.
 - **"Empty" is a complete listing of the prefix**, made only after the GET answered not-found. A
   worker never creates the record over a prefix that holds anything, a leftover of
   `storageprobe`'s or a console's folder marker included.
-  - A page with no key that says there are more is followed. A versioned prefix that was emptied
-    can answer with pages of nothing but delete markers.
-  - The page size is storage's own. With `max-keys=1` each such marker could cost a round trip.
+  - A page with no key that says there are more is followed. S3 allows one over a versioned prefix
+    that was emptied. Tigris was not seen to send one (*Answered*).
+  - The page size is storage's own.
   - Every page must count its keys, say whether there are more, and hold only keys of this prefix.
     The client reads any 200, an unrelated document included, as a page with no key.
 - **Why the second read.** A peer may initialize the prefix between this worker's GET and its
@@ -1648,7 +1648,13 @@ decision is written down, or built.
   included, and names a continuation token exactly when there is more. Measured on 2026-12-22 over 120
   listing pages a run, on one Single-region bucket (`docs/notes/bucket-answers.md`, in #118, in review).
 
+- **Tigris steps over delete markers in a listing.** 1,200 deleted keys in a row cost no page, and no
+  page was short or empty while saying there was more. A create-if-absent over a deleted key succeeds.
+  Measured on 2026-12-23 on one versioned Single-region bucket (the same note, in #118).
+- **A snapshot-enabled bucket is not one to run fsm on.** On Tigris that is a versioned bucket: every
+  overwrite and delete keeps the old bytes, and Tigris documents object expiration as not supported
+  there. An idle node alone adds about 10,000 versions a day.
+
 ### Open
 
-- **How storage pages over delete markers.** Not measured: it takes a versioned bucket, and the one
-  asked in #118 is not. There, a prefix just emptied answers one page with no key and nothing more.
+Nothing.

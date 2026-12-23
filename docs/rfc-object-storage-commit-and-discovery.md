@@ -285,4 +285,5 @@ measured on one bucket (#118, in review).
 Decided on 2026-12-23: no rule is built for a format 1 lock that lands after activation. Row 11's
 runbook has an operator find and remove it.
 
-Open: how storage pages over delete markers.
+Answered on 2026-12-23: Tigris steps over delete markers in a listing. The
+reference's *Open* list is now empty.
