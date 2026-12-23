@@ -171,7 +171,7 @@ func TestObjectUnreadSignalIDsSkipsConsumed(t *testing.T) {
 }
 
 // TestObjectCancelBeforeExecutionDiscardsSignals verifies a run canceled before it executes lists
-// every signal sent to it as discarded on its FINISH.
+// the signals sent to it as discarded on its FINISH.
 func TestObjectCancelBeforeExecutionDiscardsSignals(t *testing.T) {
 	h := newLeaseHarness(t)
 	s := h.store("node-a", 10*time.Second)
@@ -188,6 +188,36 @@ func TestObjectCancelBeforeExecutionDiscardsSignals(t *testing.T) {
 	}
 	if got := he.GetLastEvent().GetDiscardedSignals(); !slices.Equal(got, []string{sig.GetId()}) {
 		t.Fatalf("expected the FINISH to list %s discarded, got %v", sig.GetId(), got)
+	}
+}
+
+// TestObjectSignalAcceptedAsAPendingRunIsCanceled verifies what a sender may rely on while a cancel
+// settles a run that never executed: a signal accepted before is listed, and one accepted between the
+// listing and the end of the run is accepted all the same, whether or not it is listed.
+func TestObjectSignalAcceptedAsAPendingRunIsCanceled(t *testing.T) {
+	h := newNodeHarness(t)
+	ctx := context.Background()
+	run := h.unowned("sig-settled")
+	early := recordTestSignal(t, h.peer, run, "advance")
+	crossed := false
+	// The claim's write is the first, and the flip the second. The FINISH event is stored by then.
+	h.nth(putRun(run), 2, after(func() {
+		recordTestSignal(t, h.peer, run, "advance")
+		crossed = true
+	}))
+
+	if err := h.self.cancelPending(ctx, run.StartVersion, &CancelError{Reason: "stop"}); err != nil {
+		t.Fatalf("cancel: %v", err)
+	}
+	if !crossed {
+		t.Fatal("the signal was never sent")
+	}
+	he, err := h.peer.History(ctx, run.StartVersion)
+	if err != nil {
+		t.Fatalf("history: %v", err)
+	}
+	if got := he.GetLastEvent().GetDiscardedSignals(); !slices.Contains(got, early.GetId()) {
+		t.Errorf("the FINISH lists %v, want %s, accepted before the cancel", got, early.GetId())
 	}
 }
 
