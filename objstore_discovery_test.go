@@ -130,8 +130,8 @@ func queries(s *objectStore, live Run) []query {
 	}
 }
 
-// TestFinishedRunHasItsEntry: the entry and the event are both stored before the write that makes
-// the run finished, and when either is refused that write is not sent and the run stays live.
+// TestFinishedRunHasItsEntry: the event, the entry and the archive marker are all stored before the
+// write that makes the run finished, and when one is refused that write is not sent and the run stays live.
 func TestFinishedRunHasItsEntry(t *testing.T) {
 	t.Parallel()
 
@@ -155,7 +155,7 @@ func TestFinishedRunHasItsEntry(t *testing.T) {
 		}
 	})
 
-	for _, refused := range []string{"entry", "event"} {
+	for _, refused := range []string{"entry", "event", "marker"} {
 		t.Run(refused+" refused", func(t *testing.T) {
 			t.Parallel()
 			h := newLeaseHarness(t)
@@ -164,8 +164,11 @@ func TestFinishedRunHasItsEntry(t *testing.T) {
 			sent := len(wire.requests())
 
 			match := "PUT " + s.runEntryPrefix(run.TypeName, run.ID)
-			if refused == "event" {
+			switch refused {
+			case "event":
 				match = "PUT " + s.eventPrefix(run.ID, run.Action, run.StartVersion)
+			case "marker":
+				match = "PUT " + s.archiveDuePrefix()
 			}
 			wire.refuse(match)
 			if err := appendFinished(s, run); !errors.Is(err, ErrLeaseLost) {
@@ -424,15 +427,17 @@ func TestFinishedChildMovesToItsEntry(t *testing.T) {
 
 		ageRun(t, s, run.StartVersion, pastRetention)
 		s.runArchive(ctx)
-		mustManifest(t, s, run.StartVersion) // the pass left the run, which alone names its parent
+		if isArchived(t, s, run.StartVersion) {
+			t.Fatal("the run was archived without a completion entry")
+		}
 		if objectGone(t, s, link) {
 			t.Fatal("the pass deleted the link without an entry to replace it")
 		}
 
 		wire.allow()
 		s.runArchive(ctx)
-		if !objectGone(t, s, s.manifestKey(run.StartVersion)) || !objectGone(t, s, link) {
-			t.Error("the pass did not reap the run and its link")
+		if !isArchived(t, s, run.StartVersion) || !objectGone(t, s, link) {
+			t.Error("the pass did not archive the run and delete its link")
 		}
 		isChild(t, s, run)
 	})
@@ -452,8 +457,8 @@ func TestArchivedParentKeepsItsChildren(t *testing.T) {
 	finishRun(t, s, parent)
 	ageRun(t, s, parent.StartVersion, pastRetention)
 	s.runArchive(ctx)
-	if !objectGone(t, s, s.manifestKey(parent.StartVersion)) {
-		t.Fatal("the parent was not reaped, so this tests nothing")
+	if !isArchived(t, s, parent.StartVersion) {
+		t.Fatal("the parent was not archived, so this tests nothing")
 	}
 
 	want := []ulid.ULID{finished.StartVersion, running.StartVersion}
@@ -1046,8 +1051,8 @@ func TestStartAndFinishRequests(t *testing.T) {
 		parent        ulid.ULID
 		start, finish requests
 	}{
-		{name: "a run", start: requests{puts: 3}, finish: requests{puts: 4, gets: 2, deletes: 1}},
-		{name: "a child", parent: ulid.Make(), start: requests{puts: 4}, finish: requests{puts: 5, gets: 2, deletes: 2}},
+		{name: "a run", start: requests{puts: 3}, finish: requests{puts: 5, gets: 2, deletes: 1}},
+		{name: "a child", parent: ulid.Make(), start: requests{puts: 4}, finish: requests{puts: 6, gets: 2, deletes: 2}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()

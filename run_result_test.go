@@ -344,8 +344,8 @@ func (forgetful) recordedOutcome(context.Context, ulid.ULID) (RunErr, error) {
 }
 
 // TestRPCWaitAfterHistoryExpires verifies the RPC Wait answers how a run ended, the state it halted in
-// included, for as long as Wait itself does, though its history has expired; and that both answer
-// not-found once a restart has taken what the process knew.
+// included, for as long as Wait itself does, though its history has expired; and that after a
+// restart both answer from the compact record where there is one, and not-found where there is not.
 func TestRPCWaitAfterHistoryExpires(t *testing.T) { runBackends(t, testRPCWaitAfterHistoryExpires) }
 
 func testRPCWaitAfterHistoryExpires(t *testing.T, b *backend) {
@@ -415,12 +415,19 @@ func testRPCWaitAfterHistoryExpires(t *testing.T, b *backend) {
 
 	stop()
 	restarted, _ := b.newManager(nil)
+	_, compacts := restarted.store.(*objectStore)
 	for id, version := range versions {
-		if err := restarted.Wait(ctx, version); !errors.Is(err, ErrFsmNotFound) {
-			t.Errorf("after a restart Wait of the run that %s = %v, want %v", id, err, ErrFsmNotFound)
+		waitErr := restarted.Wait(ctx, version)
+		got, err := rpcWait(restarted, version)
+		if compacts {
+			// The compact record has the outcome for good.
+			if outcomeKind(waitErr) != want[id].GetHaltKind() || err != nil || !proto.Equal(got, want[id]) {
+				t.Errorf("after a restart Wait of the run that %s = %v, and the RPC's %v, %v; want %v", id, waitErr, got, err, want[id])
+			}
+			continue
 		}
-		if got, err := rpcWait(restarted, version); connect.CodeOf(err) != connect.CodeNotFound {
-			t.Errorf("after a restart the RPC Wait of the run that %s = %v, %v; want NotFound", id, got, err)
+		if !errors.Is(waitErr, ErrFsmNotFound) || connect.CodeOf(err) != connect.CodeNotFound {
+			t.Errorf("after a restart Wait of the run that %s = %v, and the RPC's %v, %v; want not-found", id, waitErr, got, err)
 		}
 	}
 }

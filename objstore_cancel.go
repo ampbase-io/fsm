@@ -3,6 +3,7 @@ package fsm
 import (
 	"context"
 	"errors"
+	"strings"
 
 	fsmv1 "github.com/ampbase-io/fsm/gen/fsm/v1"
 
@@ -73,9 +74,9 @@ func (s *objectStore) pendingCancellations(ctx context.Context) (map[fenceable]e
 
 	cancels := map[fenceable]error{}
 	for _, key := range keys {
-		version, err := versionFromKey(key)
+		version, err := canonicalVersion(strings.TrimPrefix(key, s.cancelPrefix()))
 		if err != nil {
-			s.logger.WarnContext(ctx, "malformed cancel sentinel key", "error", err, "key", key)
+			s.reportMalformedKey(ctx, key, err)
 			continue
 		}
 		token, ok := owned[version]
@@ -124,8 +125,18 @@ func (s *objectStore) cancelOwnedRun(ctx context.Context, token fenceable, cause
 		s.endSettled(ctx, acquisitionOf(token))
 		return nil
 	}
-	if manifest.GetStatus() != fsmv1.RunState_RUN_STATE_PENDING {
+	if !unstarted(manifest) {
 		return nil
+	}
+
+	// What is recorded next is for good, and the run rebuilt here has nothing but the manifest to go
+	// by, so the manifest is held to the run's lock first. One it contradicts is left as it is.
+	switch err := s.checkOwnLock(ctx, version, manifest); {
+	case unusableRecord(err):
+		s.reportUnusableLock(ctx, s.lockKey(lockedRun(version, manifest)), err)
+		return err
+	case err != nil:
+		return err
 	}
 
 	run := runFromManifest(version, manifest)

@@ -1394,7 +1394,9 @@ Every run writes one JSON report, approved or not, to `FSM_PROBE_REPORT` or, wit
 `storageprobe-<run id>.<result>.json` in the working directory, where the result is
 `approved-format-2`, `approved-deployment-only` or `not-approved`. Every run that begins leaves
 one: a run whose peer was never ready stops there, and its report is `NOT APPROVED`, refused as
-`INCONCLUSIVE`, with the peer's side unidentified. Settings the probe refuses, no bucket name, or
+`INCONCLUSIVE`, with the peer's side unidentified. A run whose peer stops answering part-way is
+refused as `INCONCLUSIVE` too: the checks still to come are not run, and the report holds those
+that were. Settings the probe refuses, no bucket name, or
 an AWS configuration that cannot be loaded end it before there is a run to describe, with no
 report; so does killing the process. A run whose report cannot be written exits non-zero whatever
 it found, and nothing that reads as an approval is printed until the report is stored. The report is the record an activation keeps: it names the bucket, the
