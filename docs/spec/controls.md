@@ -178,7 +178,7 @@ The same, where the node has lost its registration since. What it decided stays 
 | `ClaimUnanswered n1 v1` | `claimReserved` | n1 claims it at epoch 2. No answer |
 | `ResolveClaim n1 v1` | `resolveClaim` | it has not landed, so it is given back as though it had |
 | `ClearOwner n1 v1` | `clearOwner`, without raising the epoch | the manifest is written as it was: no owner, epoch 1 |
-| `LoseRegistration n1` | `loseRegistration` | n1's registration ends |
+| `LoseRegistration n1` | `endRegistration` | n1's registration ends |
 | `Land claim v1` | storage | the claim still matches, and lands |
 
 ## claim-without-death: OneLiveHolder
@@ -250,7 +250,7 @@ A node registers again at the epoch it was fenced at.
 | Step | In the code | |
 |---|---|---|
 | `Fence n1` | `fence` | a peer fences n1 |
-| `LoseRegistration n1` | `loseRegistration` | n1 notices |
+| `LoseRegistration n1` | `endRegistration` | n1 notices |
 | `Register n1` | `attemptRegistration`, without `issueEpoch` | it registers at epoch 1 again |
 
 ## reused-live-epoch: EpochsAdvance
@@ -259,7 +259,7 @@ A node registers again at an epoch that nobody has fenced, so no record changes 
 
 | Step | In the code | |
 |---|---|---|
-| `LoseRegistration n1` | `loseRegistration` | n1's registration lapses |
+| `LoseRegistration n1` | `endRegistration` | n1's registration lapses |
 | `Register n1` | `attemptRegistration`, without `issueEpoch` | it registers at epoch 1 again |
 
 ## flip-before-entry: FinishedRunHasEntry

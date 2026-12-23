@@ -120,7 +120,7 @@ The model was gone through step by step on 23 December 2026, asking which guard 
 | `AbortOverdue` | `settleHolder`, `abortStart` | The lock names the version, and nothing is under it. The create is conditional |
 | `Reap` | `releaseLock`, `reapTerminalLock` | The version is over. The delete is conditional on the ETag |
 | `Fence` | `fence` | The record is at that epoch. That it has expired is not modelled |
-| `LoseRegistration` | `loseRegistration` | Nothing. It ends every slot **but one that is being released** |
+| `LoseRegistration` | `endRegistration`, `loseRegistration` | Nothing: in the code the registration has lapsed, the node is closing, or its own record says that it is over. It ends every slot of the node **but one that is being released** |
 | **`Crash`** | | Nothing. It ends every slot and every START of the process, where `LoseRegistration` leaves a START to go on |
 | `Register` | `attemptRegistration` | The node is not registered. The epoch is new |
 | `Claim` | `claimReserved`, `claimable` | The node is registered, and **has no slot for the version, not even a START's**. The run is not finished, and has no owner, a dead one or this node. The scan comes to it by its lock, which `LiveRunHoldsLock` makes no further condition |
@@ -129,8 +129,8 @@ The model was gone through step by step on 23 December 2026, asking which guard 
 | **`StopReleasing`** | `resendRelease` | The slot's registration is over |
 | `RecordFinish` | `appendFinish` | The node holds the lease |
 | `Flip` | `commitFinish`, `checkFence` | It still does, and the manifest has its owner and lease epoch |
-| `WriteHistory`, `DeleteEvents`, `CompactRun` | `ensureHistory`, `compactRun` | The run is finished; the marker names its FINISH; the history exists before anything is deleted |
-| `DropMarker` | `archiveRun` | The run is archived, or finished under another FINISH |
+| `WriteHistory`, `DeleteEvents`, `CompactRun` | `ensureHistory`, `compactRun` | The run is finished; the marker names its FINISH; the history exists before anything is deleted. In the code the history must also agree with the manifest and the FINISH event |
+| `DropMarker` | `archiveRun`, `dropOutrunMarker` | The run is archived, or finished under another FINISH. In the code the marker of that one must also exist, which `FinishedRunHasMarker` says it does |
 
 Three guards the model does not have. What it allows without them the code can also do, a little later or by
 another way:
@@ -162,13 +162,20 @@ another way:
 | A START's event and link, and an abort's marker | What a stopped START leaves behind (#124, #125) |
 | Unanswered writes of `nodes/<node>`, and the epoch counter | A registration, a fence or a renewal that lands late, and a counter that is lost. An epoch is always the record's and one more |
 | Transitions between START and FINISH | A FINISH stands for every write an owner makes |
-| Two processes with one node id | `ErrNodeSuperseded` |
+| Two processes with one node id | `ErrNodeSuperseded`, after which a node registers no more. One that was fenced, or whose registration lapsed, may register again, and does in the model |
+| Records that contradict each other | The refusals of `ensureHistory`, `checkParent` and `checkLeftEvents`, which keep a run whole |
 | The format record, and other generations | `openFormat` |
 | Liveness | That a run finishes, or a lock is freed. Every property here is that nothing bad happens |
 
 ## Keeping it in step
 
-- Each action names the function it is of. A change to one of those is compared with the action.
+**Last compared with the Go code at `1ca711a183abe2338c78128fdd0016170f17e911`** (23 December 2026, storage
+generation 1016). What had changed since the runs above was which function ends a registration, and refusals in the
+archive pass. No action or property of the model changed, so its results stand. A manifest that names another
+owner (`heedOwner`) ends nothing by itself: it wakes the renewal, which goes by the node's record.
+
+- Each action names the function it is of. A change to one of those is compared with the action, and the commit
+  above is moved on.
 - `StorageGeneration` is the generation the model was last compared with, and `TestSpecIsOfThisGeneration` fails
   when `storageGeneration` is another.
 - The claim is the one on `main` since #104, which sends one write. The code before it is `second-claim`.

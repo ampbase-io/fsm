@@ -315,8 +315,9 @@ Renew(n) ==
     /\ UNCHANGED <<lock, runs, events, entry, markers, history, registered, slot, start, reaping,
                    flying, unanswered, violated>>
 
-(* loseRegistrationLocked: every lease and reservation ends. A START goes on, under the epoch it
-   captured, and so does a release, whose slot is refused to any claim until it ends. *)
+(* endRegistration: every lease and reservation of the node ends at once, whoever learned that the
+   registration is over. A START goes on, under the epoch it captured, and so does a release, whose slot
+   is refused to any claim until it ends. *)
 LoseRegistration(n) ==
     /\ registered[n] # 0
     /\ registered' = [registered EXCEPT ![n] = 0]
@@ -533,7 +534,8 @@ CompactRun(v) ==
                    flying, unanswered, violated>>
 
 (* The marker of a run that is archived, or that finished under another. That of a live run is kept: its
-   FINISH may yet land. *)
+   FINISH may yet land. dropOutrunMarker also asks that the marker the manifest names is there, which
+   FinishedRunHasMarker says it always is. *)
 DropMarker(v) ==
     /\ \E f \in markers[v] :
          /\ \/ runs[v].status = "archived"
