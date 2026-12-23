@@ -554,11 +554,17 @@ func (s *objectStore) reportUnadmitted(ctx context.Context, held map[string][]*a
 // claim pass that outlasts the timeout must not admit another run in its place.
 //
 // Staleness is a local-clock liveness heuristic, as a node's expiry is, and nothing fences the
-// holder of a reclaimed slot: it finds out at its next heartbeat. So a node whose clock runs far ahead
-// of a peer — or a peer paused longer than the lease timeout — can reclaim a still-live slot and
-// admit another run, briefly exceeding capacity. Capacity is therefore a soft limit under clock
-// skew, the same trade-off the RFC accepts for lease takeover (correctness of run *state* still
-// rests on the epoch CAS; only the concurrency count is heuristic).
+// holder of a reclaimed slot: it finds out at its next heartbeat, if it still holds the run. So
+// capacity bounds the entries exactly and the handlers executing only loosely. A slot can be reclaimed
+// under a handler that is still executing when
+//   - its node was paused, cut off from storage, or in a claim pass, for the lease timeout. The node's
+//     own record is renewed apart from the rosters, so the node may be alive all the while;
+//   - its node lost the lease and the handler has yet to return: only held leases are refreshed;
+//   - this node's clock runs ahead of the owner's, or its lease timeout is the shorter: the entry
+//     carries the time of its refresh and the reader decides how old is too old.
+//
+// It is the same trade-off the RFC accepts for lease takeover: correctness of run *state* still rests
+// on the epoch CAS, and only the concurrency count is heuristic.
 func (s *objectStore) reclaimStaleJobs(q *fsmv1.QueueFile) bool {
 	cutoff := time.Now().Add(-s.cfg.leaseTimeout()).UnixMilli()
 	kept := q.Jobs[:0]
