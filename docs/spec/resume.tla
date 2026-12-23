@@ -345,6 +345,20 @@ Reconcile(e) ==
     /\ At(e, IF manifest.status = "finished" /\ manifest.end = e THEN "finished" ELSE "stopped")
     /\ UNCHANGED <<events, flying, unanswered, applied, dropped, ran, wrong>>
 
+(* Storage does not answer the release. The execution is told that it lost, and the release is sent until it is
+   answered (freeSlot, resendRelease). The flip may land before that. *)
+ReleaseUnanswered(e) ==
+    /\ exec[e].at = "reconcile"
+    /\ Unanswered
+    /\ At(e, "releasing")
+    /\ UNCHANGED <<manifest, events, flying, applied, dropped, ran, wrong>>
+
+ReleaseAgain(e) ==
+    /\ exec[e].at = "releasing"
+    /\ manifest' = IF Ours(e) THEN [manifest EXCEPT !.owner = 0, !.writes = @ + 1] ELSE manifest
+    /\ At(e, IF manifest.status = "finished" /\ manifest.end = e THEN "won unknown" ELSE "stopped")
+    /\ UNCHANGED <<events, flying, unanswered, applied, dropped, ran, wrong>>
+
 -----------------------------------------------------------------------------
 Land(w) ==
     /\ w \in flying
@@ -374,6 +388,8 @@ Next ==
          \/ FinishRefused(e) /\ Did(<<"FinishRefused", e>>)
          \/ FinishUnanswered(e) /\ Did(<<"FinishUnanswered", e>>)
          \/ Reconcile(e) /\ Did(<<"Reconcile", e>>)
+         \/ ReleaseUnanswered(e) /\ Did(<<"ReleaseUnanswered", e>>)
+         \/ ReleaseAgain(e) /\ Did(<<"ReleaseAgain", e>>)
     \/ \E w \in flying : Land(w) /\ Did(<<"Land", w.event.kind, w.event.lease>>)
 
 Spec == Init /\ [][Next]_vars
@@ -384,7 +400,7 @@ TypeOK ==
     /\ manifest.owner \in {0, manifest.lease}
     /\ \A e \in 1..MaxLease :
          /\ exec[e].at \in {"none", "body", "refused", "event", "record", "finalizers", "finish", "reconcile",
-                            "finished", "stopped"}
+                            "releasing", "finished", "won unknown", "stopped"}
          /\ (exec[e].at = "none") = (e > manifest.lease)
 
 IsProgress(k) == applied[k].kind # "FINISH"
@@ -416,7 +432,7 @@ RefusalStops == "ran after it was refused" \notin wrong
 HaltIsFinal == "ran past a halt" \notin wrong
 
 (* One FINISH is the run's. Whoever is told that its FINISH won is the one the manifest names, and the one it
-   names is not told that it lost. *)
+   names is not told that it lost once its release is confirmed. *)
 FinishedOnce ==
     /\ \A j, k \in 1..Len(applied) : ~IsProgress(j) /\ ~IsProgress(k) => j = k
     /\ \A e \in 1..MaxLease : exec[e].at = "finished" => Finished /\ manifest.end = e
@@ -449,5 +465,6 @@ OneRunAgain ==
    not hold with it either. *)
 
 EveryCompleteIsRecorded == Finished /\ manifest.outcome = None => \A p \in Places : Recorded(p, 1..MaxLease)
+NoLoserWins == Finished => exec[manifest.end].at \notin {"releasing", "won unknown", "stopped"}
 OneEventEach == \A a, b \in events : a.kind = "COMPLETE" /\ b.kind = "COMPLETE" /\ a.at = b.at => a = b
 =============================================================================

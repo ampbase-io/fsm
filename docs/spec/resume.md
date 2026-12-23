@@ -21,8 +21,8 @@ found a violation:
 
 | Configuration | Distinct states | Depth | Time | On |
 |---|---|---|---|---|
-| `resume-run` | 1,019,514 | 30 | 40 s | 4 cores |
-| `resume-long` | 2,775,774 | 33 | 1 min 46 s | the same |
+| `resume-run` | 1,026,618 | 30 | 18 s | 4 cores |
+| `resume-long` | 2,788,471 | 33 | 52 s | the same |
 
 A pull request runs both, and the three of *The rule of #143*. Nothing is said beyond these bounds.
 
@@ -38,12 +38,12 @@ A pull request runs both, and the three of *The rule of #143*. Nothing is said b
 | `OncePerExecution` | No execution runs a body to its end twice |
 | `RefusalStops` | One that was told that the run is not its own runs no further body |
 | `HaltIsFinal` | The owner runs no body once the manifest has an outcome |
-| `FinishedOnce`, `WinnerIsTold` | One FINISH is the run's. The execution told that it won is the one the manifest names, and that one is not told that it lost |
+| `FinishedOnce`, `WinnerIsTold` | One FINISH is the run's. The execution told that it won is the one the manifest names, and that one is not told that it lost once its release is confirmed |
 | `FinishedAfterLast` | A run that succeeded ran every body, and its record lacks only COMPLETEs whose recording storage did not confirm |
 | `OutcomeIsTheFinishers` | The recorded outcome is the one that the finishing execution computed, or resumed with |
 
-**Two things one might expect do not hold.** `check.sh` has the steps of both, with no rule broken, and fails if a
-change comes to keep them:
+**Three things one might expect do not hold.** `check.sh` has the steps of each, with no rule broken, and fails if a
+change comes to keep one:
 
 - **A finished run may lack a COMPLETE** (`unconfirmed-complete`). When storage fails, `canceller` logs it and goes
   on to the next transition. So `completed_states` may have gaps, and FINISH may come without the last COMPLETE.
@@ -51,6 +51,10 @@ change comes to keep them:
 - **`events/` may hold the same COMPLETE twice** (`orphan-event`). `appendMidRun` writes the event and then asks the
   manifest whose the run is. An owner that lost the run may leave an event that no manifest took in. Nothing resumes
   from `events/`, so no run is changed by it.
+- **An execution may be told that it lost, and its FINISH be the run's all the same** (`loser-wins`). Storage answers
+  neither the FINISH nor the release after it, and the FINISH lands before the release is sent again. The run is
+  finished once and its outcome stands. Its waiters and its cleanup come from the manifest and the archive pass, and
+  no node observes its run metric, as `docs/notes/row-3-finish-outcome.md` says.
 
 ## The rule of #143
 
@@ -109,6 +113,7 @@ So a body has to bear being run again, also after later transitions have run.
 | `Record`, `RecordUnanswered` | `appendMidRun`, `casOwned` | The manifest names this lease, and is as it was read | `unfenced-complete`, `complete-without-if-match` |
 | `Finish`, `FinishRefused` | `commitFinish` | The same. The winner is known by its event's key | `wins-by-status` |
 | `Reconcile` | `reconcileFinish`, `clearOwner` | The run is given back, so that the flip in flight is refused | `unconfirmed-is-lost` |
+| `ReleaseUnanswered`, `ReleaseAgain` | `clearOwner`, `freeSlot`, `resendRelease` | Storage did not answer the release, which is sent until it does | |
 
 These rules were written from the guards, and not from defects found in this repository. The steps in
 `controls.md` were read against each rule after TLC gave them.

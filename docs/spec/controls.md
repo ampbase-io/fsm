@@ -1044,6 +1044,22 @@ whose the run is. An owner that lost the run leaves an event that no manifest to
 | `Body 2 1 0` | `execute` | execution 2 runs T1 |
 | `PutEvent 2 1 0` | `appendMidRun`, its PUT | the second |
 
+## loser-wins: NoLoserWins
+
+**No rule is broken here: this is what the code does.** Storage answers neither the FINISH nor the release that would
+have refused it.
+
+| Step | In the code | |
+|---|---|---|
+| `Claim 1` | `claimReserved`, `resumeOne` | execution 1 begins |
+| `Body 1 1 0` | `execute` | execution 1 runs T1 |
+| `PutEvent 1 1 0` | `appendMidRun`, its PUT | its event is written |
+| `Record 1 1 0` | `appendMidRun`, the CAS | the manifest has it |
+| `Finalize 1` | `finisher` | execution 1 runs the finalizers |
+| `FinishUnanswered 1` | `commitFinish` | the flip is sent, and its answer is lost |
+| `ReleaseUnanswered 1` | `clearOwner`, `reconcileFinish` | the release fails. Execution 1 is told that it lost, and the release is to be sent again |
+| `Land FINISH 1` | storage | the flip arrives first. Its FINISH is the outcome |
+
 # What a queue could promise
 
 Of `capacity.tla`, which `capacity.md` describes. The queue has a limit of one. None of its designs is built, so there
