@@ -533,11 +533,9 @@ Three changes to `fsm.New` on the object backend, now certain:
 - It can take up to the deadline, 30 s at the defaults, before it fails.
   **Now:** up to two such deadlines, one for the check and one for node registration.
 
-**The lead's reading of `ampbase-io/ampbase`**, which this session has no access to: three
-production call sites of `fsm.New` (`internal/jobs/manager.go:124`,
-`internal/console/rollout_manager.go:150`, `internal/configstore/configstoretest/deploys.go:30`),
-each returning the error to its caller. It pins fsm at a pseudo-version of 2026-11-25; fsm has no
-tags.
+**The lead's reading of one consumer**, whose code is private and which this session has no access to:
+each call site of `fsm.New` returns the error to its caller. It pins fsm at a pseudo-version; fsm has
+no tags.
 
 What follows for it: move that pin to v0.1.0 and hold it on v0.1.x until the migration. Moved to
 `main` after row 4 instead, it would refuse to start on its existing buckets. That is an outage, not
@@ -638,7 +636,7 @@ The direction reached this note through the lead. These follow from it and were 
   with the check in place.
   **Now:** the listing's fields and the missing bucket are measured on one bucket (PR 118, open).
 - What rows 5 to 9 will break in the existing tests. §6 measures row 4 alone.
-- Consumers' own tests against `fsmtest`. The reading of ampbase is the lead's.
+- Consumers' own tests against `fsmtest`. The reading of the consumer is the lead's.
 - That a format 1 worker and a format 2 worker refuse each other's locks. Format 2's lock does not
   exist yet; this rests on the RFC and on `lockOwner` (`objstore_store.go:248`).
   **Now:** it exists, as `ResourceLock` (PR 104).

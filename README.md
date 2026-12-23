@@ -307,7 +307,12 @@ cancel is not applied, and a run that holds its id goes on holding it.
 
 An id's finished runs, and a parent's finished children, are listed from the objects under
 `runs-by-resource/` and `runs-by-parent/`. The library never deletes them, and no S3 lifecycle rule
-may expire them. `Start` refuses a run any of whose keys would exceed S3's 1,024 bytes, over its
+may expire them. The same goes for `runs/`, where an archived run leaves a compact record of how it
+ended, and for `archive-due/` and `events/`, which the archive pass empties itself: at least one node
+must run it (`ArchiveDisabled` unset). A rule on `history/` must keep objects for longer than
+`ArchiveRetention`.
+
+`Start` refuses a run any of whose keys would exceed S3's 1,024 bytes, over its
 whole life and with the configured prefix counted, with `fsm.ErrIDTooLong`; trying again with the
 same id is refused again.
 
@@ -468,10 +473,12 @@ come from the global tracer provider.
 | `fsm.transition.record.retries` | counter | `fsm.action`, `fsm.state`, `fsm.resource` |
 | `fsm.object_storage.operation.duration` (s) | histogram | `fsm.storage.op`, `fsm.storage.outcome` |
 | `fsm.object_storage.cas.retries` | counter | `fsm.cas.kind` |
-| `fsm.object_storage.violations` | counter | `fsm.violation` (`ownership`, `lock`, `resource_entry`, `node_liveness`, `epoch_counter`) |
+| `fsm.object_storage.violations` | counter | `fsm.violation` (`ownership`, `lock`, `resource_entry`, `key`, `run_record`, `node_liveness`, `epoch_counter`) |
 | `fsm.lease.renewals` | counter | `fsm.lease.result` (`extended`, `lost`: the node's registration; `claimed`, `claim_lost`: a run) |
 | `fsm.queue.depth` | gauge | `fsm.queue` |
 | `fsm.queue.commits` | counter | `fsm.queue` |
+| `fsm.archive.markers` | counter | `fsm.archive.result` (`compacted`, `redundant`, `live`, `contended`, `missing`, `unknown`, `failed`) |
+| `fsm.archive.oldest_due` (s) | gauge | |
 | `fsm.queue.unadmitted` | gauge | `fsm.queue` |
 | `fsm.queue.admissions.lost` | counter | `fsm.queue` |
 | `fsm.queue.readmissions.refused` | counter | `fsm.queue` |
@@ -486,17 +493,31 @@ lock and cancel sentinel, writing its history record, freeing its queue slot —
 run: a step that fails is logged, counted in `fsm.run.cleanup.failures`, and repaired later by the
 same passes that repair a crash at that point.
 
+The object backend's archive pass counts every marker of a finished run that is past
+`ArchiveRetention` by what it made of it. `compacted` is a run archived; `redundant` a marker that
+was no longer needed. The rest stay and are visited again: `live` and `contended` settle by
+themselves, and `missing`, `unknown` and `failed` are logged as errors. `fsm.archive.oldest_due` is how long the
+oldest marker has been due; one that keeps growing means the pass is behind, or cannot process it. A pass
+that ends before it reaches the oldest marker leaves the gauge as it was.
+
 `fsm.object_storage.violations` counts objects that break the storage protocol, each time one is
 met, and any count above zero needs an operator. `lock` is a resource lock that does not lead to its
 own run: its key or body does not parse, or the run's manifest does not decode or records another
 type, id, action or version. The library writes no such lock. The claim pass logs it at Error,
 leaves it and claims the other runs; a `Start` on that resource, and a query that reads the lock,
 fail with an error until it is corrected. `ownership` is a manifest whose owner is invalid, or that
-the node running its run finds unusable. `node_liveness` and `epoch_counter` are a record under
+the node running its run, or the archive pass, finds unusable, or that the archive pass finds to be of
+another storage generation. `node_liveness` and `epoch_counter` are a record under
 `nodes/` and `nodes-epoch`.
 `resource_entry` is a finished run's entry under its resource whose key does not parse, or that
 names a run another entry already names. A query that reads it logs it at Error, leaves it and
 fails: `Runs` of that id, with or without a limit, and `WaitByID`.
+`key` is a cancel sentinel, a signal marker, or a child's link or completion entry whose key is not one
+the library writes, such as a version in lower case. It is logged at Error and left. A sentinel or a
+signal is passed over; `Children` and `ActiveChildren` of that parent fail.
+`run_record` is a finished run whose own records contradict each other, such as a history record that is
+not of the FINISH its manifest names. Each archive pass that visits the run counts it and logs it at
+Error once, and keeps the run and its marker, so `fsm.archive.oldest_due` goes on growing.
 
 A transition can run for hours, so the duration histograms carry explicit bucket advice up to
 4 h for an SDK with no View. The recommended configuration is a base-2 exponential histogram,

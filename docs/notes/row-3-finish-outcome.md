@@ -5,7 +5,7 @@
 | **For**      | Row 3 of the [commit and discovery RFC](../rfc-object-storage-commit-and-discovery.md)'s implementation plan; reference section *FINISH outcome and recovery* |
 | **Status**   | Design accepted by the owner on 2026-12-21; the code stage follows in its own pull requests. Written against `main` at `5fad496`, where row 2 is merged (#71, #75) with RFC revision 7 (#76) |
 | **Read at**  | `main` at `5fad496` (#66 to #68, #71, #73, #75 to #77 merged). PR 64 at `a6a4cb5`, read-only |
-| **Consumer** | `ampbase-io/ampbase` at `72266b2`, read-only                                     |
+| **Consumer** | One consumer's code, read-only. It is private, so it is described here without names |
 
 **Summary.** #66 and #67 already deliver three of the four finisher rows and most of local
 precedence. What is missing is the fourth row: a FINISH that cannot be confirmed keeps its lease
@@ -17,8 +17,8 @@ row 3 builds from it.
 | Decision | State |
 |---|---|
 | Does row 3 carry a slice of row 2? | **Ruled: no.** Row 2 is merged; row 3 builds on it |
-| BoltDB waiters after a failed FINISH (§5) | **Ruled: no change in row 3.** ampbase does not use BoltDB |
-| A later waiter gets the reconstructed outcome when the attempt could read nothing (§2) | **Accepted**, on the ground that no ampbase caller depends on a typed `Wait` error (§7). Test 16 pins it |
+| BoltDB waiters after a failed FINISH (§5) | **Ruled: no change in row 3.** The consumer does not use BoltDB |
+| A later waiter gets the reconstructed outcome when the attempt could read nothing (§2) | **Accepted**, on the ground that no caller in the consumer depends on a typed `Wait` error (§7). Test 16 pins it |
 | No local claim until the goroutine has returned and the retry has passed (§3) | **Accepted by the owner**; merged as lease states (#75), in RFC revision 7 |
 | First review, P1: the winner after the heartbeat has ended its lease | **Answered in §1**, tests 17 and 18 |
 | First review, P2: the roster ETag does not refuse a late release | **Claim withdrawn, §3**, test 19 |
@@ -192,8 +192,8 @@ Row 3 keeps this state as #67 left it and changes two things around it:
    the reconstructed outcome even though this process wrote the winning event. I read "no local
    operation holds the winning event key" as allowing that: the operation has ended. Keeping the
    outcome keyed by event key would close it, at the cost of a second per-run map; I do not
-   propose it. **The ground for accepting this** is that no ampbase caller reads a typed error
-   from `Wait` (§7, first row). A consumer that did would see the kind and message but not its
+   propose it. **The ground for accepting this** is that no caller in the consumer reads a typed
+   error from `Wait` (§7, first row). One that did would see the kind and message but not its
    own wrapped sentinel, in this one case. Test 16 pins the behaviour so a change to it is seen.
 
 Eviction (`evictSettledFinish`, 4,096 entries), a restart and another node all fall back to the
@@ -407,14 +407,12 @@ No bucket measurement is owed for the note; stage 2 will state the request count
 
 ## 7. Impact on the consumer
 
-Survey of every non-test importer of fsm in ampbase (63 files outside `dev/`). I read the
-decisive lines cited below myself. The rest is a delegated read: registrations, finalizers and
-abort sites in full; some transition bodies only at their abort sites (the intelligence, apitoken
-and sweep jobs, `stripe_event`, `delete_channel`, parts of `internal/rollout`).
+Survey of every non-test importer of fsm in the consumer's production code. I read the decisive
+passages myself. The rest is a delegated read: registrations, finalizers and abort sites in full;
+some transition bodies only at their abort sites.
 
-**Setting.** ampbase runs the object backend only, in two Managers (worker,
-`internal/jobs/manager.go`; console, `internal/console/rollout_manager.go`), pinned to an fsm of
-2026-11-25. BoltDB is not used.
+**Setting.** The consumer runs the object backend only, in more than one Manager, pinned to an
+earlier fsm. BoltDB is not used.
 
 **What row 3 changes for a consumer.** Nothing repeats that could not repeat already: a worker
 that dies between its finalizers and its FINISH is taken over today, and the claimant runs the
@@ -424,13 +422,13 @@ that with one run of the finalizers per retry interval, on whichever node claims
 
 | Question | Finding |
 |---|---|
-| Typed errors from `Wait` | **None depended on.** The house rule (`internal/jobs/halt.go:Halted`, `Await`) is that `Wait`'s error is never the outcome; the outcome is History's FINISH. The one reader of `Wait`'s error, `internal/rollout/transitions.go:awaitRollout`, uses nil and `ErrFsmNotFound` only. Local precedence changes nothing ampbase can see |
-| `Wait` and `Active` during a relinquish | Unchanged. The manifest is not terminal and the lock stays, so `Wait` keeps waiting and `Active` keeps listing the run. `internal/pool/runpool.go` and `internal/configstore/deploy_run.go:Pending` rely on that |
-| Finalizers that compensate | **Safe to repeat**, and written to be: `pool/provision.go:destroyOnFailure` ("a takeover re-runs this and finds the teardown live or starts it"), `tofu/tofurun.go:settleOnHalt` (returns unless the run record is open), `directory/create_org.go:undoCreate`, `directory/update_org.go:undoUpdate` (a takeover test exists), `configstore/deploy_run.go:restoreOnFailure` (conditional restore) |
-| Finalizers that count | **Double count.** Seven give-up finalizers (`countProvisionGiveUp`, `countRefundGiveUp`, `countGiveUp`, `countWelcomeGiveUp`, `countInviteGiveUp`, `countPushGiveUp`, `countStripeEventGiveUp`) add one to a counter that feeds alert rules. Example: `countProvisionGiveUp`, `countRefundGiveUp` and `countStripeEventGiveUp` add to `ampbase.billing.run.gave_up` (`internal/directory/billing_gave_up.go`), read by rule `amp-billing-run-gave-up-prod` in `terraform/grafana/images/provisioning/alerting/rules.yaml` as `sum(increase(ampbase_billing_run_gave_up_total[1h])) > 0`, `for: 0m`. The rule fires on the first count, so a second count does not page again; it restarts the hour the alert stays up and doubles any total read from the counter. No state is corrupted |
-| Finalizers that only log | `recordDeletion`, `recordTeardown`: a duplicate line |
-| Halting transition, repeated | Reached only when the halt's CANCEL was not recorded (§8, item 5), so two storage failures in a row. Then: `internal/rollout/audit.go` appends a `ROLLOUT_GATE_FAILED` or `ROLLOUT_FAILED` audit row under a fresh `ulid.Make()` and publishes a webhook, so **the audit row is duplicated**; the webhook is already documented at-least-once. *Found by reading `audit.go` only; the rollout transitions that call it were read at their abort sites, not in full, and nothing was run* |
-| Halting transition, repeated after its compensation ran | The same narrow case, and the more serious one. The finalizers ran on the first owner, then the transition runs again and may not halt the second time: `pool/provision.go` `control_apply` applying against an org whose teardown has started, `tofu/tofurun.go` `launch` creating a machine after `LAUNCH_FAILED` was recorded, `rollout` `reserve` proceeding on a record stamped FAILED. *A hypothesis from reading, not a finding: these three bodies were read around their abort sites only, I did not check whether each one guards against a record its own finalizer already closed, and nothing was run. It needs the owning code read in full before anyone acts on it* |
+| Typed errors from `Wait` | **None depended on.** Its house rule is that `Wait`'s error is never the outcome; the outcome is History's FINISH. The one reader of `Wait`'s error uses nil and `ErrFsmNotFound` only. Local precedence changes nothing the consumer can see |
+| `Wait` and `Active` during a relinquish | Unchanged. The manifest is not terminal and the lock stays, so `Wait` keeps waiting and `Active` keeps listing the run. The consumer relies on that |
+| Finalizers that compensate | **Safe to repeat**, and written to be: each finds its undo already live or starts it, returns unless its record is open, or restores conditionally. One has a takeover test |
+| Finalizers that count | **Double count.** Several finalizers count a run that gave up, on counters that feed alerting. An alert that fires on the first count does not page again on a second; a second count restarts the time the alert stays up and doubles any total read from the counter. No state is corrupted |
+| Finalizers that only log | A duplicate line |
+| Halting transition, repeated | Reached only when the halt's CANCEL was not recorded (§8, item 5), so two storage failures in a row. Then a transition that appends an audit record under a fresh id and publishes a notification does both again, so **the audit record is duplicated**; the notification is already documented at-least-once. *Found by reading the code that writes the record; the transitions that call it were read at their abort sites, not in full, and nothing was run* |
+| Halting transition, repeated after its compensation ran | The same narrow case, and the more serious one. The finalizers ran on the first owner, then the transition runs again and may not halt the second time: it may apply a change to something whose teardown has started, create a resource after the failure was recorded, or proceed on a record stamped failed. *A hypothesis from reading, not a finding: the three bodies it could concern were read around their abort sites only, I did not check whether each one guards against a record its own finalizer already closed, and nothing was run. It needs the owning code read in full before anyone acts on it* |
 
 **Is anything unsafe to repeat?** No finalizer. The give-up counters over-count. The last row is
 a real hazard, but it is not new with row 3 (a crash after the finalizers and before FINISH
@@ -440,21 +438,20 @@ by retrying the CANCEL append before FINISH. That is outside the reference's row
 designed it. **The owner has decided: it is tracked as its own plan item, outside row 3, and must
 be resolved before production rollout.** Row 3 does not close it and does not depend on it. The
 sanitized message (§1) removes one way a halt goes unrecorded; a CANCEL append that fails on
-storage remains. What that item has to validate in ampbase, the consumer:
+storage remains. What that item has to validate in the consumer:
 
-- `internal/pool/provision.go` `control_apply`, `internal/tofu/tofurun.go` `launch` and
-  `internal/rollout` `reserve`, read in full: does each refuse to proceed on a record its own
-  finalizer has already closed?
+- The three transition bodies of the last row, read in full: does each refuse to proceed on a
+  record its own finalizer has already closed?
 - One test per body that runs the transition again after its finalizer has run, as a takeover
   with the CANCEL lost would.
-- `internal/rollout/audit.go`: whether a second `ROLLOUT_FAILED` row under a fresh `ulid.Make()`
-  is acceptable, or the row needs a key derived from the run.
-- The seven give-up counters: whether a repeated count is acceptable to the alert rules that
-  read them.
+- Whether a second audit record under a fresh id is acceptable, or the record needs a key derived
+  from the run.
+- The counters of runs that gave up: whether a repeated count is acceptable to the alerting that
+  reads them.
 
-One ampbase observation unrelated to row 3: `internal/jobs/client.go:Wait` reads History's last
-event without checking that it is a FINISH, unlike `halt.go:finishOf`. It is correct while `Wait`
-returns only for a terminal run, which row 3 keeps.
+One observation unrelated to row 3: the consumer's wait loop reads History's last event without
+checking that it is a FINISH. It is correct while `Wait` returns only for a terminal run, which
+row 3 keeps.
 
 ## 8. Where I read the RFC differently, or it is silent
 
@@ -509,5 +506,5 @@ What `main` at `5fad496` has of the reference's rows 2 and 3 (item 7):
 The reproductions were throwaway tests, run with `-race` and deleted, except where a row names the
 pull request that has the test and for test 24, which is in #85; none is in this one. No verify loop was run, since nothing but this file changed.
 
-Style: I found no conflict between fsm's `CLAUDE.md` and ampbase's `STYLE.md` that affects this
-design. Stage 2 will report any it meets.
+Style: I found no conflict between fsm's `CLAUDE.md` and the consumer's own style rules that affects
+this design. Stage 2 will report any it meets.
