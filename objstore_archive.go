@@ -14,10 +14,11 @@ import (
 )
 
 // archive is the object backend's background cleanup loop, the counterpart to boltStore.archive.
-// A completed run's durable record lives in history/ and index/; its manifest, events, children,
-// and cancel sentinel are transient working state this loop reclaims once the run has aged past
-// ArchiveRetention (see the RFC's "Archive and History" section). Deletes are idempotent, so
-// every node running the pass concurrently is safe — a redundant scan, never a corrupted one.
+// A completed run's durable record lives in history/, runs-by-resource/ and runs-by-parent/; its
+// manifest, events, link and cancel sentinel are transient working state this loop reclaims once
+// the run has aged past ArchiveRetention (see the RFC's "Archive and History" section). Deletes are
+// idempotent, so every node running the pass concurrently is safe — a redundant scan, never a
+// corrupted one.
 //
 // The pass runs on a long jittered interval and exits when ctx is canceled (Close). archiveCh
 // lets a test wake the loop between intervals; a test asserting on the effect drives runArchive
@@ -147,7 +148,8 @@ func (s *objectStore) archivable(ctx context.Context, key string, cutoff int64) 
 		s.logger.ErrorContext(ctx, "archive: failed to read manifest", "error", err, versionAttr(version))
 		return nil
 	}
-	if !manifestTerminal(manifest) {
+	// A compact record is what is left of a run already archived, and is kept for good.
+	if !manifestTerminal(manifest) || manifestArchived(manifest) {
 		return nil
 	}
 	// TODO(migration): a terminal manifest with completed_at==0 predates the field and is never
@@ -162,24 +164,26 @@ func (s *objectStore) archivable(ctx context.Context, key string, cutoff int64) 
 
 // reapRun reclaims a single completed run's transient objects, working from the manifest the scan
 // already read. The ordering is crash-safe and idempotent: history is verified (repaired from the
-// manifest if a crashed finish left it missing) before anything is deleted, and the manifest is
-// deleted last. A run whose history is missing and cannot be reconstructed is skipped, never
-// deleted.
+// manifest if a crashed finish left it missing) before anything is deleted, a child is recorded
+// under its parent before its link goes, and the manifest is deleted last. A run whose history is
+// missing and cannot be reconstructed is skipped, never deleted.
 func (s *objectStore) reapRun(ctx context.Context, version ulid.ULID, manifest *fsmv1.RunManifest) error {
 	if err := s.ensureHistory(ctx, version, manifest); err != nil {
 		return err
 	}
 
-	// Delete the transient objects: the events (audit trail), the children pointers this run owns
-	// as a parent, and the now-inert cancel sentinel (closing the cancel-sentinel GC gap). Only the
-	// forward pointers (this run as parent) are reclaimed here; the pointer under this run's own
-	// parent (children/<parent>/<version>) is reclaimed when that parent is reaped, matching bolt.
+	// The manifest is all that says whose child this run was, so a completion its cleanup did not
+	// record is recorded before the manifest goes. The links under children/<version>/ are not this
+	// run's to delete: each belongs to the child it names, which may still be running.
+	if _, err := s.completeChild(ctx, version, manifest); err != nil {
+		return fmt.Errorf("record %s under its parent: %w", version, err)
+	}
+
+	// Delete the transient objects: the events (audit trail) and the now-inert cancel sentinel
+	// (closing the cancel-sentinel GC gap).
 	// TODO(scale): deletePrefix deletes one key per round trip; a very event-heavy run could use an
 	// S3 batch delete (up to 1000 keys) or a bounded fan-out — the same scale lever noted on the scan.
 	if err := s.deletePrefix(ctx, s.eventPrefix(manifest.GetResourceId(), manifest.GetAction(), version)); err != nil {
-		return err
-	}
-	if err := s.deletePrefix(ctx, s.childPrefix(version)); err != nil {
 		return err
 	}
 	if err := s.deleteObject(ctx, s.cancelKey(version)); err != nil {
