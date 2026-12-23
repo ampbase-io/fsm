@@ -11,21 +11,20 @@ import (
 )
 
 // TestLateAdmissionMeetsADrainedQueue covers an admission its node gave up on, which storage applies
-// only after another node has run the same run to its end. The roster is by then what it was when the
-// admission was sent: a queue nobody is on.
+// only after another node has run the same run to its end. The queue is by then as empty as it was when
+// the admission was sent, and the late one has to be refused all the same: a finished run would
+// otherwise hold a slot until its entry is stale.
 //
-// Where an ETag names one write, the late one is refused. Where it is the body's MD5, as on Tigris
-// and S3, it is not, and a finished run takes a slot that nobody gives back. The entry goes once it is
-// stale, a lease timeout after it was sent. The second case records that exposure, and is not what the
-// queue should do: whoever closes it turns stranded to false (docs/notes/etag-aba-audit.md).
+// Where an ETag names one write, that takes nothing. Where it is the body's MD5, as on Tigris and S3,
+// it takes a roster that never holds the same bytes twice, which is what its revision is for
+// (docs/notes/etag-aba-audit.md).
 func TestLateAdmissionMeetsADrainedQueue(t *testing.T) {
 	for _, tc := range []struct {
 		name         string
 		contentETags bool
-		stranded     bool
 	}{
 		{name: "an etag for every write"},
-		{name: "the body's MD5", contentETags: true, stranded: true},
+		{name: "the body's MD5", contentETags: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h := newLeaseHarness(t)
@@ -80,16 +79,16 @@ func TestLateAdmissionMeetsADrainedQueue(t *testing.T) {
 			if err != nil {
 				t.Fatalf("getQueue: %v", err)
 			}
-			if stranded := findJob(roster, run.StartVersion) != nil; stranded != tc.stranded {
-				t.Errorf("the finished run is on the roster: %t, want %t", stranded, tc.stranded)
+			if findJob(roster, run.StartVersion) != nil {
+				t.Error("the finished run is on the roster")
 			}
 			startQueuedRun(t, peer, "next", "deploys")
 			claimed, err := peer.claimRuns(ctx, []fsmKey{deployKey})
 			if err != nil {
 				t.Fatalf("claimRuns: %v", err)
 			}
-			if blocked := len(claimed) == 0; blocked != tc.stranded {
-				t.Errorf("the next run on the queue is kept waiting: %t, want %t", blocked, tc.stranded)
+			if len(claimed) == 0 {
+				t.Error("the next run on the queue is kept waiting")
 			}
 		})
 	}

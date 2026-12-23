@@ -175,6 +175,10 @@ type objectStore struct {
 	registration *registration
 	retired      error
 	lost         chan struct{}
+	renewSoon    chan struct{} // asks for a renewal now, not at the next tick
+
+	// unadmitted is the queues this node last reported runs without an admission in, under leaseMu.
+	unadmitted map[string]struct{}
 
 	// operations counts the storage operations in flight that can write a run's state, under
 	// leaseMu; settled is signaled as each ends. Only Close reads them.
@@ -236,6 +240,7 @@ func newObjectStore(ctx context.Context, logger *slog.Logger, instruments *instr
 		queues:      maps.Clone(queues),
 		leases:      map[ulid.ULID]lease{},
 		lost:        make(chan struct{}, 1),
+		renewSoon:   make(chan struct{}, 1),
 		registrant:  versionBytes(ulid.Make()),
 		finishes:    map[ulid.ULID]*runFinish{},
 	}
