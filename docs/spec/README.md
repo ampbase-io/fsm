@@ -34,15 +34,15 @@ Four have been run to their end, on 23 December 2026 at generation 1016, and non
 |---|---|---|---|---|
 | `ownership` | 5,592,320 | 31 | 2 min | 4 cores, 3 GB heap |
 | `resource` | 1,025,865 | 34 | 30 s | the same |
-| `two-writes` | 9,051,202 | 37 | 5 min, with other work running | the same |
-| `wide` | 289,290,615 | 45 | 53 min | 16 cores, 32 GB: a Fly `performance-16x` |
+| `two-writes` | 9,051,202 | 37 | 6 min, with other work running | the same |
+| `wide` | 289,290,615 | 45 | 51 min | 16 cores, 32 GB: a Fly `performance-16x` |
 
 `one-restart` has not been run to its end on this form of the model. Every state of it is one of `wide`, so it
 holds as well. Its use is that it needs no large machine.
 
 **The model holds for these bounds, and this says nothing beyond them.** A defect that needs a third node, or a
 third unanswered write, is not found. TLC tells states apart by a 64-bit fingerprint: its own estimate of the
-chance that it took two for one, and so left some unchecked, is 3 to 4% for `wide`, and far less for the others.
+chance that it took two for one, and so left some unchecked, is at most 3% for `wide`, and far less for the others.
 
 **An earlier form of the model held for the same bounds, and those results are withdrawn.** It let a node claim
 a run it was still starting, which the code refuses, so two of the broken rules were found by steps the code
@@ -99,8 +99,8 @@ defects found in this repository, one of them in review:
 | `earlier-epoch` | #104: a claim adopts the epoch of a lease its node had lost track of | 8 |
 | `unguarded-claim` | #104, in review: a claim that was dropped lands | 7 |
 
-The other eleven keep a rule that no merged version is known to have broken. One of them, `claim-any-status`, is a
-compound fault: two guards of the code have to go before a claim can take an abort record, and the control is of
+The other eleven keep a rule that no merged version is known to have broken. One of them, `claim-any-status`, is
+a compound fault: two guards of the code have to go before a claim can take an abort record, and the control is of
 the rule that both keep.
 
 `unguarded-claim` is checked a second time after a START that is unknown, where the node's own run may be held by
