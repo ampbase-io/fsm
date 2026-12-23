@@ -477,7 +477,7 @@ func (f *fsm) key() fsmKey {
 // resume drives every resumable run of f through resumeOne. Which runs are resumable is
 // backend-defined: a lease-coordinated backend hands out only runs this node claimed. Every
 // run is dispatched even when another fails — the claims are already this node's, and an
-// undispatched claimed run would stay heartbeat-extended but never execute.
+// undispatched claimed run would stay this live node's but never execute.
 func (m *Manager) resume(ctx context.Context, f *fsm) error {
 	resources, errs := m.resumable(ctx, f)
 	for _, resource := range resources {

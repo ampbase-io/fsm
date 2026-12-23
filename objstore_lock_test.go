@@ -115,7 +115,11 @@ func TestStaleOwnerFreesNoOtherLock(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := s.putIfMatch(ctx, s.lockKey(run), []byte(old.String()), etag); err != nil {
+	body, err := lockBody(Run{StartVersion: old})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.putIfMatch(ctx, s.lockKey(run), body, etag); err != nil {
 		t.Fatal(err)
 	}
 
@@ -222,7 +226,10 @@ func TestContradictoryLockRunsNoOtherFSM(t *testing.T) {
 func TestClaimScanPassesAnUnusableLock(t *testing.T) {
 	t.Parallel()
 	bad := Run{ID: "bad-1", Action: "deploy", TypeName: "orderReq", StartVersion: ulid.Make()}
-	version := []byte(bad.StartVersion.String())
+	version, err := lockBody(bad)
+	if err != nil {
+		t.Fatal(err)
+	}
 	for _, tc := range []struct {
 		name           string
 		lock, manifest []byte
@@ -382,7 +389,7 @@ func TestRunKeysAreEveryKeyWritten(t *testing.T) {
 
 	sent := len(wire.requests())
 	run := startQueuedChild(t, s, "all-1", "jobs", ulid.Make())
-	claimed, won := s.claimEntry(ctx, deployKey, scanOne(t, s))
+	claimed, won := s.claimEntry(ctx, deployKey, scanOne(t, s), verdicts{})
 	if !won {
 		t.Fatal("the run was not claimed")
 	}
