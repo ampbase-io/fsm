@@ -100,7 +100,8 @@ backend's distributed-execution design is the active work.
 - `store.go` — the BoltDB implementation. `boltStore` is memdb-backed and private; the object
   impl is `objectStore`. A dispatch can be stale — a Resume's scan outlived the run — so `SetRunning`
   and FINISH both ask whether the run is still the one its ACTIVE entry names (`activeIn`), read
-  under the index writer: `SetRunning` refuses any other run, and a FINISH from one writes nothing
+  under the index writer: `SetRunning` refuses any other run, and one that recorded more ends of transitions
+  than the dispatch was made from (`Run.ends`, `errDispatchStale`), and a FINISH from one writes nothing
   and drops only an incomplete row. A missing row is never the evidence — `ForgetRun` leaves one
   for a run whose start is still to dispatch it. An id may hold the key separator, so `Runs` asks
   the event, not the key, whose run it is when the key has more parts than its form (`eventRun`), and
@@ -299,7 +300,10 @@ backend's distributed-execution design is the active work.
   that does not encode takes the same way. **A refusal answers one attempt only**: it stands once the
   store says the event is not `recorded`, and the CANCEL carries the version it `replaces`, which the
   manifest CAS refuses to follow (`errReplacedRecorded`). Every error the canceller is given is recorded
-  as a CANCEL, except when the run stops here. Only a
+  as a CANCEL, except when the run stops here. **What a store or a codec answers is data**: only
+  `classifyAppend` reads it, backoff never sees it (`errAppendUnanswered`), and `UnrecordableError` does
+  not unwrap. The writes end with the run's context too (`writeContext`), a shutdown leaving them
+  `recordGrace`, so an event with a `pendingAppend` brings its own context to the store. Only a
   store that takes no write, or that refuses the halt too, has the run given up (`giveUp`,
   `errGivenUp`), which `execute` takes for a stop, not a halt: its lease goes back, and on BoltDB its row
   stays, since `ForgetRun` would tell its waiters there is no run.

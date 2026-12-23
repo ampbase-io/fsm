@@ -130,16 +130,15 @@ func Abort(err error) error {
 // run halts in it instead: its response is not recorded, and its finalizers run. The transition's own
 // work is done. A handler that returns the one another run ended with halts its own run, as with an
 // AbortError.
+//
+// It does not unwrap: its cause is a codec's or a storage client's error, which may be or hold one that
+// means something to the run loop.
 type UnrecordableError struct {
 	err error
 }
 
 func (e *UnrecordableError) Error() string {
 	return e.err.Error()
-}
-
-func (e *UnrecordableError) Unwrap() error {
-	return e.err
 }
 
 type HandoffError struct {

@@ -905,6 +905,9 @@ var errRunSettled = errors.New("run settled before it started")
 // finished one; it is a different one because the run has not been found settled.
 var errRunUnverified = errors.New("run not verified as active")
 
+// errDispatchStale refuses a dispatch made before the run got to where it is.
+var errDispatchStale = errors.New("run went on since it was dispatched")
+
 // SetRunning claims the run for execution, refusing one already settled. It and takePending are
 // the two sides of the arbiter for a cancel racing a dispatch: memdb serializes writers, so the
 // check and the write cannot straddle the settle, and exactly one of them finds the run still to
@@ -933,6 +936,14 @@ func (s *boltStore) SetRunning(ctx context.Context, run Run) error {
 		return fmt.Errorf("%w: %w", errRunUnverified, err)
 	case !active:
 		return errRunSettled
+	}
+	// Another dispatch may have executed part of the run while this one waited, and given it up. No other
+	// does from here on: this one is registered.
+	switch ends, err := s.endsRecorded(ctx, run); {
+	case err != nil:
+		return fmt.Errorf("%w: %w", errRunUnverified, err)
+	case ends != run.ends:
+		return errDispatchStale
 	}
 
 	if err := txn.Insert(fsmTable, runSnapshot{Run: run, State: fsmv1.RunState_RUN_STATE_RUNNING}); err != nil {
@@ -1335,6 +1346,22 @@ func dropIncompleteRow(txn *memdb.Txn, run Run) error {
 	}
 	txn.Commit()
 	return nil
+}
+
+// endsRecorded counts the ends of transitions in the run's record, as Active folds them.
+func (s *boltStore) endsRecorded(ctx context.Context, run Run) (ends int, err error) {
+	version := []byte(run.StartVersion.String())
+	err = s.db.View(func(tx *bbolt.Tx) error {
+		folded := s.foldEvents(ctx, tx.Bucket(eventsBucket), &fsmv1.ActiveEvent{
+			ResourceId:   run.ID,
+			Action:       run.Action,
+			StartVersion: version,
+			StartEvent:   eventPrefix(run.ID, run.Action, version),
+		})
+		ends = len(folded.completedTransitions)
+		return nil
+	})
+	return ends, err
 }
 
 // History answers from the run's ARCHIVE entry until the archive loop has moved the run, and from

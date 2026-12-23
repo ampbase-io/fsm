@@ -208,8 +208,11 @@ func (s *objectStore) Append(ctx context.Context, run Run, event *fsmv1.StateEve
 func (s *objectStore) record(ctx context.Context, run Run, event *fsmv1.StateEvent, start *startRecord) (ulid.ULID, error) {
 	// Persistence must complete even when the run itself is being canceled — the CANCEL and
 	// FINISH events are appended from an already-canceled run context, and BoltDB's local
-	// writes are likewise not interruptible. Values (e.g. trace context) are preserved.
-	ctx = context.WithoutCancel(ctx)
+	// writes are likewise not interruptible. Values (e.g. trace context) are preserved. An event with a
+	// pendingAppend comes with a context that a cancel does not end (recordEnd).
+	if run.pending == nil {
+		ctx = context.WithoutCancel(ctx)
+	}
 
 	if start == nil && event.GetType() == fsmv1.EventType_EVENT_TYPE_START {
 		return ulid.ULID{}, errors.New("start record must be set")
@@ -767,8 +770,6 @@ func (s *objectStore) recorded(ctx context.Context, run Run, event *fsmv1.StateE
 		return false, nil
 	}
 	defer s.end()
-	// As for the append: an operator's cancel does not end this.
-	ctx = context.WithoutCancel(ctx)
 
 	token := acquisitionFor(run)
 	m, _, err := s.getManifest(ctx, run.StartVersion)
@@ -852,13 +853,14 @@ func (s *objectStore) appendMidRun(ctx context.Context, run Run, event *fsmv1.St
 		}
 		return nil
 	})
+	// What this node gives back is given back though the run's context has ended by now.
+	endCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), leaseReleaseTimeout)
+	defer cancel()
 	if errors.Is(err, errManifestUnusable) {
 		// Every read of it said so. Tried again in place, the transition would run again each time, for
 		// as long as the manifest is so. The release is sent until it reads one it can give back.
 		s.reportUnusableManifest(ctx, err, "run", run.StartVersion.String())
-		releaseCtx, cancel := context.WithTimeout(ctx, leaseReleaseTimeout)
-		defer cancel()
-		s.releaseLease(releaseCtx, token, 0)
+		s.releaseLease(endCtx, token, 0)
 		return fmt.Errorf("%w: %w", ErrLeaseLost, err)
 	}
 	if errors.Is(err, ErrFsmNotFound) {
@@ -866,11 +868,11 @@ func (s *objectStore) appendMidRun(ctx context.Context, run Run, event *fsmv1.St
 		// Nothing but its own writes finds a run gone, and one that took this for a storage failure
 		// would go on executing.
 		s.logger.WarnContext(ctx, "manifest not found, stopping the run", versionAttr(run.StartVersion))
-		s.endSettled(ctx, token)
+		s.endSettled(endCtx, token)
 		return errRunSettled
 	}
 	if errors.Is(err, ErrLeaseLost) || errors.Is(err, errRunSettled) {
-		s.endFenced(ctx, token, err)
+		s.endFenced(endCtx, token, err)
 	}
 	if err != nil {
 		return err

@@ -1,7 +1,9 @@
 package fsm
 
 import (
+	"cmp"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -239,12 +241,15 @@ func testNothingFollowsAnUnrecordedComplete(t *testing.T, b *backend) {
 	for _, tc := range []struct {
 		lost string // the event that is not recorded
 		ran  int    // how many of allSteps have run by then
+		err  error  // what the append answers, errStorageDown if nil
 	}{
 		{lost: "COMPLETE first", ran: 1},
 		{lost: "COMPLETE stage 1", ran: 2},
 		{lost: "COMPLETE stage 2", ran: 3},
 		{lost: "COMPLETE stage", ran: 3},
 		{lost: "COMPLETE last", ran: 4},
+		// An order to backoff inside what a store answers is none to recordEnd.
+		{lost: "COMPLETE last", ran: 4, err: fmt.Errorf("put object: %w", backoff.Permanent(errStorageDown))},
 	} {
 		t.Run(tc.lost, func(t *testing.T) {
 			each := *b
@@ -252,7 +257,7 @@ func testNothingFollowsAnUnrecordedComplete(t *testing.T, b *backend) {
 			m, stop := each.newManager(nil)
 			defer stop()
 			faults := faultAppends(m)
-			faults.set(named(tc.lost, errStorageDown), nil)
+			faults.set(named(tc.lost, cmp.Or(tc.err, errStorageDown)), nil)
 			ran := &steps{}
 			start, _, recorded := stagedFSM(t, m, ran)
 			version := startStaged(t, start)
@@ -862,7 +867,8 @@ func (s *lateStore) Append(ctx context.Context, run Run, event *fsmv1.StateEvent
 	case "COMPLETE first":
 		if s.land == nil {
 			run.pending.version = ulid.Make()
-			s.land = func() error { _, err := s.objectStore.Append(ctx, run, event); return err }
+			late := context.WithoutCancel(ctx)
+			s.land = func() error { _, err := s.objectStore.Append(late, run, event); return err }
 		}
 		return ulid.ULID{}, &statusError{http.StatusRequestEntityTooLarge}
 	case "CANCEL first":
@@ -956,8 +962,189 @@ func TestRefusalWaitsForTheRecord(t *testing.T) {
 	h.s3.SetFailGet("")
 }
 
-// floatResponse has values JSON cannot encode.
-type floatResponse struct{ Value float64 }
+// floatResponse has values JSON cannot encode, and encodes to Err if it is set.
+type floatResponse struct {
+	Value float64
+	Err   error
+}
+
+func (r floatResponse) MarshalJSON() ([]byte, error) {
+	if r.Err != nil {
+		return nil, r.Err
+	}
+	return json.Marshal(r.Value)
+}
+
+// TestStalledRecordEndsWithTheRun verifies a request that storage does not answer holds up neither a
+// shutdown nor a run whose lease is gone, and that an operator's cancel leaves it be. Object backend only:
+// a BoltDB transaction cannot be interrupted.
+func TestStalledRecordEndsWithTheRun(t *testing.T) {
+	for name, tc := range map[string]struct {
+		confirms bool // the append lands and is refused, and the read that confirms it stalls
+		cause    error
+		within   time.Duration // zero for a run that goes on
+	}{
+		"the append, at a shutdown":           {cause: ErrShutdown, within: 3 * time.Second},
+		"the append, as the lease is lost":    {cause: ErrLeaseLost, within: recordGrace / 2},
+		"the confirmation, at a shutdown":     {confirms: true, cause: ErrShutdown, within: 3 * time.Second},
+		"the confirmation, as it is lost too": {confirms: true, cause: ErrLeaseLost, within: recordGrace / 2},
+		"the append, at a cancel":             {cause: &CancelError{Reason: "op"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			bucket := fake.NewS3(t)
+			cfg := &ObjectStorageConfig{Bucket: bucket.Bucket(), Client: bucket.Client()}
+			quietLeases(cfg)
+			m, err := New(Config{ObjectStorage: cfg, NodeID: "node-1"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { m.Shutdown(5 * time.Second) })
+			faults := faultAppends(m)
+			held := make(chan *fake.Held, 1)
+			hold := func(method, prefix string) {
+				held <- bucket.Hold(func(r *http.Request) bool {
+					return r.Method == method && strings.Contains(r.URL.Path, prefix)
+				})
+			}
+			faults.set(func(event *fsmv1.StateEvent) error {
+				if eventName(event) == "COMPLETE first" && !tc.confirms {
+					hold(http.MethodPut, "/events/")
+				}
+				return nil
+			}, func(event *fsmv1.StateEvent) error {
+				if eventName(event) != "COMPLETE first" || !tc.confirms {
+					return nil
+				}
+				hold(http.MethodGet, "/runs/")
+				return &statusError{http.StatusRequestEntityTooLarge}
+			})
+			start, _, recorded := stagedFSM(t, m, &steps{})
+			version := startStaged(t, start)
+			parked := within(t, held, 5*time.Second, "the append")
+			t.Cleanup(parked.Release)
+			within(t, parked.Arrived(), 5*time.Second, "the request")
+
+			run, _ := m.executing(version)
+			executing := func() bool { _, busy := m.executing(version); return busy }
+			if tc.within > 0 {
+				run.stop(tc.cause)
+				eventually(t, tc.within, func() bool { return !executing() }, "the run waits for the stalled request")
+				return
+			}
+			run.cancel(tc.cause)
+			time.Sleep(200 * time.Millisecond)
+			if !executing() {
+				t.Fatal("the cancel ended the append")
+			}
+			parked.Release()
+			if err := waitFor(m, version); !isA[*CancelError](err) {
+				t.Errorf("Wait = %v", err)
+			}
+			if got, want := within(t, recorded, time.Second, "the finalizer"), allEvents[:2]; !slices.Equal(got, want) {
+				t.Errorf("recorded %q, want %q", got, want)
+			}
+		})
+	}
+}
+
+// TestShutdownRecordsWhatFinishesMeanwhile verifies a handler that finishes its work as the node shuts
+// down has it recorded, so the resume does not run it again.
+func TestShutdownRecordsWhatFinishesMeanwhile(t *testing.T) {
+	runBackends(t, func(t *testing.T, b *backend) {
+		ran := &steps{}
+		began := make(chan struct{}, 2)
+		build := func(m *Manager) (Start[orderReq, orderResp], Resume) {
+			start, resume, err := m.Register[orderReq, orderResp]("drain").
+				Start("first", func(ctx context.Context, _ *Request[orderReq, orderResp]) (*Response[orderResp], error) {
+					ran.add("first")
+					began <- struct{}{}
+					<-ctx.Done()
+					return nil, nil
+				}).
+				To("last", noOp[orderReq, orderResp]).
+				End("done").
+				Build(context.Background())
+			if err != nil {
+				t.Fatal(err)
+			}
+			return start, resume
+		}
+		m1, stop := b.newManager(nil)
+		start, _ := build(m1)
+		version := startStaged(t, start)
+		within(t, began, 5*time.Second, "the handler")
+		stop()
+
+		m2, _ := b.newManager(nil)
+		_, resume := build(m2)
+		if err := resume(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		waitRun(t, m2, version)
+		if got := ran.all(); len(got) != 1 {
+			t.Errorf("ran %q, want it once", got)
+		}
+	})
+}
+
+// TestStaleDispatchRunsNothing verifies a dispatch that waited for a runner while another one executed
+// part of the run and gave it up does not execute that part again: it is refused, and a new resume goes
+// on from the record. BoltDB only: a lease admits one dispatch at a time.
+func TestStaleDispatchRunsNothing(t *testing.T) {
+	const refused = "run went on since this dispatch was made, leaving it to a later resume"
+	for last, want := range map[string][]string{ // the last event the first dispatch records: what ran by then
+		"COMPLETE first":   {"first", "stage 1"},
+		"COMPLETE stage 2": {"first", "stage 1", "stage 2"},
+	} {
+		t.Run(last, func(t *testing.T) {
+			logs := &logCapture{}
+			b := newBoltBackend(t)
+			b.configureManager = func(cfg *Config) { cfg.Logger = slog.New(slog.NewTextHandler(logs, nil)) }
+			m, _ := b.newManager(map[string]int{"q": 1})
+			faults := faultAppends(m)
+			began, gate := make(chan struct{}), make(chan struct{})
+			var refuses atomic.Bool
+			faults.set(func(event *fsmv1.StateEvent) error {
+				if refuses.Load() {
+					return bbolt.ErrValueTooLarge
+				}
+				if eventName(event) == last {
+					close(began)
+					<-gate
+					refuses.Store(true)
+				}
+				return nil
+			}, nil)
+			ran := &steps{}
+			start, resume, recorded := stagedFSM(t, m, ran)
+			version, err := start(context.Background(), "order-1", NewRequest(&orderReq{}, &orderResp{}), WithQueue("q"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			within(t, began, 5*time.Second, "the first dispatch")
+			if err := resume(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			close(gate)
+			eventually(t, 5*time.Second, func() bool {
+				return len(linesWithMessage(logs.lines(), refused)) > 0 || len(ran.all()) > len(want)
+			}, "the second dispatch did not begin")
+			if got := ran.all(); !slices.Equal(got, want) {
+				t.Fatalf("ran %q, want %q", got, want)
+			}
+
+			faults.set(nil, nil)
+			if err := resume(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			waitRun(t, m, version)
+			if got := within(t, recorded, time.Second, "the finalizer"); !slices.Equal(got, allEvents) {
+				t.Errorf("recorded %q, want %q", got, allEvents)
+			}
+		})
+	}
+}
 
 // TestEveryEndIsRecordedBeforeTheFinalizers verifies the ways a transition can end that are neither a
 // success nor a halt the handler asked for: each is recorded as a CANCEL before the finalizers run.
@@ -967,6 +1154,10 @@ func TestEveryEndIsRecordedBeforeTheFinalizers(t *testing.T) {
 
 func testEveryEndIsRecordedBeforeTheFinalizers(t *testing.T, b *backend) {
 	boom := errors.New("boom")
+	responds := func(resp floatResponse) func(context.Context) (*Response[floatResponse], error) {
+		return func(context.Context) (*Response[floatResponse], error) { return NewResponse(&resp), nil }
+	}
+	unrecordable := func(err error) bool { return outcomeKind(err) == fsmv1.HaltKind_HALT_KIND_UNRECORDABLE }
 	for name, tc := range map[string]struct {
 		body    func(context.Context) (*Response[floatResponse], error)
 		init    Initializer[orderReq, floatResponse]
@@ -974,12 +1165,15 @@ func testEveryEndIsRecordedBeforeTheFinalizers(t *testing.T, b *backend) {
 		typed   func(error) bool
 	}{
 		"the response does not encode": {
-			body: func(context.Context) (*Response[floatResponse], error) {
-				return NewResponse(&floatResponse{Value: math.NaN()}), nil
-			},
+			body:    responds(floatResponse{Value: math.NaN()}),
 			message: "NaN",
-			typed:   isA[*UnrecordableError],
+			typed:   unrecordable,
 		},
+		// A codec's error is data, whatever it means to the run loop when the store says it.
+		"the codec says the lease is lost":   {body: responds(floatResponse{Err: ErrLeaseLost}), message: ErrLeaseLost.Error(), typed: unrecordable},
+		"the codec says the run is settled":  {body: responds(floatResponse{Err: errRunSettled}), message: errRunSettled.Error(), typed: unrecordable},
+		"the codec aborts":                   {body: responds(floatResponse{Err: Abort(boom)}), message: "boom", typed: unrecordable},
+		"the codec says to stop the retries": {body: responds(floatResponse{Err: backoff.Permanent(boom)}), message: "boom", typed: unrecordable},
 		"the handler ends its retries": {
 			body:    func(context.Context) (*Response[floatResponse], error) { return nil, backoff.Permanent(boom) },
 			message: "boom",

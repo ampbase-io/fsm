@@ -38,6 +38,9 @@ var (
 	// is recorded after all (pendingAppend.replaces).
 	errReplacedRecorded = errors.New("the event to replace is recorded")
 
+	// errAppendUnanswered has recordEnd's backoff try again. It carries nothing of what the store said.
+	errAppendUnanswered = errors.New("append unanswered")
+
 	// errGivenUp reports a run that stops here with nothing recorded of how its transition ended, and so
 	// with no outcome (giveUp).
 	errGivenUp = errors.New("run given up")
@@ -53,6 +56,9 @@ type pendingAppend struct {
 	// on its way, so a backend where that can happen records only one of the two.
 	replaces ulid.ULID
 }
+
+// recordGrace is how long a write of the record may go on after a shutdown has stopped its run.
+const recordGrace = time.Second
 
 // appendEnd is what an Append of a transition's end came to.
 type appendEnd int
@@ -127,21 +133,26 @@ func recordEnd(ctx context.Context, store endRecorder, instruments *instruments,
 
 	untilStopped, release := finalizerContext(ctx, req.runContext())
 	defer release()
+	writes, endWrites := writeContext(untilStopped)
+	defer endWrites()
 
+	// What the store answers stays out of backoff's sight, which would take a PermanentError anywhere in it
+	// for an order to stop.
+	var err error
 	retries := 0
-	err := backoff.RetryNotify(
+	backoff.RetryNotify(
 		func() error {
-			_, err := store.Append(ctx, run, event)
+			_, err = store.Append(writes, run, event)
 			if classifyAppend(err) == appendRefused {
-				err = confirmRefusal(ctx, store, run, event, err)
+				err = confirmRefusal(writes, store, run, event, err)
 			}
-			if classifyAppend(err) != appendUnanswered {
-				return backoff.Permanent(err)
+			if classifyAppend(err) == appendUnanswered {
+				return errAppendUnanswered
 			}
-			return err
+			return nil
 		},
 		backoff.WithContext(expBackoff(100*time.Millisecond, 5*time.Second), untilStopped),
-		func(err error, next time.Duration) {
+		func(_ error, next time.Duration) {
 			retries++
 			instruments.recordRetry(ctx, run)
 			if retries == 1 {
@@ -178,6 +189,28 @@ func recordEnd(ctx context.Context, store endRecorder, instruments *instruments,
 	}
 	logger.WarnContext(ctx, "run stopped before its transition was recorded", "error", err, "retries", retries)
 	return err
+}
+
+// writeContext is what a write of the record runs under: runCtx, which ends when the run is stopped, so a
+// stalled request holds up neither a shutdown nor a run whose lease is gone. A shutdown leaves the write
+// recordGrace more: a handler that finishes as the node drains has done its work, and unrecorded it would
+// be done again.
+func writeContext(runCtx context.Context) (context.Context, func()) {
+	writes, cancel := context.WithCancelCause(context.WithoutCancel(runCtx))
+	unlink := context.AfterFunc(runCtx, func() {
+		cause := context.Cause(runCtx)
+		if errors.Is(cause, ErrShutdown) {
+			select {
+			case <-time.After(recordGrace):
+			case <-writes.Done():
+			}
+		}
+		cancel(cause)
+	})
+	return writes, func() {
+		unlink()
+		cancel(nil)
+	}
 }
 
 // confirmRefusal returns nil if the refused event is recorded all the same, the refusal if it is not, and

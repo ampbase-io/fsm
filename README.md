@@ -112,7 +112,7 @@ progress a second time (in a `RepeatWhile`, that one iteration), and its handler
 repeat. On the object backend the node that lost the run may still be inside the handler then.
 
 The wait has no limit of its own. On the object backend it ends when the node loses the run, or shuts
-down; BoltDB has no lease, so with a disk that keeps refusing writes it lasts until the process shuts
+down, a request that storage has yet to answer included: a shutdown leaves that a second to land; BoltDB has no lease, so with a disk that keeps refusing writes it lasts until the process shuts
 down. The first failure is logged as a warning, and `fsm.transition.record.retries` counts each.
 
 A result that cannot be recorded for what it is, a response larger than storage takes or one its codec

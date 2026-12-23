@@ -309,6 +309,10 @@ type Run struct {
 	// pending is set on a run whose event may take several Appends to record, and is shared by them.
 	// Its caller reports what fails, so the backend does not.
 	pending *pendingAppend
+
+	// ends is how many ends of transitions, iterations included, were recorded when this dispatch was
+	// made. It goes on from there, so it is stale once there are more (boltStore.SetRunning).
+	ends int
 }
 
 // stacks reports whether the run's key carries its version, so it shares its resource with the
@@ -551,6 +555,7 @@ func (m *Manager) resumeOne[R, W any](f *fsm) func(ctx context.Context, resource
 			Exclusive:    startOpt.exclusive,
 			Parent:       startOpt.parent,
 			fsmErr:       resource.fsmError,
+			ends:         len(resource.completedTransitions),
 		}
 
 		var req R
@@ -1030,6 +1035,9 @@ func (m *Manager) beginRun(ctx context.Context, request AnyRequest) error {
 
 	switch err := m.store.SetRunning(ctx, run); {
 	case errors.Is(err, ErrLeaseLost), errors.Is(err, errRunSettled):
+		return err
+	case errors.Is(err, errDispatchStale):
+		m.logger.WarnContext(ctx, "run went on since this dispatch was made, leaving it to a later resume", runAttr(run))
 		return err
 	case errors.Is(err, errRunUnverified):
 		m.logger.ErrorContext(ctx, "refusing a run that could not be verified as active", "error", err, runAttr(run))
