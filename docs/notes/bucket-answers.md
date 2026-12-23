@@ -12,9 +12,9 @@ only by our own choice. These are the answers of a real bucket, measured on 2026
 | **Volume** | In each run: each question 3 times with the leader-routing header and 3 times without; each read-back 50 times with and 50 without |
 | **Left behind** | Nothing: 236 objects in each of the first two runs and 242 in the third, each run under a prefix of its own, deleted, and a listing of it is empty. The bucket was empty before, and is not versioned |
 
-**Result.** Every answer is one that #92, #104, #110, #111 and #116 expect. There is one mismatch, on
-`main` and on the branches without #104: a PUT with `If-Match` to a key that is gone answers 404, and
-they take only 412 for "changed since it was read". **Leader routing changed no answer.** That says nothing about consistency
+**Result.** Every answer is one that #92, #104, #110, #111 and #116 expect, and that `main` expects
+since #104. One mismatch is left, on `release/v0.1`: a PUT with `If-Match` to a key that is gone
+answers 404, and that branch takes only 412 for "changed since it was read". **Leader routing changed no answer.** That says nothing about consistency
 between regions, since one machine asked.
 
 ## Answers
@@ -57,23 +57,20 @@ Each was the same every time, with the header and without.
 | **#111** `StartAfter` resumes a listing, together with continuation tokens. It had only been tried on the fake | **Holds**, whether or not the key it names exists |
 | **#116** A missing event is `NoSuchKey`, not a bare 404 | **Holds.** A missing *bucket* is `NoSuchBucket`, so the code tells the two apart and the status does not |
 
-**The mismatch: `putIfMatch` without #104.** It maps only a 412 to `errEtagMismatch`, which makes
+**The mismatch: `putIfMatch` on `release/v0.1`.** It maps only a 412 to `errEtagMismatch`, which makes
 `casManifest` and `casQueue` read the object again. On this bucket the object having gone is a 404, so
-they return an error instead. By reading, not by a test, the effect is small, because the next pass
-reads the object as missing:
+they return an error instead. #104 fixed this on `main`, where either answer is a refusal
+(`isUpdateRefused`). By reading, not by a test, the effect on `release/v0.1` is small, because the next
+pass reads the object as missing:
 
 | Where | When | Effect |
 |---|---|---|
-| `main`, `release/v0.1`, #92: `casManifest` | The archive loop deletes a finished run's manifest between a read and a write of it | A heartbeat logs an error and settles on its next pass; a FINISH takes the unconfirmed path and reads again |
-| The same, #111, #116, #113 and #114: `casQueue` | A roster is deleted from outside between the read and the write | That admission, release or heartbeat fails with an error. The next one finds no roster |
+| `casManifest` | The archive loop deletes a finished run's manifest between a read and a write of it | A heartbeat logs an error and settles on its next pass; a FINISH takes the unconfirmed path and reads again |
+| `casQueue` | A roster is deleted from outside between the read and the write | That admission, release or heartbeat fails with an error. The next one finds no roster |
 
-From #111 on no manifest is deleted, which leaves only the roster. #104 fixes both. Until it lands,
-nothing here seems worth a change of its own.
-
-**The fake differs in two answers** on `main`: it answers 412 to an `If-Match` PUT or DELETE of a
-missing key, and a bare 404 to a GET. #104 adds the 404 for the PUT as an option
-(`MissingNotFound`), and #116 adds the `NoSuchKey`. Once both are in, 404 `NoSuchKey` should be the
-default for all three, since it is what the provider does.
+**The fake differs in one answer** on `main`: it answers 412 to an `If-Match` DELETE of a missing key,
+where this bucket answers 404 `NoSuchKey`. The backend takes either as "not there any more". Its answers
+to a GET and to an `If-Match` PUT of a missing key are the bucket's since #104.
 
 **Two more things the fake does not show.** Both are by reading the fake.
 
