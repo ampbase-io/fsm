@@ -175,7 +175,7 @@ backend's distributed-execution design is the active work.
   the whole node, through `endRegistration`**: it takes the registration the news is about, so late news
   leaves a successor alone, and it tells a fenced node, which registers again, from a superseded one,
   which retires. What a manifest says (a refusal that names another owner, `takenOver`; a later epoch of
-  this node, `errLaterEpoch`) is evidence, which the node's record settles (`checkRegistration`, one GET).
+  this node, `errLaterEpoch`) is evidence, which the node's record settles (`checkRegistration`, one GET, once a release in hand has ended; it then has the renewal run at once).
   Never act on it for one run alone. **A write storage did not answer is settled by reading the
   record**: `(epoch, registrant)` says whether it is this process's. A claim's mutator sends no
   request (`errOwnerUnjudged` asks its caller to), and a pass reads each foreign owner once

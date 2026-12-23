@@ -853,6 +853,7 @@ type release struct {
 	began       bool               // the release was this call's to begin, and is its to end
 	settled     *fsmv1.RunManifest // the manifest, when the run turned out to be finished
 	unconfirmed bool               // storage failed, and the manifest may still name this node
+	taken       bool               // the manifest names another owner
 }
 
 // releaseLease gives token's lease back: the manifest first, then the queue admission, then the
@@ -906,14 +907,14 @@ func (s *objectStore) clearOwner(ctx context.Context, token *acquisition) releas
 	switch {
 	case takenOver(err):
 		// A claim given back that never landed is refused so too, with the node alive.
-		s.checkRegistration(ctx, token.registration)
+		rel.taken = true
 	case errors.Is(err, ErrLeaseLost), errors.Is(err, ErrFsmNotFound):
 	case err != nil:
 		s.logger.ErrorContext(ctx, "failed to release lease, trying again later", "error", err, versionAttr(token.version))
 		rel.unconfirmed = true
 	case manifestTerminal(manifest):
 		rel.settled = manifest
-		s.heedOwner(ctx, token, manifest)
+		rel.taken = takenOver(s.checkFence(manifest, token))
 	}
 	return rel
 }
@@ -951,6 +952,10 @@ func (s *objectStore) freeSlot(token *acquisition, rel release, until time.Time,
 		time.AfterFunc(wait, free)
 	default:
 		free()
+	}
+	if rel.taken {
+		// Last: whoever waits for the run, or for its queue slot, does not wait for this.
+		s.checkRegistration(context.Background(), token.registration)
 	}
 }
 

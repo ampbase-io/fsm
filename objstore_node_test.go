@@ -95,6 +95,9 @@ func (h *nodeHarness) tryOpen(configure func(*ObjectStorageConfig)) (*objectStor
 		return nil, err
 	}
 	h.t.Cleanup(func() { s.Close() })
+	if cfg.HeartbeatPeriod == time.Hour {
+		driveRenewal(s)
+	}
 	return s, nil
 }
 
@@ -1822,6 +1825,12 @@ func TestNodeIDMustFitItsKey(t *testing.T) {
 			t.Errorf("the refused node sent %q", sent)
 		}
 	}
+}
+
+// driveRenewal leaves s's renewal to the test, which calls maintain. The two may not run at once.
+func driveRenewal(s *objectStore) {
+	s.stopRenewing(context.Background())
+	s.stopRenewing = func(context.Context) {}
 }
 
 // loseRegistration ends s's registration as its renewal does on finding its node fenced.

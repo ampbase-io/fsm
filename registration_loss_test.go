@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/oklog/ulid/v2"
 
@@ -380,6 +381,66 @@ func TestLateNewsSparesTheSuccessor(t *testing.T) {
 	}
 }
 
+// TestFencedNodeRegistersAtOnce verifies a node that finds itself fenced between renewals does not
+// refuse work until the next one is due.
+func TestFencedNodeRegistersAtOnce(t *testing.T) {
+	t.Parallel()
+	h := newNodeHarness(t)
+	h.self = h.open(func(cfg *ObjectStorageConfig) { cfg.HeartbeatPeriod = time.Hour - 1 })
+	run := startRun(t, h.self, "taken")
+	epoch := h.epoch()
+	declareDead(t, h.self)
+	h.taken(run)
+	if err := appendComplete(h.self, run); !errors.Is(err, ErrLeaseLost) {
+		t.Fatalf("the append: %v", err)
+	}
+	eventually(t, 5*time.Second, func() bool { return h.self.refusal() == nil }, "the node did not register again")
+	if got := h.epoch(); got <= epoch {
+		t.Errorf("registered at epoch %d after %d", got, epoch)
+	}
+}
+
+// TestHungCheckHoldsNothingUp verifies the read of this node's record waits for a release to have
+// ended: the run's queue slot is free, and its waiters answered, though storage never answers it.
+func TestHungCheckHoldsNothingUp(t *testing.T) {
+	t.Parallel()
+	for _, op := range []string{"a failed resume", "an unconfirmed finish"} {
+		t.Run(op, func(t *testing.T) {
+			t.Parallel()
+			h := newNodeHarness(t)
+			run := h.admitted("taken")
+			declareDead(t, h.self)
+			// Taken with no slot of its own, so the entry left is this node's.
+			h.rewriteRun(run.StartVersion, func(m *fsmv1.RunManifest) {
+				o := nodeOwner(h.peer)
+				m.OwnerNode, m.OwnerEpoch = o.node, o.epoch
+				m.LeaseEpoch++
+			})
+			hung := make(chan int, 1)
+			h.next(getSelf, func(req *http.Request, send sender) (*http.Response, error) {
+				hung <- len(h.roster())
+				return neverAnswers(req, send)
+			})
+			go func() {
+				if op == "a failed resume" {
+					h.self.ForgetRun(run)
+					return
+				}
+				h.next(getRun(run), answers(unanswered, ""))
+				appendFinished(h.self, run)
+			}()
+			select {
+			case left := <-hung:
+				if left != 0 {
+					t.Errorf("%d entries on the roster while the check hangs", left)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("the node's record was not asked")
+			}
+		})
+	}
+}
+
 // TestRefusalAloneEndsOneLease verifies a manifest that names another owner costs the node that run,
 // and its registration only if its record agrees.
 func TestRefusalAloneEndsOneLease(t *testing.T) {
@@ -390,6 +451,7 @@ func TestRefusalAloneEndsOneLease(t *testing.T) {
 	}{
 		"the record stands":     {fault: func(*nodeHarness) {}},
 		"the record unanswered": {fault: func(h *nodeHarness) { h.down(getSelf) }},
+		"the record misread":    {fault: func(h *nodeHarness) { h.next(getSelf, answers(http.StatusOK, "\xff not a record")) }},
 		"the record missing":    {fault: func(h *nodeHarness) { h.remove("fsm/nodes/self") }, ends: true},
 		"the record unusable":   {fault: func(h *nodeHarness) { h.spoil("fsm/nodes/self") }, ends: true},
 	} {
@@ -397,6 +459,7 @@ func TestRefusalAloneEndsOneLease(t *testing.T) {
 			t.Parallel()
 			h := newNodeHarness(t)
 			run, other := startRun(t, h.self, "taken"), startRun(t, h.self, "other")
+			before := h.self.currentRegistration()
 			h.ownedBy(run.StartVersion, nodeOwner(h.peer))
 			tc.fault(h)
 			if err := appendComplete(h.self, run); !errors.Is(err, ErrLeaseLost) {
@@ -405,8 +468,15 @@ func TestRefusalAloneEndsOneLease(t *testing.T) {
 			if h.self.holds(run.token) {
 				t.Error("the refused run is still held")
 			}
-			if ended := h.self.currentRegistration() == nil; ended != tc.ends || h.self.holds(other.token) == tc.ends {
-				t.Errorf("the registration ended=%v, the other run held=%v", ended, h.self.holds(other.token))
+			if h.self.currentRegistration() != before || !h.self.holds(other.token) {
+				t.Error("the node gave everything up on one read")
+			}
+			if asked := len(h.self.renewSoon) == 1; asked != (name != "the record stands") {
+				t.Errorf("the renewal was asked to judge=%v", asked)
+			}
+			h.self.maintain(context.Background())
+			if ended := h.self.currentRegistration() != before; ended != tc.ends || h.self.holds(other.token) == tc.ends {
+				t.Errorf("after a renewal the registration ended=%v, the other run held=%v", ended, h.self.holds(other.token))
 			}
 		})
 	}

@@ -72,6 +72,7 @@ func TestStartNeedsARegistration(t *testing.T) {
 				t.Fatalf("failed to start the successor: %v", err)
 			}
 			t.Cleanup(func() { other.Shutdown(5 * time.Second) })
+			driveRenewal(m.store.(*objectStore))
 			m.store.(*objectStore).maintain(context.Background())
 		}},
 		{name: "shut down", want: ErrShutdown, enter: func(_ *testing.T, _ *Manager, _ Config, stop func()) {
@@ -117,6 +118,7 @@ func TestStartNeedsARegistration(t *testing.T) {
 				if state.want != ErrNodeUnregistered {
 					return
 				}
+				driveRenewal(m.store.(*objectStore))
 				m.store.(*objectStore).maintain(context.Background())
 				if err := path.start(t, m, start, "refused"); err != nil {
 					t.Errorf("the same start once registered again: %v", err)

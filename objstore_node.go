@@ -307,10 +307,7 @@ func (s *objectStore) loseRegistration() []*acquisition {
 		}
 		s.advanceLocked(l.token, claimAbandoned)
 	}
-	select {
-	case s.lost <- struct{}{}:
-	default:
-	}
+	signal(s.lost)
 	return ended
 }
 
@@ -359,32 +356,42 @@ func (s *objectStore) invalidate(reg *registration, superseded bool) (leases []*
 }
 
 // checkRegistration reads this node's record for whoever has met something that says its registration
-// reg is over, and ends the registration if the record says so. It reports whether reg is over. A
-// record storage did not return says nothing, and the next renewal judges.
+// reg is over, and ends the registration if the record says so. It reports whether reg is over.
 //
 // The evidence is a manifest's, and only the record settles it. The renewal finds the same out, up to
 // a heartbeat period later; until then this node would claim and execute runs under a registration
-// peers may act on the end of.
+// peers may act on the end of. It is asked to run now: to register again, or to judge a record that
+// was not returned, is missing or is unusable. One read of that kind ends nothing here, since the
+// renewal believes it only once storage has refused its write as well.
 func (s *objectStore) checkRegistration(ctx context.Context, reg *registration) bool {
 	if s.currentRegistration() != reg {
 		return true
 	}
-	ctx, cancel := context.WithTimeout(ctx, s.renewalTimeout())
+	ctx, cancel := context.WithTimeout(ctx, min(leaseReleaseTimeout, s.renewalTimeout()))
 	defer cancel()
 	found, err := s.readNode(ctx, s.node)
 	if s.currentRegistration() != reg {
 		// The record found may be the next registration's.
 		return true
 	}
-	switch err := s.judgeOwn(ctx, reg.epoch, found, err); {
-	case err == nil:
-		return false
-	case !registrationOver(err):
+	if err != nil {
 		s.logger.ErrorContext(ctx, "failed to read this node's record", "error", err)
+		signal(s.renewSoon)
 		return false
-	default:
+	}
+	if err := s.superseded(ctx, reg.epoch, found.live); err != nil {
 		s.endRegistration(ctx, reg, err)
+		signal(s.renewSoon)
 		return true
+	}
+	return false
+}
+
+// signal leaves word on a channel with room for one, for a receiver that needs no count.
+func signal(ch chan struct{}) {
+	select {
+	case ch <- struct{}{}:
+	default:
 	}
 }
 
@@ -412,7 +419,7 @@ func (s *objectStore) refusalLocked() error {
 
 func (s *objectStore) leasesLost() <-chan struct{} { return s.lost }
 
-// startRenewing renews the registration every heartbeat period, apart from the coordination loop:
+// startRenewing renews the registration every heartbeat period, and when asked to (renewSoon), apart from the coordination loop:
 // a claim pass can outlast the lease.
 func (s *objectStore) startRenewing() {
 	ctx, cancel := context.WithCancel(context.Background())
@@ -426,6 +433,8 @@ func (s *objectStore) startRenewing() {
 			case <-stop:
 				return
 			case <-ticker.C:
+				s.maintain(ctx)
+			case <-s.renewSoon:
 				s.maintain(ctx)
 			}
 		}
@@ -504,7 +513,10 @@ func (s *objectStore) renew(ctx context.Context) error {
 		}
 
 		found, err := s.readNode(ctx, s.node)
-		if err := s.judgeOwn(ctx, s.liveness.live.GetEpoch(), found, err); err != nil {
+		if err != nil {
+			return backoff.Permanent(s.lostRecord(ctx, err))
+		}
+		if err := s.superseded(ctx, s.liveness.live.GetEpoch(), found.live); err != nil {
 			return backoff.Permanent(err)
 		}
 		s.liveness = found
@@ -517,21 +529,11 @@ func (s *objectStore) renew(ctx context.Context) error {
 	return backoff.Retry(op, retryBackoff(ctx, maxNodeAttempts))
 }
 
-// judgeOwn says what reading this node's own record, with found or err, makes of its registration at
-// held: nil while the record is still that registration's, errNodeDead or ErrNodeSuperseded when it is
-// over, and any other error when storage did not say.
-func (s *objectStore) judgeOwn(ctx context.Context, held int64, found nodeRecord, err error) error {
-	if err != nil {
-		return s.lostRecord(ctx, held, err)
-	}
-	return s.superseded(ctx, held, found.live)
-}
-
-// lostRecord classifies a failure to read the node's own record.
-func (s *objectStore) lostRecord(ctx context.Context, held int64, err error) error {
+// lostRecord classifies a failure to read the node's own record once a renewal was refused.
+func (s *objectStore) lostRecord(ctx context.Context, err error) error {
 	switch {
 	case errors.Is(err, ErrFsmNotFound):
-		s.violation(ctx, violationLiveness, "this node's liveness record is missing", "epoch", held)
+		s.violation(ctx, violationLiveness, "this node's liveness record is missing", "epoch", s.liveness.live.GetEpoch())
 	case errors.Is(err, errRecordUnusable):
 		s.reportUnusable(ctx, err)
 	default:
@@ -540,7 +542,7 @@ func (s *objectStore) lostRecord(ctx context.Context, held int64, err error) err
 	return fmt.Errorf("%w: %w", errNodeDead, err)
 }
 
-// superseded compares the record found with the registration this node holds: nil when it is still
+// superseded compares the record found with the registration held at epoch held: nil when it is still
 // that one's.
 func (s *objectStore) superseded(ctx context.Context, held int64, found *fsmv1.NodeLiveness) error {
 	switch epoch := found.GetEpoch(); {
