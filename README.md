@@ -161,7 +161,9 @@ as an operator's intent. A context an initializer derived can also end for reaso
 A run's outcome is typed on every node. `Wait` returns the same `*fsm.CancelError`,
 `*fsm.AbortError`, `*fsm.UnrecoverableError` or `*fsm.UnrecordableError` whether the run finished in this process, on
 another node, or before its record was archived, so `errors.AsType[*fsm.CancelError](err)` is
-the way to ask "was that a cancel?" — never the message text. The FINISH event `History`
+the way to ask "was that a cancel?" — never the message text. An outcome arrives wrapped, so match it
+with `errors.Is` or `errors.As`, not `==`; an error of your own can be matched only in the process that
+ran the run, since its message is all that is recorded. The FINISH event `History`
 returns carries the same classification as `halt_kind`, with `error_state` naming the
 transition the run halted in.
 
