@@ -355,26 +355,21 @@ func (s *objectStore) invalidate(reg *registration, superseded bool) (leases []*
 	return s.loseRegistration(), true
 }
 
-// checkRegistration reads this node's record for whoever has met something that says its registration
-// reg is over, and ends the registration if the record says so. It reports whether reg is over.
+// checkRegistration reads this node's record for whoever holds a run by its registration reg and
+// cannot wait for the next renewal to judge it. It reports whether the record says reg is over, and
+// then has ended it. The renewal is asked to run now, to register again.
 //
-// The evidence is a manifest's, and only the record settles it. The renewal finds the same out, up to
-// a heartbeat period later; until then this node would claim and execute runs under a registration
-// peers may act on the end of. It is asked to run now: to register again, or to judge a record that
-// was not returned, is missing or is unusable. One read of that kind ends nothing here, since the
-// renewal believes it only once storage has refused its write as well.
+// A record that was not returned, is missing or is unusable ends nothing here: the renewal is asked to
+// judge it, which believes it only once storage has refused its write as well.
 func (s *objectStore) checkRegistration(ctx context.Context, reg *registration) bool {
-	if s.currentRegistration() != reg {
-		return true
-	}
 	ctx, cancel := context.WithTimeout(ctx, min(leaseReleaseTimeout, s.renewalTimeout()))
 	defer cancel()
 	found, err := s.readNode(ctx, s.node)
-	if s.currentRegistration() != reg {
-		// The record found may be the next registration's.
-		return true
-	}
-	if err != nil {
+	switch {
+	case s.currentRegistration() != reg:
+		// Ended by another meanwhile, and the record found may be the next registration's.
+		return false
+	case err != nil:
 		s.logger.ErrorContext(ctx, "failed to read this node's record", "error", err)
 		signal(s.renewSoon)
 		return false

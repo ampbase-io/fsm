@@ -611,23 +611,18 @@ func (s *objectStore) createRunManifest(ctx context.Context, run Run, lockKey st
 // Otherwise the run has since become someone else's, which takes nothing from the START's success:
 // its dispatch here is refused. A finished run's lock may be one this START took again.
 func (s *objectStore) startCommitted(ctx context.Context, run Run, lockKey string, manifest *fsmv1.RunManifest, r *acquisition) {
+	if r != nil {
+		s.heedOwner(manifest, r)
+	}
 	if manifestTerminal(manifest) {
 		if err := s.releaseLock(ctx, lockKey, run.StartVersion); err != nil {
 			s.logger.ErrorContext(ctx, "failed to delete lock of completed run", "error", err, "key", lockKey)
-		}
-		if r != nil {
-			// Whoever finished the run had taken it from this node first.
-			s.checkRegistration(ctx, r.registration)
 		}
 		return
 	}
 	invalid := checkOwnership(run.StartVersion, manifest)
 	s.reportOwnership(ctx, invalid)
-	switch {
-	case r == nil, invalid != nil:
-		return
-	case ownerOf(manifest) != s.ownerUnder(r), manifest.GetLeaseEpoch() != startLeaseEpoch:
-		s.checkRegistration(ctx, r.registration)
+	if r == nil || invalid != nil || ownerOf(manifest) != s.ownerUnder(r) || manifest.GetLeaseEpoch() != startLeaseEpoch {
 		return
 	}
 	s.leaseStarted(ctx, r, startLeaseEpoch, admissionQueue(manifest))
@@ -939,6 +934,7 @@ func (s *objectStore) settledAfter(ctx context.Context, run Run, token *acquisit
 		s.logger.WarnContext(ctx, "failed to read the manifest after an unconfirmed finish", "error", err, versionAttr(run.StartVersion))
 		return release{}
 	}
+	s.heedOwner(manifest, token)
 	if !manifestTerminal(manifest) {
 		return release{}
 	}

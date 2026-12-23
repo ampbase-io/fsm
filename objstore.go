@@ -175,7 +175,7 @@ type objectStore struct {
 	registration *registration
 	retired      error
 	lost         chan struct{}
-	renewSoon    chan struct{} // asks for a renewal now rather than at the next tick
+	renewSoon    chan struct{} // asks for a renewal now, not at the next tick
 
 	// unadmitted is the queues this node last reported runs without an admission in, under leaseMu.
 	unadmitted map[string]struct{}

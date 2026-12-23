@@ -232,7 +232,7 @@ Every operation that can end with this node owning a run — a start, a claim, a
 Two states have to be told apart, which the earlier drafts ran together:
 
 - **Fenced but unnoticed.** The node still believes its epoch is current. Its writes are indistinguishable from a healthy node's, and they are safe: each is a conditional write, so a takeover either precedes it and refuses it, or follows it and reads what it wrote. This is the overlap window of assumption 3, bounded by one heartbeat period, and nothing here narrows it.
-- **Fenced and detected.** The node has read on its own record that its registration is over, and invalidated its epoch locally. A refused renewal is one way to come to read it. A run's manifest or queue entry that names another holder is the other: nobody takes a run before its owner is fenced, so whoever meets one reads the node's record at once and acts on it for the whole node, not for that run alone. From that instant peers may act on its death, so nothing that began under the invalidated epoch may install a lease or dispatch execution, whatever its storage round trip returns.
+- **Fenced and detected.** The node has read on its own record that its registration is over, and invalidated its epoch locally. A refused renewal is one way to come to read it. A run's manifest or queue entry that names another holder is the other: nobody takes a run before its owner is fenced, so whoever meets one has the node renew at once, rather than at its next tick, and the refusal is then acted on for the whole node, not for that run alone. From that instant peers may act on its death, so nothing that began under the invalidated epoch may install a lease or dispatch execution, whatever its storage round trip returns.
 
 The protocol:
 

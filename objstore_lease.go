@@ -214,9 +214,21 @@ func (s *objectStore) checkFence(m *fsmv1.RunManifest, token *acquisition) error
 		}
 	}
 	if ownerOf(m) != s.ownerUnder(token) || m.GetLeaseEpoch() != token.leaseEpoch {
+		s.heedOwner(m, token)
 		return ErrLeaseLost
 	}
 	return nil
+}
+
+// heedOwner has the renewal run now if the manifest of a run token took names another owner. Only the
+// end of the registration lets anyone take the run, and it ends for every run of this node's, not for
+// this one alone. A manifest is evidence of that and no more: the renewal asks the node's record, and
+// nothing here waits for it. An owner nobody writes says nothing, and an archived record names none.
+func (s *objectStore) heedOwner(m *fsmv1.RunManifest, token *acquisition) {
+	if manifestArchived(m) || invalidOwnership(m) != "" || ownerOf(m) == s.ownerUnder(token) {
+		return
+	}
+	signal(s.renewSoon)
 }
 
 // ownerUnder is the owner a manifest names for a run token acquired.
@@ -360,22 +372,6 @@ func (s *objectStore) coordinationIntervals() (heartbeatEvery, claimEvery time.D
 	return s.cfg.heartbeatPeriod(), s.cfg.claimInterval()
 }
 
-// takenOver reports whether err is a manifest's refusal of its former holder because the run is
-// another's now. Only the end of the holder's registration lets anyone take it, so that is to be
-// checked (checkRegistration). A manifest with an ownership nobody writes says nothing of the kind.
-func takenOver(err error) bool {
-	_, invalid := errors.AsType[*errOwnershipInvalid](err)
-	return errors.Is(err, ErrLeaseLost) && !invalid
-}
-
-// heedOwner is for whoever reads the manifest of a run token has, with no write for it to refuse: one
-// that names another owner says as much as a refusal does.
-func (s *objectStore) heedOwner(ctx context.Context, token *acquisition, m *fsmv1.RunManifest) {
-	if takenOver(s.checkFence(m, token)) {
-		s.checkRegistration(ctx, token.registration)
-	}
-}
-
 // endFenced ends the lease of a run whose manifest refused this node's write with err. Its queue slot
 // is the next owner's, except that a run no node can take has none: this node gives it back.
 func (s *objectStore) endFenced(ctx context.Context, token *acquisition, err error) {
@@ -383,14 +379,8 @@ func (s *objectStore) endFenced(ctx context.Context, token *acquisition, err err
 		s.endSettled(ctx, token)
 		return
 	}
-	if s.advance(token, leaseLost) && takenOver(err) {
-		s.checkRegistration(ctx, token.registration)
-	}
+	s.advance(token, leaseLost)
 }
-
-// errLaterEpoch refuses a run owned by a later registration of this node's id than the claim's own:
-// another process has the id, if the node's record says so too.
-var errLaterEpoch = fmt.Errorf("%w: owned by a later registration of this node", errClaimLost)
 
 // maxLeaseEpoch is the last a claim may write, so that no claim raises one past what can be stored.
 const maxLeaseEpoch = math.MaxInt64 - 1
@@ -445,7 +435,9 @@ func (s *objectStore) claimable(version ulid.ULID, m *fsmv1.RunManifest, reg *re
 	case o == owner{}:
 		return nil
 	case o.node == s.node && o.epoch > reg.epoch:
-		return errLaterEpoch
+		// Another process has this node id now, if the node's record says so too.
+		signal(s.renewSoon)
+		return errClaimLost
 	case o.node == s.node:
 		// An earlier epoch is dead by this registration's existence.
 		return nil
@@ -471,16 +463,7 @@ func (s *objectStore) mayTake(ctx context.Context, version ulid.ULID, m *fsmv1.R
 		err = s.claimable(version, m, reg, seen)
 	}
 	s.reportOwnership(ctx, err)
-	s.heedLaterEpoch(ctx, reg, err)
 	return err == nil
-}
-
-// heedLaterEpoch asks this node's record whether its registration reg is over, if a claim made under
-// it was refused with errLaterEpoch.
-func (s *objectStore) heedLaterEpoch(ctx context.Context, reg *registration, err error) {
-	if errors.Is(err, errLaterEpoch) {
-		s.checkRegistration(ctx, reg)
-	}
 }
 
 // reportOwnership reports a run left alone because of what its manifest says of its owner.
@@ -639,7 +622,6 @@ func (s *objectStore) claimReserved(ctx context.Context, r *acquisition, queue s
 		manifest, err = claim()
 	}
 
-	s.heedLaterEpoch(ctx, r.registration, err)
 	switch _, invalid := errors.AsType[*errOwnershipInvalid](err); {
 	case invalid:
 		err = errClaimLost
@@ -853,7 +835,6 @@ type release struct {
 	began       bool               // the release was this call's to begin, and is its to end
 	settled     *fsmv1.RunManifest // the manifest, when the run turned out to be finished
 	unconfirmed bool               // storage failed, and the manifest may still name this node
-	taken       bool               // the manifest names another owner
 }
 
 // releaseLease gives token's lease back: the manifest first, then the queue admission, then the
@@ -895,6 +876,8 @@ func (s *objectStore) clearOwner(ctx context.Context, token *acquisition) releas
 		// way. Raising the epoch in its place leaves it an ETag that no longer matches.
 		pending := m.GetLeaseEpoch() == token.leaseEpoch-1
 		if !ours && !pending {
+			// A claim given back that never landed is refused so too, with the node alive.
+			s.heedOwner(m, token)
 			return ErrLeaseLost
 		}
 		if pending {
@@ -905,16 +888,13 @@ func (s *objectStore) clearOwner(ctx context.Context, token *acquisition) releas
 	})
 	rel := release{began: true}
 	switch {
-	case takenOver(err):
-		// A claim given back that never landed is refused so too, with the node alive.
-		rel.taken = true
 	case errors.Is(err, ErrLeaseLost), errors.Is(err, ErrFsmNotFound):
 	case err != nil:
 		s.logger.ErrorContext(ctx, "failed to release lease, trying again later", "error", err, versionAttr(token.version))
 		rel.unconfirmed = true
 	case manifestTerminal(manifest):
 		rel.settled = manifest
-		rel.taken = takenOver(s.checkFence(manifest, token))
+		s.heedOwner(manifest, token)
 	}
 	return rel
 }
@@ -952,10 +932,6 @@ func (s *objectStore) freeSlot(token *acquisition, rel release, until time.Time,
 		time.AfterFunc(wait, free)
 	default:
 		free()
-	}
-	if rel.taken {
-		// Last: whoever waits for the run, or for its queue slot, does not wait for this.
-		s.checkRegistration(context.Background(), token.registration)
 	}
 }
 

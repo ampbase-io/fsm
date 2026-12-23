@@ -171,12 +171,14 @@ backend's distributed-execution design is the active work.
   `reserve` pins the current registration on the acquisition, and `loseRegistration` ends it and
   every claiming or held slot in one critical section, so a slot never outlives it and
   `installLease` needs no epoch check. It then signals `leasesLost`, whose own Manager goroutine
-  (`stopUnleased`) stops the runs. **Whoever learns that this node's registration is over ends it, for
-  the whole node, through `endRegistration`**: it takes the registration the news is about, so late news
-  leaves a successor alone, and it tells a fenced node, which registers again, from a superseded one,
-  which retires. What a manifest says (a refusal that names another owner, `takenOver`; a later epoch of
-  this node, `errLaterEpoch`) is evidence, which the node's record settles (`checkRegistration`, one GET, once a release in hand has ended; it then has the renewal run at once).
-  Never act on it for one run alone. **A write storage did not answer is settled by reading the
+  (`stopUnleased`) stops the runs. **A registration ends for the whole node, through `endRegistration`,
+  never for one run alone**: it takes the registration the news is about, so late news leaves a
+  successor alone, and it tells a fenced node, which registers again, from a superseded one, which
+  retires. Only the node's own record says that a registration is over. A manifest or a roster entry
+  that names another holder of this node's run (`heedOwner`), or a later epoch of this node, is
+  evidence: it wakes the renewal (`renewSoon`), which asks the record, and nothing waits for that. A
+  re-admission reads the record itself (`checkRegistration`) and acts on it at once. In a test that
+  calls `maintain`, the renewal goroutine must be stopped (`driveRenewal`). **A write storage did not answer is settled by reading the
   record**: `(epoch, registrant)` says whether it is this process's. A claim's mutator sends no
   request (`errOwnerUnjudged` asks its caller to), and a pass reads each foreign owner once
   (`verdicts`). A claim that gives up on an unanswered write changes the manifest (`clearOwner`), so

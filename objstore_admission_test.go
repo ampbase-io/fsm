@@ -583,12 +583,7 @@ func TestReadmissionAsksTheManifest(t *testing.T) {
 			disturb(h, run)
 			sent := h.sentBy(func() { h.self.heartbeatQueues(context.Background()) })
 			// The one write is the renewal's, which found the entry gone.
-			want := []string{getRoster, putRoster, getRoster, getRun(run)}
-			if name == "taken" {
-				// Whoever took the run has fenced this node, if the protocol was kept.
-				want = append(want, getSelf)
-			}
-			if !slices.Equal(sent, want) || len(h.roster()) != 0 {
+			if want := []string{getRoster, putRoster, getRoster, getRun(run)}; !slices.Equal(sent, want) || len(h.roster()) != 0 {
 				t.Errorf("the run was admitted again: %q, %v", sent, h.roster())
 			}
 			if counted := h.violations(violationOwnership) == 1; counted != (name == "invalid") {
