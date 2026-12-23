@@ -8,13 +8,16 @@
 
 ## Decisions for JP
 
-1. **The contract.** Say that capacity bounds *admissions* exactly, and *executing handlers* only
-   under stated assumptions (§6 has the README text). *Recommended: yes, now, whatever else is decided.*
-2. **Judge a roster entry by its node's registration (option F), before format 2 is released.** It
+JP's answers reached this session through the lead on 2026-12-23. **1 and 8 are decided: yes** (PR 139).
+**2 and 3 wait for the TLA+ model's check of F.** The rest are open.
+
+1. **Decided, yes. The contract.** Say that capacity bounds *admissions* exactly, and *executing handlers* only
+   under stated assumptions (§6 has the README text).
+2. **Waiting for the model. Judge a roster entry by its node's registration (option F), before format 2 is released.** It
    changes the entry's layout, which costs a development generation now and a new storage format
    after the release. *Recommended: yes.* It gives one deadline instead of two, closes traces 2a and
    2b up to a stated bound, and removes the roster heartbeat.
-3. **How long a handler may take to return once its context has ended,** before its slot goes to
+3. **Waiting for the model. How long a handler may take to return once its context has ended,** before its slot goes to
    another run. *Recommended: a setting, `DrainTimeout`, default 10 s.* A crashed node's slots then
    come back 10 s later than today, unless the node restarts under the same id.
 4. **A handler that overruns it is reported** (metric and Error log). *Recommended: yes, and the
@@ -24,8 +27,8 @@
 6. **An own-record read before dispatch (trace 1).** *Recommended: no.* Check the registration's own
    deadline instead, which costs no request.
 7. **If 2 is declined:** the interim form of B in §5. *Recommended only then; F replaces it.*
-8. **A queued run with a delay or a run-after skips its queue's limit** on both backends, and the
-   README does not say so. *Recommended: document it with 1, and decide separately whether to change it.*
+8. **Decided, yes: document it. A queued run with a delay or a run-after skips its queue's limit** on both backends, and the
+   README does not say so. Whether to change it is a separate decision.
 
 ## 1. Today's contract, from the code
 
