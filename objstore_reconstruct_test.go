@@ -350,3 +350,49 @@ func populated(m protoreflect.Message) (n int) {
 	})
 	return n
 }
+
+// TestReconstructionOutlivesTheRegistration ends the node's registration while a pass rebuilds a
+// record from the manifest alone, as it learns that the FINISH event is gone and as it writes what it
+// made. Rebuilding needs no registration: that run and the one after it get their records.
+func TestReconstructionOutlivesTheRegistration(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	for why, end := range map[string]error{"fenced": errNodeDead, "superseded": ErrNodeSuperseded} {
+		for at, request := range map[string]func(*testing.T, *objectStore, Run) string{
+			"asks for the event": func(t *testing.T, s *objectStore, run Run) string {
+				return "GET " + string(mustManifest(t, s, run.StartVersion).GetEndEventKey())
+			},
+			"writes the record": func(_ *testing.T, s *objectStore, run Run) string {
+				return "PUT " + s.historyKey(historyDate(run.StartVersion), run.StartVersion)
+			},
+		} {
+			t.Run(why+" as the pass "+at, func(t *testing.T) {
+				t.Parallel()
+				h := newNodeHarness(t)
+				h.s3.PageSize = 1 // the second run's visit begins after the first's
+				first, second := dueRun(t, h.self, "first", time.Hour), dueRun(t, h.self, "second", 0)
+				loseFinish(t, h.peer, first)
+				loseFinish(t, h.peer, second)
+
+				ended := false
+				h.next(request(t, h.self, first), after(func() {
+					h.self.endRegistration(ctx, h.self.currentRegistration(), end)
+					ended = true
+				}))
+				h.self.runArchive(ctx)
+				if !ended || h.self.currentRegistration() != nil {
+					t.Fatal("the registration did not end under the pass, so this tests nothing")
+				}
+
+				for _, run := range []Run{first, second} {
+					if !isArchived(t, h.peer, run.StartVersion) {
+						t.Errorf("%s was not archived", run.ID)
+					}
+					if record, err := h.peer.History(ctx, run.StartVersion); err != nil || !record.GetReconstructed() {
+						t.Errorf("history of %s = %v, %v; want one rebuilt from the manifest", run.ID, record, err)
+					}
+				}
+			})
+		}
+	}
+}

@@ -475,7 +475,7 @@ func TestReadmissionMeetsLostLease(t *testing.T) {
 			h := newNodeHarness(t)
 			run := h.admitted("lost")
 			h.rewriteRoster(evict)
-			h.nth(putRoster, 2, tc.cross(func() { h.self.loseRegistration() }))
+			h.nth(putRoster, 2, tc.cross(func() { loseRegistration(h.self) }))
 
 			h.self.heartbeatQueues(context.Background())
 			if got := slot(h.self, run.StartVersion); got != leaseUnwinding {
@@ -501,7 +501,7 @@ func TestReadmissionAfterAFailedRemoval(t *testing.T) {
 	h.rewriteRoster(evict)
 	h.nth(putRoster, 2, func(req *http.Request, send sender) (*http.Response, error) {
 		resp, err := send(req)
-		h.self.loseRegistration()
+		loseRegistration(h.self)
 		h.next(getRoster, answers(unanswered, ""))
 		h.self.endExecution(run.token)
 		if jobs := h.roster(); len(jobs) != 1 {
@@ -714,8 +714,8 @@ func TestReadmissionGivesBackWhatAPeerTook(t *testing.T) {
 				if jobs := h.roster(); len(jobs) != 0 {
 					t.Errorf("a finished run has a slot: %v", jobs)
 				}
-				if got := h.queueMetrics().unadmitted; got != 1 {
-					t.Errorf("%d runs counted as unadmitted, want the one still executing here", got)
+				if h.self.holds(run.token) {
+					t.Error("the node found it was fenced, and holds the run")
 				}
 			})
 		}
@@ -877,7 +877,7 @@ func TestReadmissionStopsWithTheLease(t *testing.T) {
 	h := newNodeHarness(t)
 	run := h.admitted("lost")
 	h.rewriteRoster(evict)
-	h.next(getRun(run), after(func() { h.self.loseRegistration() }))
+	h.next(getRun(run), after(func() { loseRegistration(h.self) }))
 	sent := h.sentBy(func() { h.self.heartbeatQueues(context.Background()) })
 	if want := []string{getRoster, putRoster, getRoster, getRun(run)}; !slices.Equal(sent, want) {
 		t.Errorf("sent %q, want %q", sent, want)
