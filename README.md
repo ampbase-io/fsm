@@ -123,6 +123,10 @@ not consumed: the FINISH lists them as discarded. Finalizers on the node that ra
 the refused response in `req.W`; if the run is resumed before it finishes, they see the recorded one. If
 the run was canceled meanwhile, its outcome is the cancel.
 
+If storage refuses the record of that failure too, the run is given up without an outcome, and whoever
+resumes it runs the handler again into the same refusal; a cancel ends that only if it reaches the run
+while it is executing and storage takes the record of the cancel.
+
 A BoltDB file that takes no more writes at all, closed, read-only or no longer mapped, can record neither
 result nor error. The run then stops without an outcome, `Cancel` cannot reach it and `Wait` goes on
 waiting, until the process restarts and resumes it.
