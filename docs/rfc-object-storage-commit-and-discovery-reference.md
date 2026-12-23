@@ -760,10 +760,14 @@ ordinary admission path, under three rules:
    tuple and `lease_epoch` are the ones it captured. A holder that has been superseded, or whose
    run has finished, stops there. All three are checked inside the roster CAS, on every attempt and
    after the roster is read, and the new identity is recorded on the acquisition before the CAS is
-   sent. The order is what makes the manifest's answer hold: a peer adds its own admission before it
-   claims a queued run, so a takeover after the read has the CAS refused. A cancel of a run that has
-   not started claims it without the roster, and can leave the settled run an entry until its former
-   holder learns that its lease is lost, or until the entry is stale.
+   sent. The order has most takeovers refused: a peer adds its own admission to the roster before
+   it claims a queued run. Two change no roster between the read and the CAS: a cancel, which claims
+   a run that has not started without a slot, and a claim whose own admission was meanwhile
+   reclaimed as stale. So **once the entry may be on the roster, the holder reads its own node
+   record, and gives the entry back if it was fenced**, as whoever takes or cancels its run has to do
+   first. A holder fenced only after that read, or that could not read its record, is a holder that
+   has lost its lease and does not know yet: its entry goes when it has learned so and the run has
+   returned, or once stale.
    FINISH gives up the local acquisition at the flip, before its cleanup releases the roster
    entry, so a re-admission racing a FINISH either is refused inside its CAS or lands first and
    is removed by that release. It cannot recreate a finished run's admission.
@@ -776,7 +780,9 @@ ordinary admission path, under three rules:
 
 **Unadmitted execution is measured.** Required, per queue: a gauge of runs this node is executing
 with no admission it has seen on the roster (an attempt that failed or was not answered is none), a counter of admissions found gone at heartbeat, and a counter of
-re-admissions refused for capacity. Without them the soft limit cannot be seen to be exceeded. A durable identity stops stale roster mutations; it cannot stop the original workflow
+re-admissions refused for capacity. Without them the soft limit
+cannot be seen to be exceeded. What a roster read shows is recorded whether or not the write that
+follows it succeeds. A durable identity stops stale roster mutations; it cannot stop the original workflow
 from running. Queue capacity is therefore a soft limit on concurrent execution, as it is today,
 and that is the documented guarantee. A hard limit would need the owner to stop at its next
 transition boundary on losing admission, which is a protocol this RFC does not adopt.

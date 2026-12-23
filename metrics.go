@@ -102,7 +102,7 @@ func newInstruments(meter metric.Meter) (*instruments, error) {
 		casRetries:         counter("fsm.object_storage.cas.retries", "{retry}", "Object storage compare-and-swap retries, by kind."),
 		leaseRenewals:      counter("fsm.lease.renewals", "{renewal}", "Lease renewal outcomes, by result."),
 		depth:              depth,
-		queueCommits:       counter("fsm.queue.commits", "{commit}", "Successful queue-roster CAS writes, by queue."),
+		queueCommits:       counter("fsm.queue.commits", "{commit}", "Queue-roster writes storage acknowledged, by queue."),
 		unadmitted:         unadmitted,
 		admissionsLost:     counter("fsm.queue.admissions.lost", "{admission}", "Admissions of executing runs found gone from their queue's roster, by queue."),
 		readmitRefused:     counter("fsm.queue.readmissions.refused", "{admission}", "Attempts to admit an executing run again that found its queue full, by queue."),
