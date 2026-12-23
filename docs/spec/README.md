@@ -15,7 +15,7 @@ have, which is checked too.
 ```
 docs/spec/check.sh               # what a pull request runs: ownership, resource and every broken rule
 docs/spec/check.sh two-writes    # one configuration; so for one-restart and wide, which no job runs yet
-docs/spec/check.sh second-claim  # one broken rule, and the steps that show it
+docs/spec/check.sh second-claim  # one broken rule, and the states that show it
 ```
 
 What TLC says goes to `out/<name>.log`, which git ignores. A run that is stopped prints how far it was.
@@ -28,63 +28,115 @@ What TLC says goes to `out/<name>.log`, which git ignores. A run that is stopped
 | `one-restart` | 2 | 2 | 1 | 3 | 1 |
 | `wide` | 2 | 2 | 2 | 3 | 1 |
 
-Each has been run to its end, on 23 December 2026 at generation 1016, and none found a violation:
+Four have been run to their end, on 23 December 2026 at generation 1016, and none found a violation:
 
 | Configuration | Distinct states | Depth | Time | On |
 |---|---|---|---|---|
-| `ownership` | 3,133,742 | 31 | 48 s | 4 cores, 3 GB heap |
-| `resource` | 817,346 | 34 | 18 s | the same |
-| `two-writes` | 6,445,565 | 36 | 2 min | the same |
-| `one-restart` | 88,878,523 | 43 | 36 min, with other work running | the same |
-| `wide` | 167,589,017 | 44 | 28 min | 16 dedicated cores, 32 GB: a Fly `performance-16x` |
+| `ownership` | 5,592,320 | 31 | 2 min | 4 cores, 3 GB heap |
+| `resource` | 1,025,865 | 34 | 30 s | the same |
+| `two-writes` | 9,051,202 | 37 | 5 min, with other work running | the same |
+| `wide` | 289,290,615 | 45 | 53 min | 16 cores, 32 GB: a Fly `performance-16x` |
+
+`one-restart` has not been run to its end on this form of the model. Every state of it is one of `wide`, so it
+holds as well. Its use is that it needs no large machine.
 
 **The model holds for these bounds, and this says nothing beyond them.** A defect that needs a third node, or a
 third unanswered write, is not found. TLC tells states apart by a 64-bit fingerprint: its own estimate of the
-chance that it took two for one, and so left some unchecked, is 0.9% for `wide`, 0.3% for `one-restart` and
-under 0.01% for the others.
+chance that it took two for one, and so left some unchecked, is 3 to 4% for `wide`, and far less for the others.
 
-**The three larger ones add depth and no kind of defect.** At their own bounds `ownership` and `resource`
-already find all 14 broken rules between them, so there is none left for a larger one to be alone in finding.
-That is to be expected of these rules: two versions meet only at the lock, and no step that touches the lock
-reads a registration or a lease epoch. `wide` contains `resource` and `one-restart`, whose use is that it
-needs no large machine. `two-writes` is in none of the others.
+**An earlier form of the model held for the same bounds, and those results are withdrawn.** It let a node claim
+a run it was still starting, which the code refuses, so two of the broken rules were found by steps the code
+cannot take. It took a reused epoch that nobody had fenced for a good one. And it forgot that a write had been
+decided once its node lost its registration. `wide` had been run on it for 28 minutes and found nothing, which
+shows how little a run without a violation says by itself.
+
+**The three larger configurations add depth.** All broken rules but one are found within the bounds of
+`ownership` and `resource`: `unconditional-delete` needs a third version to show two runs at once, and none of
+the five has one. With two it is still found, as a run without its lock. `wide` contains `resource` and
+`one-restart`. `two-writes` is in none of the others.
 
 **For a nightly run**: `two-writes` and `wide`. On the machine above `wide` had 14 GB of heap and 14 GB for
-fingerprints outside it, used under 4 GB of disk, and was given:
+fingerprints outside it, used at least 23 GB of disk, and was given:
 
 ```
 JAVA_TOOL_OPTIONS="-Xmx14g -XX:MaxDirectMemorySize=14g -Dtlc2.tool.fp.FPSet.impl=tlc2.tool.fp.OffHeapDiskFPSet"
 ```
 
 The job has to create the machine, put the spec and the jar on it, bring the log back and destroy it, with a
-time limit that the machine keeps itself. On 4 cores `wide` had not finished after 50 minutes.
+time limit that the machine keeps itself.
 
 ## What is checked
 
 | Property | Says |
 |---|---|
-| `LiveRunHoldsLock` | An unfinished run holds its lock, so a resource never has two (K) |
+| `LiveRunHoldsLock`, `OneRunAtATime` | An unfinished run holds its lock, so a resource never has two (K) |
 | `VersionsAreFinal` | A version is committed or aborted once, never both. Finished is final, the outcome does not change, and the lease epoch does not fall before the run is archived (C, A, O) |
 | `FinishedRunHasEntry`, `FinishedRunHasMarker` | A finished run has its resource entry, and its due marker until it is archived (T, G) |
 | `OutcomeIsKept` | Its FINISH event exists until its history does, and history is of the FINISH that won (R) |
 | `FinishedByItsOwner` | An owner that lost a run to a takeover cannot finish it (E, item 3) |
 | `OwnerHoldsItsRun` | A run that names a live registration is held by that node at the same lease epoch |
 | `OneLiveHolder` | Two nodes hold one run only when the registration of one is dead |
-| `NoLateWrite` | A claim or a release that lands after its sender decided what became of it changes nothing |
-| `EpochsAreFinal` | An epoch is registered once, and fenced for good |
+| `NoLateWrite` | A claim, a release or a FINISH's flip that lands after its sender decided what became of it changes nothing, whether or not the sender is still registered |
+| `EpochsAreFinal`, `EpochsAdvance` | An epoch is fenced for good, and a node registers only above every epoch it had, fenced or not |
 | `StartToldTheTruth` | What `Start` returned is what became of the version |
 
 The letters are those of *Invariants* in `docs/rfc-object-storage-commit-and-discovery-reference.md`.
 
-**Each of them has a rule that, broken on purpose, makes it fail** (`Broken` in the model, the second table in
-`check.sh`). A model that cannot fail proves nothing. Some are defects this repository has had:
+**Each of them but `TypeOK` and `LiveRunHoldsLock` has a rule that, broken on purpose, makes it fail** (`Broken`
+in the model, the second table in `check.sh`). `OneRunAtATime` stands for the second, being what it is for.
 
-| Broken rule | The defect |
-|---|---|
-| `unconditional-delete` | #57: a finisher deletes its successor's lock |
-| `reap-without-abort` | #57, closed by #124: a stalled START commits after its lock was reaped |
-| `second-claim` | #104: a claim's second write lands after its first was adopted |
-| `start-owner` | #104, fixed by #125: a START that committed reports failure |
+**A broken rule has to be found by the steps of its defect, and not merely found.** `controls.md` gives those
+steps for each, with the Go function behind every one, and `check.sh` fails when TLC takes any others. Eight are
+defects found in this repository, some of them in review:
+
+| Broken rule | The defect | Steps |
+|---|---|---|
+| `unconditional-delete` | #57: a finisher deletes its successor's lock | 14 |
+| `reap-without-abort` | #57, closed by #124: a stalled START commits after its lock was reaped | 8 |
+| `unreserved-start` | #68: a node claims a run it is still starting | 6 |
+| `start-owner` | #104, #125: a START that committed reports failure | 7 |
+| `second-claim` | #104: a claim's second write lands after its first was adopted | 9 |
+| `earlier-epoch` | #104: a claim adopts the epoch of a lease its node had lost track of | 8 |
+| `unguarded-claim` | #104, in review: a claim that was dropped lands | 7 |
+| `claim-any-status` | #124, in review: a claim takes an abort record | 4 |
+
+The other ten keep a rule that no merged version is known to have broken.
+
+## What allows each step
+
+The model was gone through step by step on 23 December 2026, asking which guard in the code allows each one.
+**Bold** is a guard that it had left out until then, or had wrong.
+
+| Step | In the code | Allowed by |
+|---|---|---|
+| `BeginStart` | `appendStart`, `reserve` | The node is registered, and **has no slot for the version** |
+| `TakeLock` | `takeLock` | A conditional create, or the lock is its own |
+| `Commit`, `Settle` | `writeStart`, `occupyVersion` | A conditional create. The lease is installed only if the manifest is as written, and **the slot is still the one the START reserved** |
+| `AbortOverdue` | `settleHolder`, `abortStart` | The lock names the version, and nothing is under it. The create is conditional |
+| `Reap` | `releaseLock`, `reapTerminalLock` | The version is over. The delete is conditional on the ETag |
+| `Fence` | `fence` | The record is at that epoch. That it has expired is not modelled |
+| `LoseRegistration` | `loseRegistration` | Nothing. It ends every slot **but one that is being released** |
+| **`Crash`** | | Nothing. It ends every slot and every START of the process, where `LoseRegistration` leaves a START to go on |
+| `Register` | `attemptRegistration` | The node is not registered. The epoch is new |
+| `Claim` | `claimReserved`, `claimable` | The node is registered, and **has no slot for the version, not even a START's**. The run is not finished, and has no owner, a dead one or this node. The scan comes to it by its lock, which `LiveRunHoldsLock` makes no further condition |
+| `ResolveClaim`, `Release` | `resolveClaim`, `releaseLease` | The slot's state |
+| `ClearOwner` | `clearOwner` | The slot is being released. The owner is compared with **the registration of the slot**, not the node's present one |
+| **`StopReleasing`** | `resendRelease` | The slot's registration is over |
+| `RecordFinish` | `appendFinish` | The node holds the lease |
+| `Flip` | `commitFinish`, `checkFence` | It still does, and the manifest has its owner and lease epoch |
+| `WriteHistory`, `DeleteEvents`, `CompactRun` | `ensureHistory`, `compactRun` | The run is finished; the marker names its FINISH; the history exists before anything is deleted |
+| `DropMarker` | `archiveRun` | The run is archived, or finished under another FINISH |
+
+Three guards the model does not have. What it allows without them the code can also do, a little later or by
+another way:
+
+- **The run's goroutine.** A slot whose lease is lost stays taken until the goroutine returns (`leaseUnwinding`),
+  and the node waits for it before it registers again (`errRunsReturning`). In the model it has always returned.
+  So a handler that is still running when a peer takes its run (#121) is not checked here.
+- **`begin` and `end`.** A closing node fences itself only once its writes are done (`quiet`). In the model a node
+  may be fenced at any moment, which is what a peer does to one that is paused past its expiry.
+- **A cancel's claim** takes only a run that never started (`claimPending`). It is a `Claim` here, which a scan
+  makes of any unfinished run.
 
 ## How storage and time are modelled
 
@@ -93,7 +145,8 @@ The letters are those of *Invariants* in `docs/rfc-object-storage-commit-and-dis
 - **An unanswered write stays in flight** and lands at any later step, or never. The number of them is bounded.
 - **There is no clock.** A registration may be fenced, and a START given up as overdue, at any moment. So the
   model needs no assumption about clocks, and cannot say that a handler stopped in time.
-- **A crash is a process that takes no more steps**, and `LoseRegistration` for its node.
+- **A crash is a process that takes no more steps.** `Crash` is only for one whose node starts again. What it had
+  sent may still land.
 
 ## What is left out
 
@@ -102,6 +155,7 @@ The letters are those of *Invariants* in `docs/rfc-object-storage-commit-and-dis
 | Queues, children, signals, cancels, delayed runs | Their records and orders of writes |
 | STARTs that leave the run unowned | The model reaches an unowned run by a release |
 | A START's event and link, and an abort's marker | What a stopped START leaves behind (#124, #125) |
+| Unanswered writes of `nodes/<node>`, and the epoch counter | A registration, a fence or a renewal that lands late, and a counter that is lost. An epoch is always the record's and one more |
 | Transitions between START and FINISH | A FINISH stands for every write an owner makes |
 | Two processes with one node id | `ErrNodeSuperseded` |
 | The format record, and other generations | `openFormat` |
@@ -113,4 +167,7 @@ The letters are those of *Invariants* in `docs/rfc-object-storage-commit-and-dis
 - `StorageGeneration` is the generation the model was last compared with, and `TestSpecIsOfThisGeneration` fails
   when `storageGeneration` is another.
 - The claim is the one on `main` since #104, which sends one write. The code before it is `second-claim`.
-- For a new rule, add what breaks it to `Broken` and a row to `check.sh`, and see it fail first.
+- For a new rule, add what breaks it to `Broken`, a row to `check.sh` and its steps to `controls.md`. Write the
+  steps down from the defect before running TLC, not from what TLC prints.
+- When the steps of a broken rule change, ask first whether the model has come to allow something the code does
+  not. That is what the comparison is for.

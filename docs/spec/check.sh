@@ -26,28 +26,34 @@ wide          2     2        2        3      1
 '
 pull_request='ownership resource'
 
+# Each has to be found by the steps that controls.md gives, and no others.
+#
 # rule                 nodes versions restarts leases unanswered  the property that has to fail
 broken='
-unconditional-delete   1     2        0        1      0           LiveRunHoldsLock
-reap-without-abort     1     2        0        1      0           LiveRunHoldsLock
-blind-abort            1     1        0        1      0           VersionsAreFinal
+unconditional-delete   1     3        0        1      0           OneRunAtATime
+reap-without-abort     1     2        0        1      0           OneRunAtATime
+unreserved-start       1     1        0        2      1           OwnerHoldsItsRun
 start-owner            2     1        0        2      1           StartToldTheTruth
-second-claim           1     1        0        3      2           NoLateWrite
-second-claim           1     1        0        3      2           OwnerHoldsItsRun
-unguarded-claim        1     1        0        3      1           OwnerHoldsItsRun
+second-claim           2     1        0        3      2           OwnerHoldsItsRun
+earlier-epoch          2     1        0        3      2           OwnerHoldsItsRun
+unguarded-claim        2     1        0        3      1           OwnerHoldsItsRun
 epoch-not-raised       2     1        0        3      1           NoLateWrite
+epoch-not-raised       2     1        0        3      1           NoLateWriteOnceLost
 claim-without-death    2     1        0        2      0           OneLiveHolder
+claim-any-status       2     1        0        1      0           VersionsAreFinal
 no-fence-check         2     1        0        2      0           FinishedByItsOwner
+blind-abort            1     1        0        1      0           VersionsAreFinal
 blind-renewal          1     1        0        1      0           EpochsAreFinal
 reused-epoch           1     1        1        1      0           EpochsAreFinal
+reused-live-epoch      1     1        1        1      0           EpochsAdvance
 flip-before-entry      1     1        0        1      0           FinishedRunHasEntry
 drop-live-marker       1     1        0        1      0           FinishedRunHasMarker
 events-before-history  1     1        0        1      0           OutcomeIsKept
 '
 
-invariants='TypeOK LiveRunHoldsLock FinishedRunHasEntry FinishedRunHasMarker OutcomeIsKept
+invariants='TypeOK LiveRunHoldsLock OneRunAtATime FinishedRunHasEntry FinishedRunHasMarker OutcomeIsKept
   StartToldTheTruth FinishedByItsOwner OwnerHoldsItsRun OneLiveHolder NoLateWrite'
-properties='VersionsAreFinal EpochsAreFinal'
+properties='VersionsAreFinal EpochsAreFinal EpochsAdvance'
 
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
@@ -74,15 +80,16 @@ config() {
   echo "  MaxUnanswered = $6"
   echo "  Broken = {${1:+\"$1\"}}"
   echo "SYMMETRY Symmetry"
+  echo "VIEW State"
   echo "CHECK_DEADLOCK FALSE"
   [[ -z $7 ]] || echo "INVARIANTS $7"
   [[ -z $8 ]] || echo "PROPERTIES $8"
 }
 
-# tlc runs what $work/fsm.cfg says, and leaves TLC's own words in the log of $1.
+# tlc name workers runs what $work/fsm.cfg says, and leaves TLC's own words in the log of that name.
 tlc() {
   log=$logs/$1.log
-  (cd "$here" && java -XX:+UseParallelGC -cp "$jar" tlc2.TLC -workers auto -metadir "$work/states" \
+  (cd "$here" && java -XX:+UseParallelGC -cp "$jar" tlc2.TLC -workers "$2" -metadir "$work/states" \
     -config "$work/fsm.cfg" fsm.tla) >"$log" 2>&1 || true
 }
 
@@ -90,7 +97,7 @@ figures() { grep -E 'distinct states found, 0 states left|^The depth|^Finished i
 
 check_holds() {
   config "" "$2" "$3" "$4" "$5" "$6" "$invariants" "$properties" >"$work/fsm.cfg"
-  tlc "$1"
+  tlc "$1" auto
   if ! grep -q '^Model checking completed. No error has been found.' "$log"; then
     cat "$log"
     echo "FAIL $1"
@@ -100,18 +107,31 @@ check_holds() {
   figures
 }
 
-# A broken rule passes when TLC reports the one property it is meant to break, and nothing else will do.
+# taken prints the steps TLC took to break a property, and expected those controls.md gives for it.
+taken() { sed -n 's/^\/\\ step = <<\(.*\)>>$/\1/p' "$log" | tr -d '",' | grep -vx Init || true; }
+
+expected() {
+  awk -v section="## $1: $2" '/^## / { on = $0 == section } on && /^\| `/ { split($0, cell, "`"); print cell[2] }' \
+    "$here/controls.md"
+}
+
+# A broken rule passes when TLC reports the one property it is meant to break, by the steps it is meant to be
+# broken by. One worker, so that TLC finds the same steps every time.
 check_broken() {
   local invariant="" property=""
   if [[ " $properties " == *" $7 "* ]]; then property=$7; else invariant=$7; fi
   config "$1" "$2" "$3" "$4" "$5" "$6" "$invariant" "$property" >"$work/fsm.cfg"
-  tlc "$1-$7"
+  tlc "$1-$7" 1
   if ! grep -qE "^Error: (Invariant|Action property) $7 is violated" "$log"; then
     cat "$log"
     echo "FAIL $1: $7 was not found broken"
     return 1
   fi
-  echo "ok   $1 breaks $7, in $(grep -c '^State [0-9]' "$log") states"
+  if ! diff -u --label "$1: controls.md" --label "$1: TLC" <(expected "$1" "$7") <(taken); then
+    echo "FAIL $1: $7 is broken by other steps than controls.md gives"
+    return 1
+  fi
+  echo "ok   $1 breaks $7, in $(taken | wc -l) steps"
   [[ -z ${steps:-} ]] || sed -n '/^Error: The behavior/,/^[0-9]* states generated/p' "$log"
 }
 
