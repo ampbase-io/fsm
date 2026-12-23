@@ -69,6 +69,7 @@ func knownSides() [2]identity {
 func approvable(t *testing.T) *driver {
 	t.Helper()
 	return &driver{
+		peer:        &peer{},
 		cfg:         settings{mode: "verify", region: "one", peerRegion: "two", reportPath: filepath.Join(t.TempDir(), "report.json")},
 		id:          "run",
 		eligibility: outcome{check: "bucket location type", routed: true, verdict: passes},
@@ -883,7 +884,8 @@ func TestRunThatStopsLeavesAReport(t *testing.T) {
 					}
 				}
 			}(),
-			refusal: "the bucket's location type is INCONCLUSIVE",
+			refusal: "the run stopped before its checks were done: the peer at ",
+			stopped: true,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

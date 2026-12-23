@@ -27,6 +27,7 @@ import (
 	awsretry "github.com/aws/aws-sdk-go-v2/aws/retry"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	smithyhttp "github.com/aws/smithy-go/transport/http"
+	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -427,14 +428,13 @@ func TestStorageFormatUnreachable(t *testing.T) {
 			sent:  []string{getFormat, listPrefix},
 		},
 		{
-			// A missing bucket answers every request with a 404, the read of the record included.
+			// Its 404 is not of the record, so it does not say that the prefix has none.
 			name: "the bucket does not exist",
 			place: func(w *formatWire) {
-				w.on(getFormat, 1, answers(http.StatusNotFound, ""))
-				w.on(listPrefix, 1, answers(http.StatusNotFound, ""))
+				w.on(getFormat, 1, answers(http.StatusNotFound, "<Error><Code>NoSuchBucket</Code></Error>"))
 			},
-			says: "list objects with prefix fsm/",
-			sent: []string{getFormat, listPrefix},
+			says: "get object fsm/format",
+			sent: []string{getFormat},
 		},
 		{
 			name:  "a page with no key says there are more and not where",
@@ -993,6 +993,57 @@ func TestFormat1StoreIsRefused(t *testing.T) {
 	}
 	if !sameObjects(stored, objects(t, f)) {
 		t.Error("the refused manager changed the format 1 store")
+	}
+}
+
+// TestFormat1CompletionTimeSurvivesDecoding: the number and name of format 1's completed_at are
+// reserved, and a manifest v0.1.0 wrote still gives its value up, for a migration to read.
+func TestFormat1CompletionTimeSurvivesDecoding(t *testing.T) {
+	t.Parallel()
+
+	dump, err := os.ReadFile("testdata/format1.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var stored map[string][]byte
+	if err := json.Unmarshal(dump, &stored); err != nil {
+		t.Fatalf("failed to parse the fixture: %v", err)
+	}
+	finished := 0
+	for key, body := range stored {
+		var m fsmv1.RunManifest
+		if !strings.HasPrefix(key, "fsm/runs/") {
+			continue
+		}
+		if err := proto.Unmarshal(body, &m); err != nil {
+			t.Fatalf("%s: %v", key, err)
+		}
+		if m.GetStatus() != fsmv1.RunState_RUN_STATE_COMPLETE {
+			continue
+		}
+		finished++
+
+		var completedAt uint64
+		for unknown := m.ProtoReflect().GetUnknown(); len(unknown) > 0; {
+			num, typ, n := protowire.ConsumeTag(unknown)
+			if n < 0 {
+				t.Fatalf("%s: %v", key, protowire.ParseError(n))
+			}
+			if num == 27 && typ == protowire.VarintType {
+				completedAt, _ = protowire.ConsumeVarint(unknown[n:])
+			}
+			size := protowire.ConsumeFieldValue(num, typ, unknown[n:])
+			if size < 0 {
+				t.Fatalf("%s: %v", key, protowire.ParseError(size))
+			}
+			unknown = unknown[n+size:]
+		}
+		if created := m.GetCreatedAt(); completedAt < uint64(created) || created == 0 {
+			t.Errorf("%s was created at %d and reads as completed at %d", key, created, completedAt)
+		}
+	}
+	if finished == 0 {
+		t.Error("the fixture holds no finished run")
 	}
 }
 

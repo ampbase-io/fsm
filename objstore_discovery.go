@@ -68,6 +68,7 @@ func (s *objectStore) runKeys(run Run) []string {
 		s.manifestKey(version),
 		s.runEntryKey(run.TypeName, run.ID, run.Action, version),
 		s.historyKey(historyDate(version), version),
+		s.archiveDueKey(ulid.Time(version.Time()).Unix(), version),
 		s.cancelKey(version),
 		s.signalKey(version, version.String()),
 	}
@@ -103,7 +104,10 @@ func entryVersion(key, prefix string) (ulid.ULID, error) {
 	if !ok || strings.Contains(action, "/") {
 		return ulid.ULID{}, fmt.Errorf("%w: malformed key %s", errEntryUnusable, key)
 	}
-	inverted, err := ulid.ParseStrict(segment)
+	inverted, err := canonicalVersion(segment)
+	if err == nil {
+		_, err = canonicalSegment(action)
+	}
 	if err != nil {
 		return ulid.ULID{}, fmt.Errorf("%w: malformed key %s: %w", errEntryUnusable, key, err)
 	}
@@ -170,7 +174,7 @@ func (s *objectStore) readLock(ctx context.Context, lockKey string) (*heldLock, 
 	if err != nil {
 		return nil, err
 	}
-	version, _, err := s.lockOwner(ctx, lockKey)
+	held, _, err := s.readLockRecord(ctx, lockKey)
 	switch {
 	case errors.Is(err, ErrFsmNotFound):
 		return nil, nil
@@ -178,7 +182,8 @@ func (s *objectStore) readLock(ctx context.Context, lockKey string) (*heldLock, 
 		return nil, err
 	}
 
-	manifest, err := s.lockHolder(ctx, lockKey, version)
+	version := held.version
+	manifest, err := s.lockHolder(ctx, lockKey, held)
 	switch {
 	case errors.Is(err, ErrFsmNotFound):
 		return &heldLock{action: action, version: version}, nil
@@ -196,14 +201,16 @@ func (s *objectStore) parseLockKey(lockKey string) (action, version string, err 
 	case 3:
 	case 4:
 		version = segments[3]
-		if _, err := ulid.ParseStrict(version); err != nil {
+		if _, err := canonicalVersion(version); err != nil {
 			return "", "", fmt.Errorf("%w: key %s: %w", errLockMalformed, lockKey, err)
 		}
 	default:
 		return "", "", fmt.Errorf("%w: key %s", errLockMalformed, lockKey)
 	}
-	if action, err = unescapeSegment(segments[2]); err != nil {
-		return "", "", fmt.Errorf("%w: key %s: %w", errLockMalformed, lockKey, err)
+	for _, segment := range segments[:3] {
+		if action, err = canonicalSegment(segment); err != nil {
+			return "", "", fmt.Errorf("%w: key %s: %w", errLockMalformed, lockKey, err)
+		}
 	}
 	return action, version, nil
 }
@@ -343,7 +350,7 @@ func (s *objectStore) newestEntries(ctx context.Context, resourceType, resourceI
 
 		unusable error
 	)
-	err := s.listPages(ctx, prefix, pageSize, func(page []s3types.Object) bool {
+	err := s.listPages(ctx, prefix, "", pageSize, func(page []s3types.Object) bool {
 		for _, object := range page {
 			key := aws.ToString(object.Key)
 			if key <= last {
