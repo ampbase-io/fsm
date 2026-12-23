@@ -598,10 +598,6 @@ type activeResource struct {
 	// halted, or an attempt failed — so it has started. Only the BoltDB fold sets it; the object
 	// backend's manifest records the same fact as its status.
 	progressed bool
-
-	// takenOver reports a run another execution had before, which may have been canceled with that
-	// execution yet to be told.
-	takenOver bool
 }
 
 // resumedState is the state a resumed run's row starts in: running once it has progressed, as the

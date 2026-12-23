@@ -93,8 +93,12 @@ func (s *objectStore) pendingCancellations(ctx context.Context) (map[fenceable]e
 	return cancels, nil
 }
 
-// recordedCancel reads the run's own sentinel.
+// recordedCancel reads the run's own sentinel. A run no other execution had, its first lease being the
+// one it holds, is left to the sweep.
 func (s *objectStore) recordedCancel(ctx context.Context, run Run) (*CancelError, error) {
+	if run.token == nil || run.token.fence().LeaseEpoch <= 1 {
+		return nil, nil
+	}
 	body, _, err := s.getObject(ctx, s.cancelKey(run.StartVersion))
 	switch {
 	case errors.Is(err, ErrFsmNotFound):

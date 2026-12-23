@@ -595,7 +595,6 @@ func (m *Manager) resumeOne[R, W any](f *fsm) func(ctx context.Context, resource
 			initializers:    f.initializers,
 			transitions:     remainingTransitions,
 			iterations:      resource.iterations,
-			takenOver:       resource.takenOver,
 			signals:         f.signals,
 			consumedSignals: resource.consumedSignals,
 		})
@@ -867,9 +866,6 @@ type runInstance struct {
 	// completed. Nil on a fresh start.
 	iterations map[string]uint32
 
-	// takenOver is activeResource's.
-	takenOver bool
-
 	// signals are the signals the run's FSM accepts, and consumedSignals the IDs its transitions
 	// have already consumed, where the backend keeps them.
 	signals         map[string]AnySignal
@@ -967,9 +963,7 @@ func run(ctx context.Context, request AnyRequest, m *Manager, r runner, ri *runI
 			stop(err)
 			return
 		}
-		if ri.takenOver {
-			m.applyRecordedCancel(ctx, request, ri.transitions)
-		}
+		m.applyRecordedCancel(ctx, request, ri.transitions)
 
 		logger.InfoContext(ctx, "starting fsm")
 
@@ -1058,7 +1052,8 @@ func (m *Manager) beginRun(ctx context.Context, request AnyRequest) error {
 
 // cancelReader is a backend that keeps a cancel until the run finishes.
 type cancelReader interface {
-	// recordedCancel returns the cancel accepted for the run, nil if there is none.
+	// recordedCancel returns the cancel accepted for the run, nil if there is none that an earlier
+	// execution can have left unread.
 	recordedCancel(ctx context.Context, run Run) (*CancelError, error)
 }
 
