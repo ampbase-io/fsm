@@ -20,8 +20,8 @@ development generation until the release. The model and the offline migration ar
 ## Overview
 
 On format 1, which v0.1.x runs, a run's index marker and parent link are written *before* the
-manifest that commits the run. When a START fails partway, those records describe a run that never existed, and every
-query has to either trust them or read one object per run in history to check.
+manifest that commits the run. When a START fails partway, those records describe a run that never
+existed, and every query has to either trust them or read one object per run in history to check.
 
 This RFC defines **storage format 2**, which fixes that by making one object decide whether a
 run exists and by writing discovery records only for runs that are committed. It also adopts
@@ -237,8 +237,8 @@ release its format record carries a development generation, counted from 1001 an
 change to what is stored, so two builds with different layouts refuse each other's buckets. JP's rule:
 "Assign generations in merge order, never reusing a generation previously assigned to a different
 storage layout, including unmerged branches."
-`main` is at 1013, and the next unused
-number is 1017. 2 is reserved for the release. A development bucket is thrown away, never converted.
+`main` is at 1013, and the next unused number is 1017. 2 is reserved for the release. A development
+bucket is thrown away, never converted.
 
 **The two lines never share a prefix.** `main` refuses a v0.1.x store. v0.1.0 does not read the
 record, and a check for it is deferred to the design of the cutover (#102, a parked draft).
