@@ -33,6 +33,7 @@ wide          2     2        2        3      1
 # name         nodes versions restarts leases unanswered capacity late  cancels superseded regenerated exclusive
 queue_holds='
 queue-node      2 1 1 2 1 1 true  true  1 true  0
+queue-pair      2 2 0 1 0 1 true  true  0 false 0
 queue-shared    2 2 0 1 1 1 true  true  0 false 0
 queue-exclusive 2 2 0 1 1 1 true  true  0 false 2
 queue-takeover  2 2 0 2 0 1 true  false 0 false 0
@@ -52,7 +53,7 @@ resume-long   3           2       2          3      2          true
 '
 
 pull_request='ownership resource
-  queue-node queue-shared queue-exclusive queue-takeover queue-progress-node queue-progress-runs
+  queue-node queue-pair queue-exclusive queue-progress-node queue-progress-runs
   resume-run'
 
 # Each has to be found by the steps that controls.md gives, and no others.
