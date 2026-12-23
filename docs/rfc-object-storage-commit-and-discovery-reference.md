@@ -31,7 +31,7 @@ offline migration or the layouts of the permanent records changes.
 | A format 1 lock create that lands after activation has no decoding rule | A narrow legacy-lock rule, failing closed on anything else | *Ownership*, *Quiescence* |
 | Conversion incremented `lease_epoch`, against the resolved decision to preserve it | Conversion never changes the token; every acquisition increments it | *Conversion*, *Cases* |
 | A child link written late, after its abort was collected, has no repairer | Named as an accepted orphan, with a late FINISH event | *Lifecycle* |
-| The queue table read as a limit on concurrent execution | Capacity bounds admissions. Execution is a soft limit, stated | *Queues* |
+| The queue table read as a limit on concurrent execution | Capacity bounds admissions. What it takes for execution to stay within it is stated | *Queues* |
 | Experimental liveness records had no validation or recovery rule | Source validation and high-water evidence | *Conversion*, *Verification* |
 | Invariant E overclaimed | Restated as five separate guarantees | *Invariants* |
 
@@ -225,7 +225,7 @@ and it cannot stop a binary that predates it.
 | `children/` | `<parent>/<child>` | child START, before the commit | after the completion entry is durable; or with its abort |
 | `archive-due/` | `<stamp>/<version>` | FINISH, before the flip; an abort | the archive pass |
 | `nodes/<node_id>`, `nodes-epoch` | as the liveness addendum | registration, renewal, fence | never |
-| `queues/` | as today; **each admission entry carries an admission identity** (see *Queues*), and every write raises the roster's `revision`, so its ETag never returns | admission, heartbeat, release | — |
+| `queues/` | as today; **each admission entry carries an admission identity, its owner's registration and a drain time** (see *Queues*), and every write raises the roster's `revision`, so its ETag never returns | admission, release | — |
 | `events/`, `history/`, `cancel/`, `signals/` | unchanged | unchanged | `events/` only by the archive pass |
 
 `<~version>` is the version with all 128 bits inverted, written as a ULID: an ascending listing
@@ -488,7 +488,7 @@ operation holds the winning event key; never by a loser's own.
 |---|---|---|
 | lease slot: owned → deferred | one step under the lease table's lock | cannot fail |
 | manifest release | the fence, inside the CAS | the manifest still names this node's current epoch; it re-claims by the own-epoch rule |
-| queue entry | the admission's identity. On format 1, where the entry has none, version and node name, protected only inside one process by the deferred slot | the roster's heartbeat timeout |
+| queue entry | the admission's identity. On format 1, where the entry has none, version and node name, protected only inside one process by the deferred slot | the removal is sent again until it is answered, or the node's registration ends |
 | redispatch here | refused while the run's goroutine is registered as running, or a retry hold stands | the first pass after both are gone |
 
 Finalizers may run again on the next claimant, as may the transition that halted the run on an
@@ -727,66 +727,56 @@ unchanged.
 | a cancel pending for a run that never started | Settled without admission, by the existing arbiter |
 | a cancel pending for a run that had started | Applied when it is next claimed, which needs admission; until then it holds its lock |
 | a queued run whose run-after dependency has finished | Evaluated at claim from the manifest, as today |
-| a worker stops between admission and the manifest claim | The admission lapses by the roster's heartbeat timeout |
+| a worker stops between admission and the manifest claim | The admission goes with its registration (*Whose an entry is*, below) |
 | capacity configured, and no worker registers the type | The run stays pending under its lock |
 | a node id reused across the cutover | No old admission survives to be mistaken for its own |
 | delayed and run-after runs outside a queue | No admission; claimed when unowned and due |
-| a stale release, compensation or heartbeat meeting a successor's admission of the same run | Refused: each matches the admission's identity, on every CAS attempt. Version and node name are not an identity: a successor under the same node name shares both |
-| a heartbeat that committed and whose response was lost | The next renewal succeeds: it matches the identity, not the timestamp it last wrote |
-| a live owner whose admission was reclaimed while it was paused | It keeps the run, which its manifest ownership decides. It does not put its entry back over `capacity`, and it is counted as executing unadmitted (below) |
-| a heartbeat that finds its entry gone while the run's FINISH is committing | Creates nothing that outlives the FINISH (re-admission rule 1, below) |
-| a stale holder's heartbeat arriving after a successor admitted the same run | Creates nothing. The successor's entry is untouched; the stale holder revalidates the run and finds it is superseded |
+| a stale release or compensation meeting a successor's admission of the same run | Refused: each matches the admission's identity, on every CAS attempt. Version and node name are not an identity: a successor under the same node name shares both |
+| a live owner that was paused or cut off | Nobody removes its entry while its registration stands. Once it is fenced, its runs have their drain time first |
+| a removal storage did not answer | Sent again by its own node until it is answered. Nobody else may remove it |
 
 **Admission identity.** Format 1's roster entry holds a run version and a node name, and the
 reservation that #68 and #71 match on is a pointer in one process. Neither survives a retry
 across a replacement: a release stalls, a successor admits the same version under the same node
 name, the release's next CAS attempt finds both fields equal and removes the successor's entry.
 Format 2 gives each admission an identity minted when the entry is added and stored in it. The
-holder captures it with the acquisition and presents it on admission compensation, release and
-heartbeat; each of those re-reads the roster on every CAS attempt and acts only on an entry
-carrying that identity. The entry's exact shape is the liveness workstream's to define (plan row
-5b), reviewed with the lock message and the manifest's ownership fields before row 6. Roster
-heartbeats stay independent of node renewal.
+holder captures it with the acquisition and presents it on admission compensation and release;
+each re-reads the roster on every CAS attempt and acts only on an entry carrying that identity.
 
-**Capacity bounds admissions, not execution.** A paused worker keeps its manifest ownership
-while a peer reclaims its stale roster entry and admits another run; both then execute. Format
-1's refresh puts a missing entry back without looking at `capacity`. Format 2 does not. A
-heartbeat renews an entry carrying its own identity and does nothing else to the roster. When
-that identity is gone, **the heartbeat creates nothing**; the holder goes back through the
-ordinary admission path, under three rules:
+**Whose an entry is.** An entry names the registration it was made under, `(owner_node,
+owner_epoch)`, as a manifest does, and carries `drain`, the owner's `DrainTimeout`. It has no
+heartbeat of its own: the node's renewal covers it. What may be done with it follows from its owner's
+record:
 
-1. **It first revalidates the run, and all three conditions must hold.** Its local acquisition
-   is still current: the slot is held by the acquisition the heartbeat started from, not
-   released, deferred or replaced. The manifest is **not terminal**. And the manifest's owner
-   tuple and `lease_epoch` are the ones it captured. A holder that has been superseded, or whose
-   run has finished, stops there. All three are checked inside the roster CAS, on every attempt and
-   after the roster is read, and the new identity is recorded on the acquisition before the CAS is
-   sent. The order has most takeovers refused: a peer adds its own admission to the roster before
-   it claims a queued run. Two change no roster between the read and the CAS: a cancel, which claims
-   a run that has not started without a slot, and a claim whose own admission was meanwhile
-   reclaimed as stale. So **once the entry may be on the roster, the holder reads its own node
-   record, and if it was fenced gives the entry back and ends its registration** (E.1), as whoever takes or cancels its run has to do
-   first. A holder fenced only after that read, or that could not read its record, is a holder that
-   has lost its lease and does not know yet: its entry goes when it has learned so and the run has
-   returned, or once stale.
-   FINISH gives up the local acquisition at the flip, before its cleanup releases the roster
-   entry, so a re-admission racing a FINISH either is refused inside its CAS or lands first and
-   is removed by that release. It cannot recreate a finished run's admission.
-2. **It never adds, replaces or re-attributes an entry for a run that already has one.** An entry
-   for that run version under any other identity belongs to a successor's admission, and a stale
-   holder must not turn its lost heartbeat into a fresh admission beside or over it. Format 1's
-   refresh, which re-attributes another node's entry to itself, has no format 2 equivalent.
-3. **It is a new admission, with a new identity, subject to `capacity`.** If the queue is full
-   the run keeps executing unadmitted until a slot frees or the run ends.
+| The owner's record | The entry |
+|---|---|
+| stands, unfenced and unexpired | its own node's alone to remove |
+| has expired | the claimant fences the node first, as it does for a run |
+| fenced at the entry's epoch | goes once the time is past `expiry + drain` |
+| at a later epoch | goes at once |
+| missing, unusable, or at an earlier epoch | stays, and is reported. So does an entry that names no registration |
 
-**Unadmitted execution is measured.** Required, per queue: a gauge of runs this node is executing
-with no admission it has seen on the roster (an attempt that failed or was not answered is none), a counter of admissions found gone at heartbeat, and a counter of
-re-admissions refused for capacity. Without them the soft limit
-cannot be seen to be exceeded. What a roster read shows is recorded whether or not the write that
-follows it succeeds. A durable identity stops stale roster mutations; it cannot stop the original workflow
-from running. Queue capacity is therefore a soft limit on concurrent execution, as it is today,
-and that is the documented guarantee. A hard limit would need the owner to stop at its next
-transition boundary on losing admission, which is a protocol this RFC does not adopt.
+Only a claim that finds the queue full, or an entry for its own run, asks about owners. It asks once per
+pass, between two attempts at the roster and never inside one.
+
+Three rules make that safe:
+
+1. **A node whose queued runs are still returning does not register again** until they have returned or
+   `drain` past its last registration's expiry is over, whatever became of its record: a later epoch
+   gives the slots away at once.
+2. **A live node takes its own entries off.** A removal that was not answered is sent again on a timer
+   until it is, or until the registration ends. After a lost lease the entry stays until the run's
+   goroutine has returned, so a handler that never returns holds its slot for as long as its node is
+   registered. `fsm.run.overrunning` shows it.
+3. **A clean `Close` fences the record with `expiry` 0**, since no run is left, so an entry it could not
+   remove has nothing to wait for.
+
+**What that gives.** No more than `capacity` handlers execute at once, as long as each returns within
+`DrainTimeout` of its context ending and the nodes' clocks agree to within a tenth of `LeaseTimeout`. A
+node ends its runs' contexts that tenth before the expiry it wrote, and nobody takes their slots until
+`drain` after it. Not covered: a process that is paused or suspended across that time, a handler that
+takes longer, two live processes under one `NodeID`, and an operator's edit of a roster. A crashed node's
+queued runs wait `drain` longer than its other runs do, unless the node registers again first.
 
 ### Verification
 
@@ -905,7 +895,7 @@ Format 2 is the liveness addendum's steady state from its first write.
 | Which rule governs a run; the reserved far-future expiry | **Superseded.** One representation, validated by the ownership table. No sentinel |
 | Rollout, deployment ordering, unsupported combinations, the rollback preflight | **Superseded** by this migration |
 | Mixed-version regression tests | Superseded |
-| Queue rosters by node liveness | Still a separate, later phase. Roster heartbeats continue |
+| Queue rosters by node liveness | Done: an entry goes by its owner's registration (*Queues*). There is no roster heartbeat |
 
 Ownership requirements this migration places on that workstream: the ownership validity table;
 the message-shaped lock body; `generation` on the manifest; an acquisition that increments `lease_epoch`
@@ -982,12 +972,11 @@ that plan on paper and touches neither the addendum nor the pull request.
 | A run finished by the real format 1 path, then converted | Its manifest still names its last owner and a `lease_expiry`. Conversion clears both; verification would refuse it otherwise |
 | Verification resumed on another machine, the local report gone | The retained inventory, or one rebuilt from the recovery point. Neither: fatal |
 | A conflict settled at step 6, after the first inventory | The recovery point and inventory are taken again; the source check before step 7 refuses a stale one. Verification then expects the settled run terminal |
-| A heartbeat that finds its roster entry gone while the run's FINISH is committing | No admission is created for a finished run: the manifest is terminal, or the local acquisition is gone by the time the roster CAS runs |
 | A source run missing from the destination, every surviving record valid | Fatal: verification walks the inventory as well as the destination |
 | An archived run with only a history record | A compact record with no token; nothing to compare, and its inventory entry requires only that the record exists |
 | A format 1 lock create landing after activation | A legacy lock: recognized narrowly, the version aborted, the lock deleted under its observed ETag. Malformed bodies fail closed |
-| A delayed release, compensation or heartbeat after the same node re-admitted the run | Refused by admission identity; the successor stays admitted and renewable |
-| A paused owner whose roster entry was reclaimed | **Accepted limitation:** both runs execute. Capacity is a soft limit on execution |
+| A delayed release or compensation after the same node re-admitted the run | Refused by admission identity; the successor stays admitted |
+| An owner paused past its drain time | **Accepted limitation:** its slot is given away, and both runs execute |
 | A parent link or FINISH event landing after its collection | **Accepted orphan**, removed by the offline sweep |
 | A recovery point older than the liveness records' high-water marks | Held to the inventory's counter and epochs, or stopped for repair |
 | A previously admitted queued run competing after restart | Either may win; capacity holds; no ordering was promised |
@@ -1217,10 +1206,10 @@ The control is the rule reverted in the editor, the test shown failing, and the 
 | Old binary | A format 1 archive pass over format 2 terminal and compact records deletes nothing | Write the old `completed_at` |
 | | A format 1 store against a format 2 bucket claims nothing by scan, reaps nothing, and cannot start over a held id; a run it starts on a free id is reported and unclaimed. Its version-addressed cancel of a pending run is pinned as a known gap | Bare-version lock body |
 | Queues | Each row of the queue table | As in the liveness workstream |
-| | Release, admission compensation and heartbeat each delayed across a replacement of the admission, separately: the successor stays admitted and renewable. A heartbeat commits and its response is dropped: the next renewal succeeds | Match on version and node name; match the last written timestamp |
-| | A paused owner whose entry was reclaimed in a full queue does not put it back; the run keeps executing, and the unadmitted gauge and both counters move | Re-add a missing job without reading `capacity` |
-| | A heartbeat finds its entry gone and is held before its roster CAS while FINISH flips the manifest and releases the roster: the finished run has no entry afterwards. The same with the re-admission landing first: FINISH's release removes it | Revalidate the owner tuple only; check the local acquisition once, outside the CAS |
-| | A stale holder's heartbeat after a successor admitted the same run: the roster is unchanged, the successor renews, the stale holder stops at revalidation | Let the heartbeat upsert; re-attribute the entry to the caller |
+| | Release and admission compensation each delayed across a replacement of the admission, separately: the successor stays admitted | Match on version and node name |
+| | An entry of an owner in each state its record can be in, on both sides of `expiry + drain` | Ignore `drain`; take a later epoch or a fence for less, or an expiry for more |
+| | A node with a queued run still returning, its record expired, fenced or gone, does not register | Go by the record alone |
+| | Each path's removal unanswered, the node never admitting again and a peer waiting | Send it once |
 | START | Each outcome; Not started keeps its lock when a delete fails; Unknown keeps its lock | Release the lock regardless |
 | Abort | An aborter stopped after the record: the next reader writes the marker, then deletes the lock | Delete the lock on sight |
 | FINISH | Competing finishers; fence before terminal; typed outcome before and after the local winner; the relinquish contract row by row | As in *FINISH outcome and recovery* |
@@ -1385,7 +1374,7 @@ format 2 row is begun, and none begins before this revision is approved.
 | 3 | FINISH outcome, local precedence and recovery. Design note first | independent fix | 2 |
 | 4 | The format record and fresh-prefix initialization | format 2 | — |
 | 5 | Epoch-based ownership: the validity table, the lock body and its legacy-lock rule, `generation`. Owned by the liveness workstream | format 2 | 2, 4 |
-| 5b | Durable queue admission identity: the entry's shape, checked admission, compensation, release and heartbeat, no re-add over capacity. Owned by the liveness workstream | format 2 | 2, 4 |
+| 5b | Durable queue admission identity: the entry's shape, checked admission, compensation and release. Its entries by node liveness, with no roster heartbeat, followed. Owned by the liveness workstream | format 2 | 2, 4 |
 | 6 | Permanent occupation: abort arbitration, START outcomes. Reuses #59's concurrent writes and tests. Starts after the shared schema of rows 4, 5 and 5b is reviewed together | format 2 | 4, 5, 5b |
 | 7 | Committed discovery: resource entry at FINISH, child completion and link eviction, read paths, query error propagation | format 2 | 3, 4 |
 | 8 | Bounded `Runs` on both backends | format 2 | 7 |
@@ -1464,8 +1453,7 @@ parent-and-child and deployment sections.
 | | Decision |
 |---|---|
 | `lease_epoch` | Preserved through conversion and through administrative `release`; incremented only by an acquisition |
-| Queue guarantee | A durable admission identity as its own change (row 5b). Execution capacity is a soft limit |
-| A live owner that lost its admission | Keeps executing. It may be admitted again only as a new admission, never from a heartbeat and never beside a successor's entry. Unadmitted execution is measured |
+| Queue guarantee | A durable admission identity as its own change (row 5b), then entries by node liveness. Execution stays within capacity under the conditions in *Queues* |
 | Verification across a machine change | An independent source inventory, bound to the migration identifier and kept with the recovery point, checked in both directions; no activation without it |
 | Late format 1 locks | The narrow legacy-lock rule; malformed data fails closed |
 | Shared records | Discovery owns the format record; liveness proposes the lock message, `generation`, the ownership fields and the admission identity; reviewed together before row 6 |

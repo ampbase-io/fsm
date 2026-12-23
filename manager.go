@@ -200,8 +200,10 @@ type Config struct {
 
 	// DrainTimeout is how long a queued run may take to return once it is stopped, by a shutdown or
 	// a lost lease, before it is reported: at Error, and in fsm.run.overruns and
-	// fsm.run.overrunning. Nothing else happens to the run. On the object storage backend its queue
-	// may have admitted another run in its place by then. Defaults to 10 seconds.
+	// fsm.run.overrunning. Nothing else happens to the run. On the object storage backend it is also
+	// how long a dead node's queue slots are kept past the expiry of its lease, for its runs to have
+	// returned: a run that takes longer can execute beside the next one admitted. Defaults to 10
+	// seconds.
 	DrainTimeout time.Duration
 
 	// NodeID uniquely identifies this node in the object storage backend's run leases, for
@@ -246,6 +248,7 @@ func New(cfg Config) (*Manager, error) {
 	if cfg.DrainTimeout < 0 {
 		return nil, fmt.Errorf("DrainTimeout must not be negative, got %s", cfg.DrainTimeout)
 	}
+	cfg.DrainTimeout = cmp.Or(cfg.DrainTimeout, defaultDrainTimeout)
 
 	tracer := otel.GetTracerProvider().Tracer(instrumentationName,
 		trace.WithInstrumentationVersion(instrumentationVersion),
@@ -276,7 +279,7 @@ func New(cfg Config) (*Manager, error) {
 		fsms:         map[fsmKey]*fsm{},
 		runners:      make(map[string]*queuedRunner, len(cfg.Queues)),
 		queues:       cfg.Queues,
-		drainTimeout: cmp.Or(cfg.DrainTimeout, defaultDrainTimeout),
+		drainTimeout: cfg.DrainTimeout,
 		done:         done,
 		claimNudge:   make(chan struct{}, 1),
 		running:      map[ulid.ULID]runHandle{},
@@ -333,7 +336,7 @@ func New(cfg Config) (*Manager, error) {
 // ObjectStorage is set; the caller validates that.
 func openStore(cfg Config, tracer trace.Tracer, instruments *instruments, logger *slog.Logger) (Store, error) {
 	if cfg.ObjectStorage != nil {
-		return newObjectStore(context.Background(), logger, instruments, cfg.ObjectStorage, cfg.NodeID, cfg.EventBus, cfg.Queues)
+		return newObjectStore(context.Background(), logger, instruments, cfg.ObjectStorage, cfg.NodeID, cfg.EventBus, cfg.Queues, cfg.DrainTimeout)
 	}
 	if err := os.MkdirAll(cfg.DBPath, 0o700); err != nil {
 		return nil, fmt.Errorf("failed to setup DB path: %w", err)

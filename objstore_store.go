@@ -959,7 +959,7 @@ func (s *objectStore) settledAfter(ctx context.Context, run Run, token *acquisit
 // reach the finisher's retry, which answers one by running the finalizers again. A step that
 // fails is logged and counted, and left to what repairs a crash at the same point — a lock scan
 // or a start for the lock, the archive loop for the sentinel, the history record and the child's
-// completion, the stale reclaim for the roster entry.
+// completion, the removal sent again (leaveLater) for the roster entry.
 func (s *objectStore) cleanUpFinished(ctx context.Context, run Run, manifest *fsmv1.RunManifest, event *fsmv1.StateEvent) {
 	failed := func(step, msg string, err error, attrs ...any) {
 		s.instruments.cleanupFailure(ctx, step)
@@ -984,7 +984,7 @@ func (s *objectStore) cleanUpFinished(ctx context.Context, run Run, manifest *fs
 
 	// History is written before the queue slot is freed but does not gate it: this run is over
 	// either way, and a slot held back by a failed history write blocks the next run on a
-	// capacity-one queue until the roster entry goes stale. Until the archive loop rewrites a
+	// capacity-one queue. Until the archive loop rewrites a
 	// record that failed here, History answers from the terminal manifest (terminalHistory).
 	//
 	// Until the completion entry is there a finished child is found by its link and its terminal
@@ -1011,8 +1011,8 @@ func (s *objectStore) cleanUpFinished(ctx context.Context, run Run, manifest *fs
 	// delayed/run-after run holds no roster slot, and gating the wakeup keeps an ordinary finish
 	// from stampeding every node's claim loop. The publish follows the release rather than
 	// preceding it, so no peer is woken while this node's own entry is still on the roster. The
-	// release reports success once this node holds no slot for the run, which a takeover or a
-	// stale reclaim can also bring about, so this is not proof that the call removed anything;
+	// release reports success once this node holds no slot for the run, which a peer that found
+	// this node dead can also bring about, so this is not proof that the call removed anything;
 	// admission reads the roster and counts capacity itself, and needs none.
 	if releaseQueue := admissionQueue(manifest); releaseQueue != "" {
 		switch err := s.releaseQueued(ctx, releaseQueue, acquisitionFor(run)); {

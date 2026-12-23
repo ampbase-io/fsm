@@ -15,9 +15,6 @@ type leaseCoordinator interface {
 	runClaimer    // claimPass
 	fencer        // cancelUnleased
 	cancelSweeper // sweepCancellations
-	// heartbeatQueues refreshes the roster entries of the admitted runs this node holds. The
-	// node's own liveness is not the loop's to renew, since a claim pass can hold it up.
-	heartbeatQueues(ctx context.Context)
 	// leasesLost signals that this node lost its registration and every lease with it; the
 	// caller sweeps for executing runs left without a lease.
 	leasesLost() <-chan struct{}
@@ -104,8 +101,7 @@ func (m *Manager) stopUnleased(lc leaseCoordinator) {
 	}
 }
 
-// coordinate is the lease-coordinated backend's background loop: it heartbeats queue admissions,
-// cancels local runs whose lease was lost, and periodically claims eligible runs for every
+// coordinate is the lease-coordinated backend's background loop: it cancels local runs whose lease was lost, and periodically claims eligible runs for every
 // registered FSM — the claim pass is the object backend's primary work-distribution
 // mechanism, not merely failover. A fsm.run.pending event pulls a claim pass forward so an
 // idle worker claims immediately instead of on the next periodic tick, which remains the
@@ -173,7 +169,6 @@ func (m *Manager) coordinate(lc leaseCoordinator) {
 		case <-m.done:
 			return
 		case <-heartbeat.C:
-			lc.heartbeatQueues(ctx)
 			m.cancelUnleased(lc)
 			m.sweepCancellations(ctx, lc)
 			m.sweepSignals(ctx)

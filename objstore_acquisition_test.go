@@ -79,20 +79,9 @@ func TestStaleLeaseCleanup(t *testing.T) {
 	}
 	old := claim()
 	releaseAll(t.Context(), s)
-	if err := s.renewAdmissions(t.Context(), "q", []*acquisition{old}); err != nil {
-		t.Fatal(err)
-	}
-	s.readmit(t.Context(), "q", old)
-	q, _, err := s.getQueue(t.Context(), "q")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if findJob(q, run.StartVersion) != nil {
-		t.Error("old heartbeat resurrected the released admission")
-	}
 	current := claim()
 	s.releaseLease(t.Context(), old, 0)
-	q, _, err = s.getQueue(t.Context(), "q")
+	q, _, err := s.getQueue(t.Context(), "q")
 	if err != nil || findJob(q, run.StartVersion) == nil {
 		t.Fatalf("stale release removed the successor's slot: %v", err)
 	}

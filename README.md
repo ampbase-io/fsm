@@ -371,14 +371,24 @@ version, err := start(ctx, orgID, req, fsm.WithExclusiveQueue("tofu"))
 **A queued run has to return when it is stopped.** A shutdown and a lost lease end its context, and one
 that has not returned `Config.DrainTimeout` later (10 seconds by default) is reported: an Error line, once,
 with the run, its queue and what stopped it; `fsm.run.overruns`, which counts such runs; and
-`fsm.run.overrunning`, how many of them have still not returned. Alert on the last. On the object storage
-backend the queue may by then have admitted another run in the place of one that lost its lease, so more
-handlers execute than its capacity. The report changes nothing: the run is not ended, and neither is the
-process. An operator's cancel does not start the clock, since finalizers go on after one. A process that
+`fsm.run.overrunning`, how many of them have still not returned. Alert on the last. The report changes
+nothing: the run is not ended, and neither is the process. An operator's cancel does not start the clock, since finalizers go on after one. A process that
 exits before `DrainTimeout` is over reports nothing, so give `Shutdown` more than that to see it. A run
 with no queue, or whose delay or run-after lets it skip its queue, is not reported, and nor is one whose
 finalizers have returned. One held in the write that records a finished transition, by storage that does
 not answer, is.
+
+**On the object storage backend, no more than the queue's capacity of handlers execute at once as long as
+each returns within `DrainTimeout` of its context ending**, and nodes' clocks agree to within a tenth of
+`LeaseTimeout`. A paused or suspended process can still exceed it, and so can two live processes under one
+`NodeID`, a `Manager` opened again under its id while a handler of the last one is still running included.
+
+- A crashed node's slots are given to others `DrainTimeout` after its lease has expired, or as soon as a
+  process under the same `NodeID` starts.
+- A handler that lost its lease and never returns keeps its slot for as long as its node runs. Only
+  `fsm.run.overrunning` shows it, and restarting the process frees it.
+- A node that lost its registration takes no new work until its stopped queued runs have returned, or their
+  `DrainTimeout` is over.
 
 To hold the resource however a run is started, declare it on the FSM instead of at each call site:
 
@@ -447,9 +457,6 @@ come from the global tracer provider.
 | `fsm.archive.markers` | counter | `fsm.archive.result` (`compacted`, `aborted`, `redundant`, `live`, `contended`, `missing`, `unknown`, `failed`) |
 | `fsm.archive.oldest_due` (s) | gauge | |
 | `fsm.archive.reconstructed` | counter | |
-| `fsm.queue.unadmitted` | gauge | `fsm.queue` |
-| `fsm.queue.admissions.lost` | counter | `fsm.queue` |
-| `fsm.queue.readmissions.refused` | counter | `fsm.queue` |
 | `fsm.run.cleanup.failures` | counter | `fsm.cleanup.step` (`lock`, `cancel_sentinel`, `history`, `completion_entry`, `child_link`, `queue_slot`) |
 
 A run is recorded once, when its finisher returns, by the node that finishes it. Its duration

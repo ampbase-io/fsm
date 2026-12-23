@@ -72,7 +72,7 @@ func (h *leaseHarness) faultyStore(nodeID string, bus EventBus, queues map[strin
 		Bucket:       h.s3.Bucket(),
 		Client:       client,
 		LeaseTimeout: 10 * time.Second,
-	}, nodeID, bus, queues)
+	}, nodeID, bus, queues, defaultDrainTimeout)
 	if err != nil {
 		h.t.Fatalf("failed to create object store: %v", err)
 	}
@@ -539,7 +539,7 @@ func TestRegistrationLostBeforeFinishConfirmed(t *testing.T) {
 				if n != 1 {
 					return false
 				}
-				loseNode(t, s)
+				loseRegistration(s)
 				during = slot(s, run.StartVersion)
 				committed = mustManifest(t, observer, run.StartVersion)
 				return tc.refuse

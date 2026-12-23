@@ -52,9 +52,6 @@ var observations = map[string]struct {
 
 	// laterOnly is for one that tells of a successor process alone.
 	laterOnly bool
-
-	// reads is for one that asks the node's record itself. The others have the renewal do so.
-	reads bool
 }{
 	"a transition's append": {observe: func(h *nodeHarness, run Run, end func()) {
 		end()
@@ -123,34 +120,6 @@ var observations = map[string]struct {
 	}},
 	"an unanswered START, its run finished": {observe: func(h *nodeHarness, _ Run, end func()) {
 		unansweredStart(h, end, true)
-	}},
-	"a readmission's roster": {observe: func(h *nodeHarness, _ Run, end func()) {
-		queued := h.admitted("queued")
-		h.rewriteRoster(evict)
-		end()
-		h.taken(queued)
-		h.self.heartbeatQueues(context.Background())
-	}},
-	"a readmission's manifest": {observe: func(h *nodeHarness, _ Run, end func()) {
-		queued := h.admitted("queued")
-		h.rewriteRoster(evict)
-		end()
-		h.taken(queued)
-		h.rewriteRoster(evict)
-		h.self.heartbeatQueues(context.Background())
-	}},
-	"a readmission's manifest, its run finished": {observe: func(h *nodeHarness, _ Run, end func()) {
-		queued := h.admitted("queued")
-		h.rewriteRoster(evict)
-		end()
-		finishRun(h.t, h.peer, h.taken(queued))
-		h.self.heartbeatQueues(context.Background())
-	}},
-	"a readmission's check": {reads: true, observe: func(h *nodeHarness, _ Run, end func()) {
-		h.admitted("queued")
-		h.rewriteRoster(evict)
-		h.next(getSelf, after(end))
-		h.self.heartbeatQueues(context.Background())
 	}},
 	"a scan": {laterOnly: true, observe: func(h *nodeHarness, _ Run, end func()) {
 		run := h.unowned("successor's")
@@ -233,12 +202,10 @@ func TestObservedLossEndsTheRegistration(t *testing.T) {
 				if len(h.self.renewSoon) != 1 {
 					t.Fatal("the renewal was not asked to run")
 				}
-				if !observation.reads {
-					if asks(sent) != atEnd {
-						t.Errorf("the operation waited for the node's record: %q", sent)
-					}
-					h.self.maintain(ctx)
+				if asks(sent) != atEnd {
+					t.Errorf("the operation waited for the node's record: %q", sent)
 				}
+				h.self.maintain(ctx)
 
 				if h.self.currentRegistration() != nil {
 					t.Fatal("the node counts on a registration it found to be over")
@@ -341,15 +308,6 @@ func TestLossObservedMidOperation(t *testing.T) {
 					h.t.Error("the run was settled")
 				}
 			},
-			"readmission": func(h *nodeHarness, _ Run, lose func()) {
-				one, two := h.admitted("one"), h.admitted("two")
-				h.rewriteRoster(evict)
-				h.nth(putRoster, 2, after(lose))
-				sent := h.sentBy(func() { h.self.heartbeatQueues(ctx) })
-				if slices.Contains(sent, getRun(one)) == slices.Contains(sent, getRun(two)) {
-					h.t.Errorf("sent %q, want one run's re-admission and none for the other", sent)
-				}
-			},
 		} {
 			t.Run(what+"/"+how, func(t *testing.T) {
 				t.Parallel()
@@ -358,7 +316,8 @@ func TestLossObservedMidOperation(t *testing.T) {
 				reg, lost := h.self.currentRegistration(), false
 				op(h, run, func() {
 					ending.end(h)
-					lost = h.self.checkRegistration(ctx, reg)
+					h.self.endRegistration(ctx, reg, h.self.superseded(ctx, reg.epoch, h.node("self").live))
+					lost = h.self.currentRegistration() == nil
 				})
 				if !lost || h.self.currentRegistration() != nil {
 					t.Error("the registration was not lost meanwhile")
@@ -368,66 +327,25 @@ func TestLossObservedMidOperation(t *testing.T) {
 	}
 }
 
-// TestEndedMeanwhileLeavesTheEntry verifies a re-admission that loses the registration to another's
-// doing, while it reads the node's record, leaves its entry to the run still executing.
-func TestEndedMeanwhileLeavesTheEntry(t *testing.T) {
-	t.Parallel()
-	h := newNodeHarness(t)
-	run := h.admitted("executing")
-	h.rewriteRoster(evict)
-	h.next(getSelf, after(func() { loseRegistration(h.self) }))
-	h.self.heartbeatQueues(context.Background())
-	if jobs := h.roster(); len(jobs) != 1 {
-		t.Fatalf("the roster is %v, want the executing run's entry", jobs)
-	}
-	h.self.endExecution(run.token)
-	if jobs := h.roster(); len(jobs) != 0 {
-		t.Errorf("the roster is %v once the run has returned", jobs)
-	}
-}
-
 // TestLateNewsSparesTheSuccessor verifies that what a node learns of an earlier registration, in an
 // answer that comes once it has registered again, ends nothing of the later one.
 func TestLateNewsSparesTheSuccessor(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
-	for _, late := range []string{"read before", "read after", "judged before"} {
-		t.Run(late, func(t *testing.T) {
-			t.Parallel()
-			h := newNodeHarness(t)
-			old := h.self.currentRegistration()
-			var run Run
-			again := func() {
-				loseNode(t, h.self)
-				run = startRun(t, h.self, "successor's")
-			}
-			switch late {
-			case "read before":
-				h.next(getSelf, func(req *http.Request, send sender) (*http.Response, error) {
-					declareDead(t, h.self)
-					resp, err := send(req)
-					h.self.maintain(ctx)
-					run = startRun(t, h.self, "successor's")
-					return resp, err
-				})
-				h.self.checkRegistration(ctx, old)
-			case "read after":
-				h.next(getSelf, after(again))
-				h.self.checkRegistration(ctx, old)
-			case "judged before":
-				again()
-				h.self.endRegistration(ctx, old, ErrNodeSuperseded)
-			}
-			if now := h.self.currentRegistration(); now == nil || now == old || h.self.refusal() != nil {
-				t.Errorf("the registration is %v (refusal %v), want the later one", now, h.self.refusal())
-			}
-			if !h.self.holds(run.token) {
-				t.Error("the later registration's lease is lost")
-			}
-			if n := h.violations(violationLiveness); n != 0 {
-				t.Errorf("%d violations counted", n)
-			}
-		})
+	h := newNodeHarness(t)
+	old := h.self.currentRegistration()
+	loseNode(t, h.self)
+	run := startRun(t, h.self, "successor's")
+	h.self.endRegistration(ctx, old, ErrNodeSuperseded)
+
+	if now := h.self.currentRegistration(); now == nil || now == old || h.self.refusal() != nil {
+		t.Errorf("the registration is %v (refusal %v), want the later one", now, h.self.refusal())
+	}
+	if !h.self.holds(run.token) {
+		t.Error("the later registration's lease is lost")
+	}
+	if n := h.violations(violationLiveness); n != 0 {
+		t.Errorf("%d violations counted", n)
 	}
 }
 
@@ -448,37 +366,6 @@ func TestFencedNodeRegistersAtOnce(t *testing.T) {
 		reg := h.self.currentRegistration()
 		return reg != nil && reg.epoch > epoch
 	}, "the node did not register again")
-}
-
-// TestMisreadRecordEndsNothing verifies one read of the node's record that yields none has the renewal
-// judge, and ends nothing by itself.
-func TestMisreadRecordEndsNothing(t *testing.T) {
-	t.Parallel()
-	for name, answer := range map[string]func(*http.Request, sender) (*http.Response, error){
-		"unanswered": answers(unanswered, ""),
-		"garbage":    answers(http.StatusOK, "\xff not a record"),
-		"missing":    answers(http.StatusNotFound, ""),
-	} {
-		t.Run(name, func(t *testing.T) {
-			t.Parallel()
-			h := newNodeHarness(t)
-			run := h.admitted("executing")
-			before := h.self.currentRegistration()
-			h.rewriteRoster(evict)
-			h.next(getSelf, answer)
-			h.self.heartbeatQueues(context.Background())
-			if len(h.self.renewSoon) != 1 {
-				t.Error("the renewal was not asked to judge")
-			}
-			h.self.maintain(context.Background())
-			if h.self.currentRegistration() != before || !h.self.holds(run.token) || len(h.roster()) != 1 {
-				t.Errorf("the node gave its run up: %v", h.roster())
-			}
-			if n := h.violations(violationLiveness); n != 0 {
-				t.Errorf("%d violations counted", n)
-			}
-		})
-	}
 }
 
 // TestRefusalAloneEndsOneLease verifies a manifest that names another owner costs the node that run,
@@ -550,7 +437,6 @@ func TestOwnRunsAskForNoRenewal(t *testing.T) {
 		t.Errorf("the cancel: %v", err)
 	}
 	h.claim()
-	h.self.heartbeatQueues(ctx)
 	if len(h.self.renewSoon) != 0 {
 		t.Error("a renewal was asked for")
 	}

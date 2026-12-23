@@ -29,7 +29,7 @@ func (h *leaseHarness) countedStore(nodeID string) (*objectStore, *formatWire, *
 	wire := newFormatWire(h.s3)
 	cfg := wire.config()
 	cfg.LeaseTimeout = 10 * time.Second
-	s, err := newObjectStore(context.Background(), slog.New(slog.DiscardHandler), instruments, cfg, nodeID, nil, map[string]int{"jobs": 4})
+	s, err := newObjectStore(context.Background(), slog.New(slog.DiscardHandler), instruments, cfg, nodeID, nil, map[string]int{"jobs": 4}, defaultDrainTimeout)
 	if err != nil {
 		h.t.Fatalf("failed to create object store: %v", err)
 	}
@@ -342,7 +342,7 @@ func TestStartChecksEveryKeyOfTheRun(t *testing.T) {
 				cfg.Prefix = "p"
 				short := len(tc.longest(&objectStore{cfg: cfg}, run))
 				cfg.Prefix = strings.Repeat("p", 1+maxKeyBytes-short+over)
-				s, err := newObjectStore(context.Background(), slog.New(slog.DiscardHandler), testInstruments(t), cfg, "node-a", nil, map[string]int{run.Queue: 1})
+				s, err := newObjectStore(context.Background(), slog.New(slog.DiscardHandler), testInstruments(t), cfg, "node-a", nil, map[string]int{run.Queue: 1}, defaultDrainTimeout)
 				if err != nil {
 					t.Fatal(err)
 				}
