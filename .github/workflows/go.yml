@@ -3,6 +3,7 @@ on:
   pull_request:
     paths:
       - "**.go"
+      - "docs/spec/**"
       - "go.mod"
       - "go.sum"
       - "eventbus/nats/**"
