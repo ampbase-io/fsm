@@ -37,6 +37,7 @@ start-owner            2     1        0        2      1           StartToldTheTr
 second-claim           2     1        0        3      2           OwnerHoldsItsRun
 earlier-epoch          2     1        0        3      2           OwnerHoldsItsRun
 unguarded-claim        2     1        0        3      1           OwnerHoldsItsRun
+unguarded-claim        1     1        0        2      2           OwnerHoldsAfterUnknownStart
 epoch-not-raised       2     1        0        3      1           NoLateWrite
 epoch-not-raised       2     1        0        3      1           NoLateWriteOnceLost
 claim-without-death    2     1        0        2      0           OneLiveHolder

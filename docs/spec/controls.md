@@ -131,6 +131,22 @@ It lands, and the run names a live node that is not running it.
 | `ResolveClaim n2 v1` | `resolveClaim`, as first written | n2 reads that it is not the owner, and drops the claim |
 | `Land claim v1` | storage | it lands |
 
+## unguarded-claim: OwnerHoldsAfterUnknownStart
+
+The same, where the claim is the node's own and follows a START that is unknown. Such a START may leave a run
+that names a live node and that nobody holds, at lease epoch 1. This run is at epoch 2, which a claim wrote.
+
+| Step | In the code | |
+|---|---|---|
+| `BeginStart n1 v1` | `appendStart` | n1 reserves the run's slot and starts |
+| `TakeLock v1` | `takeLock` | it creates the lock |
+| `CommitUnanswered v1` | `writeStart` | the create is sent, and its answer is lost |
+| `StopAsking v1` | `occupyVersion` | nor can it be read back: `StartUnknownError`, and the slot is free |
+| `Land create v1` | storage | the run names n1, at epoch 1, and nobody holds it. This is allowed |
+| `ClaimUnanswered n1 v1` | `claimReserved` | n1's claim pass finds the run, and claims it at epoch 2. No answer |
+| `ResolveClaim n1 v1` | `resolveClaim`, as first written | n1 reads that the claim has not landed, and drops it |
+| `Land claim v1` | storage | it lands: n1 owns the run at epoch 2, and nobody holds it |
+
 ## epoch-not-raised: NoLateWrite
 
 `clearOwner` gives back a claim that may be on its way without raising the lease epoch in its place, so what it
@@ -178,14 +194,19 @@ A claim does not ask whether the owner is dead.
 
 ## claim-any-status: VersionsAreFinal
 
-**#124, in review.** A claim does not ask for a run that is PENDING or RUNNING, so it takes an abort record.
+A claim takes an abort record. **This is a compound fault: no single edit of the code gives it.** Two guards
+have to go. `checkStatus`, in `getManifest`, answers an abort record as `startAborted` and never as a run. It
+is met twice before a claim is judged: in the scan, where `settleHolder` finishes the abort and offers no run
+to claim, and in `casManifest`, which returns that error without calling the claim. Only without it does
+`runnable` in `claimable` have an abort record to refuse. The control is of the rule that both keep: a version
+that was aborted is never owned.
 
 | Step | In the code | |
 |---|---|---|
 | `BeginStart n1 v1` | `appendStart` | n1 reserves the run's slot and starts |
 | `TakeLock v1` | `takeLock` | it creates the lock |
 | `AbortOverdue v1` | `abortStart` | the START has stalled, and a reader aborts it |
-| `Claim n2 v1` | `claimable`, without `runnable` | n2 claims the abort record, which has no owner |
+| `Claim n2 v1` | `claimReserved`, without `checkStatus` in `getManifest` and `runnable` in `claimable` | n2 reads the abort record as a run without an owner, and claims it |
 
 ## no-fence-check: FinishedByItsOwner
 
@@ -210,16 +231,17 @@ An abort is not a conditional create.
 | `BeginStart n1 v1` | `appendStart` | n1 reserves the run's slot and starts |
 | `TakeLock v1` | `takeLock` | it creates the lock |
 | `Commit v1` | `writeStart`, `leaseStarted` | the manifest is created, and n1 holds the lease at epoch 1 |
-| `AbortOverdue v1` | `createAbort`, without its condition | a reader writes an abort record over the run |
+| `AbortOverdue v1` | `createAbort`, without its `If-None-Match` | a reader that found no manifest before the commit writes an abort record over the run |
 
 ## blind-renewal: EpochsAreFinal
 
-A renewal is not conditional, or does not look at what refused it.
+A renewal is not conditional. (Without `superseded` alone the record would stay fenced: what is written again
+is a copy of what was read.)
 
 | Step | In the code | |
 |---|---|---|
 | `Fence n1` | `fence` | a peer fences n1 |
-| `Renew n1` | `renew`, without `superseded` | n1 renews, and is no longer fenced |
+| `Renew n1` | `renew`, `writeNode`, without its `If-Match` | n1 writes the record it last knew, which is not fenced |
 
 ## reused-epoch: EpochsAreFinal
 

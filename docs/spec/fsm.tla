@@ -662,14 +662,24 @@ FinishedByItsOwner ==
 
 (* A run that names a registration a node believes it has is that node's at the same lease epoch, or
    being taken or given back. What #104 broke: a live owner that did not hold its run, or was fenced by
-   its own late write. A START that could not say what became of it may leave such a run, which that
-   node's next claim pass takes (Claimable). *)
-OwnerHoldsItsRun ==
-    \A v \in Versions, n \in Nodes :
-        (runs[v].status = "live" /\ registered[n] # 0 /\ runs[v].owner = Me(n)) =>
-            \/ slot[n][v].state \in {"held", "flipping"} /\ slot[n][v].lease = runs[v].lease
-            \/ slot[n][v].state \in {"starting", "claiming", "releasing"} /\ slot[n][v].epoch = registered[n]
-            \/ slot[n][v] = FreeSlot /\ start[v].at = "unknown" /\ start[v].owner = Me(n)
+   its own late write.
+
+   A START that could not say what became of it may leave such a run, which that node's next claim pass
+   takes (Claimable). That is the run as the START wrote it, at lease epoch 1. One at a later epoch was
+   written by a claim, which has to be held or given back whatever the START before it said. *)
+LeftByStart(n, v) ==
+    slot[n][v] = FreeSlot /\ start[v].at = "unknown" /\ start[v].owner = Me(n) /\ runs[v].lease = 1
+
+HoldsIfOwner(n, v) ==
+    (runs[v].status = "live" /\ registered[n] # 0 /\ runs[v].owner = Me(n)) =>
+        \/ slot[n][v].state \in {"held", "flipping"} /\ slot[n][v].lease = runs[v].lease
+        \/ slot[n][v].state \in {"starting", "claiming", "releasing"} /\ slot[n][v].epoch = registered[n]
+        \/ LeftByStart(n, v)
+
+(* The second is the part of it where this node's START of the run is unknown. *)
+OwnerHoldsItsRun == \A v \in Versions, n \in Nodes : HoldsIfOwner(n, v)
+OwnerHoldsAfterUnknownStart ==
+    \A v \in Versions, n \in Nodes : start[v].at = "unknown" /\ start[v].owner = Me(n) => HoldsIfOwner(n, v)
 
 (* Two nodes hold a run only when the registration of one is dead. *)
 OneLiveHolder ==

@@ -74,7 +74,7 @@ time limit that the machine keeps itself.
 | `FinishedRunHasEntry`, `FinishedRunHasMarker` | A finished run has its resource entry, and its due marker until it is archived (T, G) |
 | `OutcomeIsKept` | Its FINISH event exists until its history does, and history is of the FINISH that won (R) |
 | `FinishedByItsOwner` | An owner that lost a run to a takeover cannot finish it (E, item 3) |
-| `OwnerHoldsItsRun` | A run that names a live registration is held by that node at the same lease epoch |
+| `OwnerHoldsItsRun` | A run that names a live registration is held by that node at the same lease epoch. The one exception is a run at lease epoch 1 whose START is unknown to its node, until its next claim pass |
 | `OneLiveHolder` | Two nodes hold one run only when the registration of one is dead |
 | `NoLateWrite` | A claim, a release or a FINISH's flip that lands after its sender decided what became of it changes nothing, whether or not the sender is still registered |
 | `EpochsAreFinal`, `EpochsAdvance` | An epoch is fenced for good, and a node registers only above every epoch it had, fenced or not |
@@ -86,8 +86,8 @@ The letters are those of *Invariants* in `docs/rfc-object-storage-commit-and-dis
 in the model, the second table in `check.sh`). `OneRunAtATime` stands for the second, being what it is for.
 
 **A broken rule has to be found by the steps of its defect, and not merely found.** `controls.md` gives those
-steps for each, with the Go function behind every one, and `check.sh` fails when TLC takes any others. Eight are
-defects found in this repository, some of them in review:
+steps for each, with the Go function behind every one, and `check.sh` fails when TLC takes any others. Seven are
+defects found in this repository, one of them in review:
 
 | Broken rule | The defect | Steps |
 |---|---|---|
@@ -98,9 +98,14 @@ defects found in this repository, some of them in review:
 | `second-claim` | #104: a claim's second write lands after its first was adopted | 9 |
 | `earlier-epoch` | #104: a claim adopts the epoch of a lease its node had lost track of | 8 |
 | `unguarded-claim` | #104, in review: a claim that was dropped lands | 7 |
-| `claim-any-status` | #124, in review: a claim takes an abort record | 4 |
 
-The other ten keep a rule that no merged version is known to have broken.
+The other eleven keep a rule that no merged version is known to have broken. One of them, `claim-any-status`, is a
+compound fault: two guards of the code have to go before a claim can take an abort record, and the control is of
+the rule that both keep.
+
+`unguarded-claim` is checked a second time after a START that is unknown, where the node's own run may be held by
+nobody only at lease epoch 1. An invariant that allowed it at any epoch, as this one did until 23 December 2026,
+passes that control.
 
 ## What allows each step
 
