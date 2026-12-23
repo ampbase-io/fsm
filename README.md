@@ -113,10 +113,19 @@ repeat. On the object backend the node that lost the run may still be inside the
 
 The wait has no limit of its own. On the object backend it ends when the node loses the run, or shuts
 down; BoltDB has no lease, so with a disk that keeps refusing writes it lasts until the process shuts
-down. The first failure is logged as a warning, and `fsm.transition.record.retries` counts each. A
-result that can never be recorded, one too large for storage, say, stops the run on that node without
-an outcome: it stays unfinished, its waiters go on waiting, and it executes that transition again when
-it is next resumed. `Cancel` ends such a run, its finalizers included, once it is executing.
+down. The first failure is logged as a warning, and `fsm.transition.record.retries` counts each.
+
+A result that storage refuses for what it is, a response larger than it takes, say, ends the run: it
+halts in that transition with a `*fsm.UnrecordableError`, its finalizers run, and `Wait` returns the
+error on every node. The handler's work is done by then and is not repeated. The refused response is
+not recorded, so `RunResult` answers with the one before it, and the signals the handler received are
+not consumed: the FINISH lists them as discarded. Finalizers on the node that ran the handler still see
+the refused response in `req.W`; if the run is resumed before it finishes, they see the recorded one. If
+the run was canceled meanwhile, its outcome is the cancel.
+
+A BoltDB file that takes no more writes at all, closed, read-only or no longer mapped, can record neither
+result nor error. The run then stops without an outcome, `Cancel` cannot reach it and `Wait` goes on
+waiting, until the process restarts and resumes it.
 
 ## Cancellation
 
@@ -144,7 +153,7 @@ value, never an anonymous error — so treat a cause you do not recognize as a r
 as an operator's intent. A context an initializer derived can also end for reasons of its own.
 
 A run's outcome is typed on every node. `Wait` returns the same `*fsm.CancelError`,
-`*fsm.AbortError` or `*fsm.UnrecoverableError` whether the run finished in this process, on
+`*fsm.AbortError`, `*fsm.UnrecoverableError` or `*fsm.UnrecordableError` whether the run finished in this process, on
 another node, or before its record was archived, so `errors.AsType[*fsm.CancelError](err)` is
 the way to ask "was that a cancel?" — never the message text. The FINISH event `History`
 returns carries the same classification as `halt_kind`, with `error_state` naming the
@@ -446,7 +455,7 @@ come from the global tracer provider.
 
 | Instrument | Kind | Attributes |
 |---|---|---|
-| `fsm.run.completed` | counter | `fsm.action`, `fsm.resource`, `fsm.status` (`ok`, `canceled`, `abort`, `unrecoverable`, `fsm_handoff_error`, `error`), `fsm.error.kind` |
+| `fsm.run.completed` | counter | `fsm.action`, `fsm.resource`, `fsm.status` (`ok`, `canceled`, `abort`, `unrecoverable`, `unrecordable`, `fsm_handoff_error`, `error`), `fsm.error.kind` |
 | `fsm.run.duration` (s) | histogram | same |
 | `fsm.transition.completed` | counter | `fsm.action`, `fsm.state`, `fsm.resource`, `fsm.status` |
 | `fsm.transition.duration` (s) | histogram | same |

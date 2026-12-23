@@ -152,6 +152,8 @@ func runStatus(kind fsmv1.HaltKind) (status, errorKind string) {
 		return "fsm_handoff_error", ""
 	case fsmv1.HaltKind_HALT_KIND_ERROR:
 		return "error", ""
+	case fsmv1.HaltKind_HALT_KIND_UNRECORDABLE:
+		return "unrecordable", ""
 	default:
 		return kind.String(), ""
 	}

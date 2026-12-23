@@ -265,9 +265,11 @@ backend's distributed-execution design is the active work.
   until then without running the body again. `classifyAppend` is the one place that decides which
   errors are tried again; one it does not know is. The attempts end with the run's own context
   (`runContext`: shutdown, lost lease), never on an operator's cancel. An event that is refused for
-  good gives the run up (`errUnrecordable`, `giveUp`), which `execute` takes for a stop, not a halt: its
-  lease goes back, and on BoltDB its row stays, since `ForgetRun` would tell its waiters there is no run.
-  A canceled run is not given up: a CANCEL is recorded in place of the refused event.
+  what is in it halts the run: a CANCEL with an `UnrecordableError`, or the operator's cancel if one is
+  pending, is recorded in its place (`haltOnRefusal`), with no response, signals or iteration. Only a
+  store that takes no write, or that refuses the halt too, has the run given up (`giveUp`,
+  `errGivenUp`), which `execute` takes for a stop, not a halt: its lease goes back, and on BoltDB its row
+  stays, since `ForgetRun` would tell its waiters there is no run.
   The attempts share a `pendingAppend` on the `Run`: it carries the event's version, by which either
   backend finds what an unanswered attempt recorded, so an append that is tried again must go through it.
   An append that finds the run finished under another event (`errRunSettled`) stops the run like a

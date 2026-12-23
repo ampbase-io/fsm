@@ -23,9 +23,17 @@ type endRecorder interface {
 	ForgetRun(run Run) error
 }
 
-// errUnrecordable reports a transition whose end the backend will never take. The run stops here with
-// no outcome (giveUp).
-var errUnrecordable = errors.New("transition cannot be recorded")
+var (
+	// errEventRefused reports an event the backend will never take, for what is in it.
+	errEventRefused = errors.New("storage refuses the event")
+
+	// errStoreReadOnly reports a store that takes no write at all in this process any more.
+	errStoreReadOnly = errors.New("store takes no writes")
+
+	// errGivenUp reports a run that stops here with nothing recorded of how its transition ended, and so
+	// with no outcome (giveUp).
+	errGivenUp = errors.New("run given up")
+)
 
 // pendingAppend is one event on its way into a run's record, across every Append it takes. A backend
 // notes the version it is about to write the event under, so a later attempt finds what an earlier one
@@ -38,17 +46,17 @@ type pendingAppend struct {
 type appendEnd int
 
 const (
-	appendUnanswered   appendEnd = iota // the event may or may not be recorded: append it again
-	appendRecorded                      // the event is recorded
-	appendFenced                        // the run is not this node's any more
-	appendSettled                       // the run finished without this event
-	appendUnrecordable                  // the backend refuses this event, and always will
+	appendUnanswered appendEnd = iota // the event may or may not be recorded: append it again
+	appendRecorded                    // the event is recorded
+	appendFenced                      // the run is not this node's any more
+	appendSettled                     // the run finished without this event
+	appendRefused                     // the backend refuses this event, and always will
+	appendReadOnly                    // the backend takes no event any more
 )
 
 // classifyAppend is the one place an error of Append is told apart for the end of a transition. What it
 // does not know is storage that failed, which passes. A refusal that names no fault of the event counts
-// as that, credentials included: an operator can put it right, and giving the run up would only have
-// its transition's body run again, against the same storage.
+// as that, credentials included: an operator can put it right, and the run need not end for it.
 func classifyAppend(err error) appendEnd {
 	switch {
 	case err == nil:
@@ -57,14 +65,15 @@ func classifyAppend(err error) appendEnd {
 		return appendFenced
 	case errors.Is(err, errRunSettled):
 		return appendSettled
+	case errors.Is(err, bbolt.ErrDatabaseReadOnly), errors.Is(err, bbolt.ErrDatabaseNotOpen), errors.Is(err, bbolt.ErrInvalidMapping):
+		return appendReadOnly
 	case eventRefused(err):
-		return appendUnrecordable
+		return appendRefused
 	}
 	return appendUnanswered
 }
 
-// eventRefused reports an error that is about the event itself, or about a database that will take no
-// other write in this process either.
+// eventRefused reports an error that is about the event itself, so another one may be taken.
 func eventRefused(err error) bool {
 	for _, refusal := range []error{
 		proto.Error, // it does not marshal
@@ -72,8 +81,6 @@ func eventRefused(err error) bool {
 		bbolt.ErrKeyRequired,
 		bbolt.ErrKeyTooLarge,
 		bbolt.ErrValueTooLarge,
-		bbolt.ErrDatabaseReadOnly,
-		bbolt.ErrDatabaseNotOpen,
 	} {
 		if errors.Is(err, refusal) {
 			return true
@@ -139,27 +146,38 @@ func recordEnd(ctx context.Context, store endRecorder, instruments *instruments,
 		// The run finished under this execution: there is no next transition to run.
 		logger.InfoContext(ctx, "run already finished, halting", "error", err)
 		return err
-	case appendUnrecordable:
-		logger.ErrorContext(ctx, "transition cannot be recorded", "error", err, "event", event.GetType())
-		return fmt.Errorf("%w: %w", errUnrecordable, err)
+	case appendRefused:
+		logger.ErrorContext(ctx, "storage refuses to record the transition", "error", err, "event", event.GetType())
+		return fmt.Errorf("%w: %w", errEventRefused, err)
+	case appendReadOnly:
+		return fmt.Errorf("%w: %w", errStoreReadOnly, err)
 	}
 	logger.WarnContext(ctx, "run stopped before its transition was recorded", "error", err, "retries", retries)
 	return err
 }
 
-// giveUp leaves a run whose transition cannot be recorded to a later resume. On a lease-coordinated
-// backend its lease is given back, as after a failed resume: a live node that is not executing the run
-// must not go on owning it. BoltDB has nothing to give back, and to forget the run there would tell its
-// waiters, a run that starts after it among them, that there is none.
-func giveUp(ctx context.Context, store endRecorder, req AnyRequest) {
+// haltOnRefusal is what a run halts with when storage refuses to record how its transition ended. An
+// operator's cancel that has reached it by then stays its outcome: Cancel has answered its caller.
+func haltOnRefusal(ctx context.Context, run Run, refusal error) error {
+	if cancel, canceled := errors.AsType[*CancelError](context.Cause(ctx)); canceled {
+		return halt(cancel)
+	}
+	return halt(&UnrecordableError{err: fmt.Errorf("transition %s cannot be recorded: %w", run.CurrentState, refusal)})
+}
+
+// giveUp stops a run here when not even its halt can be recorded, and leaves it to a later resume. On a
+// lease-coordinated backend its lease is given back, as after a failed resume: a live node that is not
+// executing the run must not go on owning it. BoltDB has nothing to give back, and to forget the run
+// there would tell its waiters, a run that starts after it among them, that there is none.
+func giveUp(ctx context.Context, store endRecorder, req AnyRequest, cause error) error {
 	logger := req.Log()
-	logger.ErrorContext(ctx, "giving the run up, to be resumed later")
-	if _, leased := store.(executionHolder); !leased {
-		return
+	logger.ErrorContext(ctx, "nothing can be recorded, giving the run up to be resumed later", "error", cause)
+	if _, leased := store.(executionHolder); leased {
+		if err := store.ForgetRun(req.Run()); err != nil {
+			logger.ErrorContext(ctx, "failed to give the run back", "error", err)
+		}
 	}
-	if err := store.ForgetRun(req.Run()); err != nil {
-		logger.ErrorContext(ctx, "failed to give the run up", "error", err)
-	}
+	return fmt.Errorf("%w: %w", errGivenUp, cause)
 }
 
 // appendFailureLevel is the level a backend logs a failed append at: a caller that appends the event

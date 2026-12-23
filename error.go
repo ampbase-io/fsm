@@ -125,6 +125,23 @@ func Abort(err error) error {
 	return &AbortError{err: err}
 }
 
+// UnrecordableError is the outcome of a run whose transition ended in a way storage refuses to record:
+// a response larger than it takes, say. Running the transition again would meet the same refusal, so the
+// run halts in it instead: its response is not recorded, and its finalizers run. The transition's own
+// work is done. A handler that returns the one another run ended with halts its own run, as with an
+// AbortError.
+type UnrecordableError struct {
+	err error
+}
+
+func (e *UnrecordableError) Error() string {
+	return e.err.Error()
+}
+
+func (e *UnrecordableError) Unwrap() error {
+	return e.err
+}
+
 type HandoffError struct {
 	NewFSM ulid.ULID
 }
@@ -209,19 +226,23 @@ func outcomeKind(err error) fsmv1.HaltKind {
 		return fsmv1.HaltKind_HALT_KIND_UNRECOVERABLE_SYSTEM
 	case isA[*HandoffError](err):
 		return fsmv1.HaltKind_HALT_KIND_HANDOFF
+	case isA[*UnrecordableError](err):
+		return fsmv1.HaltKind_HALT_KIND_UNRECORDABLE
 	default:
 		return fsmv1.HaltKind_HALT_KIND_ERROR
 	}
 }
 
 // haltsRun reports whether a transition error of this kind ends the run rather than being
-// retried: the kinds a handler halts with on purpose.
+// retried: the kinds a handler halts with on purpose, and an unrecordable outcome, which a handler can
+// only have from another run it waited for, and which stays that run's.
 func haltsRun(kind fsmv1.HaltKind) bool {
 	switch kind {
 	case fsmv1.HaltKind_HALT_KIND_ABORT,
 		fsmv1.HaltKind_HALT_KIND_UNRECOVERABLE_SYSTEM,
 		fsmv1.HaltKind_HALT_KIND_UNRECOVERABLE_USER,
-		fsmv1.HaltKind_HALT_KIND_HANDOFF:
+		fsmv1.HaltKind_HALT_KIND_HANDOFF,
+		fsmv1.HaltKind_HALT_KIND_UNRECORDABLE:
 		return true
 	default:
 		return false
@@ -241,6 +262,8 @@ func outcomeError(kind fsmv1.HaltKind, msg string) error {
 		return halt(NewUnrecoverableSystemError(errors.New(msg)))
 	case fsmv1.HaltKind_HALT_KIND_UNRECOVERABLE_USER:
 		return halt(NewUnrecoverableUserError(errors.New(msg)))
+	case fsmv1.HaltKind_HALT_KIND_UNRECORDABLE:
+		return halt(&UnrecordableError{err: errors.New(msg)})
 	default:
 		return halt(errors.New(msg))
 	}

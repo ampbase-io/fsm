@@ -484,17 +484,32 @@ func testCancelWhileRecording(t *testing.T, b *backend) {
 	}
 }
 
-// TestUnrecordableTransitionGivesTheRunUp verifies a COMPLETE the backend will never take is not tried
-// again, and ends the run's execution here with no outcome: nothing after it runs, and a resume may
-// take the run at once.
-func TestUnrecordableTransitionGivesTheRunUp(t *testing.T) {
-	runBackends(t, testUnrecordableTransitionGivesTheRunUp)
+// TestRunIsGivenUpWhenNothingCanBeRecorded verifies a run whose transition's end cannot be recorded, nor
+// a halt in its place, stops here with no outcome: nothing after the transition runs, its waiters go on
+// waiting, and a resume may take the run at once.
+func TestRunIsGivenUpWhenNothingCanBeRecorded(t *testing.T) {
+	for name, tc := range map[string]struct {
+		refusal error
+		cancels int // how many CANCELs are appended in the COMPLETE's place
+	}{
+		"the store takes no writes": {refusal: bbolt.ErrDatabaseReadOnly},
+		"the halt is refused too":   {refusal: bbolt.ErrValueTooLarge, cancels: 1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			runBackends(t, func(t *testing.T, b *backend) { testRunIsGivenUp(t, b, tc.refusal, tc.cancels) })
+		})
+	}
 }
 
-func testUnrecordableTransitionGivesTheRunUp(t *testing.T, b *backend) {
+func testRunIsGivenUp(t *testing.T, b *backend, refusal error, cancels int) {
 	m1, stop := b.newManager(nil)
 	faults := faultAppends(m1)
-	faults.set(named("COMPLETE first", bbolt.ErrValueTooLarge), nil)
+	faults.set(func(event *fsmv1.StateEvent) error {
+		if event.GetState() != "first" {
+			return nil
+		}
+		return refusal
+	}, nil)
 	waited := make(chan error, 1)
 	ran := &steps{}
 	start, _, _ := stagedFSM(t, m1, ran)
@@ -505,6 +520,9 @@ func testUnrecordableTransitionGivesTheRunUp(t *testing.T, b *backend) {
 	}, "the run went on executing")
 	if n := faults.times("COMPLETE first"); n != 1 {
 		t.Errorf("the COMPLETE was appended %d times, want once", n)
+	}
+	if n := faults.times("CANCEL first"); n != cancels {
+		t.Errorf("a CANCEL was appended %d times, want %d", n, cancels)
 	}
 	if got := ran.all(); !slices.Equal(got, []string{"first"}) {
 		t.Errorf("ran %q", got)
@@ -540,6 +558,193 @@ func testUnrecordableTransitionGivesTheRunUp(t *testing.T, b *backend) {
 	waitRun(t, m2, version)
 	if got, want := ran.all(), append([]string{"first"}, allSteps...); !slices.Equal(got, want) {
 		t.Errorf("ran %q, want %q", got, want)
+	}
+}
+
+// TestRefusedResultHaltsTheRun verifies a transition whose result storage refuses for what it is ends the
+// run with a typed error, on every node and after a restart: its body does not run again, its finalizers
+// run, and what is recorded in the result's place claims no response, iteration or signal.
+func TestRefusedResultHaltsTheRun(t *testing.T) { runBackends(t, testRefusedResultHaltsTheRun) }
+
+func testRefusedResultHaltsTheRun(t *testing.T, b *backend) {
+	ctx := context.Background()
+	reader := sdkmetric.NewManualReader()
+	b.configureManager = func(cfg *Config) {
+		cfg.MeterProvider = sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
+	}
+	m1, stop := b.newManager(nil)
+	faults := faultAppends(m1)
+	faults.set(func(event *fsmv1.StateEvent) error {
+		if !strings.Contains(string(event.GetResponse()), "large") {
+			return nil
+		}
+		return bbolt.ErrValueTooLarge
+	}, nil)
+
+	ran := &steps{}
+	recorded := make(chan []string, 2)
+	iterations := make(chan uint32, 2)
+	start, _, err := m1.Register[orderReq, orderResp]("record-end").
+		Start("first", func(context.Context, *Request[orderReq, orderResp]) (*Response[orderResp], error) {
+			ran.add("first")
+			return NewResponse(&orderResp{Status: "small"}), nil
+		}).
+		To("stage", func(ctx context.Context, req *Request[orderReq, orderResp]) (*Response[orderResp], error) {
+			ran.add(fmt.Sprintf("stage %d", req.Run().Iteration+1))
+			if req.Run().Iteration == 0 {
+				return nil, nil
+			}
+			select {
+			case <-testAdvance.Receive(req):
+				return NewResponse(&orderResp{Status: "large"}), nil
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}, RepeatWhile(fewerThan(2))).
+		To("last", func(context.Context, *Request[orderReq, orderResp]) (*Response[orderResp], error) {
+			ran.add("last")
+			return nil, nil
+		}).
+		End("done", acceptTestSignals(), WithFinalizers(func(_ context.Context, req *Request[orderReq, orderResp], runErr RunErr) {
+			ran.add("finalizer")
+			if !isA[*UnrecordableError](runErr.Err) || runErr.State != "stage" {
+				t.Errorf("the finalizer was given %v in %q", runErr.Err, runErr.State)
+			}
+			recorded <- eventsOf(t, m1, req.Run())
+			if s, ok := m1.store.(*faultyObject); ok {
+				iterations <- mustManifest(t, s.objectStore, req.Run().StartVersion).GetIterations()["stage"]
+				return
+			}
+			iterations <- 1
+		})).
+		Build(ctx)
+	if err != nil {
+		t.Fatalf("failed to build FSM: %v", err)
+	}
+	version := startStaged(t, start)
+	id, err := testAdvance.Send(ctx, m1, version, &command{})
+	if err != nil {
+		t.Fatalf("send: %v", err)
+	}
+
+	check := func(where string, m *Manager) {
+		t.Helper()
+		if err := waitFor(m, version); !isA[*UnrecordableError](err) || !strings.Contains(err.Error(), "value too large") {
+			t.Errorf("%s: Wait = %T %v, want an UnrecordableError with storage's reason", where, err, err)
+		}
+		if got, err := m.RunResult(ctx, version); err != nil || string(got) != `{"Status":"small"}` {
+			t.Errorf("%s: RunResult = %q, %v; want the last response that was recorded", where, got, err)
+		}
+		he, err := m.History(ctx, version)
+		if err != nil {
+			t.Fatalf("%s: History: %v", where, err)
+		}
+		last := he.GetLastEvent()
+		if last.GetHaltKind() != fsmv1.HaltKind_HALT_KIND_UNRECORDABLE || last.GetErrorState() != "stage" {
+			t.Errorf("%s: finished as %v in %q", where, last.GetHaltKind(), last.GetErrorState())
+		}
+		if got := last.GetDiscardedSignals(); !slices.Equal(got, []string{id.String()}) {
+			t.Errorf("%s: the FINISH lists %q as discarded, want the signal the handler received", where, got)
+		}
+	}
+	check("where it ran", m1)
+	eventually(t, 5*time.Second, func() bool {
+		return counterValue(t, collect(t, reader), "fsm.run.completed", attrStatus, "unrecordable") == 1
+	}, "the run was not counted as unrecordable")
+	if got, want := ran.all(), []string{"first", "stage 1", "stage 2", "finalizer"}; !slices.Equal(got, want) {
+		t.Errorf("ran %q, want %q", got, want)
+	}
+	if got, want := within(t, recorded, time.Second, "the finalizer"), []string{"START first", "COMPLETE first", "COMPLETE stage 1", "CANCEL stage"}; !slices.Equal(got, want) {
+		t.Errorf("recorded %q, want %q", got, want)
+	}
+	if got := within(t, iterations, time.Second, "the iterations"); got != 1 {
+		t.Errorf("%d iterations are counted, want the one that was recorded", got)
+	}
+	stop()
+
+	b.configureManager = nil
+	m2, _ := b.newManager(nil)
+	check("after a restart", m2)
+}
+
+// TestAnotherRunsUnrecordableOutcomeHalts verifies a handler that returns the UnrecordableError of a run
+// it waited for halts its own run: that outcome will not change, so there is nothing to try again for.
+func TestAnotherRunsUnrecordableOutcomeHalts(t *testing.T) {
+	runBackends(t, testAnotherRunsUnrecordableOutcomeHalts)
+}
+
+func testAnotherRunsUnrecordableOutcomeHalts(t *testing.T, b *backend) {
+	m, _ := b.newManager(nil)
+	var ran atomic.Int32
+	start, _, err := m.Register[orderReq, orderResp]("record-end").
+		Start("first", func(context.Context, *Request[orderReq, orderResp]) (*Response[orderResp], error) {
+			ran.Add(1)
+			return nil, fmt.Errorf("child: %w", outcomeError(fsmv1.HaltKind_HALT_KIND_UNRECORDABLE, "refused"))
+		}).
+		End("done").
+		Build(context.Background())
+	if err != nil {
+		t.Fatalf("failed to build FSM: %v", err)
+	}
+	if err := waitFor(m, startStaged(t, start)); !isA[*UnrecordableError](err) {
+		t.Errorf("Wait = %v, want the child's outcome", err)
+	}
+	if n := ran.Load(); n != 1 {
+		t.Errorf("the handler ran %d times, want once", n)
+	}
+}
+
+// TestManifestThatCannotBeWrittenEndsRecording verifies what a manifest no retry can get past does to a
+// run that is holding for its COMPLETE: the run stops, and no goroutine waits on for it. Object backend
+// only: BoltDB has no manifest.
+func TestManifestThatCannotBeWrittenEndsRecording(t *testing.T) {
+	for name, spoil := range map[string]func([]byte) []byte{
+		"it does not decode": func([]byte) []byte { return []byte("not a manifest") },
+		"it is of another storage generation": func(body []byte) []byte {
+			manifest := &fsmv1.RunManifest{}
+			if err := proto.Unmarshal(body, manifest); err != nil {
+				t.Fatal(err)
+			}
+			manifest.Generation++
+			body, err := proto.Marshal(manifest)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return body
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			m, _ := newObjectBackend(t).newManager(nil)
+			faults := faultAppends(m)
+			faults.set(named("COMPLETE first", errStorageDown), nil)
+			ran := &steps{}
+			start, _, _ := stagedFSM(t, m, ran)
+			version := startStaged(t, start)
+			eventually(t, 10*time.Second, func() bool { return faults.times("COMPLETE first") >= 2 }, "the append was not tried again")
+
+			s := m.store.(*faultyObject).objectStore
+			key := s.manifestKey(version)
+			body, etag, err := s.getObject(ctx, key)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := s.putIfMatch(ctx, key, spoil(body), etag); err != nil {
+				t.Fatal(err)
+			}
+			faults.set(nil, nil)
+
+			eventually(t, 10*time.Second, func() bool {
+				_, busy := m.executing(version)
+				return !busy
+			}, "the run is still held")
+			if got := ran.all(); !slices.Equal(got, []string{"first"}) {
+				t.Errorf("ran %q", got)
+			}
+			if n := faults.times("CANCEL first"); n != 0 {
+				t.Errorf("%d CANCELs were appended", n)
+			}
+		})
 	}
 }
 
@@ -734,16 +939,17 @@ func TestClassifyAppend(t *testing.T) {
 		"recorded":              {nil, appendRecorded},
 		"lease lost":            {fmt.Errorf("%w: %w", ErrLeaseLost, errManifestUnusable), appendFenced},
 		"settled":               {errRunSettled, appendSettled},
-		"does not marshal":      {unmarshalable, appendUnrecordable},
-		"invalid type":          {fmt.Errorf("x: %w", errInvalidEventType), appendUnrecordable},
-		"value too large":       {bbolt.ErrValueTooLarge, appendUnrecordable},
-		"key too large":         {bbolt.ErrKeyTooLarge, appendUnrecordable},
-		"database closed":       {bbolt.ErrDatabaseNotOpen, appendUnrecordable},
-		"database read-only":    {bbolt.ErrDatabaseReadOnly, appendUnrecordable},
-		"object too large":      {&smithy.GenericAPIError{Code: "EntityTooLarge"}, appendUnrecordable},
-		"object key too long":   {&smithy.GenericAPIError{Code: "KeyTooLongError"}, appendUnrecordable},
-		"413":                   {status(http.StatusRequestEntityTooLarge), appendUnrecordable},
-		"414":                   {status(http.StatusRequestURITooLong), appendUnrecordable},
+		"does not marshal":      {unmarshalable, appendRefused},
+		"invalid type":          {fmt.Errorf("x: %w", errInvalidEventType), appendRefused},
+		"value too large":       {bbolt.ErrValueTooLarge, appendRefused},
+		"key too large":         {bbolt.ErrKeyTooLarge, appendRefused},
+		"database closed":       {bbolt.ErrDatabaseNotOpen, appendReadOnly},
+		"database not mapped":   {bbolt.ErrInvalidMapping, appendReadOnly},
+		"database read-only":    {bbolt.ErrDatabaseReadOnly, appendReadOnly},
+		"object too large":      {&smithy.GenericAPIError{Code: "EntityTooLarge"}, appendRefused},
+		"object key too long":   {&smithy.GenericAPIError{Code: "KeyTooLongError"}, appendRefused},
+		"413":                   {status(http.StatusRequestEntityTooLarge), appendRefused},
+		"414":                   {status(http.StatusRequestURITooLong), appendRefused},
 		"400":                   {status(http.StatusBadRequest), appendUnanswered},
 		"403":                   {status(http.StatusForbidden), appendUnanswered},
 		"404":                   {status(http.StatusNotFound), appendUnanswered},

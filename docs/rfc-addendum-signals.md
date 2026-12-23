@@ -85,6 +85,7 @@ case <-ctx.Done():
 - **`RepeatWhile`.** Every iteration records its own COMPLETE, so each consumes what it received. The predicate may receive signals too; they belong to the attempt it decides, so a signal it receives before `RepeatAgain` is not offered again to that iteration's body, and one it receives before `RepeatDone` is consumed by the COMPLETE that finishes the transition.
 - **A name no longer accepted.** A stored signal whose name the running definition does not accept, left by an earlier definition, is logged and never offered.
 - **Cancel.** Cancel ends the run; signals never do. Unread signals are discarded with the run.
+- **A result storage refuses.** The run halts in that transition (`UnrecordableError`). Its COMPLETE was never recorded, so the signals it received are not consumed, and the FINISH lists them as discarded with the unread ones, although the handler acted on them.
 - **Interceptors.** Signal delivery is not a caller-visible interceptor, and a caller's interceptor sees nothing of it. Internally, one step inside the retry puts received signals back on offer at the start of each attempt.
 - **The finisher and finalizers** receive no signals.
 

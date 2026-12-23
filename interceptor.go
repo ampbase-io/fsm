@@ -124,16 +124,16 @@ func canceller(store endRecorder, instruments *instruments, codec Codec) Transit
 			// The transition is over once this is recorded, and not before: the run loop starts
 			// whatever comes next as soon as this returns.
 			recordErr := recordEnd(ctx, store, instruments, req, event)
-			if cancel, canceled := errors.AsType[*CancelError](context.Cause(ctx)); canceled && errors.Is(recordErr, errUnrecordable) {
-				// The operator's cancel ends the run whatever its transition came to, so it is recorded
-				// in place of the result that cannot be. Given up here, the run would come back to the
-				// same transition and the same refusal each time it was resumed.
-				err = halt(cancel)
+			if errors.Is(recordErr, errEventRefused) {
+				// Left there, the run would come back to the same transition and the same refusal each
+				// time it was resumed. So it halts, and that is recorded in place of what cannot be:
+				// without the response, and consuming no signal, as for any halt.
+				err = haltOnRefusal(ctx, run, recordErr)
 				event = cancelEvent(run, err)
 				recordErr = recordEnd(ctx, store, instruments, req, event)
 			}
-			if errors.Is(recordErr, errUnrecordable) {
-				giveUp(ctx, store, req)
+			if errors.Is(recordErr, errEventRefused) || errors.Is(recordErr, errStoreReadOnly) {
+				recordErr = giveUp(ctx, store, req, recordErr)
 			}
 			if recordErr != nil {
 				return resp, recordErr

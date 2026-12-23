@@ -1095,8 +1095,8 @@ func execute(runCtx, ctx context.Context, req AnyRequest, t *transition, iterati
 		// Another FINISH is the run's outcome, and its writer observed it and cleaned up.
 		logger.InfoContext(ctx, "run already finished, halting")
 		return stepStop
-	case errors.Is(err, errUnrecordable):
-		// The run was given up (giveUp). Whoever resumes it executes this transition again.
+	case errors.Is(err, errGivenUp):
+		// Whoever resumes the run executes this transition again.
 		return stepStop
 	case errors.Is(err, errRepeatDone):
 		return stepNext
