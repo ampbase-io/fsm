@@ -27,15 +27,13 @@ func (m *Manager) finisher[R, W any](finalizers []FinalizerFunc) func(context.Co
 			f(ctx, req, run.fsmErr)
 		}
 
-		// Carry the run's final response — the last transition's, marshaled once by the canceller —
-		// into the terminal record so History and the RPC Wait reply return the W result without a
-		// codec here or a re-read of transition events. Only a successful run has a meaningful
-		// result; a halted run's is its error. Finalizers run for their side effects and do not
-		// reshape the result.
+		// Carry the run's response — the last a transition supplied, marshaled once by the
+		// canceller — into the terminal record, so that History, RunResult and the RPC Wait reply
+		// have it without a codec here or a re-read of transition events. A halted run's is there
+		// too: an earlier transition may have recorded why a later one halted the run. Finalizers
+		// run for their side effects and do not reshape it.
 		event := finishEvent(run, run.CurrentState)
-		if run.fsmErr.Err == nil {
-			event.Response = req.response
-		}
+		event.Response = req.response
 		event.DiscardedSignals = m.discardedSignals(ctx, run, req.mailbox())
 
 		if _, err := m.store.Append(ctx, run, event); err != nil {

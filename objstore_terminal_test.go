@@ -56,13 +56,27 @@ func TestTerminalDispatch(t *testing.T) {
 	}()
 	within(t, committed, 5*time.Second, "committed cancellation")
 	before := mustManifest(t, s, r.StartVersion)
+	// Each finds the run finished and ends the lease, so each is given it held again.
+	refused := func(what string) {
+		t.Helper()
+		token := acquisitionOf(r.token)
+		if owns(s, r.StartVersion) {
+			t.Errorf("%s kept the lease of a finished run", what)
+		}
+		s.leaseMu.Lock()
+		defer s.leaseMu.Unlock()
+		s.leases[r.StartVersion] = lease{state: leaseHeld, token: token}
+	}
 	if err := s.SetRunning(t.Context(), r); !errors.Is(err, errRunSettled) {
 		t.Errorf("SetRunning returned %v", err)
 	}
+	refused("SetRunning")
 	checkRefusedDispatch(t, s, r)
+	refused("the dispatch")
 	if err := appendComplete(s, r); !errors.Is(err, errRunSettled) {
 		t.Errorf("COMPLETE returned %v", err)
 	}
+	refused("COMPLETE")
 	if err := appendFinished(s, r); !errors.Is(err, errRunSettled) {
 		t.Errorf("competing FINISH returned %v", err)
 	}
@@ -187,8 +201,8 @@ func TestLostFinishResponse(t *testing.T) {
 	s := h.busStore("worker", bus)
 	r := startRun(t, s, "finish")
 	cause := &CancelError{Reason: "before dispatch"}
-	// Both the immutable event PUT and the manifest CAS land but lose their responses.
-	h.s3.LostPuts = 2
+	// The event, the resource entry and the manifest CAS all land but lose their responses.
+	h.s3.LostPuts = 3
 	if err := s.cancelOwnedRun(t.Context(), r.token, cause); err != nil {
 		t.Fatal(err)
 	}

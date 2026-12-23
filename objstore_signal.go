@@ -38,6 +38,11 @@ func (s *objectStore) liveRun(ctx context.Context, version ulid.ULID) (Run, erro
 // run that finished meanwhile would never deliver the signal, nor remove what was written if its
 // reap had already run, so both are deleted and the send is refused with ErrFsmNotFound.
 func (s *objectStore) recordSignal(ctx context.Context, run Run, sig *fsmv1.Signal) error {
+	if err := s.begin(); err != nil {
+		return err
+	}
+	defer s.end()
+
 	event, err := signalEvent(run, sig)
 	if err != nil {
 		return err
