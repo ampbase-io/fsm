@@ -3,6 +3,7 @@ package fsm
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"net/http"
 	"slices"
 	"testing"
@@ -12,6 +13,7 @@ import (
 
 	"connectrpc.com/connect"
 	"github.com/oklog/ulid/v2"
+	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protoreflect"
 )
@@ -352,6 +354,49 @@ func TestReconstructionHoldsTheManifest(t *testing.T) {
 				t.Errorf("the pass wrote %q", entries)
 			}
 		})
+	}
+}
+
+// TestReconstructionReportsADisagreement: a run whose winning FINISH event is gone while one that tells
+// another end is left waits for an operator. Each pass counts it and logs it at Error, once, though
+// the attempt that lost has a marker too, and the marker it is found by stays in the backlog.
+func TestReconstructionReportsADisagreement(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	s, _, reader := newLeaseHarness(t).countedStore("node-a")
+	logs := &logCapture{}
+	s.logger = slog.New(slog.NewTextHandler(logs, &slog.HandlerOptions{Level: slog.LevelError}))
+	run := dueRun(t, s, "disputed", time.Hour)
+	marker := markerOf(t, s, run.StartVersion)
+	loseFinish(t, s, run)
+	left := reconstructedFinish(mustManifest(t, s, run.StartVersion))
+	left.Error, left.HaltKind = "boom", fsmv1.HaltKind_HALT_KIND_ABORT
+	body, err := proto.Marshal(left)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.putIfAbsent(ctx, s.eventKey(run.ID, run.Action, run.StartVersion, ulid.Make()), body); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.putIfAbsent(ctx, s.archiveDueKey(s.parseMarker(marker).stamp+1, run.StartVersion), nil); err != nil {
+		t.Fatal(err)
+	}
+
+	for pass := int64(1); pass <= 3; pass++ {
+		s.runArchive(ctx)
+		metrics := collect(t, reader)
+		if got := counterValue(t, metrics, "fsm.object_storage.violations", attrViolation, violationRecord); got != pass {
+			t.Errorf("after %d passes it was counted %d times", pass, got)
+		}
+		if got := logs.lines(); len(got) != int(pass) {
+			t.Errorf("after %d passes it was logged %d times: %q", pass, len(got), got)
+		}
+		if got := metrics["fsm.archive.oldest_due"].Data.(metricdata.Gauge[int64]).DataPoints[0].Value; got < 3600 {
+			t.Errorf("the backlog is %d s old, want the run's marker in it", got)
+		}
+		if objectGone(t, s, marker) || isArchived(t, s, run.StartVersion) {
+			t.Fatal("the run was not kept")
+		}
 	}
 }
 
