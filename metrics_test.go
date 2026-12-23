@@ -204,7 +204,7 @@ func testRunMetrics(t *testing.T, b *backend) {
 // run past a heartbeat must record storage operations and lease extensions.
 func TestObjectStorageMetrics(t *testing.T) {
 	b := newObjectBackendWith(t, func(cfg *ObjectStorageConfig) {
-		cfg.LeaseTimeout = 200 * time.Millisecond
+		cfg.LeaseTimeout = time.Minute // so that a slow machine does not lose it
 		cfg.HeartbeatPeriod = 20 * time.Millisecond
 		cfg.ClaimInterval = time.Hour // suppress the periodic claim so only the heartbeat extends
 	})

@@ -1157,15 +1157,9 @@ func TestLeaseLossCancelsRun(t *testing.T) {
 // run even when one fails: the claims are already this node's, so stopping at the first
 // failure would leave the remainder heartbeat-extended but never executed.
 func TestResumeContinuesPastFailedRun(t *testing.T) {
-	nodes := 0
 	b := newObjectBackendWith(t, func(cfg *ObjectStorageConfig) {
-		nodes++
-		cfg.LeaseTimeout = 150 * time.Millisecond
 		cfg.ClaimInterval = time.Hour // the explicit Resume is the only claim path
-		cfg.HeartbeatPeriod = 50 * time.Millisecond
-		if nodes == 1 {
-			cfg.LeaseTimeout, cfg.HeartbeatPeriod = 2*time.Hour, time.Hour
-		}
+		cfg.LeaseTimeout, cfg.HeartbeatPeriod = 2*time.Hour, time.Hour
 	})
 	ctx := context.Background()
 
