@@ -85,7 +85,8 @@ var (
 	// errLockMalformed reports a lock whose key or body names no run, or whose key and body name two.
 	errLockMalformed = errors.New("malformed resource lock")
 
-	// errLockMismatch reports a lock whose run records an identity that locks another key.
+	// errLockMismatch reports a lock and a run's manifest that disagree on what the run was started
+	// as: the lock is under another key, names another parent, or is not there at all.
 	errLockMismatch = errors.New("resource lock is not that of the run it names")
 )
 
@@ -318,7 +319,7 @@ func (s *objectStore) publishTransition(run Run, event *fsmv1.StateEvent, eventV
 // lockOwner reads a resource lock: who holds it, and the ETag a delete of that holder's lock is
 // conditioned on. The holder is the one its body names. A key that names a version as well has to
 // name the same one, or the lock says nothing of either. Whether the lock is that run's is
-// lockHolder's to say.
+// checkLock's to say.
 func (s *objectStore) lockOwner(ctx context.Context, lockKey string) (lockHold, error) {
 	hold, err := s.parseLockKey(lockKey)
 	if err != nil {
@@ -365,10 +366,9 @@ func parseLock(body []byte) (version, parent ulid.ULID, err error) {
 	return version, parent, nil
 }
 
-// lockHolder reads the manifest of the run a lock names. It is the one place that decides whether
-// the lock is that run's: every reader of a lock that goes on to its manifest comes through here,
-// and one that is not the run's must be neither acted on nor deleted. Of an aborted START's own lock
-// it answers the *startAborted.
+// lockHolder reads the manifest of the run a lock names, and holds it to that lock (checkLock). Every
+// reader of a lock that goes on to its manifest comes through here. Of an aborted START's own lock it
+// answers the *startAborted.
 func (s *objectStore) lockHolder(ctx context.Context, hold lockHold) (*fsmv1.RunManifest, error) {
 	manifest, _, err := s.getManifest(ctx, hold.version)
 	if aborted, ok := errors.AsType[*startAborted](err); ok {
@@ -377,10 +377,95 @@ func (s *objectStore) lockHolder(ctx context.Context, hold lockHold) (*fsmv1.Run
 	if err != nil {
 		return nil, err
 	}
-	if want := s.lockKey(lockedRun(hold.version, manifest)); want != hold.key {
-		return nil, fmt.Errorf("%w: %s names run %s, whose lock is %s", errLockMismatch, hold.key, hold.version, want)
+	if err := s.checkLock(hold, manifest); err != nil {
+		return nil, err
 	}
 	return manifest, nil
+}
+
+// checkLock is the one place that decides whether a lock is that of the run it names, and with it
+// whether that run's manifest still says what its START did. The two are separate objects, written
+// from one START. The key holds the type, the id, the action, and whether the run stacks; the body
+// holds the parent, for which it is the only witness of a manifest that has lost its own. A lock that
+// is not the run's must be neither acted on nor deleted.
+func (s *objectStore) checkLock(hold lockHold, m *fsmv1.RunManifest) error {
+	if want := s.lockKey(lockedRun(hold.version, m)); want != hold.key {
+		return fmt.Errorf("%w: %s names run %s, whose lock is %s", errLockMismatch, hold.key, hold.version, want)
+	}
+	if parent := optionalVersionBytes(hold.parent); !bytes.Equal(m.GetParent(), parent) {
+		return fmt.Errorf("%w: %s gives run %s parent %q and its manifest has %q", errLockMismatch, hold.key, hold.version, parent, m.GetParent())
+	}
+	return nil
+}
+
+// lockOf finds the lock that names a run: under the key its manifest gives, or else under the other
+// form of it, stacked or not, where a manifest whose queue options changed would leave it.
+// ErrFsmNotFound means there is none. An unusable lock met on the way is an error: it may be the
+// run's, and may tell another story than the manifest.
+func (s *objectStore) lockOf(ctx context.Context, version ulid.ULID, m *fsmv1.RunManifest) (lockHold, error) {
+	recorded := lockedRun(version, m)
+	other := recorded
+	other.Queue, other.Exclusive = "any", recorded.stacks()
+
+	for _, form := range []Run{recorded, other} {
+		switch hold, err := s.lockOwner(ctx, s.lockKey(form)); {
+		case errors.Is(err, ErrFsmNotFound):
+		case err != nil:
+			return lockHold{}, err
+		case hold.version == version:
+			return hold, nil
+		}
+	}
+	return lockHold{}, fmt.Errorf("no lock names run %s: %w", version, ErrFsmNotFound)
+}
+
+// checkOwnLock holds an unfinished run's manifest to the lock its START took, for a caller about to
+// act on the manifest alone.
+func (s *objectStore) checkOwnLock(ctx context.Context, version ulid.ULID, m *fsmv1.RunManifest) error {
+	hold, err := s.lockOf(ctx, version, m)
+	switch {
+	case errors.Is(err, ErrFsmNotFound):
+		return s.checkUnlocked(ctx, version, m)
+	case err != nil:
+		return err
+	}
+	return s.checkLock(hold, m)
+}
+
+// checkUnlocked holds the manifest of an unfinished run that no lock names to what else its START
+// wrote. Nothing here leaves such a run, since the lock of a START goes only once its version is
+// aborted; one whose lock was deleted by hand is found by no claim, and only a cancel can end it. Its
+// START event says which run it is, and the parent it names, if any, has it as a child. A parent the
+// manifest has lost shows in neither.
+func (s *objectStore) checkUnlocked(ctx context.Context, version ulid.ULID, m *fsmv1.RunManifest) error {
+	body, _, err := s.getObject(ctx, string(m.GetStartEventKey()))
+	switch {
+	case errors.Is(err, ErrFsmNotFound):
+		return fmt.Errorf("%w: run %s has no lock and no start event", errLockMismatch, version)
+	case err != nil:
+		return err
+	}
+	var start fsmv1.StateEvent
+	if err := proto.Unmarshal(body, &start); err != nil {
+		return fmt.Errorf("%w: run %s has no lock and its start event is unreadable: %w", errLockMismatch, version, err)
+	}
+	if start.GetType() != fsmv1.EventType_EVENT_TYPE_START || !ofRun(&start, m) {
+		return fmt.Errorf("%w: run %s has no lock and its start event is another run's", errLockMismatch, version)
+	}
+
+	err = s.checkParent(ctx, version, m)
+	if errors.Is(err, errRecordMismatch) {
+		return fmt.Errorf("%w: run %s has no lock: %w", errLockMismatch, version, err)
+	}
+	return err
+}
+
+// ofRun reports whether an event is of the run the manifest is of.
+func ofRun(event *fsmv1.StateEvent, m *fsmv1.RunManifest) bool {
+	return bytes.Equal(event.GetRunVersion(), m.GetRunVersion()) &&
+		event.GetResourceType() == m.GetResourceType() &&
+		event.GetId() == m.GetResourceId() &&
+		event.GetAction() == m.GetAction()
 }
 
 // reportUnusableLock logs and counts a lock that err makes unusable for good, which is left as it is.
@@ -905,11 +990,13 @@ func (s *objectStore) cleanUpFinished(ctx context.Context, run Run, manifest *fs
 	// Until the completion entry is there a finished child is found by its link and its terminal
 	// manifest.
 	//
-	// Both are for good, so the parent is the run's own and not whatever the manifest has come to say.
+	// Both are for good, so the parent is the run's own and not whatever the manifest has come to say,
+	// and in the history so are the queue options, which the FINISH event does not carry.
 	// Where the two differ, a cleared one included, the history says the run's, which has the archive
 	// pass find that it contradicts the manifest and keep the run whole, and the link stays.
 	history := historyFromManifest(manifest, event)
-	history.ActiveEvent.Options.Parent = optionalVersionBytes(run.Parent)
+	options := history.ActiveEvent.Options
+	options.Parent, options.Queue, options.Exclusive = optionalVersionBytes(run.Parent), run.Queue, run.Exclusive
 	if err := s.writeHistory(ctx, run.StartVersion, history); err != nil {
 		failed(cleanupHistory, "failed to write history record", err)
 	}
@@ -1029,10 +1116,7 @@ func checkFinishOf(m *fsmv1.RunManifest, event *fsmv1.StateEvent) error {
 	switch {
 	case event.GetType() != fsmv1.EventType_EVENT_TYPE_FINISH:
 		return fmt.Errorf("%w: event of %s is of type %s", errRecordMismatch, m.GetRunVersion(), event.GetType())
-	case !bytes.Equal(event.GetRunVersion(), m.GetRunVersion()),
-		event.GetResourceType() != m.GetResourceType(),
-		event.GetId() != m.GetResourceId(),
-		event.GetAction() != m.GetAction():
+	case !ofRun(event, m):
 		return fmt.Errorf("%w: finish event of %s names another run", errRecordMismatch, m.GetRunVersion())
 	case event.GetError() != m.GetError(),
 		event.GetHaltKind() != m.GetHaltKind(),
@@ -1104,9 +1188,7 @@ func runFromManifest(version ulid.ULID, m *fsmv1.RunManifest) Run {
 
 // lockEntry pairs an active resource lock with the manifest of the run holding it.
 type lockEntry struct {
-	action string
-
-	version ulid.ULID
+	lockHold
 
 	manifest *fsmv1.RunManifest
 }
@@ -1175,7 +1257,7 @@ func (s *objectStore) resolveLock(ctx context.Context, lockKey string) (*lockEnt
 	}
 
 	// The lock is the run's, so its action is the one the key names.
-	return &lockEntry{action: hold.action, version: hold.version, manifest: manifest}, nil
+	return &lockEntry{lockHold: hold, manifest: manifest}, nil
 }
 
 // reapTerminalLock deletes a completed run's lock, read at etag, on behalf of a finish that has

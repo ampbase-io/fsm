@@ -402,6 +402,10 @@ func (s *objectStore) ensureHistory(ctx context.Context, version ulid.ULID, mani
 		return checkRecordedFinish(history, finishEvent)
 	}
 
+	// The history and the completion entry made from the manifest are for good.
+	if err := s.checkLockLeft(ctx, version, manifest); err != nil {
+		return err
+	}
 	if err := s.checkParent(ctx, version, manifest); err != nil {
 		return err
 	}
@@ -419,10 +423,26 @@ func (s *objectStore) ensureHistory(ctx context.Context, version ulid.ULID, mani
 	return err
 }
 
-// checkParent holds the parent of a run with no history record to what its START or its finish wrote
-// under that parent: the link, or the completion entry that took over from it. The manifest is
-// otherwise the only record of it, and both the history and the entry made from it are for good. The
-// link is read first, because it goes only once the entry is there.
+// checkLockLeft holds a run with no history record to its lock, if its finisher crashed before
+// deleting it. Nothing else tells of a parent or a queue option that the manifest has lost, so a lock
+// nobody can read keeps the run too: waiting for its repair costs a marker, and compaction is for good.
+func (s *objectStore) checkLockLeft(ctx context.Context, version ulid.ULID, manifest *fsmv1.RunManifest) error {
+	hold, err := s.lockOf(ctx, version, manifest)
+	if errors.Is(err, ErrFsmNotFound) {
+		return nil
+	}
+	if err == nil {
+		err = s.checkLock(hold, manifest)
+	}
+	if unusableRecord(err) {
+		return fmt.Errorf("%w: %w", errRecordMismatch, err)
+	}
+	return err
+}
+
+// checkParent holds the parent a manifest names to what the run's START or its finish wrote under
+// that parent: the link, or the completion entry that took over from it. The link is read first,
+// because it goes only once the entry is there.
 func (s *objectStore) checkParent(ctx context.Context, version ulid.ULID, manifest *fsmv1.RunManifest) error {
 	parent, err := manifestParent(manifest)
 	if err != nil || parent == (ulid.ULID{}) {
@@ -453,7 +473,11 @@ func (s *objectStore) readHistoryOf(ctx context.Context, version ulid.ULID, mani
 // first stands: a peer's pass wrote it from the event and then deleted that, between this pass's
 // reads of the two.
 func (s *objectStore) reconstructHistory(ctx context.Context, version ulid.ULID, manifest *fsmv1.RunManifest) error {
-	if err := s.checkLeftEvents(ctx, version, manifest); err != nil {
+	if err := s.checkRemains(ctx, version, manifest); err != nil {
+		// A peer's pass that wrote the record since may be part way through deleting the events.
+		if _, readErr := s.readHistoryOf(ctx, version, manifest); readErr == nil {
+			return nil
+		}
 		return err
 	}
 	history := historyFromManifest(manifest, reconstructedFinish(manifest))
@@ -471,23 +495,57 @@ func (s *objectStore) reconstructHistory(ctx context.Context, version ulid.ULID,
 	return nil
 }
 
-// checkLeftEvents holds a manifest whose FINISH event is gone to the run's other FINISH events. One
-// that ended the run as the manifest says may be of an attempt that lost. One that did not may be the
-// event that ended the run, which the manifest then misnames, so nobody can tell which is right.
+// checkRemains holds a manifest that a history is about to be made from to what else is left of the run.
+func (s *objectStore) checkRemains(ctx context.Context, version ulid.ULID, manifest *fsmv1.RunManifest) error {
+	if err := s.checkResourceEntry(ctx, version, manifest); err != nil {
+		return err
+	}
+	return s.checkLeftEvents(ctx, version, manifest)
+}
+
+// checkResourceEntry holds a finished run's manifest to the entry its FINISH wrote for its resource
+// before the flip, and which is for good: with no event left, it is what else tells the run's type.
+func (s *objectStore) checkResourceEntry(ctx context.Context, version ulid.ULID, manifest *fsmv1.RunManifest) error {
+	key := s.runEntryKey(manifest.GetResourceType(), manifest.GetResourceId(), manifest.GetAction(), version)
+	_, _, err := s.getObject(ctx, key)
+	if errors.Is(err, errKeyAbsent) {
+		return fmt.Errorf("%w: finished run %s has no entry %s", errRecordMismatch, version, key)
+	}
+	return err
+}
+
+// checkLeftEvents holds a manifest whose FINISH event is gone to every other event of the run that
+// tells an end: a FINISH, or the CANCEL of a halted transition. One that tells another end than the
+// manifest may be of an attempt that lost, or of the one that ended the run, which the manifest then
+// misnames. Nothing left tells which: a COMPLETE of the same transition can be a fenced owner's as well
+// as the CANCEL can. So none is discounted, and the run is kept.
 func (s *objectStore) checkLeftEvents(ctx context.Context, version ulid.ULID, manifest *fsmv1.RunManifest) error {
 	events, err := s.listRunEvents(ctx, manifest.GetResourceId(), manifest.GetAction(), version)
 	if err != nil {
 		return fmt.Errorf("read what is left of the events of %s: %w", version, err)
 	}
 	for _, event := range events {
-		if event.GetType() != fsmv1.EventType_EVENT_TYPE_FINISH {
-			continue
-		}
-		if err := checkFinishOf(manifest, event); err != nil {
-			return fmt.Errorf("the finish event of %s is gone and another is left: %w", version, err)
+		switch event.GetType() {
+		case fsmv1.EventType_EVENT_TYPE_FINISH:
+			if err := checkFinishOf(manifest, event); err != nil {
+				return fmt.Errorf("the finish event of %s is gone and another is left: %w", version, err)
+			}
+		case fsmv1.EventType_EVENT_TYPE_CANCEL:
+			if !haltedAs(event, manifest) {
+				return fmt.Errorf("%w: the finish event of %s is gone and a cancel event of %q records another outcome", errRecordMismatch, version, event.GetState())
+			}
 		}
 	}
 	return nil
+}
+
+// haltedAs reports whether a CANCEL event records the outcome the manifest does. A run resumed between
+// the two finished with the kind a resume rebuilds, which is not a HANDOFF's.
+func haltedAs(halt *fsmv1.StateEvent, m *fsmv1.RunManifest) bool {
+	resumed := outcomeKind(outcomeError(halt.GetHaltKind(), halt.GetError()))
+	return halt.GetError() == m.GetError() &&
+		halt.GetErrorState() == m.GetErrorState() &&
+		(halt.GetHaltKind() == m.GetHaltKind() || resumed == m.GetHaltKind())
 }
 
 // reconstructedFinish is a finished run's FINISH event as far as its manifest tells it. Retries,

@@ -93,6 +93,6 @@ These rules were written from the guards, and not from defects found in this rep
 
 ## Keeping it in step
 
-**Compared with the Go code at `1ca711a183abe2338c78128fdd0016170f17e911`** (23 December 2026, storage generation
+**Compared with the Go code at `9080844393c721b68186232a6eca06f7943a5ae8`** (23 December 2026, storage generation
 1016). `StorageGeneration` in `fsm.tla` covers this model too. The rest of *Keeping it in step* in `README.md` holds
 here as well.
