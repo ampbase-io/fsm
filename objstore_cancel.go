@@ -116,6 +116,7 @@ func (s *objectStore) cancelOwnedRun(ctx context.Context, token fenceable, cause
 	case err != nil:
 		return err
 	}
+	s.heedOwner(manifest, acquisitionOf(token))
 	// A run that has started is the run loop's to cancel, through its context, so its finalizers
 	// run; once this node dispatches it, the sweep reaches it there. A terminal run has nothing left,
 	// and nothing else would end a lease on one that no goroutine here is running.

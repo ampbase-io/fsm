@@ -764,7 +764,7 @@ ordinary admission path, under three rules:
    it claims a queued run. Two change no roster between the read and the CAS: a cancel, which claims
    a run that has not started without a slot, and a claim whose own admission was meanwhile
    reclaimed as stale. So **once the entry may be on the roster, the holder reads its own node
-   record, and gives the entry back if it was fenced**, as whoever takes or cancels its run has to do
+   record, and if it was fenced gives the entry back and ends its registration** (E.1), as whoever takes or cancels its run has to do
    first. A holder fenced only after that read, or that could not read its record, is a holder that
    has lost its lease and does not know yet: its entry goes when it has learned so and the run has
    returned, or once stale.
