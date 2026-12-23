@@ -61,7 +61,7 @@ configurations of its own:
 | Configuration | Transitions | Repeated | Lease epochs | Unanswered writes | Also | Distinct states | Time, 4 cores |
 |---|---|---|---|---|---|---|---|
 | `resume-recorded` | 2 | the second, twice | 3 | 2 | | 395,597 | 10 s |
-| `resume-refused` | 2 | the second, twice | 3 | 1 | storage refuses the COMPLETE of the first for good | 3,789 | 1 s |
+| `resume-refused` | 2 | the second, twice | 3 | 1 | storage refuses the COMPLETE of the first for good | 3,947 | 1 s |
 
 **The rule does what it is for, within those bounds.** Everything in the table above holds with it, and so do three more:
 
@@ -72,8 +72,9 @@ configurations of its own:
 | `OneRunAgain` | An execution runs again at most one body that an earlier one had run, or one iteration |
 
 An append is sent again under the same key, and does nothing if the manifest names its event already. A cancel waits
-for the record. An event that storage refuses for good has the run given back, or a CANCEL recorded in its place if the
-run is canceled. The next owner comes to the same transition and the same refusal: nothing in the rule ends that.
+for the record. When storage refuses a COMPLETE for good, a CANCEL is recorded in its place, and the run ends with that.
+If the CANCEL is refused too, the run is given back with no FINISH. The next owner then comes to the same transition and
+the same refusal: nothing in the rule ends that.
 **`events/` may still hold a COMPLETE twice.**
 
 When the rule is merged, `UntilRecorded` becomes what the code does, `unconfirmed-complete` goes, and the section above

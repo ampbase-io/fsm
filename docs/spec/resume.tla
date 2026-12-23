@@ -247,21 +247,23 @@ CancelWaits(e) ==
     /\ exec' = [exec EXCEPT ![e].at = "finalizers", ![e].halt = [t |-> exec[e].place.t, by |-> e]]
     /\ UNCHANGED <<manifest, events, flying, unanswered, applied, dropped, ran, wrong>>
 
-(* #143: storage refuses the event for good. The run is given back with no FINISH, or its CANCEL is recorded in
-   place of the COMPLETE if it is canceled. *)
-GiveUp(e) ==
-    /\ exec[e].at = "event"
-    /\ Refused(e)
-    /\ manifest' = IF Ours(e) THEN [manifest EXCEPT !.owner = 0, !.writes = @ + 1] ELSE manifest
-    /\ At(e, "stopped")
-    /\ UNCHANGED <<events, flying, unanswered, applied, dropped, ran, wrong>>
-
+(* #143: storage refuses the COMPLETE for good. The run halts there, and a CANCEL is recorded in place of the
+   COMPLETE (haltOnRefusal). *)
 CancelInstead(e) ==
-    /\ Halts
     /\ exec[e].at = "event"
     /\ Refused(e)
     /\ exec' = [exec EXCEPT ![e].halt = [t |-> exec[e].place.t, by |-> e]]
     /\ UNCHANGED <<manifest, events, flying, unanswered, applied, dropped, ran, wrong>>
+
+(* The CANCEL is refused too. The run is given back with no FINISH (giveUp). *)
+GiveUp(e) ==
+    /\ UntilRecorded
+    /\ exec[e].at = "event"
+    /\ exec[e].place.t \in TooLarge
+    /\ exec[e].halt # None
+    /\ manifest' = IF Ours(e) THEN [manifest EXCEPT !.owner = 0, !.writes = @ + 1] ELSE manifest
+    /\ At(e, "stopped")
+    /\ UNCHANGED <<events, flying, unanswered, applied, dropped, ran, wrong>>
 
 -----------------------------------------------------------------------------
 (* FINISH: the finisher runs the finalizers, and then appendFinish. *)
