@@ -1,6 +1,7 @@
 package fsm
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -140,6 +141,8 @@ type Manager struct {
 	// there and cannot stand in for queues.
 	runners map[string]*queuedRunner
 
+	drainTimeout time.Duration
+
 	done chan struct{}
 
 	// claimNudge pulls a claim pass forward after an opaque Start persists an unowned run, so the
@@ -195,6 +198,12 @@ type Config struct {
 	// value is the maximum number of FSMs that can run concurrently.
 	Queues map[string]int
 
+	// DrainTimeout is how long a queued run may take to return once it is stopped, by a shutdown or
+	// a lost lease, before it is reported: at Error, and in fsm.run.overruns and
+	// fsm.run.overrunning. Nothing else happens to the run. On the object storage backend its queue
+	// may have admitted another run in its place by then. Defaults to 10 seconds.
+	DrainTimeout time.Duration
+
 	// NodeID uniquely identifies this node in the object storage backend's run leases, for
 	// fencing and observability. It is an identity, never a network address; no component
 	// needs a routable address for any other. No two live processes may share one: the later to
@@ -234,6 +243,9 @@ func New(cfg Config) (*Manager, error) {
 	if cfg.DBPath != "" && cfg.ObjectStorage != nil {
 		return nil, errors.New("DBPath and ObjectStorage are mutually exclusive; set exactly one")
 	}
+	if cfg.DrainTimeout < 0 {
+		return nil, fmt.Errorf("DrainTimeout must not be negative, got %s", cfg.DrainTimeout)
+	}
 
 	tracer := otel.GetTracerProvider().Tracer(instrumentationName,
 		trace.WithInstrumentationVersion(instrumentationVersion),
@@ -255,18 +267,19 @@ func New(cfg Config) (*Manager, error) {
 	done := make(chan struct{})
 
 	man := &Manager{
-		logger:      cfg.Logger.With("sys", "fsm"),
-		tracer:      tracer,
-		instruments: instruments,
-		orderedIDs:  newOrderedIDs(ulid.Now),
-		store:       store,
-		bus:         busOrNoop(cfg.EventBus),
-		fsms:        map[fsmKey]*fsm{},
-		runners:     make(map[string]*queuedRunner, len(cfg.Queues)),
-		queues:      cfg.Queues,
-		done:        done,
-		claimNudge:  make(chan struct{}, 1),
-		running:     map[ulid.ULID]runHandle{},
+		logger:       cfg.Logger.With("sys", "fsm"),
+		tracer:       tracer,
+		instruments:  instruments,
+		orderedIDs:   newOrderedIDs(ulid.Now),
+		store:        store,
+		bus:          busOrNoop(cfg.EventBus),
+		fsms:         map[fsmKey]*fsm{},
+		runners:      make(map[string]*queuedRunner, len(cfg.Queues)),
+		queues:       cfg.Queues,
+		drainTimeout: cmp.Or(cfg.DrainTimeout, defaultDrainTimeout),
+		done:         done,
+		claimNudge:   make(chan struct{}, 1),
+		running:      map[ulid.ULID]runHandle{},
 	}
 
 	// A store that coordinates run ownership via leases runs the background coordinate loop and

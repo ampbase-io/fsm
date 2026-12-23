@@ -368,6 +368,16 @@ version, err := start(ctx, orgID, req, fsm.WithExclusiveQueue("tofu"))
   exclusive, as passing the plain option alone would. An empty queue name starts the run on the
   default runner, where it holds its resource as any unqueued run does.
 
+**A queued run has to return when it is stopped.** A shutdown and a lost lease end its context, and one
+that has not returned `Config.DrainTimeout` later (10 seconds by default) is reported: an Error line, once,
+with the run, its queue and what stopped it; `fsm.run.overruns`, which counts such runs; and
+`fsm.run.overrunning`, how many of them have still not returned. Alert on the last. On the object storage
+backend the queue may by then have admitted another run in the place of one that lost its lease, so more
+handlers execute than its capacity. The report changes nothing: the run is not ended, and neither is the
+process. An operator's cancel does not start the clock, since finalizers go on after one. A process that
+exits before `DrainTimeout` is over reports nothing, so give `Shutdown` more than that to see it. A run
+with no queue, or whose delay or run-after lets it skip its queue, is not reported.
+
 To hold the resource however a run is started, declare it on the FSM instead of at each call site:
 
 ```go
@@ -424,6 +434,8 @@ come from the global tracer provider.
 | `fsm.run.duration` (s) | histogram | same |
 | `fsm.transition.completed` | counter | `fsm.action`, `fsm.state`, `fsm.resource`, `fsm.status` |
 | `fsm.transition.duration` (s) | histogram | same |
+| `fsm.run.overruns` | counter | `fsm.action`, `fsm.queue` |
+| `fsm.run.overrunning` | up-down counter | `fsm.action`, `fsm.queue` |
 | `fsm.object_storage.operation.duration` (s) | histogram | `fsm.storage.op`, `fsm.storage.outcome` |
 | `fsm.object_storage.cas.retries` | counter | `fsm.cas.kind` |
 | `fsm.object_storage.violations` | counter | `fsm.violation` (`ownership`, `lock`, `resource_entry`, `key`, `run_record`, `node_liveness`, `epoch_counter`) |

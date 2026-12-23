@@ -569,6 +569,7 @@ func (m *Manager) resumeOne[R, W any](f *fsm) func(ctx context.Context, resource
 			iterations:      resource.iterations,
 			signals:         f.signals,
 			consumedSignals: resource.consumedSignals,
+			admitted:        admissionControlled(&startOpt),
 		})
 		return nil
 	}
@@ -760,7 +761,12 @@ func (m *Manager) start[R, W any](f *fsm) func(ctx context.Context, id string, r
 		// A caller may start another run with the same request, which holds the last one's response.
 		request.setResponse(nil)
 
-		run(ctx, request, m, r, &runInstance{initializers: f.initializers, transitions: transitions, signals: f.signals})
+		run(ctx, request, m, r, &runInstance{
+			initializers: f.initializers,
+			transitions:  transitions,
+			signals:      f.signals,
+			admitted:     admissionControlled(&startOpt),
+		})
 
 		return runVersion, nil
 	}
@@ -841,6 +847,9 @@ type runInstance struct {
 	// have already consumed, where the backend keeps them.
 	signals         map[string]AnySignal
 	consumedSignals []string
+
+	// admitted is whether the run executes in a slot of its queue (admissionControlled).
+	admitted bool
 }
 
 func run(ctx context.Context, request AnyRequest, m *Manager, r runner, ri *runInstance) {
@@ -927,6 +936,9 @@ func run(ctx context.Context, request AnyRequest, m *Manager, r runner, ri *runI
 		}
 		defer m.deregister(runVersion)
 		defer cleanup()
+		if ri.admitted {
+			defer m.watchDrain(runCtx, logger, run)()
+		}
 
 		m.loadSignals(ctx, runVersion, mb)
 		if err := m.beginRun(ctx, request); err != nil {

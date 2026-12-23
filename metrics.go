@@ -65,6 +65,8 @@ type instruments struct {
 	runDuration        metric.Float64Histogram
 	transitions        metric.Int64Counter
 	transitionDuration metric.Float64Histogram
+	overruns           metric.Int64Counter
+	overrunning        metric.Int64UpDownCounter
 
 	storageDuration metric.Float64Histogram
 	casRetries      metric.Int64Counter
@@ -102,11 +104,16 @@ func newInstruments(meter metric.Meter) (*instruments, error) {
 	unadmitted, err := meter.Int64Gauge("fsm.queue.unadmitted", metric.WithUnit("{run}"), metric.WithDescription("Runs this node executes without an entry on their queue's roster, over its capacity."))
 	errs = append(errs, err)
 
+	overrunning, err := meter.Int64UpDownCounter("fsm.run.overrunning", metric.WithUnit("{run}"), metric.WithDescription("Queued runs counted in fsm.run.overruns that have still not returned."))
+	errs = append(errs, err)
+
 	i := &instruments{
 		runs:               counter("fsm.run.completed", "{run}", "Runs that reached an outcome, by status."),
 		runDuration:        histogram("fsm.run.duration", "Time from a run's start to its outcome.", runBuckets),
 		transitions:        counter("fsm.transition.completed", "{transition}", "Transition attempts that reached an outcome, by status."),
 		transitionDuration: histogram("fsm.transition.duration", "Time from a transition's first attempt to its outcome.", runBuckets),
+		overruns:           counter("fsm.run.overruns", "{run}", "Queued runs that had not returned DrainTimeout after they were stopped."),
+		overrunning:        overrunning,
 		storageDuration:    histogram("fsm.object_storage.operation.duration", "Latency of object storage operations, by op and outcome.", storageBuckets),
 		casRetries:         counter("fsm.object_storage.cas.retries", "{retry}", "Object storage compare-and-swap retries, by kind."),
 		leaseRenewals:      counter("fsm.lease.renewals", "{renewal}", "Lease renewal outcomes, by result."),
@@ -177,6 +184,20 @@ func (i *instruments) observeTransition(ctx context.Context, run Run, status str
 	))
 	i.transitions.Add(ctx, 1, set)
 	i.transitionDuration.Record(ctx, time.Since(start).Seconds(), set)
+}
+
+// runOverran records a stopped run that is late to return, and overrunReturned that it has.
+func (i *instruments) runOverran(ctx context.Context, run Run) {
+	i.overruns.Add(ctx, 1, overrunAttrs(run))
+	i.overrunning.Add(ctx, 1, overrunAttrs(run))
+}
+
+func (i *instruments) overrunReturned(ctx context.Context, run Run) {
+	i.overrunning.Add(ctx, -1, overrunAttrs(run))
+}
+
+func overrunAttrs(run Run) metric.MeasurementOption {
+	return metric.WithAttributes(attrAction.String(run.Action), attrQueue.String(run.Queue))
 }
 
 // observeStorage records one object operation's latency under its classified outcome. Called at

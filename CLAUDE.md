@@ -333,6 +333,9 @@ backend's distributed-execution design is the active work.
   lost lease does, in `retry`, `canceller` and `execute`: no retry, no outcome, no run metric. On
   the object backend the losing FINISH also gives up its lease and roster entry (`endSettled`,
   objstore_lease.go).
+- `drain.go` — `watchDrain`: a run in a queue's slot (`runInstance.admitted`) that has not returned
+  `Config.DrainTimeout` after `runCtx` ended is reported once. It follows `runCtx`, never `ctx`: an operator's
+  cancel ends only the latter, and finalizers go on after one. It only reports.
 - `repeat.go` — `RepeatWhile`: a repeated transition's predicate is a gate inside retry and
   outside the caller's interceptors; the run loop iterates it (`iterate`), each
   iteration's COMPLETE carries `iterations_completed`, a RepeatDone records a COMPLETE with zero
