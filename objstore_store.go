@@ -1719,7 +1719,7 @@ func (s *objectStore) terminalHistory(ctx context.Context, runVersion ulid.ULID)
 
 	finishEvent, err := s.finishEventFromManifest(ctx, manifest)
 	switch {
-	case errors.Is(err, errKeyAbsent):
+	case errors.Is(err, ErrFsmNotFound):
 		return nil, fmt.Errorf("%w: run %s has neither a history record nor its finish event", ErrHistoryUnavailable, runVersion)
 	case err != nil:
 		return nil, err

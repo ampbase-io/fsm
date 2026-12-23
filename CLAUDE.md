@@ -154,7 +154,7 @@ backend's distributed-execution design is the active work.
   `errRecordMismatch`, which
   leaves the run whole, is counted (`violationRecord`) and is never written over, nor served by `History` or `RunResult`. Read a
   record only through these. A missing record is written from the manifest and the FINISH event it names;
-  only when storage answers `NoSuchKey` for that event (`errKeyAbsent`, which no other 404 is) is it
+  only when storage answers `NoSuchKey` for that event (`ErrFsmNotFound` from `getObject`, which no other 404 is, for any key) is it
   built from the manifest alone, marked `reconstructed` (`reconstructHistory`), and it never replaces
   a record. Until the pass gets there `History` answers `ErrHistoryUnavailable`, never not-found. The
   manifest is held first to the run's resource entry (`checkResourceEntry`) and to every FINISH and CANCEL event left of the run (`checkLeftEvents`): one that tells another
