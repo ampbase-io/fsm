@@ -365,8 +365,9 @@ drain time of 10 s does not cover it, and one that did would keep every crashed 
 minute.
 
 So the `Start` has to end sooner, and `DrainTimeout` need not count it: **a `Start` under way ends when
-the registration it captured ends.** Its run would be owned by a dead registration in any case. The
-registration carries a context that `loseRegistration` ends, and the writes and their settling run under
+the registration it captured ends.** An owned one's run would belong to a dead registration in any case;
+a queued one's would not, and loses a START that might have gone through. It has to note the registration
+as well, which today only an owned one does. The registration carries a context that `loseRegistration` ends, and the writes and their settling run under
 it. The caller gets an error it already knows: `StartUnknownError` if the manifest's create was sent, else
 the one that says the resource may stay locked, which the claim scan aborts after two `L`. A lease lost
 alone does not end a `Start`: the node is alive, and F keeps the slot until the handler returns.
