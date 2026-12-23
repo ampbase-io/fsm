@@ -203,11 +203,28 @@ var defects = []defect{
 	},
 	{
 		id: "R14", from: "#110", what: "a run whose lease is lost during a re-admission gives its slot away while it executes",
-		waits: "#110",
+		edits: []edit{{
+			file: "objstore_queue.go",
+			old:  `		if s.executing(token) {`,
+			new:  `		if s.holds(token) {`,
+		}},
+		caught: []witness{
+			{"TestReadmissionMeetsLostLease/before_the_write_lands", "while the run may still be executing, want its entry"},
+			{"TestReadmissionMeetsLostLease/once_it_has_landed", "while the run may still be executing, want its entry"},
+		},
 	},
 	{
 		id: "R15", from: "#110", what: "an admission given up on lands on a roster that has returned to the same bytes",
-		waits: "#110",
+		edits: []edit{{
+			file: "objstore_queue.go",
+			old:  "		queue.Revision++\n",
+			new:  "",
+		}},
+		caught: []witness{
+			{"TestLateAdmissionMeetsADrainedQueue/the_body's_MD5", "the finished run is on the roster"},
+			{"TestLateAdmissionCannotLand/run_by_a_peer_meanwhile/content=true", "want it refused"},
+			{"TestRosterNeverRepeats", "the drained roster is"},
+		},
 	},
 	{
 		id: "R16", from: "#97", what: "BoltDB: archiving a run deletes the events of one whose id holds the separator",

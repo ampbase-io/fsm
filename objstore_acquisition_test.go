@@ -79,11 +79,14 @@ func TestStaleLeaseCleanup(t *testing.T) {
 	}
 	old := claim()
 	releaseAll(t.Context(), s)
+	if err := s.renewAdmissions(t.Context(), "q", []*acquisition{old}); err != nil {
+		t.Fatal(err)
+	}
+	s.readmit(t.Context(), "q", old)
 	q, _, err := s.getQueue(t.Context(), "q")
 	if err != nil {
 		t.Fatal(err)
 	}
-	s.refreshOwnedJobs(q, []*acquisition{old})
 	if findJob(q, run.StartVersion) != nil {
 		t.Error("old heartbeat resurrected the released admission")
 	}

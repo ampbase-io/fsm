@@ -18,13 +18,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ampbase-io/fsm/fsmtest/fake"
+
 	"github.com/aws/aws-sdk-go-v2/aws"
 	awshttp "github.com/aws/aws-sdk-go-v2/aws/transport/http"
 	awsconfig "github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/oklog/ulid/v2"
-
-	"github.com/ampbase-io/fsm/fsmtest/fake"
 )
 
 // answersBucketEnv names the real bucket TestBucketAnswers asks, reached through the AWS SDK's
@@ -151,7 +151,16 @@ func newInterview(t *testing.T, client *s3.Client, bucket string) *interview {
 			wire.next, o.HTTPClient = o.HTTPClient, wire
 		}),
 	}
-	t.Cleanup(i.sweep)
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		defer cancel()
+		deleted, err := i.sweep(ctx)
+		if err != nil {
+			t.Errorf("cleaning up after %d deletes: %v", deleted, err)
+			return
+		}
+		t.Logf("deleted %d objects; a listing of %s is empty", deleted, i.prefix)
+	})
 	return i
 }
 
@@ -259,6 +268,7 @@ func (i *interview) missing(round int) {
 	never, deleted := fmt.Sprintf("never-%s-%d", i.routing, round), fmt.Sprintf("deleted-%s-%d", i.routing, round)
 	held := i.mustPut(deleted, []byte("held"))
 	i.ask("DELETE If-Match, its etag", i.delete(deleted, &held), "204", "200")
+	i.left("GET after a DELETE If-Match, its etag", deleted, nil, "")
 
 	for _, object := range []struct{ kind, name, etag string }{
 		{"never written", never, neverWritten},
@@ -270,21 +280,35 @@ func (i *interview) missing(round int) {
 		i.ask("HEAD, "+object.kind, err) // the backend sends none
 		_, err = i.put(object.name, []byte("new"), onlyIf(object.etag))
 		i.ask("PUT If-Match, "+object.kind, err, "404", "412")
+		i.stillAbsent("a refused PUT If-Match, "+object.kind, object.name)
 		i.ask("DELETE If-Match, "+object.kind, i.delete(object.name, &object.etag), "204", "404", "412")
 		i.ask("DELETE, "+object.kind, i.delete(object.name, nil), "204")
 	}
 }
 
-// refused asks for conditional writes an existing object has to refuse.
+// stillAbsent asks whether a write that was refused left nothing behind all the same.
+func (i *interview) stillAbsent(after, name string) {
+	i.t.Helper()
+	_, err := i.client.GetObject(i.t.Context(), &s3.GetObjectInput{Bucket: &i.bucket, Key: i.key(name)}, i.opts...)
+	i.ask("GET after "+after, err, "404 NoSuchKey")
+}
+
+// refused asks for conditional writes an existing object has to refuse, and reads it after each: an
+// answer that says refused does not say the object is as it was.
 func (i *interview) refused(round int) {
 	name := fmt.Sprintf("existing-%s-%d", i.routing, round)
-	_, err := i.put(name, []byte("first"), onlyIfAbsent)
+	first := []byte("first")
+	etag, err := i.put(name, first, onlyIfAbsent)
 	i.ask("PUT If-None-Match: *, never written", err, "200")
+	i.left("GET after a PUT If-None-Match, never written", name, first, etag)
 	_, err = i.put(name, []byte("second"), onlyIfAbsent)
 	i.ask("PUT If-None-Match: *, existing", err, "412")
+	i.readBack("after a refused PUT If-None-Match", name, first, etag)
 	_, err = i.put(name, []byte("second"), onlyIf(neverWritten))
 	i.ask("PUT If-Match, existing, another etag", err, "412")
+	i.readBack("after a refused PUT If-Match", name, first, etag)
 	i.ask("DELETE If-Match, existing, another etag", i.delete(name, aws.String(neverWritten)), "412")
+	i.readBack("after a refused DELETE If-Match", name, first, etag)
 	_, err = i.client.HeadObject(i.t.Context(), &s3.HeadObjectInput{Bucket: &i.bucket, Key: i.key(name)}, i.opts...)
 	i.ask("HEAD, existing", err) // the backend sends none
 }
@@ -414,7 +438,8 @@ func (i *interview) derived(what string, body []byte, etag string) {
 // rewritten asks whether an ETag comes back with the bytes it was given for: after an overwrite
 // with the same ones, after others in between, and after a delete. And whether a condition on the
 // ETag then holds, for a request that read the object before all of that. The backend may rest on
-// neither, so nothing is wanted: only the recording says what the answers are.
+// neither, so nothing is wanted: only the recording says what the answers are. What is wanted is that
+// the object is then as the answer says.
 func (i *interview) rewritten(round int) {
 	name := fmt.Sprintf("rewritten-%s-%d", i.routing, round)
 	first := i.mustPut(name, []byte("same"))
@@ -428,68 +453,111 @@ func (i *interview) rewritten(round int) {
 	compare("over themselves")
 	i.mustPut(name, []byte("other"))
 	compare("after others")
-	_, err := i.put(name, []byte("same"), onlyIf(first))
+	late := []byte("late")
+	etag, err := i.put(name, late, onlyIf(first))
 	i.ask("PUT If-Match, its bytes back after others", err)
+	if err != nil {
+		late, etag = []byte("same"), first
+	}
+	i.left("GET after a PUT If-Match, its bytes back after others", name, late, etag)
 	if err := i.delete(name, nil); err != nil {
 		i.t.Errorf("failed to delete %s: %v", name, err)
 	}
 	compare("after a delete")
-	i.ask("DELETE If-Match, its bytes back after a delete", i.delete(name, &first))
+	err = i.delete(name, &first)
+	i.ask("DELETE If-Match, its bytes back after a delete", err)
+	var kept []byte
+	if err != nil {
+		kept = []byte("same")
+	}
+	i.left("GET after a DELETE If-Match, its bytes back after a delete", name, kept, first)
+}
+
+// racer is one request of a race. A put writes a body of its own, so what the object holds afterwards
+// says whose it is.
+type racer struct {
+	body []byte // nil for a delete
+	etag string // of what it wrote, if it was accepted
+	err  error
 }
 
 // races has many requests contend for one object under one condition, of which storage may accept
 // exactly one: that is what makes a lock, a claim and a FINISH exclusive.
 func (i *interview) races(round int) {
-	create := func(name string, n int, _ string) error {
-		_, err := i.put(name, fmt.Appendf(nil, "racer %d", n), onlyIfAbsent)
-		return err
-	}
-	swap := func(name string, n int, etag string) error {
-		_, err := i.put(name, fmt.Appendf(nil, "racer %d", n), onlyIf(etag))
-		return err
-	}
-	remove := func(name string, _ int, etag string) error { return i.delete(name, &etag) }
+	create := func(name string, r *racer, _ string) { r.etag, r.err = i.put(name, r.body, onlyIfAbsent) }
+	swap := func(name string, r *racer, etag string) { r.etag, r.err = i.put(name, r.body, onlyIf(etag)) }
+	remove := func(name string, r *racer, etag string) { r.body, r.err = nil, i.delete(name, &etag) }
 
 	for _, race := range []struct {
 		kind     string
-		contends []func(name string, n int, etag string) error
+		contends []func(name string, r *racer, etag string)
 		exists   bool
 	}{
-		{kind: "creates", contends: []func(string, int, string) error{create}},
-		{kind: "swaps", contends: []func(string, int, string) error{swap}, exists: true},
-		{kind: "swaps and deletes", contends: []func(string, int, string) error{swap, remove}, exists: true},
+		{kind: "creates", contends: []func(string, *racer, string){create}},
+		{kind: "swaps", contends: []func(string, *racer, string){swap}, exists: true},
+		{kind: "swaps and deletes", contends: []func(string, *racer, string){swap, remove}, exists: true},
 	} {
 		name, etag := fmt.Sprintf("race-%s-%s-%d", race.kind, i.routing, round), ""
 		if race.exists {
 			etag = i.mustPut(name, []byte("contended"))
 		}
-		errs := make([]error, answersRacers)
-		var racers sync.WaitGroup
-		for n := range errs {
-			racers.Go(func() { errs[n] = race.contends[n%len(race.contends)](name, n, etag) })
+		racers := make([]racer, answersRacers)
+		var running sync.WaitGroup
+		for n := range racers {
+			racers[n].body = fmt.Appendf(nil, "racer %d", n)
+			running.Go(func() { race.contends[n%len(race.contends)](name, &racers[n], etag) })
 		}
-		racers.Wait()
-		i.raced(fmt.Sprintf("%d %s at once", answersRacers, race.kind), errs)
+		running.Wait()
+		i.raced(fmt.Sprintf("%d %s at once", answersRacers, race.kind), name, racers)
 	}
 }
 
-// raced notes how a race ended. Which refusal a loser gets depends on the order storage took them
-// in, so they count as one answer: 412, 409, or 404 once a delete won.
-func (i *interview) raced(question string, errs []error) {
+// raced notes how a race ended: how many requests were accepted, and whether the object is as the one
+// winner left it. The second is asked of the object, because a request that was refused may have
+// changed it all the same. Which refusal a loser gets depends on the order storage took them in, so
+// they count as one answer: 412, 409, or 404 once a delete won.
+func (i *interview) raced(question, name string, racers []racer) {
 	i.t.Helper()
-	won := 0
-	for _, err := range errs {
+	var won []racer
+	for _, r := range racers {
 		switch {
-		case err == nil:
-			won++
-		case isPreconditionFailed(err), isConditionalConflict(err), isNotFound(err):
+		case r.err == nil:
+			won = append(won, r)
+		case isPreconditionFailed(r.err), isConditionalConflict(r.err), isNotFound(r.err):
 		default:
-			i.t.Errorf("%s: %v", question, err)
+			i.t.Errorf("%s: %v", question, r.err)
 		}
 	}
-	i.note(question, fmt.Sprintf("%d accepted", won))
-	if won != 1 {
-		i.t.Errorf("%s: %d accepted, want one", question, won)
+	i.note(question, fmt.Sprintf("%d accepted", len(won)))
+	if len(won) != 1 {
+		i.t.Errorf("%s: %d accepted, want one", question, len(won))
+		return
+	}
+	i.left("GET after "+question, name, won[0].body, won[0].etag)
+}
+
+// left asks whether an object is as an accepted write left it: these bytes under this ETag, or, with no
+// body, gone. The read is leader-routed however the writes were sent, as it is the state they left that
+// is asked for and not what an unrouted read may answer.
+func (i *interview) left(question, name string, body []byte, etag string) {
+	i.t.Helper()
+	out, err := i.client.GetObject(i.t.Context(), &s3.GetObjectInput{Bucket: &i.bucket, Key: i.key(name)}, leaderRouted)
+	wire := i.wire.answer()
+	got := "as the accepted write left it"
+	switch {
+	case body == nil && wire.String() == "404 NoSuchKey":
+	case body == nil:
+		got = "still there after an accepted delete: " + wire.String()
+	case err != nil:
+		got = wire.String()
+	case !bytes.Equal(wire.body, body):
+		got = "another write's body"
+	case aws.ToString(out.ETag) != etag:
+		got = "the accepted write's body, under another etag"
+	}
+	i.note(question, got)
+	if got != "as the accepted write left it" {
+		i.t.Errorf("%s (%s): %s", question, i.routing, got)
 	}
 }
 
@@ -562,34 +630,45 @@ func (i *interview) report() {
 	}
 }
 
-// sweep deletes every object under the interview's own prefix, and shows it is empty.
-func (i *interview) sweep() {
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
-	defer cancel()
-	deleted := 0
+// sweep deletes every object under the interview's own prefix and returns how many. An error says
+// what may be left, or what the listing had no business holding.
+//
+// The bucket's own answer says what to delete, and what the bucket answers is what is being asked. So
+// a key outside the prefix, which a listing of it must not hold, is never deleted: it is reported,
+// and is somebody else's object.
+func (i *interview) sweep(ctx context.Context) (deleted int, err error) {
+	foreign := map[string]error{}
+	var failed error
 	for range 3 {
-		pages := s3.NewListObjectsV2Paginator(i.client, &s3.ListObjectsV2Input{Bucket: &i.bucket, Prefix: &i.prefix})
+		failed = nil
 		found := 0
+		pages := s3.NewListObjectsV2Paginator(i.client, &s3.ListObjectsV2Input{Bucket: &i.bucket, Prefix: &i.prefix})
 		for pages.HasMorePages() {
 			page, err := pages.NextPage(ctx, leaderRouted)
 			if err != nil {
-				i.t.Errorf("failed to list %s: %v", i.prefix, err)
-				return
+				failed = errors.Join(failed, fmt.Errorf("failed to list %s: %w", i.prefix, err))
+				break
 			}
 			for _, object := range page.Contents {
-				found++
-				if _, err := i.client.DeleteObject(ctx, &s3.DeleteObjectInput{Bucket: &i.bucket, Key: object.Key}, leaderRouted); err != nil {
-					i.t.Errorf("failed to delete %s: %v", aws.ToString(object.Key), err)
+				key := aws.ToString(object.Key)
+				if !strings.HasPrefix(key, i.prefix) {
+					foreign[key] = fmt.Errorf("a listing of %s holds %q, which is not this run's: it was not deleted", i.prefix, key)
+					continue
 				}
+				found++
+				if _, err := i.client.DeleteObject(ctx, &s3.DeleteObjectInput{Bucket: &i.bucket, Key: &key}, leaderRouted); err != nil {
+					failed = errors.Join(failed, fmt.Errorf("failed to delete %s: %w", key, err))
+					continue
+				}
+				deleted++
 			}
 		}
 		if found == 0 {
-			i.t.Logf("deleted %d objects; a listing of %s is empty", deleted, i.prefix)
-			return
+			return deleted, errors.Join(append(slices.Collect(maps.Values(foreign)), failed)...)
 		}
-		deleted += found
 	}
-	i.t.Errorf("objects are still listed under %s", i.prefix)
+	failed = errors.Join(failed, fmt.Errorf("objects are still listed under %s", i.prefix))
+	return deleted, errors.Join(append(slices.Collect(maps.Values(foreign)), failed)...)
 }
 
 // holdTo fails the test for every question whose answers are not the ones recorded.
@@ -669,5 +748,62 @@ func TestBucketAnswers(t *testing.T) {
 		t.Log("the recording is left as it was")
 	default:
 		writeRecording(t, i.recorded)
+	}
+}
+
+// strayListing adds a key to every listing that passes through it.
+type strayListing struct {
+	next s3.HTTPClient
+	key  string
+}
+
+func (l strayListing) Do(req *http.Request) (*http.Response, error) {
+	resp, err := l.next.Do(req)
+	if err != nil || req.URL.Query().Get("list-type") != "2" {
+		return resp, err
+	}
+	body, err := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if err != nil {
+		return nil, err
+	}
+	const end = "</ListBucketResult>"
+	body = bytes.Replace(body, []byte(end), []byte("<Contents><Key>"+l.key+"</Key></Contents>"+end), 1)
+	resp.Body, resp.ContentLength = io.NopCloser(bytes.NewReader(body)), int64(len(body))
+	resp.Header.Del("Content-Length")
+	return resp, nil
+}
+
+// TestSweepDeletesOnlyItsOwn covers a bucket whose listing of the interview's prefix holds an object
+// from outside it: that object survives and is reported, and the interview's own are still deleted.
+func TestSweepDeletesOnlyItsOwn(t *testing.T) {
+	const prefix = "fsm-check/01/"
+	for _, stray := range []string{"fsm/runs/somebody", "fsm-check/02/somebody", "fsm-check/01"} {
+		t.Run(stray, func(t *testing.T) {
+			f := fake.NewS3(t)
+			i := &interview{t: t, bucket: f.Bucket(), prefix: prefix, client: s3.New(f.Client().Options(), func(o *s3.Options) {
+				o.HTTPClient = strayListing{next: o.HTTPClient, key: stray}
+			})}
+			for _, key := range []string{stray, prefix + "a", prefix + "b"} {
+				if _, err := f.Client().PutObject(t.Context(), &s3.PutObjectInput{Bucket: &i.bucket, Key: &key, Body: strings.NewReader(key), IfNoneMatch: aws.String("*")}); err != nil {
+					t.Fatalf("failed to write %s: %v", key, err)
+				}
+			}
+
+			deleted, err := i.sweep(t.Context())
+			if err == nil || !strings.Contains(err.Error(), fmt.Sprintf("%q", stray)) {
+				t.Errorf("the sweep reports %v, want an error that names %s", err, stray)
+			}
+			if deleted != 2 {
+				t.Errorf("the sweep deleted %d objects, want its own 2", deleted)
+			}
+			left, err := f.Client().ListObjectsV2(t.Context(), &s3.ListObjectsV2Input{Bucket: &i.bucket})
+			if err != nil {
+				t.Fatalf("failed to list what is left: %v", err)
+			}
+			if len(left.Contents) != 1 || aws.ToString(left.Contents[0].Key) != stray {
+				t.Errorf("%d objects are left, want only %s", len(left.Contents), stray)
+			}
+		})
 	}
 }

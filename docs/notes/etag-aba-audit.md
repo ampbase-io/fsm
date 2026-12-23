@@ -7,12 +7,13 @@ goes through every request of the object backend that carries `If-Match` and ask
 happen, and what it would do.
 
 **Read at** 02f6fc1 (#126, `claude/row-7-claim-scan-order-stacked`), which holds every open change to
-the backend, on 2026-12-22. Line numbers are of that commit.
+the backend, on 2026-12-22. Line numbers are of that commit. **#110 has since closed the exposure found here**,
+and what the note says of the roster was read again on `main` at 4c7b964.
 
-**Result.** One object is exposed: the **queue roster**. A finished run can be put back on it, and
-holds a slot for up to one lease timeout. The roster never goes over capacity by this. Manifests, node
-records and the epoch counter never hold the same bytes twice. A lock can, and deleting it is right
-each time.
+**Result.** One object was exposed, and is no longer: the **queue roster**. A finished run could be put back on
+it, and held a slot for up to one lease timeout. The roster never went over capacity by this. Since #110 every
+write of a roster raises its `revision`, so it never holds the same bytes twice. Neither do manifests, node
+records and the epoch counter. A lock can, and deleting it is right each time.
 
 ## What makes a site safe
 
@@ -33,7 +34,7 @@ is a **late write**: a request whose caller gave up, and which storage applies a
 
 | Site | Body | Can the bytes return? | Verdict |
 |---|---|---|---|
-| **Queue roster**, PUT, `casQueue` (`objstore_queue.go:78`) | Capacity, and one entry per admitted run: version, node, heartbeat, admission id | **Yes.** A drained queue is the same two bytes every time, and any roster returns when an entry is added and removed before the others are renewed | **Exposed**, for an admission. See below |
+| **Queue roster**, PUT, `casQueue` (`objstore_queue.go:78`) | Capacity, and one entry per admitted run: version, node, heartbeat, admission id. Since #110 a `revision` | **Not since #110**: every write raises the revision. Before, a drained queue was the same two bytes every time, and any roster returned when an entry was added and removed before the others were renewed | Was **exposed**, for an admission. See below |
 | **Manifest**, PUT, `casManifest` (`objstore_store.go:131`) | The run | No. See the next table | Safe |
 | **Compact record**, PUT over a finished manifest, `compactRun` (`objstore_archive.go:300`) | Identity, outcome, end event | No. A finished manifest is written once more, by this, and an archived one never. Two passes write the same record, and the second is refused | Safe |
 | **Node record**, PUT, `writeNode` (`objstore_node.go:97`): register, renew, fence | Epoch, expiry, fenced, registrant | Not across an epoch or a fencing: an epoch only grows, and `fenced` is never cleared within one. Between renewals only if the node's clock is set back and gives the same millisecond | Safe. A peer fences on the expiry it read. If those bytes are back, so is that expiry |
@@ -57,9 +58,9 @@ moves at least one of them forward and none back. `updated_at` is in seconds and
 The release's last case is the one that has to beat a late write, and it does so by changing the body.
 `TestLateClaimCannotLand` passes with MD5 ETags as well.
 
-## The exposed site
+## The site that was exposed
 
-**The interleaving**, on a queue of capacity 1:
+**The interleaving**, on a queue of capacity 1, before #110:
 
 1. The queue is empty. Node A reads the roster, and sends an admission of run R.
 2. The request is slow. A gives up on the claim, looks for its entry, finds none, and writes nothing.
@@ -67,14 +68,20 @@ The release's last case is the one that has to beat a late write, and it does so
    the ETag A read.
 4. Storage applies A's admission. **R, which has finished, is on the roster.**
 
-The next run on the queue is refused as over capacity until R's entry is stale: one lease timeout (30 s
-by default) after A sent it. Nobody removes it sooner, since only A's acquisition could, and it has
-ended. With an ETag for every write, step 4 is refused.
+The next run on the queue was refused as over capacity until R's entry was stale: one lease timeout (30 s by
+default) after A sent it. Nobody removed it sooner, since only A's acquisition could, and it had ended.
 
-`TestLateAdmissionMeetsADrainedQueue` (`objstore_etag_test.go`) does this with both kinds of ETag. It
-passes on `main` and at 02f6fc1. Its MD5 case **records the exposure rather than failing on it**, so
-that CI stays green: whoever fixes it turns `stranded` to false. With a value in the roster that never
-repeats, tried in a scratch copy, that is what the test then finds.
+**#110 has step 4 refused**, in the two parts that this note had suggested:
+
+1. `casQueue` raises `QueueFile.revision` on every write, so no roster repeats and no ETag comes back.
+2. A node that gives up on an admission writes the roster even when it does not find its entry
+   (`leaveQueue`). That refuses a late admission when nobody else has touched the roster in step 3, which was a
+   gap under any kind of ETag. Without the revision it would write the same bytes and refuse nothing.
+
+`TestLateAdmissionMeetsADrainedQueue` (`objstore_etag_test.go`) does the interleaving with both kinds of ETag,
+and expects the late admission refused under either. With the revision left out its MD5 case fails.
+`TestLateAdmissionCannotLand` and `TestRosterNeverRepeats` (`objstore_admission_test.go`), which came with #110,
+cover the second part and the revision by itself.
 
 The other three roster writes are safe:
 
@@ -85,18 +92,6 @@ The other three roster writes are safe:
 | Reclaim of stale entries | An entry with the same heartbeat is staler than it was |
 
 No late write takes the roster over capacity: it lands only on the roster its author counted.
-
-**A related gap that ETags do not cause.** If nobody touches the roster in step 3, A's late admission
-lands under any kind of ETag, and strands an entry for a run that is still pending. Tried on the
-default fake at 02f6fc1, and it does.
-
-**Suggested fix**, for the lane that owns the roster. Both parts are needed to close both gaps:
-
-1. Add a counter to `QueueFile` that every write raises, so that no roster repeats. This alone closes
-   the exposure above.
-2. Have a node that gives up on an admission and does not find its entry write the roster anyway. The
-   late write is then refused, as `clearOwner` already arranges for a claim. Without the counter this
-   does nothing: it would write the same bytes and leave the same ETag.
 
 ## Objects that carry no If-Match
 
@@ -121,7 +116,7 @@ server, because absence always looks the same. Whether each of those is harmless
   were rosters, 30 times, each a drained queue. A few manifests repeated too, all written by the tests
   themselves. Locks came back through creates, as the table says.
 
-That suite passing with MD5 ETags shows little on its own: no test before this one sent a late
+That suite passing with MD5 ETags shows little on its own: no test at that commit sent a late
 admission across a drained queue.
 
 **Not checked:** the late write on a real bucket, `cmd/storageprobe`, versions before 02f6fc1 other than

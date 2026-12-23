@@ -141,13 +141,44 @@ backend's distributed-execution design is the active work.
   completion time. Nothing writes one yet, and every reader accepts it: it is terminal, never
   reaped, `checkFence` answers it `errRunSettled` before looking for an owner, it is nobody's win to
   confirm (`reconcileFinish`), and what it leaves out is in history or nowhere.
+- `objstore_queue.go` — queue rosters. **An entry belongs to one admission**, an identity recorded
+  on the acquisition before the write that adds it; `owner_node` there is for operators, and nothing
+  matches on it. Admit, release and heartbeat each go by identity, so a late one never touches a
+  successor's entry, the same node's included. A heartbeat adds nothing: a held run whose entry is
+  gone is counted and asks for a new admission (`readmit`), within capacity, and executes without one
+  meanwhile. **Every write raises the roster's `revision`**, since an ETag may be a hash of the body:
+  a drained queue must not come back to the ETag an abandoned admission was sent under. And
+  **whoever gives an admission up, or finds it gone, writes the roster even with no entry to change**,
+  which has a write still on its way refused; only then is the identity forgotten. **What lets a
+  re-admission add an entry is asked on every attempt after the roster is read** (`admit`'s `may`,
+  `stillOurs`). That leaves a peer that takes the run with no roster write in between: a cancel, or a
+  claim whose admission was itself reclaimed as stale. Each has fenced this node, so **the node's own
+  record is read once the entry may be on the roster, and a fenced node gives it back** and ends its
+  registration (`checkRegistration`); one
+  fenced later leaves it as any lost lease does. An identity is recorded as its write is sent, and only for an
+  acquisition that has its slot (`recordAdmission`); it is an admission once its entry was seen on the
+  roster (`admitted`), which is what the gauge and the lost counter go by. What a roster read showed is recorded even if the
+  write after it fails (`renewAdmissions`, a refusal in `admit`, the depth); only the identity waits
+  for a write. `readmit` asks for the lease
+  again after its write; one gone by then leaves
+  the entry to the run's goroutine if that has yet to return. Every queue is renewed before any run is
+  admitted again. A lost lease keeps its entry until the run's goroutine returns (`leaveLost`). A
+  reclaim spares the entries of runs this node holds. The entries of a crashed process stand until
+  they are stale, for the same node id's next process too.
 - `objstore_node.go` — the node's registration: `register`, the renewal goroutine (`maintain`,
   apart from the coordination loop, which a claim pass can hold up), `fence`/`judge` for a peer's
   death, and `handOver` at Close. `registration` and `retired` live under `leaseMu` with the slots:
   `reserve` pins the current registration on the acquisition, and `loseRegistration` ends it and
   every claiming or held slot in one critical section, so a slot never outlives it and
   `installLease` needs no epoch check. It then signals `leasesLost`, whose own Manager goroutine
-  (`stopUnleased`) stops the runs. **A write storage did not answer is settled by reading the
+  (`stopUnleased`) stops the runs. **A registration ends for the whole node, through `endRegistration`,
+  never for one run alone**: it takes the registration the news is about, so late news leaves a
+  successor alone, and it tells a fenced node, which registers again, from a superseded one, which
+  retires. Only the node's own record says that a registration is over. A manifest or a roster entry
+  that names another holder of this node's run (`heedOwner`), or a later epoch of this node, is
+  evidence: it wakes the renewal (`renewSoon`), which asks the record, and nothing waits for that. A
+  re-admission reads the record itself (`checkRegistration`) and acts on it at once. In a test that
+  calls `maintain`, the renewal goroutine must be stopped (`driveRenewal`). **A write storage did not answer is settled by reading the
   record**: `(epoch, registrant)` says whether it is this process's. A claim's mutator sends no
   request (`errOwnerUnjudged` asks its caller to), and a pass reads each foreign owner once
   (`verdicts`). A claim that gives up on an unanswered write changes the manifest (`clearOwner`), so

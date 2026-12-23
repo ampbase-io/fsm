@@ -50,6 +50,42 @@
   "ETag, same bytes over themselves": [
     "the first one again"
   ],
+  "GET after 16 creates at once": [
+    "as the accepted write left it"
+  ],
+  "GET after 16 swaps and deletes at once": [
+    "as the accepted write left it"
+  ],
+  "GET after 16 swaps at once": [
+    "as the accepted write left it"
+  ],
+  "GET after a DELETE If-Match, its bytes back after a delete": [
+    "as the accepted write left it"
+  ],
+  "GET after a DELETE If-Match, its etag": [
+    "as the accepted write left it"
+  ],
+  "GET after a PUT If-Match, its bytes back after others": [
+    "as the accepted write left it"
+  ],
+  "GET after a PUT If-None-Match, never written": [
+    "as the accepted write left it"
+  ],
+  "GET after a refused DELETE If-Match": [
+    "what was written"
+  ],
+  "GET after a refused PUT If-Match": [
+    "what was written"
+  ],
+  "GET after a refused PUT If-Match, deleted": [
+    "404 NoSuchKey"
+  ],
+  "GET after a refused PUT If-Match, never written": [
+    "404 NoSuchKey"
+  ],
+  "GET after a refused PUT If-None-Match": [
+    "what was written"
+  ],
   "GET manifest, after an overwrite": [
     "what was written"
   ],
