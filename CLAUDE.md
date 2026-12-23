@@ -157,13 +157,14 @@ backend's distributed-execution design is the active work.
   only when storage answers `NoSuchKey` for that event (`errKeyAbsent`, which no other 404 is) is it
   built from the manifest alone, marked `reconstructed` (`reconstructHistory`), and it never replaces
   a record. Until the pass gets there `History` answers `ErrHistoryUnavailable`, never not-found. The
-  manifest is held first to every FINISH event left of the run (`checkLeftEvents`). A manifest field is either copied by `compactRecord` or listed as dropped in its test: a new one
+  manifest is held first to the run's resource entry (`checkResourceEntry`) and to the events left of the run that tell an end (`checkLeftEvents`). A manifest field is either copied by `compactRecord` or listed as dropped in its test: a new one
   takes a decision. Field 27, format 1's `completed_at`, is reserved: a format 1
   archive loop must find nothing due.
   **No permanent record is made from a manifest alone where another record can contradict it**: a
-  parent is held to the link or entry under it before a lost history is rebuilt (`checkParent`), and
-  the finisher records the run's own in history, never the manifest's (`checkRunParent`). A manifest that
-  lost its parent, of a run whose finisher crashed before its history, has nothing to contradict it. A test changes every field the archive keeps, by
+  parent is held to the run's lock, if it is still there (`checkLockLeft`), and to the link or entry under
+  it before a lost history is rebuilt (`checkParent`), and the finisher records the run's own parent and queue options in
+  history, never the manifest's (`checkRunParent`). A manifest that lost its parent, of a run whose lock
+  went and whose history was never written, has nothing to contradict it. A test changes every field the archive keeps, by
   descriptor, so a new manifest field is checked or listed there as not kept.
   A pass reports `fsm.archive.oldest_due` only if it reached the oldest marker or ended its round.
   **Archiving a run must not change what `RunResult` or `History` answers for it.** That
@@ -189,7 +190,7 @@ backend's distributed-execution design is the active work.
   START the lock is in the way of: past two lease timeouts with nothing under the version it aborts,
   **record, then marker, then the lock**, and whoever meets a lock over a record does the last two
   again. The marker is at the record's `completion_stamp`, never at the clock, so there is one.
-  `lockHolder` tells it whose lock it is, over an abort record by the resource the record names. A
+  `lockHolder` tells it whose lock it is, over an abort record by the resource and parent the record names. A
   record this version cannot go by (`checkAbort`: another generation, no marker, a parent that is
   none) is `errManifestUnusable` to every reader. Age is why an abort is tried and never the verdict: a refused create goes by what is stored.
   An abort that fails is logged by the scan and returned to the START. The archive pass deletes the
@@ -287,8 +288,12 @@ backend's distributed-execution design is the active work.
   (`errEntryUnusable`, reported as a violation), over the whole of each page it reads; it reads every lock whatever
   the limit, and an unfinished run older than the newest *n* is left out. Queries read locks through `readLocks`. `scanLocks` is the claim pass's:
   it skips a lock it cannot read and deletes terminal and stale ones, so never build a query on it.
-  **`lockHolder` alone decides whether a lock is that of the run it names**: go from a lock to a
-  manifest through nothing else. A lock or manifest unusable for good (`unusableRecord`: undecodable,
+  **`checkLock` alone decides whether a lock is that of the run it names**, by its key (type, id,
+  action, whether the run stacks) and its body (the parent): go from a lock to a manifest only through
+  `lockHolder`, which asks it. **A run rebuilt from its manifest has been held to its lock first**:
+  the claim asks again in its CAS (`underLock`), and a settle reads the lock (`checkOwnLock`, found by `lockOf`). A lock
+  goes only once its version is finished or aborted, so a run with none had it deleted by hand: only a cancel
+  can end it, and what else its START wrote is asked instead (`checkUnlocked`). The queue's name is the one lock option neither key nor body holds. A lock or manifest unusable for good (`unusableRecord`: undecodable,
   malformed, or of another run) is an error to a query and to a START, and costs a claim scan that
   lock alone; it is reported (`fsm.object_storage.violations`) and never deleted. A manifest is unusable in
   one way, `errManifestUnusable`, for the scan and for its owner alike. A manifest storage
