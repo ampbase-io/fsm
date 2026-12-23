@@ -413,7 +413,7 @@ come from the global tracer provider.
 | `fsm.transition.duration` (s) | histogram | same |
 | `fsm.object_storage.operation.duration` (s) | histogram | `fsm.storage.op`, `fsm.storage.outcome` |
 | `fsm.object_storage.cas.retries` | counter | `fsm.cas.kind` |
-| `fsm.object_storage.violations` | counter | `fsm.violation` (`ownership`, `lock`, `resource_entry`, `key`, `node_liveness`, `epoch_counter`) |
+| `fsm.object_storage.violations` | counter | `fsm.violation` (`ownership`, `lock`, `resource_entry`, `key`, `run_record`, `node_liveness`, `epoch_counter`) |
 | `fsm.lease.renewals` | counter | `fsm.lease.result` (`extended`, `lost`: the node's registration; `claimed`, `claim_lost`: a run) |
 | `fsm.queue.depth` | gauge | `fsm.queue` |
 | `fsm.queue.commits` | counter | `fsm.queue` |
@@ -463,6 +463,9 @@ fails: `Runs` of that id, with or without a limit, and `WaitByID`.
 `key` is a cancel sentinel, a signal marker, or a child's link or completion entry whose key is not one
 the library writes, such as a version in lower case. It is logged at Error and left. A sentinel or a
 signal is passed over; `Children` and `ActiveChildren` of that parent fail.
+`run_record` is a finished run whose own records contradict each other, such as a history record that is
+not of the FINISH its manifest names. Each archive pass that visits the run counts it and logs it at
+Error once, and keeps the run and its marker, so `fsm.archive.oldest_due` goes on growing.
 
 A transition can run for hours, so the duration histograms carry explicit bucket advice up to
 4 h for an SDK with no View. The recommended configuration is a base-2 exponential histogram,

@@ -190,6 +190,9 @@ func (s *objectStore) archiveMarkers(ctx context.Context, pass *archivePass, due
 	}
 	results, _ := fanOut(due, func(m archiveMarker) (archiveResult, error) {
 		result, err := s.archiveRun(ctx, m)
+		if errors.Is(err, errRecordMismatch) {
+			s.instruments.violation(ctx, violationRecord)
+		}
 		if err != nil && ctx.Err() == nil {
 			s.logger.ErrorContext(ctx, "archive: kept a marker", "error", err, "key", m.key, "result", result)
 		}
