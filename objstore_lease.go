@@ -535,17 +535,17 @@ func (s *objectStore) installLease(r *acquisition, leaseEpoch int64, queue strin
 // claimManifest reserves the run against same-store competitors then takes ownership via manifest
 // CAS — the non-queued claim path. A queued run reserves and claims through claimQueued, which
 // interposes queue admission between the reservation and the manifest CAS.
-func (s *objectStore) claimManifest(ctx context.Context, version ulid.ULID, seen verdicts) (*activeResource, error) {
-	r := s.reserveClaim(version)
+func (s *objectStore) claimManifest(ctx context.Context, e lockEntry, seen verdicts) (*activeResource, error) {
+	r := s.reserveClaim(e.version)
 	if r == nil {
 		return nil, errClaimLost
 	}
 	defer s.advance(r, claimAbandoned)
-	m, err := s.claimReserved(ctx, r, "", anyStatus, seen)
+	m, err := s.claimReserved(ctx, r, "", s.underLock(e), seen)
 	if err != nil {
 		return nil, err
 	}
-	resource := manifestResource(version, m)
+	resource := manifestResource(e.version, m)
 	resource.token = r
 	return resource, nil
 }
@@ -573,7 +573,11 @@ func unstarted(m *fsmv1.RunManifest) bool {
 	return m.GetStatus() == fsmv1.RunState_RUN_STATE_PENDING
 }
 
-func anyStatus(*fsmv1.RunManifest) bool { return true }
+// underLock reports whether a manifest is still the one the scan held to the run's lock: the claim
+// reads it again, and what it reads is what the run is resumed from.
+func (s *objectStore) underLock(e lockEntry) func(*fsmv1.RunManifest) bool {
+	return func(m *fsmv1.RunManifest) bool { return s.checkLock(e.key, e.held, m) == nil }
+}
 
 // claimReserved takes the run for r and installs the lease. The local reservation and the durable
 // claim condition are asked on each CAS attempt, against the manifest that attempt read, so an
@@ -763,7 +767,7 @@ func (s *objectStore) claimEntry(ctx context.Context, key fsmKey, e lockEntry, s
 		return s.claimQueued(ctx, key, e, queue, seen)
 	}
 
-	resource, err := s.claimManifest(ctx, e.version, seen)
+	resource, err := s.claimManifest(ctx, e, seen)
 	switch {
 	case errors.Is(err, errClaimLost), errors.Is(err, ErrFsmNotFound):
 		return claimedRun{}, false
@@ -801,7 +805,7 @@ func (s *objectStore) claimQueued(ctx context.Context, key fsmKey, e lockEntry, 
 		return claimedRun{}, false
 	}
 
-	manifest, err := s.claimReserved(ctx, r, queue, anyStatus, seen)
+	manifest, err := s.claimReserved(ctx, r, queue, s.underLock(e), seen)
 	if err == nil {
 		resource := manifestResource(e.version, manifest)
 		resource.token = r
