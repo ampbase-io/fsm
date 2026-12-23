@@ -147,7 +147,7 @@ Defects 6 and 8–10 are from reading the code, not from a reproduction.
 
 ### Lessons from the two references
 
-**The Ampbase configuration design** (immutable versions, one reference moved by a conditional
+**A versioned configuration store** (immutable versions, one reference moved by a conditional
 write). The reference move is the only commit; a pointer with two meanings is split; derived
 records are written from the commit and repaired from it; an entry leaves the tail only once its
 copy is confirmed.
@@ -748,7 +748,10 @@ carrying that identity. The entry's exact shape is the liveness workstream's to 
 heartbeats stay independent of node renewal.
 
 **Capacity bounds admissions, not execution.** A paused worker keeps its manifest ownership
-while a peer reclaims its stale roster entry and admits another run; both then execute. Format
+while a peer reclaims its stale roster entry and admits another run; both then execute. The same
+follows for a worker cut off from storage or whose claim pass outlasts the lease timeout, for a run
+whose lease is lost and whose handler has yet to return, and for a peer with a shorter lease timeout
+or a clock that runs ahead, since staleness is judged by the reader's. Format
 1's refresh puts a missing entry back without looking at `capacity`. Format 2 does not. A
 heartbeat renews an entry carrying its own identity and does nothing else to the roster. When
 that identity is gone, **the heartbeat creates nothing**; the holder goes back through the
