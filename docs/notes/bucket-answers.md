@@ -1,21 +1,21 @@
 # What a Tigris bucket answers
 
 Several open pull requests rest on how storage answers a request that the in-memory S3 answers
-only by our own choice. These are the answers of a real bucket, measured on 2026-12-22.
+only by our own choice. These are the answers of a real bucket, measured on 2026-12-22 and 23.
 
 | | |
 |---|---|
 | **Bucket** | Single-region, by the owner's statement. Two APIs agree. S3's `GetBucketLocation` answers the one region `iad`, as measured here. Tigris's management API lists the bucket with regions `["iad"]`, type Regular, private, as read by the lead through the owner's Tigris connector on 2026-12-22, not by this test |
 | **Endpoint** | `https://t3.storage.dev`, path-style, from one machine outside the bucket's region and through its HTTPS proxy |
 | **How** | `TestBucketAnswers` (`objstore_answers_test.go`), which records the response before the SDK interprets it. Retries are off |
-| **Runs** | Three, the same day. The key could read the lifecycle configuration only in the second, which followed the owner giving it the Admin role on the bucket. Every other question asked more than once was answered the same each time. The ETag and missing-bucket questions were asked only in the third |
+| **Runs** | Four: three on 2026-12-22 and one on 2026-12-23. The key could read the lifecycle configuration only in the second, which followed the owner giving it the Admin role on the bucket. Every other question asked more than once was answered the same each time. The ETag and missing-bucket questions were asked only in the last two, and the read after each refused write only in the last |
 | **Volume** | In each run: each question 3 times with the leader-routing header and 3 times without; each read-back 50 times with and 50 without |
-| **Left behind** | Nothing: 236 objects in each of the first two runs and 242 in the third, each run under a prefix of its own, deleted, and a listing of it is empty. The bucket was empty before, and is not versioned |
+| **Left behind** | Nothing: 236 objects in each of the first two runs and 242 in each of the last two, each run under a prefix of its own, deleted, and a listing of it is empty. The bucket was empty before, and is not versioned |
 
 **Result.** Every answer is one that #92, #104, #110, #111 and #116 expect, and that `main` expects
 since #104. One mismatch is left, on `release/v0.1`: a PUT with `If-Match` to a key that is gone
-answers 404, and that branch takes only 412 for "changed since it was read". **Leader routing changed no answer.** That says nothing about consistency
-between regions, since one machine asked.
+answers 404, and that branch takes only 412 for "changed since it was read". **Leader routing changed no answer.** That
+says nothing about consistency between regions, since one machine asked.
 
 ## Answers
 
@@ -30,6 +30,7 @@ Each was the same every time, with the header and without.
 | PUT `If-None-Match: *`, key exists | 412 `PreconditionFailed` |
 | PUT `If-None-Match: *`, key never written | 200 |
 | GET, key never written or deleted | 404 `NoSuchKey` |
+| GET after a refused PUT or DELETE `If-Match`, or a refused PUT `If-None-Match` | The object as it was, body and ETag, or still 404. No refused write had changed anything |
 | GET and LIST, a bucket that does not exist | **404 `NoSuchBucket`** |
 | The ETag of a PUT, 600 to 4,097 bytes, 400 writes | **The MD5 of the body** |
 | The same bytes written again: over themselves, after other bytes, and after a delete | **The first ETag again** |
@@ -148,5 +149,6 @@ FSM_ANSWERS_BUCKET=<bucket> go test -run TestBucketAnswers -v -count=1 .
 
 with the AWS SDK's environment (`AWS_ENDPOINT_URL_S3`, `AWS_REGION`, credentials) set. It takes about
 two minutes, logs the count of each answer, and fails if one is not what the backend expects. It
-writes only under `fsm-check/<ulid>/`, which it empties; a run that is killed leaves that prefix. It
+writes only under `fsm-check/<ulid>/`, which it empties; a run that is killed leaves that prefix. A
+key from outside it that a listing returns is not deleted, and fails the test. It
 reads the bucket's settings and changes none.
