@@ -242,12 +242,12 @@ owner itself wrote.
 
 ### What the model says
 
-`docs/spec/capacity.tla` in PR 144 (`c76385c`) models F, B and D: two nodes, capacity 1, and every
+`docs/spec/capacity.tla` in PR 144 (`995b39a`) models F, B and D: two nodes, capacity 1, and every
 handler that has not returned counted, under a dead registration too. All of these ran to their end.
 
 | Property (§5) | Result |
 |---|---|
-| F (i), (iii) | No violation: 2 runs, one node registering twice, one unanswered write, a lease lost under a live registration (12,156,238 states). No run is taken over in it |
+| F (i), (iii) | No violation: 2 runs, one node registering twice, one unanswered write, a lease lost under a live registration (12,156,238 states). Nor with 2 runs and a takeover, without the second registration and the unanswered write (139,281 states). All of these together were not run |
 | F (ii) | Each assumption dropped alone gives a counterexample: clocks, no pause, prompt handlers, one process per `NodeID`, no operator's edit |
 | F (iv) | Holds with one run, a takeover included. Two runs were not finished, so nothing is claimed for them |
 | F (v) | Rules 1 and 2 are both needed. Without 1, a fenced node registers again and v1's slot goes while its handler returns |
