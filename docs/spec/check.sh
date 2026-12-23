@@ -154,6 +154,7 @@ unconfirmed-is-lost       1 - 1 2 1 false WinnerIsTold
 resume_open='
 unconfirmed-complete      1 - 1 1 1 false EveryCompleteIsRecorded
 orphan-event              1 - 1 2 0 false OneEventEach
+loser-wins                1 - 1 1 2 false NoLoserWins
 '
 
 # rule                 the columns of capacity_holds  property
