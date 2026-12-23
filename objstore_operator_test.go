@@ -84,7 +84,7 @@ func TestOperatorClearsACancelEvent(t *testing.T) {
 		t.Fatal(err)
 	}
 	s.runArchive(ctx)
-	if he, err := s.readHistory(ctx, run.StartVersion); err != nil || !he.GetReconstructed() || !isArchived(t, s, run.StartVersion) {
+	if he, err := s.readHistory(ctx, run.StartVersion); err != nil || he.GetOrigin() != fsmv1.HistoryOrigin_HISTORY_ORIGIN_MANIFEST || !isArchived(t, s, run.StartVersion) {
 		t.Errorf("history = %v, %v; want it rebuilt and the run archived", he, err)
 	}
 }

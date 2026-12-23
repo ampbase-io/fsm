@@ -611,24 +611,19 @@ func (s *objectStore) deletePrefix(ctx context.Context, prefix string) error {
 	return nil
 }
 
-// errKeyAbsent is an ErrFsmNotFound that storage gave as its answer about the one key. Any other 404
-// is of something else, such as a missing bucket, and proves nothing about the object.
-var errKeyAbsent = fmt.Errorf("no such object: %w", ErrFsmNotFound)
-
-// getObject reads an object and returns its body and ETag.
+// getObject reads an object and returns its body and ETag. The error is ErrFsmNotFound only when
+// storage says that there is no such key. Any other 404 is of something else, such as a missing bucket,
+// and proves nothing about the object: it is a failure like any other.
 func (s *objectStore) getObject(ctx context.Context, key string) ([]byte, string, error) {
 	start := time.Now()
 	resp, err := s.client.GetObject(ctx, &s3.GetObjectInput{
 		Bucket: &s.cfg.Bucket,
 		Key:    &key,
 	}, leaderRouted)
-	// Observe the raw error before the 404 wrap so not_found classifies correctly.
+	// Observe the raw error before it is mapped so not_found classifies correctly.
 	s.instruments.observeStorage(ctx, "get", start, err)
 	if err != nil {
 		if _, absent := errors.AsType[*s3types.NoSuchKey](err); absent {
-			return nil, "", errKeyAbsent
-		}
-		if isNotFound(err) {
 			return nil, "", ErrFsmNotFound
 		}
 		return nil, "", fmt.Errorf("get object %s: %w", key, err)

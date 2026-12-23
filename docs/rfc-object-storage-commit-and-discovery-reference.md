@@ -147,7 +147,7 @@ Defects 6 and 8–10 are from reading the code, not from a reproduction.
 
 ### Lessons from the two references
 
-**The Ampbase configuration design** (immutable versions, one reference moved by a conditional
+**A versioned configuration store** (immutable versions, one reference moved by a conditional
 write). The reference move is the only commit; a pointer with two meanings is split; derived
 records are written from the commit and repaired from it; an entry leaves the tail only once its
 copy is confirmed.

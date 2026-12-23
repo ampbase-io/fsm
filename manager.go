@@ -195,7 +195,13 @@ type Config struct {
 	AdminSocketPath string
 
 	// Queues defines which queues are available for FSMs to use. The key is the queue name and the
-	// value is the maximum number of FSMs that can run concurrently.
+	// value is its capacity: how many of its runs are admitted at once. With DBPath a run keeps its
+	// place until its handlers have returned, so that is also how many execute. With object storage
+	// the capacity is cluster-wide, a handler that takes longer than DrainTimeout to return can outlast
+	// its run's place, and the value only sets the stored capacity when the queue is first used:
+	// changing it later has no effect. The README's "Queues and exclusivity" has the cases. A run
+	// with a delay or a run-after skips its queue. New copies the map: a later change to it has no
+	// effect on either backend.
 	Queues map[string]int
 
 	// DrainTimeout is how long a queued run may take to return once it is stopped, by a shutdown or
@@ -238,6 +244,9 @@ func New(cfg Config) (*Manager, error) {
 	if cfg.Logger == nil {
 		cfg.Logger = slog.Default()
 	}
+	// The Manager and the store read the queues from their own goroutines for as long as they run, so
+	// they get a map the caller cannot change under them.
+	cfg.Queues = maps.Clone(cfg.Queues)
 
 	if cfg.DBPath == "" && cfg.ObjectStorage == nil {
 		return nil, errors.New("a storage backend is required: set DBPath (BoltDB) or ObjectStorage")

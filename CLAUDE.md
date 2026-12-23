@@ -154,8 +154,8 @@ backend's distributed-execution design is the active work.
   `errRecordMismatch`, which
   leaves the run whole, is counted (`violationRecord`) and is never written over, nor served by `History` or `RunResult`. Read a
   record only through these. A missing record is written from the manifest and the FINISH event it names;
-  only when storage answers `NoSuchKey` for that event (`errKeyAbsent`, which no other 404 is) is it
-  built from the manifest alone, marked `reconstructed` (`reconstructHistory`), and it never replaces
+  only when storage answers `NoSuchKey` for that event (`ErrFsmNotFound` from `getObject`, which no other 404 is, for any key) is it
+  built from the manifest alone, with the origin `HISTORY_ORIGIN_MANIFEST` (`reconstructHistory`), and it never replaces
   a record. Until the pass gets there `History` answers `ErrHistoryUnavailable`, never not-found. The
   manifest is held first to the run's resource entry (`checkResourceEntry`) and to every FINISH and CANCEL event left of the run (`checkLeftEvents`): one that tells another
   end is never discounted, though it may be a fenced owner's stray, so a healthy run can wait for an operator. A manifest field is either copied by `compactRecord` or listed as dropped in its test: a new one
@@ -474,7 +474,14 @@ backend's distributed-execution design is the active work.
 - The generic plumbing on `Manager` (`Register`, `start`, `finisher`, `resumeOne`) uses Go 1.27
   generic methods; new R/W helpers follow. A helper whose receiver-shaped argument is an
   interface must stay a plain function — interfaces can't carry generic methods.
+- A new proto field that says which of several kinds or states something is, is an enum with an
+  `UNSPECIFIED` zero, never a bool.
 
 ## Pull requests
+- **This repository is public, and a project that uses fsm may be private.** Put nothing of a private
+  consumer's in a file, a commit message, a PR title or description, or a comment: no name, path,
+  function, alert or config name, or other internals. Say "a consumer".
 - Branch off `main` (or stack on a parent PR's branch); PRs are squash-merged. Run the full
   verify loop before opening. Keep PRs scoped — stacked PRs are fine for a large slice.
+- Fill in `.github/pull_request_template.md`. GitHub prefills it only in the web form: a PR opened through
+  the API starts empty, so copy the headings.

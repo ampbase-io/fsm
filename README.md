@@ -340,6 +340,31 @@ bus := natsbus.New(nc, logger, natsbus.WithSubjectPrefix("org.acme"))
 `Config.Queues` gives a queue a cluster-wide capacity, and `fsm.WithQueue(name)` starts a run
 under it: the run is persisted immediately and the claim loop admits it when the queue has room.
 
+**Capacity limits how many runs are admitted at once, and that limit is exact. A queue is not a
+mutex.** What it says of handlers executing depends on the backend.
+
+On the object storage backend an admitted run's place is its node's to give back, and goes to another run
+without that only once the node is dead and `DrainTimeout` has passed, or once a process under the same
+`NodeID` has started. No more handlers than the capacity execute at once as long as each returns within
+`DrainTimeout` of its context ending, under the conditions given below for the clocks and `NodeID`. A run can execute
+beside the one admitted in its place when its handler takes longer than that, or its process was paused.
+
+So use a queue to limit load, not to protect data, and return on `ctx.Done()`. For one run at a time
+on a resource, use `WithExclusiveQueue` (below). That does not stop a replaced node's handler either,
+so pass `req.FencingToken()` to whatever the handler writes to and have it refuse a token with a lower
+`LeaseEpoch` for the same run. The token orders the executors of one run, not two different runs.
+
+On BoltDB, which one process owns, a run keeps its place until its handlers have returned, so capacity
+does limit how many execute.
+
+- **A delay or a run-after skips the queue,** on both backends. A run started with `WithQueue` and
+  also `WithDelayedStart` or `WithRunAfter` executes when its time comes or that run finishes, without
+  waiting for the queue's capacity or counting against it.
+- **On object storage the stored capacity is the one that counts.** `Config.Queues` sets it when the
+  queue is first used. Changing the setting later does not change it.
+- **A queue missing from `Config.Queues`** limits nothing on BoltDB, which logs a warning. On object
+  storage its runs wait until a node that has it configured has first used it.
+
 A run started with no queue holds its resource — its type, id and action — so a second start
 while it is live gets an `*AlreadyRunningError` naming it. Queued runs stack behind one another
 instead, so several runs of one id can be live at once.
@@ -477,8 +502,8 @@ that ends before it reaches the oldest marker leaves the gauge as it was.
 
 A finished run that lost both its history record and its FINISH event answers `History` with
 `fsm.ErrHistoryUnavailable` (`FailedPrecondition` over the RPC); `Wait` and `RunResult` still answer.
-Once the run is past `ArchiveRetention` the pass rebuilds the record from the manifest, marks it
-`reconstructed`, and counts it in `fsm.archive.reconstructed`. How the run ended, and its response,
+Once the run is past `ArchiveRetention` the pass rebuilds the record from the manifest, gives it
+the origin `HISTORY_ORIGIN_MANIFEST`, and counts it in `fsm.archive.reconstructed`. How the run ended, and its response,
 are exact in it; the list of signals the run left unread is lost. Nothing in the library loses an
 event early, so a count here points at a lifecycle rule or a delete from outside.
 

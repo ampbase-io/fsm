@@ -428,14 +428,13 @@ func TestStorageFormatUnreachable(t *testing.T) {
 			sent:  []string{getFormat, listPrefix},
 		},
 		{
-			// A missing bucket answers every request with a 404, the read of the record included.
+			// Its 404 is not of the record, so it does not say that the prefix has none.
 			name: "the bucket does not exist",
 			place: func(w *formatWire) {
-				w.on(getFormat, 1, answers(http.StatusNotFound, ""))
-				w.on(listPrefix, 1, answers(http.StatusNotFound, ""))
+				w.on(getFormat, 1, answers(http.StatusNotFound, "<Error><Code>NoSuchBucket</Code></Error>"))
 			},
-			says: "list objects with prefix fsm/",
-			sent: []string{getFormat, listPrefix},
+			says: "get object fsm/format",
+			sent: []string{getFormat},
 		},
 		{
 			name:  "a page with no key says there are more and not where",
