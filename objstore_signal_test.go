@@ -2,6 +2,7 @@ package fsm
 
 import (
 	"context"
+	"net/http"
 	"slices"
 	"testing"
 	"time"
@@ -218,6 +219,27 @@ func TestObjectSignalAcceptedAsAPendingRunIsCanceled(t *testing.T) {
 	}
 	if got := he.GetLastEvent().GetDiscardedSignals(); !slices.Contains(got, early.GetId()) {
 		t.Errorf("the FINISH lists %v, want %s, accepted before the cancel", got, early.GetId())
+	}
+}
+
+// TestObjectFinishWithoutItsSignalList verifies a run finishes though its unread signals cannot be
+// listed: its FINISH then lists none, however early they were accepted, as the addendum says.
+func TestObjectFinishWithoutItsSignalList(t *testing.T) {
+	h := newNodeHarness(t)
+	ctx := context.Background()
+	run := h.unowned("sig-unlisted")
+	recordTestSignal(t, h.peer, run, "advance")
+	h.next("LIST "+h.self.signalPrefix(run.StartVersion), answers(http.StatusForbidden, ""))
+
+	if err := h.self.cancelPending(ctx, run.StartVersion, &CancelError{Reason: "stop"}); err != nil {
+		t.Fatalf("cancel: %v", err)
+	}
+	he, err := h.peer.History(ctx, run.StartVersion)
+	if err != nil {
+		t.Fatalf("history: %v", err)
+	}
+	if got := he.GetLastEvent().GetDiscardedSignals(); len(got) != 0 {
+		t.Errorf("the FINISH lists %v, though nothing could be listed", got)
 	}
 }
 
