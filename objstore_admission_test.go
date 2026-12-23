@@ -2,6 +2,7 @@ package fsm
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"slices"
@@ -331,7 +332,7 @@ func TestLostAdmissionIsAskedForAgain(t *testing.T) {
 
 	h.rewriteRoster(evict)
 	sent := h.sentBy(func() { h.self.heartbeatQueues(ctx) })
-	if want := []string{getRoster, getRun(run), getRoster, putRoster}; !slices.Equal(sent, want) {
+	if want := []string{getRoster, getRoster, getRun(run), putRoster, getSelf}; !slices.Equal(sent, want) {
 		t.Errorf("admitting the run again sent %q, want %q", sent, want)
 	}
 	id := h.self.admissionOf(acquisitionFor(run))
@@ -563,7 +564,11 @@ func TestStaleHolderLeavesTheRoster(t *testing.T) {
 func TestReadmissionAsksTheManifest(t *testing.T) {
 	t.Parallel()
 	for name, disturb := range map[string]func(*nodeHarness, Run){
-		"taken":      func(h *nodeHarness, run Run) { h.ownedBy(run.StartVersion, nodeOwner(h.peer)) },
+		"taken": func(h *nodeHarness, run Run) { h.ownedBy(run.StartVersion, nodeOwner(h.peer)) },
+		// By a FINISH of this node's own, whose answer it does not have yet.
+		"finished": func(h *nodeHarness, run Run) {
+			h.rewriteRun(run.StartVersion, func(m *fsmv1.RunManifest) { m.Status = fsmv1.RunState_RUN_STATE_COMPLETE })
+		},
 		"unreadable": func(h *nodeHarness, run Run) { h.spoil("fsm/runs/" + run.StartVersion.String()) },
 		"unanswered": func(h *nodeHarness, run Run) { h.next(getRun(run), answers(unanswered, "")) },
 		"invalid": func(h *nodeHarness, run Run) {
@@ -578,13 +583,393 @@ func TestReadmissionAsksTheManifest(t *testing.T) {
 			disturb(h, run)
 			sent := h.sentBy(func() { h.self.heartbeatQueues(context.Background()) })
 			// The one write is the renewal's, which found the entry gone.
-			if want := []string{getRoster, putRoster, getRun(run)}; !slices.Equal(sent, want) || len(h.roster()) != 0 {
+			if want := []string{getRoster, putRoster, getRoster, getRun(run)}; !slices.Equal(sent, want) || len(h.roster()) != 0 {
 				t.Errorf("the run was admitted again: %q, %v", sent, h.roster())
 			}
 			if counted := h.violations(violationOwnership) == 1; counted != (name == "invalid") {
 				t.Errorf("violation counted=%v", counted)
 			}
 		})
+	}
+}
+
+// TestReadmissionMeetsATakeover has a peer fence this node and take the run while the node, which has
+// yet to learn of it, admits it again: at each request the re-admission sends, and whether or not the
+// peer has finished the run by the next. No entry of this node's comes back.
+func TestReadmissionMeetsATakeover(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	for _, at := range []string{"roster read", "manifest read", "roster write"} {
+		for _, finished := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/finished=%t", at, finished), func(t *testing.T) {
+				t.Parallel()
+				h := newNodeHarness(t)
+				run := h.admitted("taken")
+				h.rewriteRoster(evict)
+				taker := h.queueStore("taker", time.Minute, map[string]int{"deploys": 4})
+				taken := false
+				take := after(func() {
+					taken = true
+					declareDead(t, h.self)
+					claimed, err := taker.claimRuns(ctx, []fsmKey{deployKey})
+					if err != nil || len(claimed) != 1 {
+						t.Errorf("the taker claimed %v (err=%v)", claimed, err)
+						return
+					}
+					if finished {
+						other := run
+						other.token = claimed[0].resource.token
+						finishRun(t, taker, other)
+					}
+				})
+				switch at {
+				case "roster read":
+					h.nth(getRoster, 2, take)
+				case "manifest read":
+					h.next(getRun(run), take)
+				case "roster write":
+					h.nth(putRoster, 2, take)
+				}
+				h.self.heartbeatQueues(ctx)
+				if !taken {
+					t.Fatal("the run was not taken")
+				}
+				jobs := h.roster()
+				if finished && len(jobs) != 0 {
+					t.Errorf("the finished run has a slot: %v", jobs)
+				}
+				if !finished && (len(jobs) != 1 || jobs[0].GetOwnerNode() != "taker") {
+					t.Errorf("the roster is %v, want the taker's entry alone", jobs)
+				}
+			})
+		}
+	}
+}
+
+// takeUnseen are the two ways a run is taken with no change to the roster, each between a
+// re-admission's read of the manifest and its write: nothing refuses that write. settle ends the run
+// afterwards.
+var takeUnseen = map[string]func(h *nodeHarness, run Run) (take, settle func()){
+	// A cancel settles a run that has not started, and takes no slot for it.
+	"canceled": func(h *nodeHarness, run Run) (take, settle func()) {
+		take = func() {
+			declareDead(h.t, h.self)
+			if err := h.peer.cancelPending(context.Background(), run.StartVersion, errors.New("stop")); err != nil {
+				h.t.Errorf("the cancel: %v", err)
+			}
+		}
+		return take, func() {}
+	},
+	// A peer admitted before the re-admission read the roster, and slow to claim, whose entry that
+	// reclaims as stale. Its FINISH writes the roster, and would have the write refused if it came first.
+	"claimed": func(h *nodeHarness, run Run) (take, settle func()) {
+		ctx := context.Background()
+		mustAdmit(h.t, h.peer, "deploys", run.StartVersion, true)
+		token := tokenOf(h.peer, run.StartVersion)
+		h.rewriteRoster(func(q *fsmv1.QueueFile) { q.Jobs[0].Heartbeat = 1 })
+		take = func() {
+			declareDead(h.t, h.self)
+			if _, err := h.peer.claimReserved(ctx, token, "deploys", anyStatus, verdicts{}); err != nil {
+				h.t.Errorf("the claim: %v", err)
+			}
+		}
+		return take, func() {
+			taken := run
+			taken.token = token
+			finishRun(h.t, h.peer, taken)
+		}
+	},
+}
+
+// TestReadmissionGivesBackWhatAPeerTook verifies the entry of a run taken like that is given back in the
+// same heartbeat, its write's answer lost or not.
+func TestReadmissionGivesBackWhatAPeerTook(t *testing.T) {
+	t.Parallel()
+	for name, prepare := range takeUnseen {
+		for _, answered := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s/answered=%t", name, answered), func(t *testing.T) {
+				t.Parallel()
+				h := newNodeHarness(t)
+				run := h.admitted("taken")
+				h.rewriteRoster(evict)
+				take, settle := prepare(h, run)
+				landed := false
+				h.nth(putRoster, 2, func(req *http.Request, send sender) (*http.Response, error) {
+					take()
+					resp, err := send(req)
+					landed = len(h.roster()) == 1
+					if !answered {
+						return reply(req, unanswered, ""), nil
+					}
+					return resp, err
+				})
+				h.self.heartbeatQueues(context.Background())
+				settle()
+				if !landed {
+					t.Fatal("the write was refused, and this test is of one that is not")
+				}
+				if !manifestTerminal(mustManifest(t, h.peer, run.StartVersion)) {
+					t.Fatal("the run was not settled")
+				}
+				if jobs := h.roster(); len(jobs) != 0 {
+					t.Errorf("a finished run has a slot: %v", jobs)
+				}
+				if got := h.queueMetrics().unadmitted; got != 1 {
+					t.Errorf("%d runs counted as unadmitted, want the one still executing here", got)
+				}
+			})
+		}
+	}
+}
+
+// TestReadmissionOfASupersededNode verifies the check knows a node registered again under a later
+// epoch, fenced or not, for one whose runs peers may take.
+func TestReadmissionOfASupersededNode(t *testing.T) {
+	t.Parallel()
+	h := newNodeHarness(t)
+	h.admitted("held")
+	h.rewriteRoster(evict)
+	h.next(getSelf, after(func() {
+		h.rewriteNode("self", func(live *fsmv1.NodeLiveness) { live.Epoch++ })
+	}))
+	h.self.heartbeatQueues(context.Background())
+	if jobs := h.roster(); len(jobs) != 0 {
+		t.Errorf("the roster is %v, want the entry given back", jobs)
+	}
+}
+
+// TestWrongEntryIsBounded verifies what becomes of an entry the check does not give back, because the
+// node's record could not be read or was fenced only afterwards: it goes once this node has learned
+// that its lease is lost and the run has returned, or, if the node dies first, once stale.
+func TestWrongEntryIsBounded(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	for name, prepare := range takeUnseen {
+		for _, checked := range []bool{false, true} {
+			for _, dies := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s/checked=%t/dies=%t", name, checked, dies), func(t *testing.T) {
+					t.Parallel()
+					h := newNodeHarness(t)
+					run := h.admitted("taken")
+					h.rewriteRoster(func(q *fsmv1.QueueFile) { q.Jobs, q.Capacity = nil, 1 })
+					take, settle := prepare(h, run)
+					if checked {
+						h.self.heartbeatQueues(ctx)
+						take()
+					} else {
+						h.nth(putRoster, 2, after(func() {
+							take()
+							h.next(getSelf, answers(unanswered, ""))
+						}))
+						h.self.heartbeatQueues(ctx)
+					}
+					settle()
+					if !manifestTerminal(mustManifest(t, h.peer, run.StartVersion)) {
+						t.Fatal("the run was not settled")
+					}
+					if jobs := h.roster(); len(jobs) != 1 {
+						t.Fatalf("the roster is %v, and this test expects the entry it bounds", jobs)
+					}
+
+					if !dies {
+						h.self.maintain(ctx)
+						h.self.endExecution(run.token)
+						if jobs := h.roster(); len(jobs) != 0 {
+							t.Errorf("the node knows its lease is lost, and the roster is %v", jobs)
+						}
+						return
+					}
+					h.rewriteRoster(func(q *fsmv1.QueueFile) { q.Jobs[0].Heartbeat = 1 })
+					startQueuedRun(t, h.peer, "waiting", "deploys")
+					taker := h.queueStore("taker", time.Minute, map[string]int{"deploys": 1})
+					if claimed, err := taker.claimRuns(ctx, []fsmKey{deployKey}); err != nil || len(claimed) != 1 {
+						t.Errorf("claimed %v (err=%v) beside a stale entry, want the waiting run", claimed, err)
+					}
+				})
+			}
+		}
+	}
+}
+
+// TestRosterReadIsNotLostWithTheWrite verifies what a heartbeat read on the roster is reported when
+// the write that follows is not answered, once, and that the identity stays to be settled.
+func TestRosterReadIsNotLostWithTheWrite(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	t.Run("an admission gone", func(t *testing.T) {
+		t.Parallel()
+		h := newNodeHarness(t)
+		run := h.admitted("evicted")
+		h.rewriteRoster(fill)
+		for tick := 1; tick <= 2; tick++ {
+			h.next(putRoster, answers(unanswered, ""))
+			h.self.heartbeatQueues(ctx)
+			if got, want := h.queueMetrics(), (queueMetrics{unadmitted: 1, lost: 1}); got != want {
+				t.Errorf("tick %d: counted %+v, want %+v", tick, got, want)
+			}
+			if h.self.admissionOf(acquisitionFor(run)) == nil {
+				t.Errorf("tick %d: the identity is forgotten with no write to refuse a late one", tick)
+			}
+		}
+		h.self.heartbeatQueues(ctx)
+		if got, want := h.queueMetrics(), (queueMetrics{unadmitted: 1, lost: 1, refused: 1}); got != want {
+			t.Errorf("counted %+v once storage answers, want %+v", got, want)
+		}
+		if h.self.admissionOf(acquisitionFor(run)) != nil {
+			t.Error("the identity is still recorded once a write has settled it")
+		}
+	})
+
+	t.Run("an admission there", func(t *testing.T) {
+		t.Parallel()
+		h := newNodeHarness(t)
+		h.admitted("evicted")
+		h.rewriteRoster(evict)
+		h.nth(putRoster, 2, losesAnswer(unanswered))
+		h.self.heartbeatQueues(ctx)
+		h.next(putRoster, answers(unanswered, ""))
+		h.self.heartbeatQueues(ctx)
+		if got, want := h.queueMetrics(), (queueMetrics{lost: 1}); got != want {
+			t.Errorf("counted %+v, want %+v", got, want)
+		}
+	})
+
+	t.Run("a queue full", func(t *testing.T) {
+		t.Parallel()
+		h := newNodeHarness(t)
+		h.admitted("evicted")
+		h.rewriteRoster(func(q *fsmv1.QueueFile) {
+			fill(q)
+			q.Capacity = 0
+		})
+		// The entry goes stale between the renewal and the re-admission, whose reclaim then fails.
+		h.nth(getRoster, 2, after(func() {
+			h.rewriteRoster(func(q *fsmv1.QueueFile) { q.Jobs[0].Heartbeat = 1 })
+			h.next(putRoster, answers(unanswered, ""))
+		}))
+		h.self.heartbeatQueues(ctx)
+		if got, want := h.queueMetrics(), (queueMetrics{unadmitted: 1, lost: 1, refused: 1}); got != want {
+			t.Errorf("counted %+v, want %+v", got, want)
+		}
+	})
+
+	t.Run("the depth", func(t *testing.T) {
+		t.Parallel()
+		h := newNodeHarness(t)
+		h.admitted("held")
+		h.rewriteRoster(func(q *fsmv1.QueueFile) {
+			q.Jobs = append(q.Jobs, &fsmv1.QueueJob{RunVersion: versionBytes(ulid.Make()), Heartbeat: time.Now().UnixMilli()})
+		})
+		h.next(putRoster, answers(unanswered, ""))
+		h.self.heartbeatQueues(ctx)
+		gauge, ok := collect(t, h.reader)["fsm.queue.depth"].Data.(metricdata.Gauge[int64])
+		if !ok || len(gauge.DataPoints) != 1 || gauge.DataPoints[0].Value != 2 {
+			t.Errorf("the depth is %+v, want the 2 entries read", gauge.DataPoints)
+		}
+	})
+}
+
+// TestReadmissionStopsWithTheLease verifies no entry is sent for a lease lost since the roster was
+// read: whoever ended it found no identity to give back.
+func TestReadmissionStopsWithTheLease(t *testing.T) {
+	t.Parallel()
+	h := newNodeHarness(t)
+	run := h.admitted("lost")
+	h.rewriteRoster(evict)
+	h.next(getRun(run), after(func() { h.self.loseRegistration() }))
+	sent := h.sentBy(func() { h.self.heartbeatQueues(context.Background()) })
+	if want := []string{getRoster, putRoster, getRoster, getRun(run)}; !slices.Equal(sent, want) {
+		t.Errorf("sent %q, want %q", sent, want)
+	}
+}
+
+// TestUnconfirmedAdmissionIsNone verifies a run counts as admitted once its entry has been seen, not
+// when one was asked for: until then it executes beyond the queue's capacity as far as anyone knows.
+// The admission it lost is counted once however often it fails to get another.
+func TestUnconfirmedAdmissionIsNone(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name    string
+		request string
+		fault   func(*http.Request, sender) (*http.Response, error)
+		landed  bool
+	}{
+		{name: "the roster is not read", request: getRoster, fault: answers(unanswered, "")},
+		{name: "the write does not land", request: putRoster, fault: answers(unanswered, "")},
+		{name: "the write lands unanswered", request: putRoster, fault: losesAnswer(unanswered), landed: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			h := newNodeHarness(t)
+			run := h.admitted("evicted")
+			h.rewriteRoster(evict)
+			unadmitted := queueMetrics{unadmitted: 1, lost: 1}
+			for tick := 1; tick <= 2; tick++ {
+				h.nth(tc.request, 2, tc.fault)
+				h.self.heartbeatQueues(ctx)
+				if got := h.queueMetrics(); got != unadmitted {
+					t.Fatalf("tick %d: counted %+v, want %+v", tick, got, unadmitted)
+				}
+				if recorded := h.self.admissionOf(acquisitionFor(run)) != nil; recorded != (tc.request == putRoster) {
+					t.Errorf("an identity is recorded: %t, for a failed %s", recorded, tc.request)
+				}
+				if tc.landed {
+					break
+				}
+			}
+
+			h.self.heartbeatQueues(ctx)
+			if got, want := h.queueMetrics(), (queueMetrics{lost: 1}); got != want || len(h.roster()) != 1 {
+				t.Errorf("counted %+v over %v, want %+v and the run's entry", got, h.roster(), want)
+			}
+		})
+	}
+}
+
+// TestRefusedReadmissionLeavesNoIdentity verifies a re-admission whose write lost the last slot to
+// another run has nothing to look for at the next heartbeat, and asks again there.
+func TestRefusedReadmissionLeavesNoIdentity(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	h := newNodeHarness(t)
+	run := h.admitted("evicted")
+	h.rewriteRoster(evict)
+	h.nth(putRoster, 2, after(func() { h.rewriteRoster(fill) }))
+	h.self.heartbeatQueues(ctx)
+	if h.self.admissionOf(acquisitionFor(run)) != nil {
+		t.Error("the refused admission is still recorded")
+	}
+	sent := h.sentBy(func() { h.self.heartbeatQueues(ctx) })
+	if want := []string{getRoster, getRoster}; !slices.Equal(sent, want) {
+		t.Errorf("the next heartbeat sent %q, want %q", sent, want)
+	}
+	if got, want := h.queueMetrics(), (queueMetrics{unadmitted: 1, lost: 1, refused: 2}); got != want {
+		t.Errorf("counted %+v, want %+v", got, want)
+	}
+}
+
+// TestReclaimSparesOnlyTheHeldAdmission verifies a stale entry of a run this node holds is spared if
+// it is the one the lease was admitted by, and not for naming the run.
+func TestReclaimSparesOnlyTheHeldAdmission(t *testing.T) {
+	t.Parallel()
+	h := newNodeHarness(t)
+	run := h.admitted("held")
+	q := &fsmv1.QueueFile{Jobs: []*fsmv1.QueueJob{
+		{RunVersion: versionBytes(run.StartVersion), Admission: h.self.admissionOf(acquisitionFor(run)), Heartbeat: 1},
+		{RunVersion: versionBytes(run.StartVersion), Admission: versionBytes(ulid.Make()), Heartbeat: 1},
+		{RunVersion: versionBytes(run.StartVersion), Heartbeat: 1},
+		{RunVersion: []byte("no version"), Heartbeat: 1},
+	}}
+	if !h.self.reclaimStaleJobs(q) || len(q.GetJobs()) != 1 || findAdmission(q, h.self.admissionOf(acquisitionFor(run))) == nil {
+		t.Errorf("kept %v, want the held admission alone", q.GetJobs())
+	}
+
+	h.self.dropAdmission(acquisitionFor(run), h.self.admissionOf(acquisitionFor(run)))
+	unnamed := &fsmv1.QueueFile{Jobs: []*fsmv1.QueueJob{{RunVersion: versionBytes(run.StartVersion), Heartbeat: 1}}}
+	if !h.self.reclaimStaleJobs(unnamed) {
+		t.Error("an entry with no identity was spared for a run with no admission")
 	}
 }
 
@@ -661,7 +1046,7 @@ func TestFullQueueIsAskedOnce(t *testing.T) {
 	h.admitted("evicted-2")
 	h.rewriteRoster(fill)
 	sent := h.sentBy(func() { h.self.heartbeatQueues(context.Background()) })
-	if len(sent) != 4 || sent[0] != getRoster || sent[1] != putRoster || sent[3] != getRoster {
+	if want := []string{getRoster, putRoster, getRoster}; !slices.Equal(sent, want) {
 		t.Errorf("the heartbeat sent %q, want one renewal and one run asked about", sent)
 	}
 	if got, want := h.queueMetrics(), (queueMetrics{unadmitted: 2, lost: 2, refused: 1}); got != want {

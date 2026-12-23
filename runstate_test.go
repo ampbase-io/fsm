@@ -38,17 +38,12 @@ func completingStart(t *testing.T, m *Manager, action string) (Start[orderReq, o
 }
 
 // crossManagerTimings suppresses the periodic claim pass, so a second manager's explicit Resume is
-// the deterministic takeover path. The first never renews, for the test to end its lease.
+// the deterministic takeover path. No node renews: the test ends the first's lease, and the second,
+// which claims once, must not lose its own for being late on a slow machine.
 func crossManagerTimings() func(*ObjectStorageConfig) {
-	nodes := 0
 	return func(cfg *ObjectStorageConfig) {
-		nodes++
-		cfg.LeaseTimeout = 250 * time.Millisecond
 		cfg.ClaimInterval = time.Hour
-		cfg.HeartbeatPeriod = 50 * time.Millisecond
-		if nodes == 1 {
-			cfg.LeaseTimeout, cfg.HeartbeatPeriod = 2*time.Hour, time.Hour
-		}
+		cfg.LeaseTimeout, cfg.HeartbeatPeriod = 2*time.Hour, time.Hour
 	}
 }
 
