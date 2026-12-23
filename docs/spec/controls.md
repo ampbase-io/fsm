@@ -1058,10 +1058,10 @@ count. T1 is repeated twice, and the snapshot is from after its first iteration.
 | `Claim 2` | `register`, `SetRunning` | the second dispatch starts from its snapshot |
 | `Body 2 1 1` | `iterate` | it runs the second iteration again |
 
-## cancel-unheard: CancelIsKept
+## cancel-unheard: AcceptedIsKept
 
-**No rule is broken here: this is what the code does,** with #143 and without. A cancel is accepted on a node that
-does not execute the run. The finisher begins before a sweep of the owner lists the sentinel, and does not ask.
+**No rule is broken here: this is the contract.** `Cancel` returning nil says that the request is taken. It takes effect
+when it reaches the execution. One accepted on another node may come too late for the owner's next sweep.
 
 | Step | In the code | |
 |---|---|---|
@@ -1071,13 +1071,12 @@ does not execute the run. The finisher begins before a sweep of the owner lists 
 | `Record 1 1 0` | `appendMidRun`, the CAS | the manifest has it |
 | `Cancel` | `requestCancel` | the sentinel is written, and `Cancel` returns nil |
 | `Finalize 1` | `finisher` | execution 1 runs the finalizers for a run that succeeded |
-| `Finish 1` | `commitFinish` | its FINISH is the run's, and the cancel is lost |
+| `Finish 1` | `commitFinish` | its FINISH is the run's |
 
-## running-asks: CancelIsKept
+## cancel-while-finishing: KeptWhenOnlyFinishing
 
-The same across a recovery, as a review of #143 found. Here the finisher of an execution that ran something asks, so
-a cancel is lost only by one that resumes with the finisher alone. The review had the cancel before the crash, and TLC
-has it after the claim, in as many steps.
+**The contract too,** across a recovery, as a review of #143 found it. A run that has completed its last transition is
+past canceling, and the owner after it does not ask.
 
 | Step | In the code | |
 |---|---|---|
@@ -1085,25 +1084,26 @@ has it after the claim, in as many steps.
 | `Body 1 1 0` | `execute` | execution 1 runs T1 |
 | `PutEvent 1 1 0` | `appendMidRun`, its PUT | its event is written |
 | `Record 1 1 0` | `appendMidRun`, the CAS | the manifest has it |
+| `Cancel` | `requestCancel` | the sentinel is written, and `Cancel` returns nil |
 | `Claim 2` | `claimReserved`, `resumeOne` | the owner crashed, and execution 2 has only the finisher left |
-| `Cancel` | `requestCancel` | the sentinel is written, and `Cancel` returns nil |
-| `Finalize 2` | `finisher` | it runs the finalizers for a run that succeeded |
-| `Finish 2` | `commitFinish` | its FINISH is the run's, and the cancel is lost |
+| `Finalize 2` | `finisher` | execution 2 runs the finalizers for a run that succeeded |
+| `Finish 2` | `commitFinish` | its FINISH is the run's |
 
-## resumed-asks: CancelIsKept
+## cancel-before-takeover: KeptByTheNextOwner
 
-The other half alone: the finisher asks when the run was resumed with nothing else left. The steps are those of
-`cancel-unheard`, with no crash in them.
+**What the code does.** The cancel is accepted while transitions are left, and the owner crashes. The next one runs what
+is left before its first sweep.
 
 | Step | In the code | |
 |---|---|---|
 | `Claim 1` | `claimReserved`, `resumeOne` | execution 1 begins |
-| `Body 1 1 0` | `execute` | execution 1 runs T1 |
-| `PutEvent 1 1 0` | `appendMidRun`, its PUT | its event is written |
-| `Record 1 1 0` | `appendMidRun`, the CAS | the manifest has it |
 | `Cancel` | `requestCancel` | the sentinel is written, and `Cancel` returns nil |
-| `Finalize 1` | `finisher` | execution 1 runs the finalizers for a run that succeeded |
-| `Finish 1` | `commitFinish` | its FINISH is the run's, and the cancel is lost |
+| `Claim 2` | `claimReserved`, `resumeOne` | the owner crashed, and execution 2 takes the run |
+| `Body 2 1 0` | `execute` | execution 2 runs T1 |
+| `PutEvent 2 1 0` | `appendMidRun`, its PUT | its event is written |
+| `Record 2 1 0` | `appendMidRun`, the CAS | the manifest has it |
+| `Finalize 2` | `finisher` | execution 2 runs the finalizers for a run that succeeded |
+| `Finish 2` | `commitFinish` | its FINISH is the run's |
 
 ## unconfirmed-complete: EveryCompleteIsRecorded
 

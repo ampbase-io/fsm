@@ -91,8 +91,8 @@ A response that does not encode, and a failure that ends the retries, are a body
 
 **A second dispatch on BoltDB may start from an old snapshot** (`stale-dispatch`). There an execution is a dispatch, with
 no lease to refuse it. One queued before a transition was recorded, and started after the first gave the run up, runs
-that transition again. #143 at bdc604e lets it. It has to be refused when anything was recorded since its snapshot: an
-iteration counts as much as a transition (`iterations-uncounted`). On the object backend the claim's own write gives
+that transition again. #143 at bdc604e let it. Since cfb9a17 `SetRunning` refuses it when more ends were recorded than
+its snapshot had. An iteration has to count as much as a transition (`iterations-uncounted`), and does. On the object backend the claim's own write gives
 the snapshot, so there is no old one.
 
 When the rule is merged, `UntilRecorded` becomes what the code does, `unconfirmed-complete` goes, and the section above
@@ -100,20 +100,19 @@ and the one below are changed to say so.
 
 ## A cancel that was accepted
 
-`Cancel` writes a sentinel and returns nil. An execution hears of it when a sweep reads that, or at once if it is in the
-process that was asked. **Nothing asks for it before the finisher begins, so an accepted cancel can be lost**, with #143
-and without. `CancelIsKept` says that it is not, if it was accepted before the finisher of the execution that finished
-the run began. Which executions ask is the constant `Asks`:
+`Cancel` returning nil says that the request is taken, and not that the run will end canceled. It takes effect when it
+reaches the execution before the last transition is over: at once in the process that has the run, or when the owner
+next sweeps. #143 has that in its README, and `CancelWaits` and a body that halts are it here. So a run may succeed
+though a cancel was accepted before its finisher began. Three traces are kept in `check.sh`, with no rule broken:
 
-| Who asks as its finisher begins | | |
+| Trace | The cancel was accepted | |
 |---|---|---|
-| None, as in the code | `cancel-unheard` | Lost, with no crash and no lost answer: the owner finishes before its next sweep |
-| Those that ran something | `running-asks` | Lost across a recovery that has only the finisher left |
-| Those that resumed with only the finisher left | `resumed-asks` | Lost as in the first |
-| All | `resume-cancel` | Kept |
+| `cancel-unheard` | When the last transition was over, or too late for the owner's next sweep | No crash is needed |
+| `cancel-while-finishing` | The same, and the owner crashed | The next owner has only the finisher left, and does not ask |
+| `cancel-before-takeover` | While transitions were left, and the owner crashed | The next owner runs them before its first sweep |
 
-`resume-cancel` has 2 transitions, the second repeated twice, 3 lease epochs, 2 unanswered writes and the rule of #143:
-554,428 states, in 13 s. The sentinel is always read there. An error in reading it cannot be taken for its absence.
+`resume-cancel` has everything else hold with such a cancel: 2 transitions, the second repeated twice, 3 lease epochs, 2
+unanswered writes and the rule of #143, in 1,432,587 states and 25 s.
 
 ## How often a body can run
 
@@ -152,7 +151,7 @@ These rules were written from the guards, and not from defects found in this rep
 | The kinds of outcome | The triple is one value: where the run halted, and which execution said so. That it is written and read whole is `stamp` and `recordedRunErr`'s |
 | What finalizers do | They run once in each execution that comes to them, before its FINISH, and so more than once for a run |
 | A change of the FSM between owners | `missing`: a recorded transition that is not declared any more |
-| How a cancel travels | The sweep, the broadcast and how long they take, a sentinel that cannot be read, and a cancel of a run that never started, which `queue.tla` has. A cancel accepted once the finisher has begun may be lost, and `CancelIsKept` does not say otherwise |
+| How a cancel travels | The sweep, the broadcast and how long they take, a sentinel that cannot be read, and a cancel of a run that never started, which `queue.tla` has. |
 | BoltDB, but for a second dispatch | One process, and one transaction for the event and the entry. A cancel is in memory alone there, and a crash loses it |
 | Liveness | That a run finishes |
 

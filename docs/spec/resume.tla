@@ -25,8 +25,6 @@ CONSTANTS
     RetryRefused,       \* with that rule, whether storage may refuse a COMPLETE that is sent again, for good, after
                         \* an attempt that it did not answer
     Cancels,            \* whether an operator may cancel the run, which is accepted before any execution hears of it
-    Asks,               \* the executions whose finisher asks for an accepted cancel before it begins: "resumed" are
-                        \* those with only the finisher left, and "running" the others. {} is the code as compared
     Broken              \* rules that are not kept, for the configurations that must fail
 
 VARIABLES
@@ -38,7 +36,7 @@ VARIABLES
     applied,            \* the events that the manifest took in, in that order: the run's record
     dropped,            \* the COMPLETEs whose execution went on without knowing that they were recorded
     ran,                \* the bodies that ran: which execution, transition and iteration
-    asked,              \* whether a cancel was accepted: the sentinel, cancel/<version>
+    asked,              \* the lease epoch at which a cancel was accepted, or 0: the sentinel, cancel/<version>
     unheard,            \* the executions whose finisher began without a cancel that had been accepted
     wrong,              \* what was done that may not be, by name
     step                \* the last action, for TLC to print and not part of the state (State)
@@ -107,7 +105,7 @@ Init ==
     /\ applied = <<>>
     /\ dropped = {}
     /\ ran = {}
-    /\ asked = FALSE
+    /\ asked = 0
     /\ unheard = {}
     /\ wrong = {}
     /\ step = <<"Init">>
@@ -165,7 +163,7 @@ Recorded(p, by) == \E k \in 1..Len(applied) :
     applied[k].kind # "FINISH" /\ applied[k].at = p /\ applied[k].lease \in by
 
 (* An accepted cancel reaches an execution through its context (sweepCancellations, cancelRunning). *)
-MayHalt == Halts \/ asked
+MayHalt == Halts \/ asked # 0
 
 Body(e) ==
     LET p == exec[e].place IN
@@ -275,7 +273,7 @@ RecordRefused(e) ==
    finalizers are next, and the FINISH carries the cancel. *)
 CancelWaits(e) ==
     /\ UntilRecorded /\ MayHalt
-    /\ exec[e].at = "body" \/ (asked /\ exec[e].at = "finalizers" /\ exec[e].halt = None)
+    /\ exec[e].at = "body" \/ (asked # 0 /\ exec[e].at = "finalizers" /\ exec[e].halt = None)
     /\ applied # <<>> /\ applied[Len(applied)].lease = e
     /\ exec' = [exec EXCEPT ![e].at = "finalizers", ![e].halt = [t |-> exec[e].place.t, by |-> e]]
     /\ UNCHANGED <<manifest, events, flying, unanswered, applied, dropped, ran, wrong>>
@@ -327,17 +325,11 @@ GiveUp(e) ==
 -----------------------------------------------------------------------------
 (* FINISH: the finisher runs the finalizers, and then appendFinish. *)
 
-Kind(e) == IF (\E p \in Bodies : <<e, p>> \in ran) \/ (\E k \in 1..Len(applied) : applied[k].lease = e)
-           THEN "running" ELSE "resumed"
-
 Finalize(e) ==
     /\ exec[e].at = "finalizers"
     /\ events' = events \cup {Event("FINISH", e, Place(0, 0))}
-    /\ LET missed == asked /\ exec[e].halt = None
-           hears == missed /\ Kind(e) \in Asks IN
-       /\ exec' = [exec EXCEPT ![e].at = "finish",
-                               ![e].halt = IF hears THEN [t |-> exec[e].place.t, by |-> e] ELSE @]
-       /\ unheard' = IF missed /\ ~hears THEN unheard \cup {e} ELSE unheard
+    /\ At(e, "finish")
+    /\ unheard' = IF asked # 0 /\ exec[e].halt = None THEN unheard \cup {e} ELSE unheard
     /\ UNCHANGED <<manifest, flying, unanswered, applied, dropped, ran, wrong, asked>>
 
 FinishEvent(e) == Event("FINISH", e, Place(0, 0))
@@ -397,12 +389,14 @@ Land(w) ==
        ELSE UNCHANGED <<manifest, applied>>
     /\ UNCHANGED <<events, exec, unanswered, dropped, ran, wrong>>
 
-(* requestCancel: it is durable, and the caller has been told so. *)
+(* requestCancel: it is durable, and the caller has been told that it is taken. One of a run that no execution has
+   begun settles it, which is queue.tla's to check. *)
 Cancel ==
     /\ Cancels
-    /\ ~asked
+    /\ asked = 0
     /\ manifest.status = "live"
-    /\ asked' = TRUE
+    /\ manifest.lease # 0
+    /\ asked' = manifest.lease
     /\ UNCHANGED <<Progress, unheard>>
 
 Moves ==
@@ -503,15 +497,19 @@ OneRunAgain ==
     \A e \in 1..MaxLease :
         Cardinality({p \in Bodies : <<e, p>> \in ran /\ \E d \in 1..(e-1) : <<d, p>> \in ran}) <= 1
 
-(* A cancel that was accepted before the finisher of the execution that finished the run began is not lost: the run
-   halted, by it or by what halted it first. *)
-CancelIsKept == Finished /\ manifest.outcome = None => manifest.end \notin unheard
-
------------------------------------------------------------------------------
 (* These do not hold without it, and resume.md says what does. check.sh has the steps that show it. The second does
    not hold with it either. *)
 
 EveryCompleteIsRecorded == Finished /\ manifest.outcome = None => \A p \in Places : Recorded(p, 1..MaxLease)
 NoLoserWins == Finished => exec[manifest.end].at \notin {"releasing", "won unknown", "stopped"}
 OneEventEach == \A a, b \in events : a.kind = "COMPLETE" /\ b.kind = "COMPLETE" /\ a.at = b.at => a = b
+
+(* Nor do these: a cancel takes effect when it reaches an execution before the last transition is over, and to be
+   accepted is not that. The run succeeds though a cancel was accepted before its finisher began: at all, where that
+   execution had only the finisher left, and where it ran a body after it took the run from the owner of then. *)
+Unheard == Finished /\ manifest.outcome = None /\ manifest.end \in unheard
+RanSome(e) == \E p \in Bodies : <<e, p>> \in ran
+AcceptedIsKept == ~Unheard
+KeptWhenOnlyFinishing == ~(Unheard /\ asked < manifest.end /\ ~RanSome(manifest.end))
+KeptByTheNextOwner == ~(Unheard /\ asked < manifest.end /\ RanSome(manifest.end))
 =============================================================================

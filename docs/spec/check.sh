@@ -77,10 +77,9 @@ resume-recorded 2         2       2          3      2          true  -
 resume-refused  2         2       2          3      1          true  1
 resume-late     2         2       2          3      2          true  late'
 
-# The same up to halts, and which executions ask for an accepted cancel before their finisher begins. These are of
-# the rule of #143 too. Neither it nor the code compared with asks: that is what would keep a cancel.
+# The columns of resume_holds. An operator may cancel the run, with the rule of #143.
 resume_cancels='
-resume-cancel   2         2       2          3      2          false running,resumed'
+resume-cancel   2         2       2          3      2          false'
 
 pull_request='ownership resource
   queue-node queue-pair queue-exclusive queue-progress-node queue-progress-runs
@@ -173,11 +172,11 @@ stale-dispatch            2 - 1 2 0 false NoneRunAgain 2
 iterations-uncounted      2 1 2 2 0 false NoneRunAgain 2
 '
 
-# An accepted cancel that is lost, and which executions ask for it: none does in the code.
+# The same, of a cancel that is accepted and does not become the outcome. That is the contract.
 resume_cancels_open='
-cancel-unheard            1 - 1 1 0 false CancelIsKept none
-running-asks              1 - 1 2 0 false CancelIsKept running
-resumed-asks              1 - 1 2 0 false CancelIsKept resumed
+cancel-unheard            1 - 1 1 0 false AcceptedIsKept
+cancel-while-finishing    1 - 1 2 0 false KeptWhenOnlyFinishing
+cancel-before-takeover    1 - 1 2 0 false KeptByTheNextOwner
 '
 
 # What the protocol does not keep, with no rule broken. The steps are held to controls.md as those above are, so
@@ -312,7 +311,7 @@ live_config() {
 }
 
 # resume_config rule <the columns of resume_holds> invariants properties [<the last column of resume_recorded>
-# [<the last column of resume_cancels>]], which are given for the rule of #143 alone.
+# [cancels]], which are given for the rule of #143 alone. cancels is not empty if an operator may cancel the run.
 resume_config() {
   model=resume
   { echo "SPECIFICATION Spec"
@@ -329,9 +328,6 @@ resume_config() {
     [[ $refused != late ]] || refused=
     echo "  TooLarge = {${refused#-}}"
     [[ -n ${11:-} ]] && echo "  Cancels = TRUE" || echo "  Cancels = FALSE"
-    local asks=${11:-none}
-    [[ $asks != none ]] || asks=
-    echo "  Asks = {${asks:+\"${asks//,/\", \"}\"}}"
     echo "  Broken = {${1:+\"$1\"}}"
     echo "VIEW State"
     must "$8" "$9"; } >"$work/tlc.cfg"
@@ -490,7 +486,7 @@ while read -r name columns; do
   asked "$name" resume || continue
   found=yes
   # shellcheck disable=SC2086
-  resume_config "" ${columns% *} "$resume_invariants $recorded_invariants CancelIsKept" "$resume_properties" - "${columns##* }"
+  resume_config "" $columns "$resume_invariants $recorded_invariants" "$resume_properties" - cancels
   check_holds "$name" || status=1
 done <<<"$resume_cancels"
 
@@ -517,9 +513,9 @@ while read -r rule columns; do
   check_broken "$rule" "$property" || status=1
 done <<<"$queue_broken"
 
-# check_resume rule <the columns of resume_holds and the property> [open|recorded|<as in resume_recorded> [asks]],
-# where open has no rule broken, and the others are of the rule of #143. asks is the last column of resume_cancels,
-# and has no rule broken either.
+# check_resume rule <the columns of resume_holds and the property> [open|recorded|<as in resume_recorded> [cancels]],
+# where open has no rule broken, and the others are of the rule of #143. With cancels an operator may cancel the run,
+# and no rule is broken either.
 check_resume() {
   local rule=$1 property=$8 invariant="" action="" break=$1 refused=""
   [[ ${9:-} != open && -z ${10:-} ]] || break=""
@@ -547,7 +543,7 @@ while read -r rule columns; do
   [[ -n $rule ]] && { all_of resume || [[ $wanted == "$rule" ]]; } || continue
   found=yes
   # shellcheck disable=SC2086
-  check_resume "$rule" ${columns% *} recorded "${columns##* }" || status=1
+  check_resume "$rule" $columns recorded cancels || status=1
 done <<<"$resume_cancels_open"
 
 while read -r rule columns; do
