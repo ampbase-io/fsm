@@ -76,8 +76,9 @@ pass reads the object as missing:
 From #111 on no manifest is deleted, which leaves only the roster. #104 fixed both.
 
 **The fake now gives these answers.** On `main` it gives its own to the requests below. None of them is an
-option any more, except the ETags: `fake.S3.ContentETags` can be cleared, which only
-`TestLateAdmissionMeetsADrainedQueue` does, to show what a repeated ETag is the cause of.
+option any more, except the ETags: `fake.S3.ContentETags` can be cleared. Only the two tests of a late
+admission do, `TestLateAdmissionMeetsADrainedQueue` and `TestLateAdmissionCannotLand`, which hold the roster
+to both kinds of ETag.
 
 | Asked | The fake on `main` | Tigris, and the fake now |
 |---|---|---|
