@@ -630,7 +630,7 @@ registration and every other lease standing. The node goes on.
 
 ## registers-early: RunsReturnFirst
 
-A node whose registration lapsed registers again before its runs have returned (`errRunsReturning` left out).
+A node whose registration lapsed registers again before its runs have returned, while its record is good (`errRunsReturning` left out).
 The new epoch lets a peer take a run whose handler is still at work, which a peer could otherwise do only by
 fencing it.
 
