@@ -17,6 +17,8 @@ backend's distributed-execution design is the active work.
   backend, checked by `docs/spec/check.sh` (needs Java). Each action names the function it is of: compare a
   change to one of those with it. A raised `storageGeneration` fails `TestSpecIsOfThisGeneration` until the
   model has been looked at and says the same.
+  A pull request that changes a file in `docs/spec/watched.txt` moves the README's "Last compared with" commit,
+  or says `Model: unaffected — <why>` in its description; the `fresh` check fails otherwise.
 
 ## Hard constraints
 - **Object storage is the only required dependency.** No broker/queue/DB in `go.mod`. The

@@ -176,6 +176,13 @@ owner (`heedOwner`) ends nothing by itself: it wakes the renewal, which goes by 
 
 - Each action names the function it is of. A change to one of those is compared with the action, and the commit
   above is moved on.
+- **A pull request that changes a file in `watched.txt` has to say what that means for the model**, or the `fresh`
+  check fails. Either the commit above is moved to one that has those files as the pull request has them, or the
+  description has a line `Model: unaffected — ` and the reason. A line in a code block or a comment does not
+  count, and neither does one without a reason. Only pull requests are checked, drafts and forks included.
+  **It cannot tell whether anyone compared**: a moved line and a reason are both taken at their word. It sees
+  nothing of a change in a file that is not listed, and a function named in the table above is only held to have
+  one of the files that declare its name on the list.
 - `StorageGeneration` is the generation the model was last compared with, and `TestSpecIsOfThisGeneration` fails
   when `storageGeneration` is another.
 - The claim is the one on `main` since #104, which sends one write. The code before it is `second-claim`.

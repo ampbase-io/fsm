@@ -1,0 +1,24 @@
+name: Spec freshness
+# Apart from spec.yml, because this runs again when a description is edited. There, an edit would have to run the
+# whole model again, or skip it and so replace a failed check of the same commit with one that reads as passed.
+# It has no paths filter: the files it is for are listed once, in docs/spec/watched.txt.
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, edited]
+permissions:
+  contents: read
+jobs:
+  fresh:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0 # the check compares commits
+          persist-credentials: false
+      - uses: actions/setup-go@v6
+        with:
+          go-version: stable
+      - name: Check that a change to what the model describes says so
+        # The description is read from the event's file, never put into this script.
+        run: GOTOOLCHAIN=auto go run ./docs/spec/fresh
