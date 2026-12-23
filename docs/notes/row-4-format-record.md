@@ -3,8 +3,44 @@
 |              |                                                                                  |
 |--------------|----------------------------------------------------------------------------------|
 | **For**      | Row 4 of the [commit and discovery RFC](../rfc-object-storage-commit-and-discovery.md)'s implementation plan; reference section *The storage format record* |
-| **Status**   | Design. JP decided 1, 2, 4, 8, 9 and 10 as recommended (§11). Format 2 is built in place |
+| **Status**   | Implemented by PR 92, merged as `36da872`. Kept as the record of the reasoning; see *Status* below |
 | **Read at**  | `main` at `113d4f2`. PR 64 at `a6a4cb5`, PR 54 at `05a26ed`, PR 59 at `14cfaa1`, PR 84 at `1ae069f`, PR 87 at `5e03bba`, PR 89 at `3f35da8`, PR 72 at `02ecb14`, all read-only |
+
+## Status
+
+Checked against `main` at `4c7b964` on 2026-12-23. The rest of the note is as it was written, before
+the code. A line that starts "**Now:**" marks a passage `main` no longer matches.
+
+**The ten decisions of §11.** JP's rulings reached this workstream through the lead. PR 92 has no
+review by JP on GitHub. The table *Decided on 2026-12-22* is in PR 109's draft of the reference, which
+is not merged.
+
+| # | Decided | Recorded in |
+|---|---|---|
+| 1 | v0.1.x and the record: deferred to row 11. No v0.1.1 is planned; #102 is parked | PR 109, *Decided on 2026-12-22* |
+| 2 | A second GET after a listing that is not empty: yes | PR 109, same table |
+| 3 | The stopped-fleet precondition: JP's ruling is **not recorded**. The rule itself is in CLAUDE.md and the README; its runbook wording is left to row 11 | PR 109, *Left to row 11's runbook* |
+| 4 | A deadline: yes, the longer of the lease timeout and the lease-release timeout | PR 109, same table as 1 |
+| 5 | Probe approval of a fresh bucket: **not recorded**; left to row 11 | PR 109, *Left to row 11's runbook* |
+| 6 | Removing a mistaken record: **not recorded**; left to row 11 | PR 109, *Left to row 11's runbook* |
+| 7 | An exemption for the probe's leftovers: **not recorded**. The code has none (PR 92's body); the order of the probe and the first worker is left to row 11 | PR 109, *Left to row 11's runbook* |
+| 8 | Development generations from 1001, 2 reserved for the release: yes | PR 109, same table as 1. The rule is in CLAUDE.md |
+| 9 | A pre-release tag on `main`: yes, `v0.2.0-alpha.0`. The tag exists, at `6435a1a` | PR 109, same table as 1 |
+| 10 | Export `ErrStorageFormat`: yes. That an empty or unparseable record does not wrap it was decided after that | PR 109, same table as 1; PR 92's body for the second part |
+
+**Where `main` departs from the note**
+
+| Section | The note | `main` |
+|---|---|---|
+| 7 | Each layout change takes the next number; the second of two open PRs rebases and takes the one after | Generations are assigned in merge order, and a number given to another layout is never reused, unmerged branches included (JP's rule, in PR 115 §3). CLAUDE.md has "never reused". So the numbers have gaps: PR 92 is 1001, PR 96 1002, PR 104 1008, PR 110 1013 |
+| 3, 9 | On an empty prefix `New` sends GET, LIST and PUT, and nothing more | The check still does exactly that. Since PR 104 `New` then registers the node, always: 5 more requests on a fresh prefix, 4 at a later start (counted on the fake) |
+| 4, 9 | `New` fails within one deadline, 30 s at the defaults | Registration has a second deadline of the same length, after the check's |
+| 3 | A lone format 1 lock is safe once row 5 has the legacy-lock rule | Row 5 has no such rule. A lock body it cannot read is reported, counted and left, and it blocks its resource |
+| 8 | `lease_expiry` stays in the proto for the migration's reader | PR 104 removed it and reserved field 23. The migration's reader needs its own definition |
+| 8, 10 | Format 1 fixtures come from a nested module that requires v0.1.0 | No nested module exists. `testdata/format1.json` holds what a v0.1.0 store wrote |
+| 8 | Row 4 corrects the "today's format" wording it makes untrue | CLAUDE.md's probe section and the probe's approval text still say it |
+| 8 | RFC passages to amend | Not amended on `main`. PR 109 does it, and is open |
+| 9 | PRs 64 and 54 are open | Closed unmerged. PR 104 is row 5 |
 
 "Reference" is `docs/rfc-object-storage-commit-and-discovery-reference.md`. Each claim is marked
 **[R]**, by reading, or **[T]**, by a throwaway test: a prototype of the check run with `-race`
@@ -174,6 +210,7 @@ GET format
   must match its entries, a token must be there exactly when it is truncated, and every key must be
   under the prefix. `Name` and `Prefix`, when present, must be this store's. Anything else refuses
   with E, and so does a page that says there are more where it started. That a real Tigris listing carries `KeyCount` and `IsTruncated` is to be confirmed.
+  **Now:** measured on one single-region Tigris bucket, every page carried both (PR 118, open).
 - **Every request is leader-routed** (`objstore.go:239`), the LIST included. That LIST sees every
   acknowledged create was measured across two regions once, on one
   bucket since destroyed (reference, line 945).
@@ -212,6 +249,8 @@ does every later worker **[T]**.
 | **A complete format 1 START** | **No.** Format 2 workers refuse to claim the run, because its manifest has no `generation`. It runs only while its format 1 worker lives. After that it is stranded, and its lock blocks the resource until an operator settles the run |
 | Anything else (a stray event, a foreign object) | Harmless to runs; it stays as residue |
 
+**Now:** row 5 landed without a legacy-lock rule, so the lone format 1 lock blocks its resource (*Status*).
+
 Format 2's own runs are not damaged in the unsafe case: each format refuses to start over a lock
 the other holds. **[R]**
 
@@ -224,6 +263,8 @@ manager writes nothing: no PUT and no key after 300 ms with a 20 ms heartbeat **
 rolling deploy of a format 2 binary onto a fleet that has not yet run anything initializes format 2
 underneath live format 1 workers. The RFC's migration procedure covers buckets with data; it does not
 say that an empty one also needs the old fleet stopped. The release runbook must.
+
+**Now:** "today's `New`" is v0.1.x and v0.2.0-alpha.0. `New` on `main` writes the record and registers its node.
 
 Considered and not recommended:
 
@@ -271,6 +312,7 @@ constructor and no helper to extract, so `objstore.go` gains one call.
   is a new risk. I would bound the whole check by `max(leaseReleaseTimeout, leaseTimeout)`, as PR 64
   bounds its registration: 30 s at the defaults. With storage that never answers and a lease timeout
   of 1 s, `New` returned an error after 5.0 s **[T]**.
+  **Now:** the check is bounded so, and node registration after it has a second bound of the same length.
 
 **When the record changes under a running node, the node does not notice.** The RFC rejects reading
 it on every renewal (reference, line 916).
@@ -351,6 +393,8 @@ and a `Hold` or a fault armed before `fsm.New` can now stop it. The v0.2.0 notes
 So row 4's own cost is four assertions. **Later rows will cost more**, since they change what
 existing tests assert about locks, manifests and index entries. That is not measured here.
 
+**Now:** the counts and line numbers here are `113d4f2`'s. PR 92 fixed the four assertions.
+
 ## 7. `main` between row 4 and the release
 
 After row 4 alone, a record saying `2 / ACTIVE` sits over format 1's lock bodies, `index/` and
@@ -376,6 +420,7 @@ The recommended form:
 - The check needs no special case: a different generation is already refused with C, both ways.
 - Two open PRs that both raise it conflict on that line, so the second has to rebase and take the
   next number.
+  **Now:** superseded by JP's rule: merge order, and no number reused, unmerged branches included (*Status*).
 - A binary with a development generation logs a warning at every start: not a released format, and
   the data cannot be carried forward.
 - There is no way to upgrade a development bucket. The migration tool refuses one. Whoever runs
@@ -406,6 +451,8 @@ Two more facts about the interval:
 | Tests of an old binary (reference, line 1205) | They run a format 1 store against a format 2 bucket. They need that same nested module, since `main` no longer has a format 1 store |
 | 12 | Shrinks from switching the constructor and deleting a store to removing what is left of format 1 and setting the generation to 2. The joint approval stays, and becomes the release gate |
 
+**Now:** `lease_expiry` is gone from the proto, and there is no nested module (*Status*).
+
 **RFC passages to amend.** Listed only; this PR does not edit the RFC.
 
 | Where | What no longer holds |
@@ -423,9 +470,13 @@ Two more facts about the interval:
 | Reference, lines 1322 to 1323 | Whether rows 2 and 3 go on format 1: settled, they do |
 | Reference, line 1388 | "Cross-region LIST is still unmeasured", which line 945 contradicts |
 
+**Now:** PR 109 makes these amendments and is not merged. The line numbers are `113d4f2`'s.
+
 `CLAUDE.md` and the probe's approval text (`checks.go:403`) call format 1 "today's format". Row 4
 should correct what it makes untrue. CodeQL runs only for `main`, so PRs to `release/v0.1` would not
 get it.
+
+**Now:** both still say "today's" format.
 
 ## 9. Overlap, cost and consumers
 
@@ -440,6 +491,8 @@ By reading each diff. None defines or reads a format record.
 | **59**, concurrent START writes | None. Held by the RFC |
 | **84**, **87**, `storageprobe` | None: neither changes what is sent at `format` |
 | **72**, **89** | None. PR 72 also creates `docs/notes/` |
+
+**Now:** 72, 84 and 89 are merged, 64 and 54 closed unmerged, 59 and 87 open. Row 5 is PR 104, merged.
 
 Ownership is as the RFC has it (reference, line 1383): this workstream defines `StorageFormat`;
 liveness proposes the lock message, the manifest's `generation`, the ownership fields and the
@@ -468,6 +521,8 @@ None grows with the bucket. Under faults the SDK makes up to 3 attempts at a req
 `putConditional` re-sends a 409 up to 5 times (`objstore.go:376`). A real-bucket measurement is owed
 with the code.
 
+**Now:** this counts the check alone. Node registration adds 4 or 5 requests to every start (*Status*).
+
 ### What consumers meet at the format 2 release
 
 Three changes to `fsm.New` on the object backend, now certain:
@@ -476,6 +531,7 @@ Three changes to `fsm.New` on the object backend, now certain:
 - It can fail because storage is down or its key is not yet in effect. Before, that showed only at
   the first operation.
 - It can take up to the deadline, 30 s at the defaults, before it fails.
+  **Now:** up to two such deadlines, one for the check and one for node registration.
 
 **The lead's reading of `ampbase-io/ampbase`**, which this session has no access to: three
 production call sites of `fsm.New` (`internal/jobs/manager.go:124`,
@@ -522,6 +578,7 @@ Numbers 1 to 13 and 15 are as in the first revision. 14 is replaced.
   second write. Test 5's control covers that side.
 - Test 14 cannot get its prefix from `main`, whose store now writes a record first. Until §8's
   nested module exists, it uses a small set of objects dumped from v0.1.0.
+  **Now:** that is what it does, from `testdata/format1.json`; there is no nested module.
 - Test 9 needs a doctored LIST answer, and test 10 a failed one; a transport wrapper on the client
   does both. `Hold` serves tests 3, 4 and the silent half of 10, and `SetPrePut` tests 5 and 15.
 - The same PR fixes §6's four assertions.
@@ -532,6 +589,8 @@ Numbers 1 to 13 and 15 are as in the first revision. 14 is replaced.
 
 JP has ruled on 1, 2, 4, 8, 9 and 10, each as recommended, relayed by the lead. 3, 5, 6 and 7 are
 runbook wording and wait for row 11; until then the code follows the recommendation.
+
+**Now:** where each ruling is recorded is in *Status*, at the top.
 
 | # | Question | Recommendation | Ruling |
 |---|---|---|---|
@@ -557,6 +616,7 @@ The direction reached this note through the lead. These follow from it and were 
 - Row 4 starts before the RFC is formally approved (reference, line 1291). **Decided: yes**, before
   the amendment is written.
 - Whether PR 54 is wanted in v0.1.0, since `main` stops being format 1 after the tag.
+  **Now:** moot. v0.1.0 is tagged and PR 54 is closed unmerged.
 
 ### Where the RFC is silent, or the text and the code disagree
 
@@ -576,9 +636,12 @@ The direction reached this note through the lead. These follow from it and were 
   this key, what it answers for a missing bucket, how it pages over delete markers, which fields its listing
   carries, and the benchmarks
   with the check in place.
+  **Now:** the listing's fields and the missing bucket are measured on one bucket (PR 118, open).
 - What rows 5 to 9 will break in the existing tests. §6 measures row 4 alone.
 - Consumers' own tests against `fsmtest`. The reading of ampbase is the lead's.
 - That a format 1 worker and a format 2 worker refuse each other's locks. Format 2's lock does not
   exist yet; this rests on the RFC and on `lockOwner` (`objstore_store.go:248`).
+  **Now:** it exists, as `ResourceLock` (PR 104).
 - That a nested module can import v0.1.0 beside `main` as §8 needs. By reasoning; there is no tag to
   try it with.
+  **Now:** v0.1.0 is tagged. It has still not been tried.
