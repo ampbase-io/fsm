@@ -52,8 +52,9 @@ type Store interface {
 	Children(ctx context.Context, parent ulid.ULID) ([]ulid.ULID, error)
 	// Runs returns the versions of runs recorded for the resource, oldest first, including
 	// completed runs. Backends differ in retention: BoltDB serves runs whose events have not
-	// yet been archived, while the object storage backend records finished runs durably.
-	Runs(ctx context.Context, resourceType, resourceID string) ([]ulid.ULID, error)
+	// yet been archived, while the object storage backend records finished runs durably. A newest
+	// above zero limits the answer to that many of the newest; zero is all.
+	Runs(ctx context.Context, resourceType, resourceID string, newest int) ([]ulid.ULID, error)
 	// LatestRun returns the version of the resource's newest finished run, or zero when none is
 	// recorded. It is for a resource with nothing active, and may name a run that is.
 	LatestRun(ctx context.Context, resourceType, resourceID string) (ulid.ULID, error)
@@ -196,8 +197,9 @@ type Config struct {
 
 	// NodeID uniquely identifies this node in the object storage backend's run leases, for
 	// fencing and observability. It is an identity, never a network address; no component
-	// needs a routable address for any other. Defaults to "<hostname>-<ulid>". Ignored for
-	// BoltDB.
+	// needs a routable address for any other. No two live processes may share one: the later to
+	// start takes it over, and the earlier stops its runs for good (ErrNodeSuperseded). New refuses
+	// one whose record's key storage would not take. Defaults to "<hostname>-<ulid>". Ignored for BoltDB.
 	NodeID string
 
 	// EventBus is an optional low-latency transport for run-lifecycle events: it accelerates
@@ -307,11 +309,8 @@ func New(cfg Config) (*Manager, error) {
 
 	// Started after the last fallible step, so a failed New leaks no coordination goroutine.
 	if distributed {
-		man.wg.Add(1)
-		go func() {
-			defer man.wg.Done()
-			man.coordinate(lc)
-		}()
+		man.wg.Go(func() { man.coordinate(lc) })
+		man.wg.Go(func() { man.stopUnleased(lc) })
 	}
 
 	return man, nil
@@ -486,27 +485,66 @@ func (m *Manager) Children(ctx context.Context, parent ulid.ULID) ([]ulid.ULID, 
 // version can be fetched with History, or waited on with Wait. Retention follows the backend:
 // BoltDB serves runs whose events have not yet been archived, while the object storage backend
 // records finished runs durably. A start that failed before it created its run is not one.
-func (m *Manager) Runs(ctx context.Context, id string) ([]ulid.ULID, error) {
-	// Dedup the merged result on run version: the Bolt backend keys events by id alone and
-	// returns every run regardless of type, so multiple types would repeat runs.
-	seen := map[ulid.ULID]struct{}{}
+//
+// WithNewest limits the answer.
+func (m *Manager) Runs(ctx context.Context, id string, opts ...RunsOptionsFn) ([]ulid.ULID, error) {
+	var opt runsOptions
+	for _, fn := range opts {
+		fn(&opt)
+	}
+	if opt.limited && opt.newest < 1 {
+		return nil, fmt.Errorf("cannot list the newest %d runs: want at least 1", opt.newest)
+	}
+
+	// Each type's newest n hold every run that is among the newest n of all.
 	var runs []ulid.ULID
 	for _, typeName := range m.registeredTypes() {
-		typeRuns, err := m.store.Runs(ctx, typeName, id)
+		typeRuns, err := m.store.Runs(ctx, typeName, id, opt.newest)
 		if err != nil {
 			return nil, err
 		}
-		for _, v := range typeRuns {
-			if _, ok := seen[v]; ok {
-				continue
-			}
-			seen[v] = struct{}{}
-			runs = append(runs, v)
-		}
+		runs = append(runs, typeRuns...)
 	}
+	// The BoltDB backend keys events by id alone and returns every run regardless of type, so
+	// several types repeat runs.
+	return newestVersions(runs, opt.newest), nil
+}
 
-	slices.SortFunc(runs, func(a, b ulid.ULID) int { return a.Compare(b) })
-	return runs, nil
+// RunsOptionsFn is an option of Manager.Runs.
+type RunsOptionsFn func(*runsOptions)
+
+type runsOptions struct {
+	newest int
+
+	// limited records that WithNewest was applied, so a limit of zero can be told from none.
+	limited bool
+}
+
+// WithNewest limits Runs to the n newest runs, by when they were started, still oldest first. An n
+// below one is an error, zero included: leave the option out for every run. In the RPC's request
+// zero does mean every run.
+//
+// An unfinished run counts like any other, so one older than the n newest is left out: Active lists
+// those. Fewer than n versions are all there are; to learn whether n are, ask for one more. The
+// object storage backend reads no more of the finished runs than it has to. BoltDB reads them all.
+func WithNewest(n int) RunsOptionsFn {
+	return func(o *runsOptions) { o.newest, o.limited = n, true }
+}
+
+// newestVersions is versions without repeats, oldest first, and only the newest of them when newest
+// is above zero.
+func newestVersions(versions []ulid.ULID, newest int) []ulid.ULID {
+	versions = distinctVersions(versions)
+	if newest < 1 || len(versions) <= newest {
+		return versions
+	}
+	return versions[len(versions)-newest:]
+}
+
+// distinctVersions sorts versions oldest first and drops repeats.
+func distinctVersions(versions []ulid.ULID) []ulid.ULID {
+	slices.SortFunc(versions, ulid.ULID.Compare)
+	return slices.Compact(versions)
 }
 
 // ActiveChildren returns a list of FSMs that were started from the given parent and are still

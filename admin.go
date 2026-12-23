@@ -170,6 +170,9 @@ func (s *adminServer) Cancel(ctx context.Context, req *connect.Request[fsmv1.Can
 	switch err := s.m.Cancel(ctx, version, req.Msg.GetCause()); {
 	case errors.Is(err, ErrFsmNotFound):
 		return nil, connect.NewError(connect.CodeNotFound, err)
+	case errors.Is(err, ErrNodeSuperseded), errors.Is(err, ErrShutdown):
+		// Nothing was written: another worker can take the same request.
+		return nil, connect.NewError(connect.CodeUnavailable, err)
 	case err != nil:
 		return nil, connect.NewError(connect.CodeInternal, err)
 	}
@@ -191,15 +194,23 @@ func (s *adminServer) Signal(ctx context.Context, req *connect.Request[fsmv1.Sig
 		return nil, connect.NewError(connect.CodeNotFound, err)
 	case errors.Is(err, errSignalNotDeclared), errors.Is(err, errInvalidSignal):
 		return nil, connect.NewError(connect.CodeInvalidArgument, err)
+	case errors.Is(err, ErrNodeSuperseded), errors.Is(err, ErrShutdown):
+		// Nothing was written: another worker can take the same request.
+		return nil, connect.NewError(connect.CodeUnavailable, err)
 	case err != nil:
 		return nil, connect.NewError(connect.CodeInternal, err)
 	}
 	return connect.NewResponse(&fsmv1.SignalResponse{Id: id.String()}), nil
 }
 
-// Runs lists the versions of every run recorded for a resource id, oldest first.
+// Runs lists the versions of the runs recorded for a resource id, oldest first: every one, or the
+// newest when the request says how many.
 func (s *adminServer) Runs(ctx context.Context, req *connect.Request[fsmv1.RunsRequest]) (*connect.Response[fsmv1.RunsResponse], error) {
-	runs, err := s.m.Runs(ctx, req.Msg.GetId())
+	var opts []RunsOptionsFn
+	if newest := req.Msg.GetNewest(); newest > 0 {
+		opts = append(opts, WithNewest(int(newest)))
+	}
+	runs, err := s.m.Runs(ctx, req.Msg.GetId(), opts...)
 	if err != nil {
 		return nil, connect.NewError(connect.CodeInternal, err)
 	}
@@ -246,6 +257,9 @@ func startError(err error) error {
 		return connect.NewError(connect.CodeNotFound, err)
 	case errors.Is(err, errAmbiguousAction), errors.Is(err, errInvalidResource), errors.Is(err, errQueueConflict), errors.Is(err, ErrIDTooLong):
 		return connect.NewError(connect.CodeInvalidArgument, err)
+	case errors.Is(err, ErrNodeUnregistered), errors.Is(err, ErrNodeSuperseded), errors.Is(err, ErrShutdown):
+		// Refused before anything was written, so the client can send it again, to any worker.
+		return connect.NewError(connect.CodeUnavailable, err)
 	default:
 		return connect.NewError(connect.CodeInternal, err)
 	}
