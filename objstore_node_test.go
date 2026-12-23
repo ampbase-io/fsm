@@ -1777,8 +1777,16 @@ func TestReleaseLeavesAnUnusableManifest(t *testing.T) {
 	run := startRun(t, h.self, "misread")
 	before := mustManifest(t, h.peer, run.StartVersion)
 	h.next(getRun(run), readsEmpty)
+	// The release is sent again on a timer, which may fire before the manifest is looked at here.
+	looked := make(chan struct{})
+	h.nth(getRun(run), 2, func(req *http.Request, send sender) (*http.Response, error) {
+		<-looked
+		return send(req)
+	})
 	h.self.releaseLease(context.Background(), acquisitionFor(run), 0)
-	if after := mustManifest(t, h.peer, run.StartVersion); !proto.Equal(before, after) {
+	after := mustManifest(t, h.peer, run.StartVersion)
+	close(looked)
+	if !proto.Equal(before, after) {
 		t.Fatalf("the release changed %v to %v", before, after)
 	}
 	// An answer that could not be used is none: the run still names this node, so it is sent again.
