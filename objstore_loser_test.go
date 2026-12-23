@@ -10,16 +10,15 @@ import (
 	"time"
 
 	"github.com/ampbase-io/fsm/fsmtest/fake"
-	fsmv1 "github.com/ampbase-io/fsm/gen/fsm/v1"
 	"github.com/oklog/ulid/v2"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 	"google.golang.org/protobuf/proto"
 )
 
-// sameNodeStore is a second store under s's node name that holds version's lease at the epoch
-// the manifest records, as a second process started under one node name does. The fence cannot
-// tell the two apart, so a FINISH from one makes the other's a loser: a FINISH that passes the
+// sameNodeStore is a second store that holds version's lease under the very owner and epochs the
+// manifest records. The protocol never makes two such holders, and the fence could not tell them
+// apart, so a FINISH from one makes the other's a loser: a FINISH that passes the
 // fence and meets a manifest settled under another event.
 func sameNodeStore(t *testing.T, s *objectStore, bus EventBus, version ulid.ULID) (*objectStore, Run) {
 	t.Helper()
@@ -36,7 +35,9 @@ func sameNodeStore(t *testing.T, s *objectStore, bus EventBus, version ulid.ULID
 
 	m := mustManifest(t, s, version)
 	token := twin.reserveClaim(version)
-	if token == nil || !twin.installLease(token, m.GetLeaseEpoch(), admissionQueue(m)) {
+	// Its own registration is later than the one the manifest names, so no fence would pass it.
+	token.registration = &registration{epoch: m.GetOwnerEpoch()}
+	if !twin.installLease(token, m.GetLeaseEpoch(), admissionQueue(m)) {
 		t.Fatal("failed to install the second store's lease")
 	}
 	run := runFromManifest(version, m)
@@ -61,21 +62,13 @@ func TestFinishFencedBeforeSettled(t *testing.T) {
 	ctx := context.Background()
 	bus := fake.NewBus()
 	a := h.busStore("node-a", bus)
-	a.cfg.LeaseTimeout = 50 * time.Millisecond
 	b := h.store("node-b", 10*time.Second)
 
 	run := startRun(t, a, "fenced-1")
 	if err := a.SetRunning(ctx, run); err != nil {
 		t.Fatalf("SetRunning: %v", err)
 	}
-	// Expire a's lease: the manifest carries the expiry a stamped with its own timeout.
-	_, err := a.casManifest(ctx, run.StartVersion, func(m *fsmv1.RunManifest) error {
-		m.LeaseExpiry = time.Now().Add(-time.Second).UnixMilli()
-		return nil
-	})
-	if err != nil {
-		t.Fatalf("failed to expire the lease: %v", err)
-	}
+	declareDead(t, a)
 	claimed, err := b.claimRuns(ctx, []fsmKey{deployKey})
 	if err != nil || len(claimed) != 1 {
 		t.Fatalf("expected node-b to claim the expired run, got %v (err=%v)", claimed, err)
@@ -120,7 +113,7 @@ func TestLosingFinishEndsLease(t *testing.T) {
 	a := h.queueStore("worker", 10*time.Second, queues)
 
 	queued := startQueuedRun(t, a, "loser-1", "deploys")
-	claimed, won := a.claimEntry(ctx, deployKey, scanOne(t, a))
+	claimed, won := a.claimEntry(ctx, deployKey, scanOne(t, a), verdicts{})
 	if !won {
 		t.Fatal("expected the queued run claimed")
 	}
@@ -173,7 +166,7 @@ func TestLosingFinishEndsLease(t *testing.T) {
 	}
 
 	puts := h.s3.Puts()
-	twin.extendLeases(ctx)
+	twin.heartbeatQueues(ctx)
 	if got := h.s3.Puts() - puts; got != 0 {
 		t.Errorf("a heartbeat pass after the losing FINISH made %d PUTs", got)
 	}
@@ -203,7 +196,7 @@ func TestFinishWithoutManifestEndsLease(t *testing.T) {
 	s := h.queueStore("worker", 10*time.Second, map[string]int{"deploys": 1})
 
 	run := startQueuedRun(t, s, "gone-1", "deploys")
-	claimed, won := s.claimEntry(ctx, deployKey, scanOne(t, s))
+	claimed, won := s.claimEntry(ctx, deployKey, scanOne(t, s), verdicts{})
 	if !won {
 		t.Fatal("expected the queued run claimed")
 	}

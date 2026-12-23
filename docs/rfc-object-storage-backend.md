@@ -97,8 +97,9 @@ All objects live under a configurable prefix (default `fsm/`) within a single S3
 |`events/`  |`<resource_id>/<action>/<run_version>/<event_version>`|Immutable (write-once)  |Append-only event log per run                      |
 |`runs/`    |`<run_version>`                                       |Mutable (CAS)           |Run manifest: linearization point for all run state|
 |`locks/`   |`<resource_type>/<resource_id>/<action>`              |Mutable (create/delete) |Enforces one-active-run-per-resource constraint; body holds the owning run version|
-|`children/`|`<parent_run_version>/<child_run_version>`            |Immutable (write-once)  |Parent-to-child run index                          |
-|`index/`   |`<resource_type>/<resource_id>/<action>/<run_version>`|Immutable (write-once)  |Per-resource run index for past-run queries        |
+|`children/`|`<parent_run_version>/<child_run_version>`            |Create/delete           |Link to a child that is not finished               |
+|`runs-by-resource/`|`<resource_type>/<resource_id>/<inverted run_version>/<action>`|Permanent (write-once)|A resource's finished runs, newest first|
+|`runs-by-parent/`|`<parent_run_version>/<child_run_version>`      |Permanent (write-once)  |A parent's finished children                       |
 |`history/` |`<date>/<run_version>`                                |Immutable (write-once)  |Archived completed runs                            |
 |`queues/`  |`<queue_name>`                                        |Mutable (CAS via broker)|Brokered queue state file                          |
 
@@ -106,7 +107,7 @@ All objects live under a configurable prefix (default `fsm/`) within a single S3
 
 **Manifest key revision (Phase 3):** manifests are keyed by `run_version` alone rather than `<resource_id>/<action>/<run_version>` as originally drafted. Run versions are the identifier every caller already holds (`Wait`, `Cancel`, `GetManifest`, `run_after`, parent/child links), so version-keyed manifests make those lookups one GET with no secondary index. The manifest itself carries `resource_id`/`action`, and per-type enumeration (`Active`) goes through the `locks/` prefix, whose body holds the owning run version. Queued runs append the run version to the lock key (`locks/<type>/<id>/<action>/<run_version>`) to allow multiple concurrent runs per resource, unless started exclusive.
 
-Tuple-first lookups ("show me the runs for this resource") are served by the `index/` prefix: START writes an empty write-once marker at `index/<type>/<id>/<action>/<run_version>`. Unlike the lock (deleted at FINISH) and events (deleted at archival), index markers persist, so a keys-only listing under `index/<type>/<id>/` enumerates a resource's full run history — including completed and archived runs — with no object bodies read; details for any version are one manifest or history GET away. Index markers are subject to the operator's retention policy (S3 lifecycle rules alongside `history/`).
+Tuple-first lookups ("show me the runs for this resource") are served by the `locks/` prefix for runs that are not finished and by `runs-by-resource/` for those that are. FINISH writes an empty write-once entry at `runs-by-resource/<type>/<id>/<inverted run_version>/<action>` before it flips the manifest, so every finished run has one; the version's bits are inverted, so an ascending listing gives the newest run first. Unlike the lock (deleted at FINISH) and events (deleted at archival), entries are never deleted, and no S3 lifecycle rule may expire them. A reader lists the locks first and the entries second, so a run that finishes between the two is in the second. (This replaces the `index/` marker of the first version of this design, which START wrote and which therefore also listed runs that never came to exist. See the [commit and discovery reference](rfc-object-storage-commit-and-discovery-reference.md).)
 
 ### Run Manifest
 
@@ -176,18 +177,15 @@ If the write returns 412 (object already exists), the event was already written 
 2. Write START event:
    PUT fsm/events/<id>/<action>/<run_ver>/<evt_ver>  [If-None-Match: *]
 
-3. Write the index marker:
-   PUT fsm/index/<type>/<id>/<action>/<run_ver>     [If-None-Match: *]
-
-4. Link the parent, if any:
+3. Link the parent, if any:
    PUT fsm/children/<parent_ver>/<run_ver>           [If-None-Match: *]
 
-5. Write run manifest:
+4. Write run manifest:
    PUT fsm/runs/<run_ver>        [If-None-Match: *]
    Body: RunManifest { status: "pending", owner_node: self, ... }
 ```
 
-Every operation uses `If-None-Match: *`, making them individually idempotent, and the manifest is last: the run exists once it does, and nothing before it is load-bearing on its own. If a step fails after the lock is taken, a recovery scan (on startup or periodic) detects orphaned locks by checking whether a corresponding manifest exists; an index marker or parent link without a manifest is inert, since readers skip a child whose manifest is missing. The link precedes the manifest for that reason — written after it, a failure would leave a live run its parent can never find.
+Every operation uses `If-None-Match: *`, making them individually idempotent, and the manifest is last: the run exists once it does, and nothing before it is load-bearing on its own. If a step fails after the lock is taken, a recovery scan (on startup or periodic) detects orphaned locks by checking whether a corresponding manifest exists; a parent link without a manifest is inert, since readers skip a child whose manifest is missing. The link precedes the manifest for that reason — written after it, a failure would leave a live run its parent can never find.
 
 For queued runs, the lock key includes the run version (`locks/<type>/<id>/<action>/<run_version>`) to allow multiple runs for the same resource — unless the run was started exclusive (`WithExclusiveQueue`), which takes the resource's own key like an unqueued run and so refuses a second start of its id while it is live, from Start until FINISH rather than only once admitted. The manifest records it, so the finish deletes the key the start took.
 
@@ -211,10 +209,11 @@ The retry loop on the manifest CAS is bounded (e.g., 10 attempts). In practice, 
 #### FINISH (run completed)
 
 ```
-1. Write FINISH event:
+1. Write FINISH event and the run's resource entry, together:
    PUT fsm/events/<id>/<action>/<run_ver>/<evt_ver>  [If-None-Match: *]
+   PUT fsm/runs-by-resource/<type>/<id>/<inverted run_ver>/<action>  [If-None-Match: *]
 
-2. Update manifest:
+2. Update manifest, once both are acknowledged:
    PUT fsm/runs/<run_ver>        [If-Match: <etag>]
    Body: RunManifest { status: "complete", end_event_key: ... }
 
@@ -223,6 +222,10 @@ The retry loop on the manifest CAS is bounded (e.g., 10 attempts). In practice, 
 
 4. Write history:
    PUT fsm/history/<date>/<run_ver>            [If-None-Match: *]
+
+5. For a child, record it under its parent for good, then drop its link:
+   PUT fsm/runs-by-parent/<parent_ver>/<run_ver>     [If-None-Match: *]
+   DELETE fsm/children/<parent_ver>/<run_ver>
 ```
 
 If the process crashes between steps 2 and 3, the lock is orphaned but the manifest records completion. The archive/recovery process detects this: "manifest says complete, lock still exists → delete the lock."
@@ -265,7 +268,7 @@ For any node to resume a run mid-flight, the manifest must contain sufficient st
 
 - The serialized request resource (`resource` field from `ActiveEvent`)
 - The list of all transitions and which have completed (`transitions`, `completed_states`)
-- The latest response bytes (written into COMPLETE events, also cached in manifest)
+- The latest response bytes (written into COMPLETE events and the FINISH, also cached in manifest)
 - The retry count for the current transition
 - The error state if the run was halted
 
@@ -374,8 +377,9 @@ The background archive loop is simplified compared to the BoltDB version. There 
 
 1. List manifests with `status: "complete"` older than a retention threshold.
 1. Verify the history object exists (write it if not, idempotently).
+1. For a child, verify its `runs-by-parent/` entry the same way, then delete its link under
+   `children/`. The links to this run's own children are theirs, and stay.
 1. Delete event objects under `events/<id>/<action>/<run_version>/`.
-1. Delete children entries under `children/<run_version>/`.
 1. Delete the cancel sentinel `cancel/<run_version>`, if any. A canceled run deletes its own at
    FINISH; this is the backstop for a sentinel whose cancel lost the race with FINISH.
 1. Update the manifest to `status: "archived"` (or delete it).
