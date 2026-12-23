@@ -507,6 +507,7 @@ func TestContradictoryLockAbortsNothing(t *testing.T) {
 		{"a record of another id", record(func(m *fsmv1.RunManifest) { m.ResourceId = "other" })},
 		{"a record of another type", record(func(m *fsmv1.RunManifest) { m.ResourceType = "other" })},
 		{"a record of another action", record(func(m *fsmv1.RunManifest) { m.Action = "other" })},
+		{"a record of another parent", record(func(m *fsmv1.RunManifest) { m.Parent = versionBytes(ulid.Make()) })},
 		{"a record of another generation", record(func(m *fsmv1.RunManifest) { m.Generation-- })},
 		{"a record without a cause", record(func(m *fsmv1.RunManifest) { m.AbortCause = 0 })},
 		{"a record of an unknown cause", record(func(m *fsmv1.RunManifest) { m.AbortCause = 3 })},

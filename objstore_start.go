@@ -147,7 +147,7 @@ func (s *objectStore) occupyVersion(ctx context.Context, a *startAttempt, cause 
 		aborted.cause = cause
 		return s.abortedStart(ctx, a, aborted)
 	case errors.Is(err, errLockMismatch):
-		// The version is another resource's, for good: this START can never commit. Versions are minted
+		// What is stored is not this START's, for good, so it can never commit. Versions are minted
 		// here and used once, so something is broken, and what the START wrote is left for an operator:
 		// its link may be the other run's as well.
 		return fmt.Errorf("%w: %w", err, cause)
