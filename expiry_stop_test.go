@@ -236,7 +236,7 @@ func TestFoundRegistrationKeepsItsExpiry(t *testing.T) {
 				l.Epoch, l.Expiry = l.GetEpoch()+1, time.Now().Add(tc.left).UnixMilli()
 			})
 			landed := h.node("self").live.GetEpoch()
-			h.self.loseRegistration()
+			loseRegistration(h.self)
 			h.self.maintain(context.Background())
 
 			reg := h.self.currentRegistration()

@@ -176,16 +176,13 @@ func testDelayedResume(t *testing.T, opts ...StartOptionsFn) {
 	second, history := finishedAndSucceeded(t, m, start, entered, first, opts...)
 	started(second)
 
-	// The first run is finished before its goroutine has returned, and until then the Manager refuses
-	// the dispatch itself, which never reaches SetRunning.
+	// The Resume dispatches what it read, once the first run's goroutine is gone: a finished run is
+	// waited for before its goroutine returns, and until then its registration refuses the dispatch
+	// ahead of the store.
 	eventually(t, 10*time.Second, func() bool {
-		m.mu.RLock()
-		defer m.mu.RUnlock()
-		_, running := m.running[first.run.StartVersion]
-		return !running
+		_, executing := m.executing(first.run.StartVersion)
+		return !executing
 	}, "the first run's goroutine never returned")
-
-	// The Resume dispatches what it read.
 	close(gate.proceed)
 	if err := within(t, resumed, 10*time.Second, "the resume"); err != nil {
 		t.Fatalf("resume: %v", err)

@@ -191,33 +191,41 @@ func TestStartAdoptsNoOtherRun(t *testing.T) {
 	}
 }
 
-// TestContradictoryLockRunsNoOtherFSM: the same through a Manager. The FSM a contradictory lock is
-// filed under never executes the run it names.
+// TestContradictoryLockRunsNoOtherFSM: the same through a Manager, to the execution. The FSM of the
+// type a contradictory lock is filed under never runs the run it names. That type's locks are scanned
+// first, so its FSM would have the run before the run's own could.
 func TestContradictoryLockRunsNoOtherFSM(t *testing.T) {
 	h := newLeaseHarness(t)
 	s := h.store("submitter", 10*time.Second)
 	run := startQueuedRun(t, s, "good-1", "")
 	wrong := run
-	wrong.Action = "aaa-delete"
+	wrong.TypeName = "gadgetReq"
+	if wrong.TypeName >= run.TypeName {
+		t.Fatalf("type %s is not scanned before %s", wrong.TypeName, run.TypeName)
+	}
 	putLock(t, s, s.lockKey(wrong), run.StartVersion)
 
 	m := h.manager("worker", claimsFast)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	ran := make(chan string, 8)
-	for _, action := range []string{wrong.Action, run.Action} {
-		if _, _, err := m.Register[orderReq, orderResp](action).Start("created", func(context.Context, *Request[orderReq, orderResp]) (*Response[orderResp], error) {
-			ran <- action
-			return nil, nil
-		}).End("done").Build(ctx); err != nil {
-			t.Fatal(err)
-		}
+	if _, _, err := m.Register[gadgetReq, gadgetResp](run.Action).Start("created", func(context.Context, *Request[gadgetReq, gadgetResp]) (*Response[gadgetResp], error) {
+		ran <- wrong.TypeName
+		return nil, nil
+	}).End("done").Build(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := m.Register[orderReq, orderResp](run.Action).Start("created", func(context.Context, *Request[orderReq, orderResp]) (*Response[orderResp], error) {
+		ran <- run.TypeName
+		return nil, nil
+	}).End("done").Build(ctx); err != nil {
+		t.Fatal(err)
 	}
 	if err := m.Wait(ctx, run.StartVersion); err != nil {
 		t.Fatalf("Wait: %v", err)
 	}
-	if got := <-ran; got != run.Action || len(ran) != 0 {
-		t.Errorf("the FSM of action %q ran the run, and %d more; want only that of %q", got, len(ran), run.Action)
+	if got := <-ran; got != run.TypeName || len(ran) != 0 {
+		t.Errorf("the FSM of type %q ran the run, and %d more; want only that of %q", got, len(ran), run.TypeName)
 	}
 }
 

@@ -297,7 +297,7 @@ func TestClaimEligibility(t *testing.T) {
 	c := h.store("node-c", 10*time.Second)
 	startRun(t, c, "self-1")
 	expireRecord(t, c)
-	c.loseRegistration()
+	loseRegistration(c)
 	if claimed, err := c.claimRuns(ctx, []fsmKey{deployKey}); !errors.Is(err, ErrNodeUnregistered) || len(claimed) != 0 {
 		t.Fatalf("expected no claims by a node whose lease ran out, got %v (err=%v)", claimed, err)
 	}

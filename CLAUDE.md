@@ -147,18 +147,25 @@ backend's distributed-execution design is the active work.
   outside the CAS's retries. **What replaces a thing is durable before the thing is deleted**:
   history before the events, the completion entry before the link, the compact record before the
   marker, which goes last and is what brings the next pass back. A marker is deleted only over a run
-  that is archived or finished under another stamp; over anything else (`archiveResult`), a run of
+  that is archived, or finished under another stamp whose marker is there; over anything else (`archiveResult`), a run of
   another storage generation included, it is kept and counted. **Nothing of a run is deleted until its history record is shown to be its own**: a
-  record or a FINISH event that names another run, end event, outcome or response than the manifest
-  (`checkHistory` in `readHistory`, `checkHistoryOf`, `checkFinishOf`) is `errRecordMismatch`, which
+  record whose active event is not the manifest's (`checkHistoryOf`) or whose FINISH is not the event
+  (`checkRecordedFinish`), field for field, or an event that is not the manifest's (`checkFinishOf`), is
+  `errRecordMismatch`, which
   leaves the run whole and is never written over, nor served by `History` or `RunResult`. Read a
   record only through these. A missing record is written from the manifest and the FINISH event it names;
   only when storage answers `NoSuchKey` for that event (`errKeyAbsent`, which no other 404 is) is it
   built from the manifest alone, marked `reconstructed` (`reconstructHistory`), and it never replaces
-  a record. Until the pass gets there `History` answers `ErrHistoryUnavailable`, never not-found. A
-  manifest field is either copied by `compactRecord` or listed as dropped in its test: a new one
+  a record. Until the pass gets there `History` answers `ErrHistoryUnavailable`, never not-found. The
+  manifest is held first to every FINISH event left of the run (`checkLeftEvents`). A manifest field is either copied by `compactRecord` or listed as dropped in its test: a new one
   takes a decision. Field 27, format 1's `completed_at`, is reserved: a format 1
   archive loop must find nothing due.
+  **No permanent record is made from a manifest alone where another record can contradict it**: a
+  parent is held to the link or entry under it before a lost history is rebuilt (`checkParent`), and
+  the finisher records the run's own in history, never the manifest's (`checkRunParent`). A manifest that
+  lost its parent, of a run whose finisher crashed before its history, has nothing to contradict it. A test changes every field the archive keeps, by
+  descriptor, so a new manifest field is checked or listed there as not kept.
+  A pass reports `fsm.archive.oldest_due` only if it reached the oldest marker or ended its round.
   **Archiving a run must not change what `RunResult` or `History` answers for it.** That
   rests on every FINISH carrying the run's last response: history keeps it, the compact record does not.
 - `objstore_queue.go` — queue rosters. **An entry belongs to one admission**, an identity recorded
@@ -173,7 +180,8 @@ backend's distributed-execution design is the active work.
   re-admission add an entry is asked on every attempt after the roster is read** (`admit`'s `may`,
   `stillOurs`). That leaves a peer that takes the run with no roster write in between: a cancel, or a
   claim whose admission was itself reclaimed as stale. Each has fenced this node, so **the node's own
-  record is read once the entry may be on the roster, and a fenced node gives it back** (`fenced`); one
+  record is read once the entry may be on the roster, and a fenced node gives it back** and ends its
+  registration (`checkRegistration`); one
   fenced later leaves it as any lost lease does. An identity is recorded as its write is sent, and only for an
   acquisition that has its slot (`recordAdmission`); it is an admission once its entry was seen on the
   roster (`admitted`), which is what the gauge and the lost counter go by. What a roster read showed is recorded even if the
@@ -194,7 +202,15 @@ backend's distributed-execution design is the active work.
   `reserve` pins the current registration on the acquisition, and `loseRegistration` ends it and
   every claiming or held slot in one critical section, so a slot never outlives it and
   `installLease` needs no epoch check. It then signals `leasesLost`, whose own Manager goroutine
-  (`stopUnleased`) stops the runs. **A write storage did not answer is settled by reading the
+  (`stopUnleased`) stops the runs. **A registration ends for the whole node, through `endRegistration`,
+  never for one run alone**: it takes the registration the news is about, so late news leaves a
+  successor alone, and it tells a fenced node, which registers again, from a superseded one, which
+  retires. A lapse is ended there too (`errNodeLapsed`), and refused if the registration was renewed
+  as its timer fired. Apart from that only the node's own record says that a registration is over. A manifest or a roster entry
+  that names another holder of this node's run (`heedOwner`), or a later epoch of this node, is
+  evidence: it wakes the renewal (`renewSoon`), which asks the record, and nothing waits for that. A
+  re-admission reads the record itself (`checkRegistration`) and acts on it at once. In a test that
+  calls `maintain`, the renewal goroutine must be stopped (`driveRenewal`). **A write storage did not answer is settled by reading the
   record**: `(epoch, registrant)` says whether it is this process's. A claim's mutator sends no
   request (`errOwnerUnjudged` asks its caller to), and a pass reads each foreign owner once
   (`verdicts`). A claim that gives up on an unanswered write changes the manifest (`clearOwner`), so
@@ -227,6 +243,9 @@ backend's distributed-execution design is the active work.
   beside the event and awaits both before the flip (a failure is an unconfirmed FINISH), and
   `completeChild` writes the completion entry after the flip and only then deletes the link, in
   `cleanUpFinished` and again in the archive pass, before the marker goes.
+  **A listed key is the library's only if it reads back as itself**: parse its segments with
+  `canonicalVersion` and `canonicalSegment`, never `ulid.Parse*` alone, which takes lower case. Any
+  other key is left, and reported (`reportMalformedKey`, or as an unusable lock or entry).
   A link belongs to the child: archiving a parent leaves it. START writes no entry, and refuses a
   run with any key storage would not take (`checkKeysFit`), most of which only its FINISH or its
   cleanup would meet: **`runKeys` is every key a run writes over its life, so a change that adds one
