@@ -535,17 +535,17 @@ func (s *objectStore) installLease(r *acquisition, leaseEpoch int64, queue strin
 // claimManifest reserves the run against same-store competitors then takes ownership via manifest
 // CAS — the non-queued claim path. A queued run reserves and claims through claimQueued, which
 // interposes queue admission between the reservation and the manifest CAS.
-func (s *objectStore) claimManifest(ctx context.Context, version ulid.ULID, seen verdicts) (*activeResource, error) {
-	r := s.reserveClaim(version)
+func (s *objectStore) claimManifest(ctx context.Context, e lockEntry, seen verdicts) (*activeResource, error) {
+	r := s.reserveClaim(e.version)
 	if r == nil {
 		return nil, errClaimLost
 	}
 	defer s.advance(r, claimAbandoned)
-	m, err := s.claimReserved(ctx, r, "", anyStatus, seen)
+	m, err := s.claimReserved(ctx, r, "", s.underLock(ctx, e), seen)
 	if err != nil {
 		return nil, err
 	}
-	resource := manifestResource(version, m)
+	resource := manifestResource(e.version, m)
 	resource.token = r
 	return resource, nil
 }
@@ -579,7 +579,17 @@ func runnable(m *fsmv1.RunManifest) bool {
 	return m.GetStatus() == fsmv1.RunState_RUN_STATE_PENDING || m.GetStatus() == fsmv1.RunState_RUN_STATE_RUNNING
 }
 
-func anyStatus(*fsmv1.RunManifest) bool { return true }
+// underLock reports whether a manifest is still the one the scan held to the run's lock: the claim
+// reads it again, and what it reads is what the run is resumed from. One that is not is reported.
+func (s *objectStore) underLock(ctx context.Context, e lockEntry) func(*fsmv1.RunManifest) bool {
+	return func(m *fsmv1.RunManifest) bool {
+		err := s.checkLock(e.lockHold, m)
+		if err != nil {
+			s.reportUnusableLock(ctx, e.key, err)
+		}
+		return err == nil
+	}
+}
 
 // claimReserved takes the run for r and installs the lease. The local reservation and the durable
 // claim condition are asked on each CAS attempt, against the manifest that attempt read, so an
@@ -589,13 +599,19 @@ func anyStatus(*fsmv1.RunManifest) bool { return true }
 // answer that was lost. The claim has the run then, and stops: one more write would be a second claim
 // over the first, and if that went unanswered in its turn it could land after the first was adopted.
 func (s *objectStore) claimReserved(ctx context.Context, r *acquisition, queue string, may func(*fsmv1.RunManifest) bool, seen verdicts) (*fsmv1.RunManifest, error) {
-	var sent int64 // the lease epoch of the last write sent, if any
+	var (
+		sent    int64 // the lease epoch of the last write sent, if any
+		refused bool  // that write landed, and the run is not to be taken as the manifest is now
+	)
 	claim := func() (*fsmv1.RunManifest, error) {
 		return s.casManifest(ctx, r.version, func(m *fsmv1.RunManifest) error {
 			if !s.reserved(r) {
 				return errClaimLost
 			}
 			if sent != 0 && s.claimedAt(m, r, sent) {
+				if refused = !may(m); refused {
+					return errClaimLost
+				}
 				return errManifestNoChange
 			}
 			// Before the owner is judged: that reads its record and can end it, for a run this
@@ -635,8 +651,14 @@ func (s *objectStore) claimReserved(ctx context.Context, r *acquisition, queue s
 		if !s.installLease(r, manifest.GetLeaseEpoch(), queue) {
 			err = errClaimLost
 		}
+	case refused:
+		if s.installLease(r, sent, queue) {
+			ctx, cancel := context.WithTimeout(context.Background(), leaseReleaseTimeout)
+			defer cancel()
+			s.undoClaim(ctx, r)
+		}
 	case sent != 0 && !errors.Is(err, errClaimLost) && !errors.Is(err, ErrFsmNotFound):
-		manifest, err = s.resolveClaim(r, sent, queue, err)
+		manifest, err = s.resolveClaim(r, sent, queue, may, err)
 	}
 	switch {
 	case errors.Is(err, errClaimLost):
@@ -660,8 +682,9 @@ func (s *objectStore) claimedAt(m *fsmv1.RunManifest, r *acquisition, leaseEpoch
 // yet, and would name a live node that is not running the run: nobody else could take it. That holds
 // for a manifest that names this registration at a lower epoch too, which a lease this node has lost
 // track of leaves: taken at that epoch, the run would lose its lease to the write still on its way.
-// So the claim is installed as though it landed and given back (clearOwner).
-func (s *objectStore) resolveClaim(r *acquisition, leaseEpoch int64, queue string, cause error) (*fsmv1.RunManifest, error) {
+// So the claim is installed as though it landed and given back (clearOwner), as is one that landed on
+// a manifest that may no longer be taken.
+func (s *objectStore) resolveClaim(r *acquisition, leaseEpoch int64, queue string, may func(*fsmv1.RunManifest) bool, cause error) (*fsmv1.RunManifest, error) {
 	// A shutdown may be what cut the answer off.
 	ctx, cancel := context.WithTimeout(context.Background(), leaseReleaseTimeout)
 	defer cancel()
@@ -672,16 +695,23 @@ func (s *objectStore) resolveClaim(r *acquisition, leaseEpoch int64, queue strin
 		return nil, cause
 	case !s.installLease(r, leaseEpoch, queue):
 		return nil, errClaimLost
-	case err == nil && s.claimedAt(manifest, r, leaseEpoch):
+	case err == nil && s.claimedAt(manifest, r, leaseEpoch) && may(manifest):
 		return manifest, nil
 	}
-	if rel := s.releaseManifest(ctx, r); rel.began {
-		// The manifest may have taken all the time there was.
-		ctx, cancel := context.WithTimeout(context.Background(), leaseReleaseTimeout)
-		defer cancel()
-		s.endRelease(ctx, r, rel, 0)
-	}
+	s.undoClaim(ctx, r)
 	return nil, cause
+}
+
+// undoClaim gives back a claim installed only for that.
+func (s *objectStore) undoClaim(ctx context.Context, r *acquisition) {
+	rel := s.releaseManifest(ctx, r)
+	if !rel.began {
+		return
+	}
+	// The manifest may have taken all the time there was.
+	ctx, cancel := context.WithTimeout(context.Background(), leaseReleaseTimeout)
+	defer cancel()
+	s.endRelease(ctx, r, rel, 0)
 }
 
 // claimRuns claims every eligible run of the given FSMs and returns them paired with the FSM
@@ -790,7 +820,7 @@ func (s *objectStore) claimEntry(ctx context.Context, key fsmKey, e lockEntry, s
 		return s.claimQueued(ctx, key, e, queue, seen)
 	}
 
-	resource, err := s.claimManifest(ctx, e.version, seen)
+	resource, err := s.claimManifest(ctx, e, seen)
 	switch {
 	case errors.Is(err, errClaimLost), errors.Is(err, ErrFsmNotFound):
 		return claimedRun{}, false
@@ -828,7 +858,7 @@ func (s *objectStore) claimQueued(ctx context.Context, key fsmKey, e lockEntry, 
 		return claimedRun{}, false
 	}
 
-	manifest, err := s.claimReserved(ctx, r, queue, anyStatus, seen)
+	manifest, err := s.claimReserved(ctx, r, queue, s.underLock(ctx, e), seen)
 	if err == nil {
 		resource := manifestResource(e.version, manifest)
 		resource.token = r

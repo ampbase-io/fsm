@@ -170,16 +170,24 @@ another way:
 | Unanswered writes of `nodes/<node>`, and the epoch counter | A registration, a fence or a renewal that lands late, and a counter that is lost. An epoch is always the record's and one more |
 | Transitions between START and FINISH | `resume.tla` has them. A FINISH stands for every write an owner makes |
 | Two processes with one node id | `queue.tla` has a little of it. `ErrNodeSuperseded`, after which a node registers no more. One that was fenced, or whose registration lapsed, may register again, and does in the model |
-| Records that contradict each other | The refusals of `ensureHistory`, `checkParent` and `checkLeftEvents`, which keep a run whole |
+| Records that contradict each other | The refusals of `checkLock` and `checkOwnLock`, and in the archive pass those of `ensureHistory`, `checkLockLeft`, `checkResourceEntry`, `checkParent` and `checkLeftEvents`, which leave a run as it is |
 | The format record, and other generations | `openFormat` |
 | Liveness | That a run finishes, or a lock is freed. Every property here is that nothing bad happens |
 
 ## Keeping it in step
 
-**Last compared with the Go code at `1ca711a183abe2338c78128fdd0016170f17e911`** (23 December 2026, storage
-generation 1016). What had changed since the runs above was which function ends a registration, and refusals in the
-archive pass. No action or property of the model changed, so its results stand. A manifest that names another
-owner (`heedOwner`) ends nothing by itself: it wakes the renewal, which goes by the node's record.
+**Last compared with the Go code at `9080844393c721b68186232a6eca06f7943a5ae8`** (23 December 2026, storage
+generation 1016). What had changed since the runs above was which function ends a registration, refusals in the archive
+pass, and that a run is held to its lock (`checkLock`) again as it is claimed, settled and archived. No action or
+property of the model changed, so its results stand:
+
+- A manifest that names another owner (`heedOwner`) ends nothing by itself: it wakes the renewal, which goes by the
+  node's record.
+- A claim that finds the run no longer that of its lock writes nothing. If its own write had landed, the lease is
+  installed and given back (`undoClaim`), which is `ResolveClaim` and then `Release`. A write still on its way cannot
+  land after that refusal: the same manifest had passed the check before the write was sent, so the manifest has
+  changed since.
+- A settle that is refused gives the lease back, which is `Release`.
 
 - Each action names the function it is of. A change to one of those is compared with the action, and the commit
   above is moved on.

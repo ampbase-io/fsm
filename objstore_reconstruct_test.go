@@ -256,6 +256,169 @@ func TestReconstructionYieldsToARecord(t *testing.T) {
 	}
 }
 
+// TestReconstructionAfterAHalt: with the FINISH event alone lost, every CANCEL event left has to agree
+// with the manifest, whatever the kind of halt and whether or not the run was resumed before its
+// FINISH. Nothing discounts one: not a COMPLETE of the same transition, which can be a fenced owner's
+// as well, nor another CANCEL. Such a run is kept whole and counted, a healthy one included.
+func TestReconstructionAfterAHalt(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	boom, again, stop := Abort(errors.New("boom")), Abort(errors.New("again")), &CancelError{Reason: "stop"}
+	handoff := Handoff(ulid.Make())
+	type event = *fsmv1.StateEvent
+	complete := func(iterations uint32) event {
+		return &fsmv1.StateEvent{Type: fsmv1.EventType_EVENT_TYPE_COMPLETE, State: "created", IterationsCompleted: iterations}
+	}
+	cancel := func(err error) event {
+		e := &fsmv1.StateEvent{Type: fsmv1.EventType_EVENT_TYPE_CANCEL, State: "created"}
+		RunErr{Err: halt(err), State: "created"}.stamp(e)
+		return e
+	}
+	for name, tc := range map[string]struct {
+		before  event   // of a fenced owner: it never reached the manifest
+		events  []event // of the execution that finished the run
+		after   event   // as before, by a clock that runs ahead
+		end     error   // how the run ended, nil for a success
+		resumed bool    // the FINISH is that of a run resumed after the halt
+		lost    bool    // the manifest lost its outcome
+		want    archiveResult
+	}{
+		"success":          {events: []event{complete(0)}, want: archiveCompacted},
+		"abort":            {events: []event{cancel(boom)}, end: boom, want: archiveCompacted},
+		"abort, resumed":   {events: []event{cancel(boom)}, end: boom, resumed: true, want: archiveCompacted},
+		"handoff":          {events: []event{cancel(handoff)}, end: handoff, want: archiveCompacted},
+		"handoff, resumed": {events: []event{cancel(handoff)}, end: handoff, resumed: true, want: archiveCompacted},
+
+		"outcome lost":                         {events: []event{cancel(boom)}, end: boom, lost: true, want: archiveFailed},
+		"outcome lost, in an iteration":        {events: []event{complete(1), cancel(boom)}, end: boom, lost: true, want: archiveFailed},
+		"outcome lost, behind a stray success": {before: complete(0), events: []event{cancel(boom)}, end: boom, lost: true, want: archiveFailed},
+
+		"stray halt, then a success":                     {before: cancel(boom), events: []event{complete(0)}, want: archiveFailed},
+		"stray halt, by a clock ahead":                   {after: cancel(boom), events: []event{complete(0)}, want: archiveFailed},
+		"stray halt, then another":                       {before: cancel(boom), events: []event{cancel(again)}, end: again, want: archiveFailed},
+		"stray halt, then a cancel as an iteration ends": {before: cancel(boom), events: []event{complete(1)}, end: stop, want: archiveFailed},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			s, _, reader := newLeaseHarness(t).countedStore("node-a")
+			run := startRun(t, s, "halted")
+			of := func(e event) event {
+				e.Id, e.ResourceType, e.Action = run.ID, run.TypeName, run.Action
+				return e
+			}
+			stray := func(e event) {
+				t.Helper()
+				if e == nil {
+					return
+				}
+				if err := s.appendEvent(ctx, run.ID, run.Action, run.StartVersion, ulid.Make(), of(e)); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			stray(tc.before)
+			for _, e := range tc.events {
+				if _, err := s.Append(ctx, run, of(e)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.end != nil {
+				run.fsmErr = RunErr{Err: halt(tc.end), State: "created"}
+			}
+			if tc.resumed {
+				run.fsmErr = recordedRunErr(mustManifest(t, s, run.StartVersion))
+			}
+			if _, err := s.Append(ctx, run, finishEvent(run, "created")); err != nil {
+				t.Fatal(err)
+			}
+			stray(tc.after)
+
+			ageRun(t, s, run.StartVersion, pastRetention)
+			deleteHistory(t, s, run.StartVersion)
+			if err := s.deleteObject(ctx, string(mustManifest(t, s, run.StartVersion).GetEndEventKey())); err != nil {
+				t.Fatal(err)
+			}
+			if tc.lost {
+				setManifest(t, s, run.StartVersion, func(m *fsmv1.RunManifest) { m.Error, m.HaltKind, m.ErrorState = "", 0, "" })
+			}
+			marker := markerOf(t, s, run.StartVersion)
+			events := len(listed(t, s, s.eventPrefix(run.ID, run.Action, run.StartVersion)))
+
+			s.runArchive(ctx)
+			if archived := isArchived(t, s, run.StartVersion); archived != (tc.want == archiveCompacted) {
+				t.Fatalf("archived = %t, want the run %s", archived, tc.want)
+			}
+			if tc.want == archiveCompacted {
+				return
+			}
+			if got := counterValue(t, collect(t, reader), "fsm.object_storage.violations", attrViolation, violationRecord); got != 1 {
+				t.Errorf("counted %d violations, want 1", got)
+			}
+			if _, err := s.readHistory(ctx, run.StartVersion); !errors.Is(err, ErrFsmNotFound) {
+				t.Errorf("history: %v, want none written", err)
+			}
+			assertWhole(t, s, run, marker, events)
+		})
+	}
+}
+
+// TestReconstructionWaitsForTheResourceEntry: as for the event, only storage's word that the entry does
+// not exist contradicts the manifest. Any other answer is a failure of storage's, not of the run's.
+func TestReconstructionWaitsForTheResourceEntry(t *testing.T) {
+	t.Parallel()
+	s, wire := newLeaseHarness(t).wiredStore("node-a")
+	run := startRun(t, s, "lost")
+	finishRun(t, s, run)
+	loseFinish(t, s, run)
+	ageRun(t, s, run.StartVersion, pastRetention)
+	marker := markerOf(t, s, run.StartVersion)
+	wire.on("GET "+s.runEntryKey(run.TypeName, run.ID, run.Action, run.StartVersion), 1, answers(http.StatusNotFound, "<Error><Code>NoSuchBucket</Code></Error>"))
+
+	if result, err := visit(s, marker); result != archiveFailed || err == nil || errors.Is(err, errRecordMismatch) {
+		t.Errorf("the pass made %q of the marker, %v; want storage's failure", result, err)
+	}
+	if result, err := visit(s, marker); result != archiveCompacted || err != nil {
+		t.Errorf("the next pass made %q of the marker, %v; want %q", result, err, archiveCompacted)
+	}
+}
+
+// TestReconstructionYieldsToAPassUnderWay: a peer that wrote the record from the FINISH event, and has
+// deleted that and not yet the event of an attempt that lost, has left no contradiction.
+func TestReconstructionYieldsToAPassUnderWay(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	s, wire := newLeaseHarness(t).wiredStore("node-a")
+	run := startRun(t, s, "raced")
+	finishRun(t, s, run)
+	history, err := s.readHistory(ctx, run.StartVersion)
+	if err != nil {
+		t.Fatal(err)
+	}
+	loseFinish(t, s, run)
+	ageRun(t, s, run.StartVersion, pastRetention)
+	lost := reconstructedFinish(mustManifest(t, s, run.StartVersion))
+	lost.Error, lost.HaltKind = "boom", fsmv1.HaltKind_HALT_KIND_ABORT
+	body, err := proto.Marshal(lost)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.putIfAbsent(ctx, s.eventKey(run.ID, run.Action, run.StartVersion, ulid.Make()), body); err != nil {
+		t.Fatal(err)
+	}
+	wire.on("GET "+string(mustManifest(t, s, run.StartVersion).GetEndEventKey()), 1, after(func() {
+		if err := s.createHistory(ctx, run.StartVersion, history); err != nil {
+			t.Error(err)
+		}
+	}))
+
+	if result, err := visit(s, markerOf(t, s, run.StartVersion)); result != archiveCompacted || err != nil {
+		t.Fatalf("the pass made %q of the marker, %v; want %q", result, err, archiveCompacted)
+	}
+	if he, err := s.readHistory(ctx, run.StartVersion); err != nil || he.GetReconstructed() {
+		t.Errorf("history = %v, %v; want the peer's record", he, err)
+	}
+}
+
 // TestReconstructionYieldsToNoOtherRunsRecord: a record that appears while one is being rebuilt from
 // the manifest stays, so if it is another run's, this run's manifest and marker have to stay too.
 func TestReconstructionYieldsToNoOtherRunsRecord(t *testing.T) {
@@ -317,7 +480,13 @@ func TestReconstructionHoldsTheManifest(t *testing.T) {
 		"an attempt that halted":         {left(func(e *fsmv1.StateEvent) { e.Error, e.HaltKind = "boom", fsmv1.HaltKind_HALT_KIND_ABORT }), archiveFailed},
 		"an attempt of another state":    {left(func(e *fsmv1.StateEvent) { e.State = "other" }), archiveFailed},
 		"an attempt of another response": {left(func(e *fsmv1.StateEvent) { e.Response = []byte("other") }), archiveFailed},
-		"another parent":                 {manifest(func(_ *objectStore, _ Run, m *fsmv1.RunManifest) { m.Parent = versionBytes(foreign) }), archiveFailed},
+		"a halt it does not tell": {left(func(e *fsmv1.StateEvent) {
+			e.Type, e.Error, e.HaltKind = fsmv1.EventType_EVENT_TYPE_CANCEL, "boom", fsmv1.HaltKind_HALT_KIND_ABORT
+		}), archiveFailed},
+		"another parent": {manifest(func(_ *objectStore, _ Run, m *fsmv1.RunManifest) { m.Parent = versionBytes(foreign) }), archiveFailed},
+		"another type":   {manifest(func(_ *objectStore, _ Run, m *fsmv1.RunManifest) { m.ResourceType = "other" }), archiveFailed},
+		"another id":     {manifest(func(_ *objectStore, _ Run, m *fsmv1.RunManifest) { m.ResourceId = "other" }), archiveFailed},
+		"another action": {manifest(func(_ *objectStore, _ Run, m *fsmv1.RunManifest) { m.Action = "other" }), archiveFailed},
 		"an end that is no event's key": {manifest(func(_ *objectStore, _ Run, m *fsmv1.RunManifest) {
 			m.EndEventKey = append(m.EndEventKey, "/x"...)
 			m.LatestEventKey = m.EndEventKey
