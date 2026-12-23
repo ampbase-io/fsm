@@ -419,7 +419,7 @@ func TestClaimQueuedReleasesSlotOnLostRace(t *testing.T) {
 	e := scanOne(t, a) // a's claimable snapshot, captured before b takes the manifest
 
 	// b wins the manifest first, so a's later claimReserved loses the race.
-	if _, err := b.claimManifest(ctx, run.StartVersion, verdicts{}); err != nil {
+	if _, err := claimVersion(ctx, b, run.StartVersion, verdicts{}); err != nil {
 		t.Fatalf("node-b claim: %v", err)
 	}
 
