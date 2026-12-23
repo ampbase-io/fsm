@@ -95,6 +95,9 @@ func (h *nodeHarness) tryOpen(configure func(*ObjectStorageConfig)) (*objectStor
 		return nil, err
 	}
 	h.t.Cleanup(func() { s.Close() })
+	if cfg.HeartbeatPeriod == time.Hour {
+		driveRenewal(s)
+	}
 	return s, nil
 }
 
@@ -1203,7 +1206,7 @@ func TestConfigIsCopied(t *testing.T) {
 func TestLostRegistrationMeetsASuccessor(t *testing.T) {
 	t.Parallel()
 	h := newNodeHarness(t)
-	h.self.loseRegistration()
+	loseRegistration(h.self)
 	successor := h.open(nil)
 	h.self.maintain(context.Background())
 	if err := h.self.refusal(); !errors.Is(err, ErrNodeSuperseded) {
@@ -1594,7 +1597,7 @@ func TestCancelSaysWhyItSettledNothing(t *testing.T) {
 		t.Parallel()
 		h := newNodeHarness(t)
 		run := h.unowned("waiting")
-		h.self.loseRegistration()
+		loseRegistration(h.self)
 		if err := h.self.cancelPending(ctx, run.StartVersion, errors.New("stop")); !errors.Is(err, ErrNodeUnregistered) {
 			t.Errorf("got %v, want ErrNodeUnregistered", err)
 		}
@@ -1603,7 +1606,7 @@ func TestCancelSaysWhyItSettledNothing(t *testing.T) {
 		t.Parallel()
 		h := newNodeHarness(t)
 		run := h.unowned("waiting")
-		h.next(getRun(run), after(func() { h.self.loseRegistration() }))
+		h.next(getRun(run), after(func() { loseRegistration(h.self) }))
 		if err := h.self.cancelPending(ctx, run.StartVersion, errors.New("stop")); !errors.Is(err, ErrNodeUnregistered) {
 			t.Errorf("got %v, want ErrNodeUnregistered", err)
 		}
@@ -1774,8 +1777,16 @@ func TestReleaseLeavesAnUnusableManifest(t *testing.T) {
 	run := startRun(t, h.self, "misread")
 	before := mustManifest(t, h.peer, run.StartVersion)
 	h.next(getRun(run), readsEmpty)
+	// The release is sent again on a timer, which may fire before the manifest is looked at here.
+	looked := make(chan struct{})
+	h.nth(getRun(run), 2, func(req *http.Request, send sender) (*http.Response, error) {
+		<-looked
+		return send(req)
+	})
 	h.self.releaseLease(context.Background(), acquisitionFor(run), 0)
-	if after := mustManifest(t, h.peer, run.StartVersion); !proto.Equal(before, after) {
+	after := mustManifest(t, h.peer, run.StartVersion)
+	close(looked)
+	if !proto.Equal(before, after) {
 		t.Fatalf("the release changed %v to %v", before, after)
 	}
 	// An answer that could not be used is none: the run still names this node, so it is sent again.
@@ -1822,4 +1833,15 @@ func TestNodeIDMustFitItsKey(t *testing.T) {
 			t.Errorf("the refused node sent %q", sent)
 		}
 	}
+}
+
+// driveRenewal leaves s's renewal to the test, which calls maintain. The two may not run at once.
+func driveRenewal(s *objectStore) {
+	s.stopRenewing(context.Background())
+	s.stopRenewing = func(context.Context) {}
+}
+
+// loseRegistration ends s's registration as its renewal does on finding its node fenced.
+func loseRegistration(s *objectStore) {
+	s.endRegistration(context.Background(), s.currentRegistration(), errNodeDead)
 }

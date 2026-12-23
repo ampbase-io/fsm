@@ -837,3 +837,60 @@ func TestAbortWritesOnlyCheckedKeys(t *testing.T) {
 		t.Errorf("the abort wrote %d objects, want its record and its marker", puts)
 	}
 }
+
+// TestAbortKeysReadBack: for every name START accepts, stacked or not, each key an abort goes by is
+// read back as the one its builder writes: the lock the abort is made from, and its marker. The
+// archive pass then finds everything the START left by what the record says.
+func TestAbortKeysReadBack(t *testing.T) {
+	t.Parallel()
+	h := newNodeHarness(t)
+	var runs []Run
+	for i, id := range oddNames {
+		for j, action := range oddNames {
+			for _, queue := range []string{"", "jobs"} {
+				run := Run{
+					ID: id, Action: action, TypeName: oddNames[(i+j)%len(oddNames)], Queue: queue, Parent: ulid.Make(),
+					StartVersion: ulid.MustNew(ulid.Timestamp(time.Now().Add(-time.Hour)), ulid.DefaultEntropy()),
+				}
+				h.abandon(run)
+				runs = append(runs, run)
+			}
+		}
+	}
+	for _, run := range runs {
+		key := h.self.lockKey(run)
+		hold, err := h.self.parseLockKey(key)
+		if err != nil {
+			t.Errorf("%s was refused: %v", key, err)
+			continue
+		}
+		read := Run{TypeName: hold.typeName, ID: hold.id, Action: hold.action, Queue: run.Queue}
+		if hold.suffix != "" {
+			read.StartVersion = ulid.MustParse(hold.suffix)
+		}
+		if got := h.self.lockKey(read); got != key {
+			t.Errorf("%s reads back as %s", key, got)
+		}
+	}
+
+	if _, err := h.self.scanLocks(context.Background(), h.self.locksPrefix()); err != nil {
+		t.Fatal(err)
+	}
+	if left := listed(t, h.self, h.self.locksPrefix()); len(left) != 0 {
+		t.Errorf("%d locks left, want every start aborted: %q", len(left), left)
+	}
+	markers := h.markers()
+	if len(markers) != len(runs) {
+		t.Errorf("%d markers for %d aborted starts", len(markers), len(runs))
+	}
+	for _, marker := range markers {
+		if got, err := visit(h.self, marker); got != archiveAborted {
+			t.Errorf("the pass made %q of %s, %v", got, marker, err)
+		}
+	}
+	for _, prefix := range []string{"events", "children", "archive-due"} {
+		if left := listed(t, h.self, h.self.key(prefix)+"/"); len(left) != 0 {
+			t.Errorf("%d objects left of the aborted starts: %q", len(left), left)
+		}
+	}
+}

@@ -55,19 +55,21 @@ func mustManifest(t *testing.T, s *objectStore, version ulid.ULID) *fsmv1.RunMan
 	return manifest
 }
 
-// asymmetricTimings gives the first manager a backend creates a lapsing lease (slow or
-// suppressed heartbeat, no claim loop) and every later manager aggressive claim timings, so
-// the second manager deterministically takes over the first's runs.
+// asymmetricTimings gives the first manager a backend creates a lapsing lease (a heartbeat too slow
+// for it, or none, and no claim loop) and every later manager aggressive claim timings, so the second
+// manager takes over the first's runs. The first has to start its run within its lease; the second's
+// is one that a slow machine does not cost it.
 func asymmetricTimings(ownerHeartbeat time.Duration) func(*ObjectStorageConfig) {
 	nodes := 0
 	return func(cfg *ObjectStorageConfig) {
 		nodes++
-		cfg.LeaseTimeout = 150 * time.Millisecond
 		if nodes == 1 {
+			cfg.LeaseTimeout = min(ownerHeartbeat/2, time.Second)
 			cfg.HeartbeatPeriod = ownerHeartbeat
 			cfg.ClaimInterval = time.Hour
 			return
 		}
+		cfg.LeaseTimeout = 2 * time.Second
 		cfg.HeartbeatPeriod = 50 * time.Millisecond
 		cfg.ClaimInterval = 75 * time.Millisecond
 	}
@@ -297,7 +299,7 @@ func TestClaimEligibility(t *testing.T) {
 	c := h.store("node-c", 10*time.Second)
 	startRun(t, c, "self-1")
 	expireRecord(t, c)
-	c.loseRegistration()
+	loseRegistration(c)
 	if claimed, err := c.claimRuns(ctx, []fsmKey{deployKey}); !errors.Is(err, ErrNodeUnregistered) || len(claimed) != 0 {
 		t.Fatalf("expected no claims by a node whose lease ran out, got %v (err=%v)", claimed, err)
 	}
@@ -1111,7 +1113,7 @@ func TestHeartbeatKeepsOwnership(t *testing.T) {
 func TestLeaseLossCancelsRun(t *testing.T) {
 	// The first manager heartbeats slower than its lease expires, so every extension leaves a
 	// takeover window.
-	b := newObjectBackendWith(t, asymmetricTimings(400*time.Millisecond))
+	b := newObjectBackendWith(t, asymmetricTimings(2*time.Second))
 	ctx := context.Background()
 
 	m1, _ := b.newManager(nil)
@@ -1222,7 +1224,7 @@ func TestResumeContinuesPastFailedRun(t *testing.T) {
 // delayed run whose lease was claimed by another node during the delay must cancel before its
 // first transition's side effects run, no matter how long after the loss it dispatches.
 func TestLostLeaseDelayedRunNeverExecutes(t *testing.T) {
-	b := newObjectBackendWith(t, asymmetricTimings(400*time.Millisecond))
+	b := newObjectBackendWith(t, asymmetricTimings(2*time.Second))
 	ctx := context.Background()
 
 	m1, _ := b.newManager(nil)

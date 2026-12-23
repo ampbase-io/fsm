@@ -214,9 +214,21 @@ func (s *objectStore) checkFence(m *fsmv1.RunManifest, token *acquisition) error
 		}
 	}
 	if ownerOf(m) != s.ownerUnder(token) || m.GetLeaseEpoch() != token.leaseEpoch {
+		s.heedOwner(m, token)
 		return ErrLeaseLost
 	}
 	return nil
+}
+
+// heedOwner has the renewal run now if the manifest of a run token took names another owner. Only the
+// end of the registration lets anyone take the run, and it ends for every run of this node's, not for
+// this one alone. A manifest is evidence of that and no more: the renewal asks the node's record, and
+// nothing here waits for it. An owner nobody writes says nothing, and an archived record names none.
+func (s *objectStore) heedOwner(m *fsmv1.RunManifest, token *acquisition) {
+	if manifestArchived(m) || invalidOwnership(m) != "" || ownerOf(m) == s.ownerUnder(token) {
+		return
+	}
+	signal(s.renewSoon)
 }
 
 // ownerUnder is the owner a manifest names for a run token acquired.
@@ -423,7 +435,8 @@ func (s *objectStore) claimable(version ulid.ULID, m *fsmv1.RunManifest, reg *re
 	case o == owner{}:
 		return nil
 	case o.node == s.node && o.epoch > reg.epoch:
-		// Another process has this node id now. Renewing will say so, and only it stands down.
+		// Another process has this node id now, if the node's record says so too.
+		signal(s.renewSoon)
 		return errClaimLost
 	case o.node == s.node:
 		// An earlier epoch is dead by this registration's existence.
@@ -890,6 +903,8 @@ func (s *objectStore) clearOwner(ctx context.Context, token *acquisition) releas
 		// way. Raising the epoch in its place leaves it an ETag that no longer matches.
 		pending := m.GetLeaseEpoch() == token.leaseEpoch-1
 		if !ours && !pending {
+			// A claim given back that never landed is refused so too, with the node alive.
+			s.heedOwner(m, token)
 			return ErrLeaseLost
 		}
 		if pending {
@@ -906,6 +921,7 @@ func (s *objectStore) clearOwner(ctx context.Context, token *acquisition) releas
 		rel.unconfirmed = true
 	case manifestTerminal(manifest):
 		rel.settled = manifest
+		s.heedOwner(manifest, token)
 	}
 	return rel
 }

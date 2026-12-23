@@ -467,12 +467,12 @@ func TestArchiveRequests(t *testing.T) {
 	}{
 		{"nothing due", func(*testing.T, *objectStore) {}, requests{lists: 1}},
 		// The events are the START's, the COMPLETE's and the FINISH's; then the sentinel and the marker.
-		{"a run", func(t *testing.T, s *objectStore) { dueRun(t, s, "due", 0) }, requests{gets: 2, lists: 3, puts: 1, deletes: 5}},
+		{"a run", func(t *testing.T, s *objectStore) { dueRun(t, s, "due", 0) }, requests{gets: 3, lists: 3, puts: 1, deletes: 5}},
 		{"a child", func(t *testing.T, s *objectStore) {
 			run := startChild(t, s, "due", ulid.Make())
 			finishRun(t, s, run)
 			ageRun(t, s, run.StartVersion, pastRetention)
-		}, requests{gets: 2, lists: 3, puts: 2, deletes: 6}},
+		}, requests{gets: 3, lists: 3, puts: 2, deletes: 6}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -728,17 +728,23 @@ func TestArchiveKeepsARunWhoseRecordIsNotIts(t *testing.T) {
 func TestArchiveChecksTheRecordThatWonTheRace(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
-	for name, own := range map[string]bool{"its own": true, "another run's": false} {
+	const own, others, contradictory = "its own", "another run's", "its own, contradicting the event"
+	for _, name := range []string{own, others, contradictory} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			s, wire := newLeaseHarness(t).wiredStore("node-a")
 			run, other := dueRun(t, s, "run-a", 0), dueRun(t, s, "run-b", 0)
-			record, err := s.readHistory(ctx, other.StartVersion)
-			if own {
-				record, err = s.readHistory(ctx, run.StartVersion)
+			from := run
+			if name == others {
+				from = other
 			}
+			record, err := s.readHistory(ctx, from.StartVersion)
 			if err != nil {
 				t.Fatal(err)
+			}
+			if name == contradictory {
+				// Of all a FINISH says, the signals it discarded are the event's alone to tell.
+				record.LastEvent.DiscardedSignals = []string{"other"}
 			}
 			deleteHistory(t, s, run.StartVersion)
 			endKey := string(mustManifest(t, s, run.StartVersion).GetEndEventKey())
@@ -749,7 +755,7 @@ func TestArchiveChecksTheRecordThatWonTheRace(t *testing.T) {
 			}))
 
 			got, err := visit(s, markerOf(t, s, run.StartVersion))
-			if own {
+			if name == own {
 				if got != archiveCompacted || err != nil {
 					t.Fatalf("the pass made %q of the marker, %v; want %q", got, err, archiveCompacted)
 				}
@@ -800,11 +806,18 @@ func TestNoRunIsAnsweredWithAnothers(t *testing.T) {
 		t.Errorf("before archival RunResult = %q, %v; want the manifest's %q", got, err, want)
 	}
 
-	unfinished := proto.Clone(own).(*fsmv1.HistoryEvent)
-	unfinished.LastEvent.Type = fsmv1.EventType_EVENT_TYPE_CANCEL
-	swap(unfinished)
-	if he, err := s.History(ctx, run.StartVersion); !errors.Is(err, errRecordMismatch) {
-		t.Errorf("over a record without a FINISH History = %v, %v; want %v", he, err, errRecordMismatch)
+	for name, change := range map[string]func(*fsmv1.HistoryEvent){
+		"without a FINISH":               func(he *fsmv1.HistoryEvent) { he.LastEvent.Type = fsmv1.EventType_EVENT_TYPE_CANCEL },
+		"of another version's start":     func(he *fsmv1.HistoryEvent) { he.ActiveEvent.StartVersion = versionBytes(other.StartVersion) },
+		"of another resource's start":    func(he *fsmv1.HistoryEvent) { he.ActiveEvent.ResourceId = "other" },
+		"of the start of another action": func(he *fsmv1.HistoryEvent) { he.ActiveEvent.Action = "other" },
+	} {
+		record := proto.Clone(own).(*fsmv1.HistoryEvent)
+		change(record)
+		swap(record)
+		if he, err := s.History(ctx, run.StartVersion); !errors.Is(err, errRecordMismatch) {
+			t.Errorf("over a record %s History = %v, %v; want %v", name, he, err, errRecordMismatch)
+		}
 	}
 
 	swap(own)
@@ -949,5 +962,69 @@ func TestArchiveReportsAnUnusableManifest(t *testing.T) {
 				t.Errorf("%d violations counted, want 1", n)
 			}
 		})
+	}
+}
+
+// TestArchiveOutlivesTheRegistration ends the node's registration while the pass is at a run, at each
+// kind of request it sends for one. A finished run has no owner, so a pass needs no registration: it
+// archives that run and the ones after it, answers for them stay as they were, and neither the news
+// nor what the pass reads of runs another registration owned has it end or ask for anything.
+func TestArchiveOutlivesTheRegistration(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	for why, end := range map[string]error{"fenced": errNodeDead, "superseded": ErrNodeSuperseded} {
+		for at, request := range map[string]func(*testing.T, *objectStore, Run) string{
+			"reads the manifest": func(_ *testing.T, _ *objectStore, run Run) string { return getRun(run) },
+			"rebuilds the history": func(_ *testing.T, s *objectStore, run Run) string {
+				return "PUT " + s.historyKey(historyDate(run.StartVersion), run.StartVersion)
+			},
+			"compacts the run": func(_ *testing.T, _ *objectStore, run Run) string { return putRun(run) },
+			"deletes the marker": func(t *testing.T, s *objectStore, run Run) string {
+				return "DELETE " + markerOf(t, s, run.StartVersion)
+			},
+		} {
+			t.Run(why+" as the pass "+at, func(t *testing.T) {
+				t.Parallel()
+				h := newNodeHarness(t)
+				h.s3.PageSize = 1 // the second run's visit begins after the first's
+				first, second := dueRun(t, h.self, "first", time.Hour), dueRun(t, h.self, "second", 0)
+				before := map[ulid.ULID]*fsmv1.HistoryEvent{}
+				for _, run := range []Run{first, second} {
+					record, err := h.peer.History(ctx, run.StartVersion)
+					if err != nil {
+						t.Fatal(err)
+					}
+					before[run.StartVersion] = record
+					if err := h.peer.deleteObject(ctx, h.peer.historyKey(historyDate(run.StartVersion), run.StartVersion)); err != nil {
+						t.Fatal(err)
+					}
+				}
+
+				ended := false
+				h.next(request(t, h.self, first), after(func() {
+					h.self.endRegistration(ctx, h.self.currentRegistration(), end)
+					ended = true
+				}))
+				h.self.runArchive(ctx)
+				if !ended || h.self.currentRegistration() != nil {
+					t.Fatal("the registration did not end under the pass, so this tests nothing")
+				}
+
+				for _, run := range []Run{first, second} {
+					if !isArchived(t, h.peer, run.StartVersion) {
+						t.Errorf("%s was not archived", run.ID)
+					}
+					if got, err := h.peer.History(ctx, run.StartVersion); err != nil || !proto.Equal(got, before[run.StartVersion]) {
+						t.Errorf("history of %s = %v, %v; want %v", run.ID, got, err, before[run.StartVersion])
+					}
+				}
+				if left := listed(t, h.peer, h.peer.archiveDuePrefix()); len(left) != 0 {
+					t.Errorf("markers left: %q", left)
+				}
+				if len(h.self.renewSoon) != 0 {
+					t.Error("the pass asked for a renewal")
+				}
+			})
+		}
 	}
 }

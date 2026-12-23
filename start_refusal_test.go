@@ -64,7 +64,7 @@ func TestStartNeedsARegistration(t *testing.T) {
 		want  error
 	}{
 		{name: "unregistered", want: ErrNodeUnregistered, enter: func(_ *testing.T, m *Manager, _ Config, _ func()) {
-			m.store.(*objectStore).loseRegistration()
+			loseRegistration(m.store.(*objectStore))
 		}},
 		{name: "superseded", want: ErrNodeSuperseded, enter: func(t *testing.T, m *Manager, cfg Config, _ func()) {
 			other, err := New(cfg)
@@ -72,6 +72,7 @@ func TestStartNeedsARegistration(t *testing.T) {
 				t.Fatalf("failed to start the successor: %v", err)
 			}
 			t.Cleanup(func() { other.Shutdown(5 * time.Second) })
+			driveRenewal(m.store.(*objectStore))
 			m.store.(*objectStore).maintain(context.Background())
 		}},
 		{name: "shut down", want: ErrShutdown, enter: func(_ *testing.T, _ *Manager, _ Config, stop func()) {
@@ -117,6 +118,7 @@ func TestStartNeedsARegistration(t *testing.T) {
 				if state.want != ErrNodeUnregistered {
 					return
 				}
+				driveRenewal(m.store.(*objectStore))
 				m.store.(*objectStore).maintain(context.Background())
 				if err := path.start(t, m, start, "refused"); err != nil {
 					t.Errorf("the same start once registered again: %v", err)
@@ -141,7 +143,7 @@ func TestAdmittedStartOutlivesItsRegistration(t *testing.T) {
 				h := newNodeHarness(t)
 				run := run
 				h.next(request, func(req *http.Request, send sender) (*http.Response, error) {
-					h.self.loseRegistration()
+					loseRegistration(h.self)
 					return send(req)
 				})
 				start := &startRecord{Resource: []byte("{}"), Transitions: []string{"created", "done"}, Unowned: unowned}
