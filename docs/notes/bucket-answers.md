@@ -183,23 +183,27 @@ What Tigris's documentation says, read on 2026-12-23 and not tested:
 
 ### What follows for the backend, the probe and the fake
 
-None of these is fixed here.
+None of these is fixed here. The owner decided the fourth on 2026-12-23.
 
 - **Nothing in the backend must change for correctness.** It sends no version id, so it can neither
   remove an old version nor bring one back.
 - **A delete by version id can bring a deleted lock, manifest or roster back.** Only an operator or
   another tool sends one, and must remove a key's older versions before its marker.
-- **`storageprobe` does not check deletes by version id**, by reading. Its protection checks send deletes
+- **Follow-up: `storageprobe` does not check deletes by version id**, by reading. Its protection checks send deletes
   without one. On a versioned bucket a key that may delete versions could still destroy a permanent
   record. Whether a worker key as we scope it is refused was not asked.
-- **`storageprobe` does not notice versioning.** It could read `GetBucketVersioning` and refuse or warn.
+- **`storageprobe` now refuses a versioned bucket**, in #136, on top of #119. It reads
+  `GetBucketVersioning` from both sides in every mode: Enabled or Suspended is `NOT-CONFIGURED`, and
+  anything it could not read is `INCONCLUSIVE`. Run on 2026-12-23 from 6835dad, with both sides on one
+  machine, it refused `fsm-verification-versioned` for that alone (32 of 34 checks passed) and passed
+  `agent-live-spike` (34 of 34).
 - **`fake.S3` has no versions.** The one answer that would differ is the 412 above, which the fake already
   gives for a missing key, so a test on it loses little.
 
 ### Left behind
 
-Nothing. Four prefixes were written, each new and under `fsm-check/` or `fsm-probe/`: 77, 2,588, 63 and
-1,717 versions and markers, each deleted by its version id. `ListObjectVersions` of `fsm-check/` and
+Nothing. Six prefixes were written, each new and under `fsm-check/` or `fsm-probe/`: 77, 2,588, 63, 1,717,
+636 and 636 versions and markers, each deleted by its version id. `ListObjectVersions` of `fsm-check/` and
 `fsm-probe/` then returned nothing. No setting was changed, no snapshot taken and no fork made.
 
 ## Not checked
