@@ -354,7 +354,7 @@ run it waits for has finished, and its handlers return.
 | P5 | For every resource whose type a survivor scans, a new START succeeds once the earlier run is over | A lock over nothing |
 | P6 | One new run through each queue is admitted and finishes | A slot nobody gives back |
 | P7 | **By a later bound of its own**: every finished run is compact, every abort is collected, and no marker is left but one that the pass keeps on purpose (`missing`, `unknown`) | An archive pass that stops at one bad record |
-| P8 | Once its run has finished, every signal acknowledged **before the finisher began to list the unread ones** is recorded as consumed or discarded. One acknowledged later may be neither, as below | A marker lost at a takeover. A finisher that lists too little |
+| P8 | Once its run has finished, every signal acknowledged **before the finisher began to list the unread ones** is recorded as consumed or discarded. One acknowledged later may be neither, and so may all of them when that listing failed, as below | A marker lost at a takeover. A finisher that lists too little |
 
 **P3 is the one that matters most, and it is not enough by itself.** I put today's #104 case to the code at
 `2d881f2`. A cancel's claim is adopted at lease epoch 1, and its second write then lands at epoch 2:
@@ -423,14 +423,33 @@ it"), and is corrected in a pull request of its own. Not taken:
   finisher that lists nothing; one that leaves out one signal it found; one that lists as the last
   transition begins, and not after it.
 
-**One case is outside the contract today, and P8 as worded reports it.** When the listing itself fails, the
-finisher logs a warning and records its FINISH with an empty list (`Manager.discardedSignals`, and
-`cancelPending` and `cancelOwnedRun` on their backends). Every unread signal is then missing, however long
-before it was accepted. Reproduced on object storage: a signal accepted before the cancel, a LIST that
-storage does not answer, and `Cancel` returns nil with nothing listed. The words "in the moment the run
-finishes" do not cover it. **Open for the owner**: say so in the addendum, and let P8 excuse a listing that
-was itself faulted; or have the finisher try again before it gives up the list. Until then P8 is asserted
-only where no fault was put on that LIST.
+**A listing that fails is excused, and nothing else is.** A finisher that cannot list the unread signals logs a
+warning and records its FINISH with an empty list, so every one of them may be missing, however early it was
+accepted. The words "in the moment the run finishes" did not cover that. **The owner's decision, 23 December
+2026: document the failed listing, no code change.** The addendum, the README and `event.proto` say it since
+#131. Not taken: have the finisher try again before it gives up the list, which would hold up every such
+FINISH while storage is failing.
+
+Run, and not read, with throwaway tests at `567d7e9`:
+
+| Fault, on object storage | A normal finish | A cancel before the run executes |
+|---|---|---|
+| The LIST answers 503 twice, then works | Listed | Listed |
+| The LIST answers 503 every time | Empty list, one warning; the run finishes | the same |
+| The LIST answers 500 every time, or never answers | the same | not run |
+| The LIST is refused, 403 | the same, after one attempt | the same, after one attempt |
+| The manifest read after the LIST fails every time | the same code; not isolated | Empty list, one warning; the run finishes |
+
+- **The storage client tries three times by default**, with a growing wait, before the finisher sees a failure:
+  1.5 to 4 seconds in these runs. A refusal is not retried. `ObjectStorageConfig.Client` may bring another
+  retryer.
+- **BoltDB does not do the same.** Its listing fails only when the database is closed. The FINISH is then
+  refused as well, on both paths, so no list is recorded, empty or not. P8 has no excuse there.
+- **P8 excuses a FINISH only when** the request record shows that the LIST under `signals/<v>/`, or the
+  manifest read that goes with it, was faulted on every attempt, in the listing whose result that FINISH
+  carries. The list must then be empty. A fault that a retry got over, one on any other request, and one on
+  the listing of an earlier attempt to finish excuse nothing, and neither does an empty list with no fault.
+- The checker is tested on each of those: the first must pass and the others must fail.
 
 **`Cancel` has the same shape, and P8 does not cover it.** Accepted in that window it returns nil and the run
 ends as a success. On object storage its sentinel stays until the run is archived; BoltDB keeps nothing.
