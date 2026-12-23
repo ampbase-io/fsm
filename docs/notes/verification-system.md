@@ -74,10 +74,10 @@ bug: an audit found one.
 
 - **#118, at `f5d4696`, confirms two rows** in `docs/notes/bucket-answers.md`: the ETag is the MD5 of the
   body, over 400 writes, and a missing bucket is `NoSuchBucket`.
-- **#128 audits every `If-Match` request for ETags that come back.** One object is exposed, the queue
-  roster. An admission given up on can land after the queue has drained, and put a finished run back on
-  it. On a queue of one, the next run then waits up to one lease timeout. Capacity is never exceeded.
-- **#110 has the fix, at `a10059d`**: `QueueFile.revision`, which every write raises.
+- **#128 audits every `If-Match` request for ETags that come back.** One object was exposed, the queue
+  roster. An admission given up on could land after the queue had drained, and put a finished run back on
+  it. On a queue of one, the next run then waited up to one lease timeout. Capacity was never exceeded.
+- **#110 closed it, and is on `main`**: every write raises `QueueFile.revision`.
 - **#129 corrects the fake** in the rows marked as mattering, and is stacked on #128.
 
 ### What RustFS would answer
@@ -674,16 +674,21 @@ failure is either not needed or not modelled.
 
 ### Bounds
 
-**The spec has since been written: #132.** TLC finds no violation in two configurations, on 4 cores, and finds
-each of 14 rules broken on purpose:
+**The spec has since been written: #132.** TLC finds no violation in the two configurations that a pull request
+runs, on 4 cores:
 
 | Configuration | Nodes | Versions | Epochs per node | Lease epochs | Late writes | Distinct states | Time |
 |---|---|---|---|---|---|---|---|
-| `ownership` | 2 | 1 | 2 | 3 | 2 | 3,133,742 | 45 to 90 s |
-| `resource` | 2 | 2 | 1 | 2 | 1 | 817,346 | 15 to 30 s |
+| `ownership` | 2 | 1 | 2 | 3 | 2 | 5,592,320 | 2 min |
+| `resource` | 2 | 2 | 1 | 2 | 1 | 1,025,865 | 30 s |
 
-Three larger configurations hold as well, for a nightly run. The largest, `wide`, has two versions, two epochs
-and three lease epochs, one unanswered write and 167,589,017 states, and took 28 minutes on 16 cores.
+Two larger configurations hold as well, for a nightly run. The largest, `wide`, has two versions, two epochs
+and three lease epochs, one unanswered write and 289,290,615 states, and took 53 minutes on 16 cores.
+
+**Its first form was wrong, and passed.** It let a node claim a run that it was still starting, which the code
+refuses. Two rules broken on purpose, those of #104 and #125, were then found by steps the code cannot take, so
+the control failed as it should and showed nothing of the defect. Now each of 18 broken rules has to be found by
+the steps of its defect, written down with the Go function behind each, and any others fail the job.
 
 The two in the table take the place of the two proposed below. The rest of this section is how the bounds were first sized,
 before TLC could be run. For that, an abridged model
@@ -701,8 +706,7 @@ breadth-first program on one core:
 
 Three rules were broken on purpose. Deleting a stale lock without writing an abort record is found in 5
 steps, and a flip before the resource entry in 4. The abridged model found the unconditional lock delete only
-with three versions, because it let one reader at a time be about to delete a lock. The spec lets any number,
-and finds it with two. Proposed then, for a pull request:
+with three versions. The spec finds it with two as a run without its lock, and with three as two runs at once. Proposed then, for a pull request:
 
 - 2 nodes, 2 versions, 2 epochs, 1 late write;
 - 2 nodes, 3 versions, 1 epoch, no late write.
@@ -720,7 +724,8 @@ checks more slowly and without symmetry.
 - Each action names the reference section and the function it models.
 - **The spec holds the storage generation it describes, and a Go test fails when `storageGeneration`
   differs.** Every storage change already has to raise that number, so each one forces a look at the spec.
-- Each broken rule above stays as a configuration that must fail. A model that cannot fail proves nothing.
+- Each broken rule above stays as a configuration that must fail, by the steps of the defect it stands for. A
+  model that cannot fail proves nothing, and neither does one that fails by a step the code cannot take.
 
 ### Checking simulation traces against it
 
@@ -769,17 +774,17 @@ its rows.
 
 | # | From | Defect | Smallest edit that puts it back | Layer that must catch it | Test today |
 |---|---|---|---|---|---|
-| R1 | #57, review 6413702342 | A finisher deletes its successor's lock | Drop `IfMatch` in `deleteUnchanged` | E1. **Shown: 28 of 200 seeds. Model: shown in 10 states** | `TestFinishLeavesSuccessorsLock` |
-| R2 | #57, comment 7846031500; closed by #124 | A START that stalled commits after its lock was reaped, beside another run | Skip `createAbort` in `abortStart` | E1, A2. **Model: shown in 5 states** | `TestStalledStartCannotCommit` |
+| R1 | #57, review 6413702342 | A finisher deletes its successor's lock | Drop `IfMatch` in `deleteUnchanged` | E1. **Shown: 28 of 200 seeds. Model: shown in 14 steps** | `TestFinishLeavesSuccessorsLock` |
+| R2 | #57, comment 7846031500; closed by #124 | A START that stalled commits after its lock was reaped, beside another run | Skip `createAbort` in `abortStart` | E1, A2. **Model: shown in 8 steps** | `TestStalledStartCannotCommit` |
 | R3 | #57, review 6413702342 | A START that cannot read the holder's manifest says `AlreadyRunning` | In `takeLock`, answer `AlreadyRunningError` on any read error | A1, when the holder had finished | `TestTakeLockPropagatesAnUnreadableManifest` |
 | R4 | #57, review 6413702342 | A 409 on the lock's delete fails the START | Do not try again after a 409 | **None.** A START may fail, by A1 | `TestStartRetriesALockDeleteRefusedByAConflict` |
 | R5 | #57, review 6413702342 | A failed history write keeps the queue slot | Return from `cleanUpFinished` when `writeHistory` fails | **None.** The slot goes stale within the recovery bound | `TestFinishFreesTheQueueSlotWhenHistoryFails` |
 | R6 | #96, body | A lock over another resource's run is acted on: the run goes to the wrong FSM, or a START takes the lock | Drop the key comparison in `lockHolder` | A6 and A1, damaged start (I3) | `TestContradictoryLockRunsNoOtherFSM`, `TestContradictoryLockRefusesStart` |
 | R7 | #96, body | One manifest that does not decode stops the claims of every other run | Return its error from the scan | P1 for the other runs, damaged start (I1) | `TestClaimScanPassesAnUnusableManifest` |
 | R8 | #96, body | A run whose longest key is over 1,024 bytes starts and can never finish | Skip `checkKeysFit` | P1, with a long id in the scenario. **On the fake only**: Tigris took a 1,025-byte key | `TestStartRefusesAnIDItCannotFinish` |
-| R9 | #104 | A claim's second write lands after its first was adopted, through the claim pass. The owner is fenced by itself | In `claimReserved`, do not stop at its own earlier write; in `resolveClaim`, adopt any epoch it owns | The late-write rule. **Model: shown in 9 states.** P3 does not see it: the next claim pass heals it | `TestOutstandingClaimSpoilsNoAdoption`, claim pass |
+| R9 | #104 | A claim's second write lands after its first was adopted, through the claim pass. The owner is fenced by itself | In `claimReserved`, do not stop at its own earlier write; in `resolveClaim`, adopt any epoch it owns | The late-write rule. **Model: shown in 9 steps.** P3 does not see it: the next claim pass heals it | `TestOutstandingClaimSpoilsNoAdoption`, claim pass |
 | R10 | #104 | The same through a cancel's claim: a live node owns a run it does not hold, and no peer may take it | The same edits as R9 | P3, **only with a node that cancels and has not registered the FSM**. The late-write rule | `TestOutstandingClaimSpoilsNoAdoption`, cancel |
-| R11 | #104; fixed by #125 | A START that committed reports failure, because another node had taken the run by then | In `occupyVersion`, return the cause unless the manifest names this START's owner | A1. The bucket is right | `TestCommittedStartStaysCommitted` |
+| R11 | #104; fixed by #125 | A START that committed reports failure, because another node had taken the run by then | In `occupyVersion`, return the cause unless the manifest names this START's owner | A1. The bucket is right. **Model: shown in 7 steps** | `TestCommittedStartStaysCommitted` |
 | R12 | #104 | `Cancel` and `SendSignal` are accepted after `Shutdown` | In `requestCancel` and `recordSignal`, go on when `begin` refuses | A3 | `TestClosedStoreWritesNothing` |
 | R13 | #104 | A claim writes the largest `lease_epoch`, which every later read refuses | In `claimable`, compare with the largest number there is | O1, **only from a start one below it**. No run gets there by itself | `TestLastLeaseEpochIsNotClaimed` |
 | R14 | #110, comment 5020689381 | A run that loses its registration during a re-admission gives its slot away while it still executes | In `readmit`, drop the `executing` check | A2 | `TestReadmissionMeetsLostLease` |
@@ -794,7 +799,7 @@ its rows.
 | R23 | #124, comment 5022363216; fixed by #125 | A stalled START writes again after its abort was collected, and nothing collects what it left | In `abortedStart`, skip `markAbort` and the deletes when a reader wrote the record | E9a, in the simulation | `TestStartResumedAfterItsArchive` |
 | R24 | #121, comment 5020953983 | A node registers again at once, and a peer takes a run whose handler is still inside its time to stop | Drop `errRunsReturning` in the registration | The overlap rule for a handler that returns in time | `TestRegistrationWaitsForTheRunsItStopped` |
 | R25 | #104, found in its review | A run whose manifest is gone goes on executing | In `Append`, treat a missing manifest as a failure of storage | **None.** Nothing here deletes a manifest, so it needs a start that is damaged while a run executes | `TestMissingManifestStopsTheRun` |
-| R26 | #104, found while fixing R9 | A claim adopts an earlier epoch of a lease its node lost track of, and its own write then lands | In `resolveClaim` alone, as R9 | The late-write rule, from a start in which a live node owns a run it has no lease on | `TestOutstandingClaimSpoilsNoAdoption`, a lease lost track of |
+| R26 | #104, found while fixing R9 | A claim adopts an earlier epoch of a lease its node lost track of, and its own write then lands | In `resolveClaim` alone, as R9 | The late-write rule, from a start in which a live node owns a run it has no lease on. **Model: shown in 8 steps** | `TestOutstandingClaimSpoilsNoAdoption`, a lease lost track of |
 
 R9 to R13 came from the reviewer through the lead, and are in no review or comment on #104, so there is no
 link to give. Four of them were reproduced at `2d881f2` by throwaway tests before #104 fixed them; #125 fixed
@@ -892,13 +897,13 @@ carry over as its properties, so none of this work would be wasted.
   runs are in #118's note.
 - Tigris was asked from one machine, outside the bucket's region. The questions wrote 284 objects under
   prefixes of their own and deleted them; a listing of each came back empty. No setting was changed.
-- The roster exposure on a real bucket. #128 shows it on the fake, and did not send the late write to
-  Tigris either.
+- The roster exposure, closed since by #110, on a real bucket. #128 showed it on the fake, and did not send the
+  late write to Tigris either.
 - **The new parts of this revision are designs.** The recovery phase, the progress assertions, the operation
   record and replay by operation were not prototyped. The `broken` and `midway` fixtures were derived by
   reading the code at `2d881f2`; none was built.
 - **Of the corpus, only R1 and R2 were shown to be caught by the layer named**, R1 by the prototype and R2
-  by the abridged model. #132 since shows R1, R2, R9 and R11 in the spec. The other rows'
+  by the abridged model. #132 since shows R1, R2, R9, R11 and R26 in the spec. The other rows'
   layers are reasoning.
 - Clock skew and held writes in the simulation, and what causes the remaining nondeterminism.
 - The size estimates in the plan are judgment, not measurement.
