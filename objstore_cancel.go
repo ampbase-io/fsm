@@ -3,6 +3,7 @@ package fsm
 import (
 	"context"
 	"errors"
+	"strings"
 
 	fsmv1 "github.com/ampbase-io/fsm/gen/fsm/v1"
 
@@ -73,9 +74,9 @@ func (s *objectStore) pendingCancellations(ctx context.Context) (map[fenceable]e
 
 	cancels := map[fenceable]error{}
 	for _, key := range keys {
-		version, err := versionFromKey(key)
+		version, err := canonicalVersion(strings.TrimPrefix(key, s.cancelPrefix()))
 		if err != nil {
-			s.logger.WarnContext(ctx, "malformed cancel sentinel key", "error", err, "key", key)
+			s.reportMalformedKey(ctx, key, err)
 			continue
 		}
 		token, ok := owned[version]

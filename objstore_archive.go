@@ -1,10 +1,10 @@
 package fsm
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
-	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -80,6 +80,27 @@ type archivePass struct {
 	left     int
 
 	results map[archiveResult]int
+
+	// oldest is the lowest stamp of the markers met, 0 when none was. It is the oldest there is only
+	// when no marker before it went unread: see runArchive.
+	oldest int64
+}
+
+// met notes a page of markers. One whose key is malformed has no stamp to go by.
+func (p *archivePass) met(due []archiveMarker) {
+	for _, m := range due {
+		if m.malformed == nil && (p.oldest == 0 || m.stamp < p.oldest) {
+			p.oldest = m.stamp
+		}
+	}
+}
+
+// overdue is how long the oldest marker met has been due, 0 when none was met.
+func (p *archivePass) overdue() int64 {
+	if p.oldest == 0 {
+		return 0
+	}
+	return p.cutoff - p.oldest
 }
 
 func (p *archivePass) spent() bool {
@@ -100,8 +121,17 @@ func (s *objectStore) runArchive(ctx context.Context) {
 
 	from, newest := s.archivedThrough, s.archiveDueKey(pass.cutoff, lastVersion)
 	done, err := s.visitMarkers(ctx, pass, from, newest)
-	if done && from != "" {
+	fromOldest := from == ""
+	if done && !fromOldest {
+		// What this portion meets sorts before all the first one did, and meeting nothing says
+		// nothing of what the first one left.
+		later := pass.oldest
+		pass.oldest = 0
 		done, err = s.visitMarkers(ctx, pass, "", min(from, newest))
+		fromOldest = pass.oldest != 0
+		if !fromOldest {
+			pass.oldest = later
+		}
 	}
 	if done {
 		s.archivedThrough = ""
@@ -109,6 +139,11 @@ func (s *objectStore) runArchive(ctx context.Context) {
 
 	if ctx.Err() != nil {
 		return
+	}
+	// A pass that stopped short of the oldest markers does not know how old they are, so the gauge
+	// keeps what an earlier one found.
+	if done || (fromOldest && pass.oldest != 0) {
+		s.instruments.archiveOldestDue(ctx, pass.overdue())
 	}
 	if err != nil {
 		s.logger.ErrorContext(ctx, "archive: failed to list due markers", "error", err)
@@ -121,7 +156,7 @@ func (s *objectStore) runArchive(ctx context.Context) {
 // visitMarkers visits the markers after one key, or from the oldest when it is empty, up to and
 // including another. It reports whether it got to the end of them.
 func (s *objectStore) visitMarkers(ctx context.Context, pass *archivePass, after, through string) (bool, error) {
-	ended, oldest := true, after == ""
+	ended := true
 	err := s.listPages(ctx, s.archiveDuePrefix(), after, nil, func(page []s3types.Object) bool {
 		var due []archiveMarker
 		more := true
@@ -134,10 +169,7 @@ func (s *objectStore) visitMarkers(ctx context.Context, pass *archivePass, after
 			due = append(due, s.parseMarker(key))
 		}
 
-		if i := slices.IndexFunc(due, func(m archiveMarker) bool { return m.malformed == nil }); oldest && i >= 0 {
-			oldest = false
-			s.instruments.archiveOldestDue(ctx, pass.cutoff-due[i].stamp)
-		}
+		pass.met(due)
 		s.archiveMarkers(ctx, pass, due)
 		// Only after a page that moved the position on: stopping at one that did not would stop
 		// every later pass there too, and none would wrap round.
@@ -146,9 +178,6 @@ func (s *objectStore) visitMarkers(ctx context.Context, pass *archivePass, after
 		}
 		return more && ended
 	})
-	if oldest && err == nil {
-		s.instruments.archiveOldestDue(ctx, 0)
-	}
 	return ended && err == nil, err
 }
 
@@ -196,6 +225,8 @@ func (s *objectStore) archiveDueKey(stamp int64, version ulid.ULID) string {
 // lastVersion sorts after every other run version.
 var lastVersion = invertVersion(ulid.ULID{})
 
+// parseMarker reads a marker's key. Only the key archiveDueKey builds is a marker's: a stamp of any
+// other width parses to the same second and sorts elsewhere, before the retention cutoff included.
 func (s *objectStore) parseMarker(key string) archiveMarker {
 	stamp, version, _ := strings.Cut(strings.TrimPrefix(key, s.archiveDuePrefix()), "/")
 	seconds, err := strconv.ParseUint(stamp, 10, 63)
@@ -205,6 +236,9 @@ func (s *objectStore) parseMarker(key string) archiveMarker {
 	parsed, err := ulid.ParseStrict(version)
 	if err != nil {
 		return archiveMarker{key: key, malformed: fmt.Errorf("malformed archive marker: %w", err)}
+	}
+	if want := s.archiveDueKey(int64(seconds), parsed); key != want {
+		return archiveMarker{key: key, malformed: fmt.Errorf("malformed archive marker: the marker it parses to is %s", want)}
 	}
 	return archiveMarker{key: key, stamp: int64(seconds), version: parsed}
 }
@@ -242,14 +276,27 @@ func (s *objectStore) archiveRun(ctx context.Context, m archiveMarker) (archiveR
 		switch manifest.GetCompletionStamp() {
 		case m.stamp:
 			return s.compactRun(ctx, m, manifest, etag)
-		case 0:
-			return archiveUnknown, fmt.Errorf("finished run %s names no marker", m.version)
 		default:
-			return s.dropMarker(ctx, m, archiveRedundant)
+			return s.dropOutrunMarker(ctx, m, manifest)
 		}
 	default:
 		return archiveUnknown, fmt.Errorf("run %s is in state %s", m.version, status)
 	}
+}
+
+// dropOutrunMarker deletes the marker of a FINISH that did not end its run, which finished under
+// another. The marker the manifest names has to be there: it was written before the flip and stays
+// until the run is archived. Without it this one is all that still leads to the run.
+func (s *objectStore) dropOutrunMarker(ctx context.Context, m archiveMarker, manifest *fsmv1.RunManifest) (archiveResult, error) {
+	named := s.archiveDueKey(manifest.GetCompletionStamp(), m.version)
+	switch _, _, err := s.getObject(ctx, named); {
+	case errors.Is(err, ErrFsmNotFound):
+		// A peer may have archived the run since its manifest was read; then the next visit drops it.
+		return archiveUnknown, fmt.Errorf("finished run %s names the marker %s, which does not exist", m.version, named)
+	case err != nil:
+		return archiveFailed, err
+	}
+	return s.dropMarker(ctx, m, archiveRedundant)
 }
 
 func (s *objectStore) dropMarker(ctx context.Context, m archiveMarker, result archiveResult) (archiveResult, error) {
@@ -324,25 +371,57 @@ func compactRecord(m *fsmv1.RunManifest) *fsmv1.RunManifest {
 }
 
 // ensureHistory makes sure the run has a durable history record, and that it is this run's: all that
-// is left to tell what the pass deletes next. One is written, from the manifest and the FINISH event
-// it names, when a finish that crashed after the manifest flip left it missing. An error leaves the
-// run whole for a later pass: storage failed, the FINISH event is gone too, or what is stored under
-// either key is not this run's, which is never written over.
+// is left to tell what the pass deletes next. Every field of it is held to the manifest or to the
+// FINISH event. One is written, from those two, when a finish that crashed after the manifest flip
+// left it missing. An error leaves the run whole for a later pass: storage failed, the FINISH event is
+// gone too, or what is stored under either key is not this run's, which is never written over.
 func (s *objectStore) ensureHistory(ctx context.Context, version ulid.ULID, manifest *fsmv1.RunManifest) error {
-	if _, err := s.readHistoryOf(ctx, version, manifest); !errors.Is(err, ErrFsmNotFound) {
+	history, err := s.readHistoryOf(ctx, version, manifest)
+	recorded := err == nil
+	if err != nil && !errors.Is(err, ErrFsmNotFound) {
 		return err
 	}
 
 	finishEvent, err := s.finishEventFromManifest(ctx, manifest)
-	if err != nil {
-		return fmt.Errorf("rebuild history of %s: %w", version, err)
+	switch {
+	case recorded && errors.Is(err, ErrFsmNotFound):
+		// A pass that got further deleted it, having found that the record tells the same.
+		return nil
+	case err != nil:
+		return fmt.Errorf("read what ended %s: %w", version, err)
+	case recorded:
+		return checkRecordedFinish(history, finishEvent)
+	}
+
+	if err := s.checkParent(ctx, version, manifest); err != nil {
+		return err
 	}
 	err = s.createHistory(ctx, version, historyFromManifest(manifest, finishEvent))
 	if errors.Is(err, errPreconditionFailed) {
 		// The record that got there first is the one that stays.
-		_, err = s.readHistoryOf(ctx, version, manifest)
+		history, err = s.readHistoryOf(ctx, version, manifest)
+		if err == nil {
+			err = checkRecordedFinish(history, finishEvent)
+		}
 	}
 	return err
+}
+
+// checkParent holds the parent of a run with no history record to what its START or its finish wrote
+// under that parent: the link, or the completion entry that took over from it. The manifest is
+// otherwise the only record of it, and both the history and the entry made from it are for good. The
+// link is read first, because it goes only once the entry is there.
+func (s *objectStore) checkParent(ctx context.Context, version ulid.ULID, manifest *fsmv1.RunManifest) error {
+	parent, err := manifestParent(manifest)
+	if err != nil || parent == (ulid.ULID{}) {
+		return err
+	}
+	for _, key := range []string{s.childKey(parent, version), s.completionKey(parent, version)} {
+		if _, _, err := s.getObject(ctx, key); !errors.Is(err, ErrFsmNotFound) {
+			return err
+		}
+	}
+	return fmt.Errorf("%w: manifest of %s names parent %s, which has no such child", errRecordMismatch, version, parent)
 }
 
 // readHistoryOf reads the history record of the run whose terminal manifest, or compact record, is
@@ -358,6 +437,22 @@ func (s *objectStore) readHistoryOf(ctx context.Context, version ulid.ULID, mani
 	return history, nil
 }
 
+// checkEventKeys refuses a finished run's manifest whose event keys are not ones this run writes, or
+// whose last event is not the one that ended it.
+func (s *objectStore) checkEventKeys(version ulid.ULID, manifest *fsmv1.RunManifest) error {
+	prefix := s.eventPrefix(manifest.GetResourceId(), manifest.GetAction(), version)
+	for _, key := range []string{string(manifest.GetStartEventKey()), string(manifest.GetEndEventKey())} {
+		event, ours := strings.CutPrefix(key, prefix)
+		if _, err := canonicalVersion(event); !ours || err != nil {
+			return fmt.Errorf("%w: event key %q of %s", errRecordMismatch, key, version)
+		}
+	}
+	if latest := manifest.GetLatestEventKey(); !bytes.Equal(latest, manifest.GetEndEventKey()) {
+		return fmt.Errorf("%w: %s ended with %q and its last event is %q", errRecordMismatch, version, manifest.GetEndEventKey(), latest)
+	}
+	return nil
+}
+
 // finishEventFromManifest reads the FINISH event the terminal manifest points at, for history
 // reconstruction. A manifest with no end_event_key, or whose event object is already gone, cannot
 // be backed up.
@@ -367,8 +462,8 @@ func (s *objectStore) finishEventFromManifest(ctx context.Context, manifest *fsm
 	if err != nil {
 		return nil, fmt.Errorf("manifest's run version: %w", err)
 	}
-	if !strings.HasPrefix(endKey, s.eventPrefix(manifest.GetResourceId(), manifest.GetAction(), version)) {
-		return nil, fmt.Errorf("%w: end event key %q of %s", errRecordMismatch, endKey, version)
+	if err := s.checkEventKeys(version, manifest); err != nil {
+		return nil, err
 	}
 
 	body, _, err := s.getObject(ctx, endKey)

@@ -467,12 +467,12 @@ func TestArchiveRequests(t *testing.T) {
 	}{
 		{"nothing due", func(*testing.T, *objectStore) {}, requests{lists: 1}},
 		// The events are the START's, the COMPLETE's and the FINISH's; then the sentinel and the marker.
-		{"a run", func(t *testing.T, s *objectStore) { dueRun(t, s, "due", 0) }, requests{gets: 2, lists: 3, puts: 1, deletes: 5}},
+		{"a run", func(t *testing.T, s *objectStore) { dueRun(t, s, "due", 0) }, requests{gets: 3, lists: 3, puts: 1, deletes: 5}},
 		{"a child", func(t *testing.T, s *objectStore) {
 			run := startChild(t, s, "due", ulid.Make())
 			finishRun(t, s, run)
 			ageRun(t, s, run.StartVersion, pastRetention)
-		}, requests{gets: 2, lists: 3, puts: 2, deletes: 6}},
+		}, requests{gets: 3, lists: 3, puts: 2, deletes: 6}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -727,17 +727,23 @@ func TestArchiveKeepsARunWhoseRecordIsNotIts(t *testing.T) {
 func TestArchiveChecksTheRecordThatWonTheRace(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
-	for name, own := range map[string]bool{"its own": true, "another run's": false} {
+	const own, others, contradictory = "its own", "another run's", "its own, contradicting the event"
+	for _, name := range []string{own, others, contradictory} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			s, wire := newLeaseHarness(t).wiredStore("node-a")
 			run, other := dueRun(t, s, "run-a", 0), dueRun(t, s, "run-b", 0)
-			record, err := s.readHistory(ctx, other.StartVersion)
-			if own {
-				record, err = s.readHistory(ctx, run.StartVersion)
+			from := run
+			if name == others {
+				from = other
 			}
+			record, err := s.readHistory(ctx, from.StartVersion)
 			if err != nil {
 				t.Fatal(err)
+			}
+			if name == contradictory {
+				// Of all a FINISH says, the signals it discarded are the event's alone to tell.
+				record.LastEvent.DiscardedSignals = []string{"other"}
 			}
 			deleteHistory(t, s, run.StartVersion)
 			endKey := string(mustManifest(t, s, run.StartVersion).GetEndEventKey())
@@ -748,7 +754,7 @@ func TestArchiveChecksTheRecordThatWonTheRace(t *testing.T) {
 			}))
 
 			got, err := visit(s, markerOf(t, s, run.StartVersion))
-			if own {
+			if name == own {
 				if got != archiveCompacted || err != nil {
 					t.Fatalf("the pass made %q of the marker, %v; want %q", got, err, archiveCompacted)
 				}
@@ -799,11 +805,18 @@ func TestNoRunIsAnsweredWithAnothers(t *testing.T) {
 		t.Errorf("before archival RunResult = %q, %v; want the manifest's %q", got, err, want)
 	}
 
-	unfinished := proto.Clone(own).(*fsmv1.HistoryEvent)
-	unfinished.LastEvent.Type = fsmv1.EventType_EVENT_TYPE_CANCEL
-	swap(unfinished)
-	if he, err := s.History(ctx, run.StartVersion); !errors.Is(err, errRecordMismatch) {
-		t.Errorf("over a record without a FINISH History = %v, %v; want %v", he, err, errRecordMismatch)
+	for name, change := range map[string]func(*fsmv1.HistoryEvent){
+		"without a FINISH":               func(he *fsmv1.HistoryEvent) { he.LastEvent.Type = fsmv1.EventType_EVENT_TYPE_CANCEL },
+		"of another version's start":     func(he *fsmv1.HistoryEvent) { he.ActiveEvent.StartVersion = versionBytes(other.StartVersion) },
+		"of another resource's start":    func(he *fsmv1.HistoryEvent) { he.ActiveEvent.ResourceId = "other" },
+		"of the start of another action": func(he *fsmv1.HistoryEvent) { he.ActiveEvent.Action = "other" },
+	} {
+		record := proto.Clone(own).(*fsmv1.HistoryEvent)
+		change(record)
+		swap(record)
+		if he, err := s.History(ctx, run.StartVersion); !errors.Is(err, errRecordMismatch) {
+			t.Errorf("over a record %s History = %v, %v; want %v", name, he, err, errRecordMismatch)
+		}
 	}
 
 	swap(own)
