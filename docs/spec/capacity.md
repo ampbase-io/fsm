@@ -20,8 +20,9 @@ less: only those under a registration that is not dead.
 
 - **F holds the number of handlers to the limit**, if all five assumptions below are so. Each of them is needed.
 - **F needs both of its rules.** Without the wait before a registration the limit does not hold. Without the clearing of
-  its own orphans, an entry whose removal was lost stays for ever. That rule is enough by itself: the model never
-  sends a lost removal again.
+  its own orphans, an entry whose removal was lost stays for ever. **A node has to clear them at any time while it is
+  registered**, by a timer for one, and not only when it next admits to that queue: it may never do that again, while a
+  peer's runs wait there.
 - **Under F a handler that never returns keeps its place for good**, if its lease was lost and its node stays
   registered. Today that entry goes stale. This follows from the design, and no configuration shows it.
 - **B holds it too, if roster heartbeats are in time as well.** Without that it does not.
@@ -58,6 +59,7 @@ All have two nodes and a queue of one place, and nothing is said beyond the boun
 | `capacity-takeover` | F | `loop` | 2 | none | 2 | none |
 | `capacity-wide` | F | `loop` | 2 | 1 | 1 | 1 |
 | `capacity-progress` | F, for liveness alone | `loop` | 1 | none | 2 | none |
+| `capacity-apart` | F, for liveness alone, where each run is one node's alone | `loop` | 2 | none | 1 | 1 |
 | `capacity-margin` | B | nothing | 2 | none | 1 | none |
 | `capacity-follow` | D | `clocks`, `no-pause`, `prompt`, `loop` | 2 | none | 2 | none |
 
@@ -70,11 +72,12 @@ Run to their end on 23 December 2026, and none found a violation:
 | `capacity-takeover` | 139,281 | 35 | 4 s | the same |
 | `capacity-wide` | 12,156,238 | 37 | 14 min, on two of them | the same |
 | `capacity-progress` | 8,599 | 22 | 5 s | the same |
+| `capacity-apart` | 54,574 | 24 | 5 s | the same |
 | `capacity-margin` | 18,455 | 24 | 5 s | the same |
 | `capacity-follow` | 2,069,998 | 39 | 2 min 55 s, with other work running | the same |
 
-A pull request runs all but `capacity-wide`. In every configuration of F a manifest may also refuse its live owner,
-which is how a lease is lost while the registration stays.
+A pull request runs all but `capacity-wide`. In every configuration of F but `capacity-apart` a manifest may also
+refuse its live owner, which is how a lease is lost while the registration stays.
 
 | Property | Says | Of |
 |---|---|---|
@@ -83,7 +86,7 @@ which is how a lease is lost while the registration stays.
 | `BegunWithinLimit` | No more runs than the limit have begun and are not finished | D |
 | `RosterWithinLimit`, `OneEntryPerRun` | The roster holds no more entries than the limit, nor two for one run | all |
 | `EntriesGo` | An entry that no run has goes in the end, while there is a node | F |
-| `NoneIsStarved` | No run waits for ever while there is a node, and a place that no live process has a run for | F |
+| `NoneIsStarved` | No run waits for ever while there is a node that can run it, and a place that no live process has a run for | F |
 
 ## What is left out
 

@@ -1096,6 +1096,22 @@ F without its second rule. Nothing happens after the last step: n1 is live, so i
 | `Finish n1 v1` | n1 finishes v1 |
 | `LeaveUnanswered n1 v1` | the removal of its entry is sent, and never arrives |
 
+## clears-when-admitting: NoneIsStarved
+
+F, where a node clears its own orphans only when it has a run to admit to the queue. v1 is of an FSM that n1 alone
+runs, and v2 of one that n2 alone runs. Nothing happens after the last step: n2 is live and wants nothing more of the
+queue, so its entry stays, and v1 waits for ever.
+
+| Step | |
+|---|---|
+| `Submit v1` | v1 waits for the queue. It is n1's to run |
+| `Submit v2` | the run is durable, and nobody owns it |
+| `Admit n2 v2` | n2 puts the entry of v2 on the roster |
+| `ClaimQueued n2 v2` | n2 holds v2 |
+| `Dispatch n2 v2` | n2 runs v2's handler |
+| `Finish n2 v2` | n2 finishes v2 |
+| `LeaveUnanswered n2 v2` | the removal of its entry is sent, and never arrives |
+
 ## drops-unbegun: BegunWithinLimit
 
 D, where the entry of a dead owner may be dropped if its run has not begun. The owner does not know that it is
