@@ -94,6 +94,7 @@ func TestArchiveHoldsEveryFieldOfTheRecord(t *testing.T) {
 		},
 		"finish": func(he *fsmv1.HistoryEvent) protoreflect.Message { return he.GetLastEvent().ProtoReflect() },
 	}
+	parts["record"] = func(he *fsmv1.HistoryEvent) protoreflect.Message { return he.ProtoReflect() }
 	full := &fsmv1.HistoryEvent{ActiveEvent: &fsmv1.ActiveEvent{Options: &fsmv1.EventOptions{}}, LastEvent: &fsmv1.StateEvent{}}
 	for name, part := range parts {
 		fields := part(full).Descriptor().Fields()

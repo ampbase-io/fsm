@@ -942,6 +942,7 @@ func (s *objectStore) commitFinish(ctx context.Context, run Run, token *acquisit
 		m.LatestEventKey = []byte(eventKey)
 		m.EventCount++
 		m.CompletionStamp = stamp
+		m.FinalState = event.GetState()
 		// The last COMPLETE may have failed to record its response here, which a run survives, so
 		// the FINISH has the last word on what RunResult answers.
 		if event.GetResponse() != nil {
@@ -1192,9 +1193,10 @@ func archivedActiveEvent(ae *fsmv1.ActiveEvent) *fsmv1.ActiveEvent {
 }
 
 // checkRecordedFinish refuses a history record whose FINISH is not, field for field, the event. The
-// manifest does not keep all of one, so while the event is there it is what the record answers to.
+// manifest does not keep all of one, so while the event is there it is what the record answers to, and
+// a record of any other origin, one this version does not know included, is not this one's.
 func checkRecordedFinish(he *fsmv1.HistoryEvent, finish *fsmv1.StateEvent) error {
-	if !proto.Equal(he.GetLastEvent(), finish) {
+	if he.GetOrigin() != fsmv1.HistoryOrigin_HISTORY_ORIGIN_UNSPECIFIED || !proto.Equal(he.GetLastEvent(), finish) {
 		return fmt.Errorf("%w: history of %s does not hold the finish event its manifest names", errRecordMismatch, finish.GetRunVersion())
 	}
 	return nil
@@ -1211,6 +1213,9 @@ func checkFinishOf(m *fsmv1.RunManifest, event *fsmv1.StateEvent) error {
 		event.GetHaltKind() != m.GetHaltKind(),
 		event.GetErrorState() != m.GetErrorState():
 		return fmt.Errorf("%w: finish event of %s records another outcome", errRecordMismatch, m.GetRunVersion())
+	case !manifestArchived(m) && event.GetState() != m.GetFinalState():
+		// As with the response below, the compact record keeps none.
+		return fmt.Errorf("%w: finish event of %s records another final state", errRecordMismatch, m.GetRunVersion())
 	case !manifestArchived(m) && !sameResponse(event.GetResponse(), m.GetLatestResponse()):
 		// A FINISH leaves its response in the manifest; the compact record keeps none.
 		return fmt.Errorf("%w: finish event of %s records another response", errRecordMismatch, m.GetRunVersion())
@@ -1672,16 +1677,17 @@ func (s *objectStore) localFinish(version ulid.ULID) (RunErr, finishState) {
 // History returns the terminal record for a completed run, on any node, from the moment the run
 // is observably terminal. The history object is written after the manifest flip every waiter is
 // released at, so a run without one is not yet archived, not unknown, and is answered from its
-// terminal manifest.
+// terminal manifest. If the event it is answered with is gone as well, the error is
+// ErrHistoryUnavailable until the archive pass rebuilds the record.
 func (s *objectStore) History(ctx context.Context, runVersion ulid.ULID) (*fsmv1.HistoryEvent, error) {
 	history, err := s.readHistory(ctx, runVersion)
 	if !errors.Is(err, ErrFsmNotFound) {
 		return history, err
 	}
 
-	history, notFound := s.terminalHistory(ctx, runVersion)
-	if !errors.Is(notFound, ErrFsmNotFound) {
-		return history, notFound
+	history, missing := s.terminalHistory(ctx, runVersion)
+	if !errors.Is(missing, ErrFsmNotFound) && !errors.Is(missing, ErrHistoryUnavailable) {
+		return history, missing
 	}
 
 	// The archive loop writes a missing record before it deletes what the record is rebuilt from,
@@ -1689,7 +1695,7 @@ func (s *objectStore) History(ctx context.Context, runVersion ulid.ULID) (*fsmv1
 	// is durable by then, which makes this read conclusive.
 	history, err = s.readHistory(ctx, runVersion)
 	if errors.Is(err, ErrFsmNotFound) {
-		return nil, notFound
+		return nil, missing
 	}
 	return history, err
 }
@@ -1712,7 +1718,10 @@ func (s *objectStore) terminalHistory(ctx context.Context, runVersion ulid.ULID)
 	}
 
 	finishEvent, err := s.finishEventFromManifest(ctx, manifest)
-	if err != nil {
+	switch {
+	case errors.Is(err, ErrFsmNotFound):
+		return nil, fmt.Errorf("%w: run %s has neither a history record nor its finish event", ErrHistoryUnavailable, runVersion)
+	case err != nil:
 		return nil, err
 	}
 	return historyFromManifest(manifest, finishEvent), nil
