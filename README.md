@@ -125,8 +125,8 @@ the refused response in `req.W`; if the run is resumed before it finishes, they 
 the run was canceled meanwhile, its outcome is the cancel.
 
 If storage refuses the record of that failure too, the run is given up without an outcome, and whoever
-resumes it runs the handler again into the same refusal; a cancel ends that only if it reaches the run
-while it is executing and storage takes the record of the cancel. Otherwise it needs an operator, to
+resumes it runs the handler again into the same refusal. A cancel ends that if storage takes the run's
+FINISH; on BoltDB it must also reach the run while it is executing. Otherwise it needs an operator, to
 have storage take the record.
 
 A BoltDB file that takes no more writes at all, closed, read-only or no longer mapped, can record neither
