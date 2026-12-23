@@ -638,7 +638,8 @@ func WithRunAfter(version ulid.ULID) StartOptionsFn {
 }
 
 // WithQueue will attempt to run the FSM if there is capacity in the queue, otherwise it will queue
-// the FSM to be run until capacity is available.
+// the FSM to be run until capacity is available. A run that also has WithDelayedStart or WithRunAfter
+// neither waits for the queue's capacity nor counts against it.
 func WithQueue(queue string) StartOptionsFn {
 	return func(opts *startOptions) {
 		opts.queue = queue

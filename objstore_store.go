@@ -1103,9 +1103,9 @@ func archivedActiveEvent(ae *fsmv1.ActiveEvent) *fsmv1.ActiveEvent {
 
 // checkRecordedFinish refuses a history record whose FINISH is not, field for field, the event. The
 // manifest does not keep all of one, so while the event is there it is what the record answers to, and
-// a record that says it was made without the event is not this one's.
+// a record of any other origin, one this version does not know included, is not this one's.
 func checkRecordedFinish(he *fsmv1.HistoryEvent, finish *fsmv1.StateEvent) error {
-	if he.GetReconstructed() || !proto.Equal(he.GetLastEvent(), finish) {
+	if he.GetOrigin() != fsmv1.HistoryOrigin_HISTORY_ORIGIN_UNSPECIFIED || !proto.Equal(he.GetLastEvent(), finish) {
 		return fmt.Errorf("%w: history of %s does not hold the finish event its manifest names", errRecordMismatch, finish.GetRunVersion())
 	}
 	return nil
@@ -1617,7 +1617,7 @@ func (s *objectStore) terminalHistory(ctx context.Context, runVersion ulid.ULID)
 
 	finishEvent, err := s.finishEventFromManifest(ctx, manifest)
 	switch {
-	case errors.Is(err, errKeyAbsent):
+	case errors.Is(err, ErrFsmNotFound):
 		return nil, fmt.Errorf("%w: run %s has neither a history record nor its finish event", ErrHistoryUnavailable, runVersion)
 	case err != nil:
 		return nil, err
