@@ -426,7 +426,7 @@ come from the global tracer provider.
 | `fsm.transition.duration` (s) | histogram | same |
 | `fsm.object_storage.operation.duration` (s) | histogram | `fsm.storage.op`, `fsm.storage.outcome` |
 | `fsm.object_storage.cas.retries` | counter | `fsm.cas.kind` |
-| `fsm.object_storage.violations` | counter | `fsm.violation` (`ownership`, `lock`, `resource_entry`, `node_liveness`, `epoch_counter`) |
+| `fsm.object_storage.violations` | counter | `fsm.violation` (`ownership`, `lock`, `resource_entry`, `key`, `node_liveness`, `epoch_counter`) |
 | `fsm.lease.renewals` | counter | `fsm.lease.result` (`extended`, `lost`: the node's registration; `claimed`, `claim_lost`: a run) |
 | `fsm.queue.depth` | gauge | `fsm.queue` |
 | `fsm.queue.commits` | counter | `fsm.queue` |
@@ -451,7 +451,8 @@ The object backend's archive pass counts every marker of a finished run or an ab
 past `ArchiveRetention` by what it made of it. `compacted` is a run archived; `aborted` a start whose
 leftovers were deleted; `redundant` a marker that was no longer needed. The rest stay and are visited again: `live` and `contended` settle by
 themselves, and `missing`, `unknown` and `failed` are logged as errors. `fsm.archive.oldest_due` is how long the
-oldest marker has been due; one that keeps growing means the pass is behind, or cannot process it.
+oldest marker has been due; one that keeps growing means the pass is behind, or cannot process it. A pass
+that ends before it reaches the oldest marker leaves the gauge as it was.
 
 A finished run that lost both its history record and its FINISH event answers `History` with
 `fsm.ErrHistoryUnavailable` (`FailedPrecondition` over the RPC); `Wait` and `RunResult` still answer.
@@ -472,6 +473,9 @@ another storage generation. `node_liveness` and `epoch_counter` are a record und
 `resource_entry` is a finished run's entry under its resource whose key does not parse, or that
 names a run another entry already names. A query that reads it logs it at Error, leaves it and
 fails: `Runs` of that id, with or without a limit, and `WaitByID`.
+`key` is a cancel sentinel, a signal marker, or a child's link or completion entry whose key is not one
+the library writes, such as a version in lower case. It is logged at Error and left. A sentinel or a
+signal is passed over; `Children` and `ActiveChildren` of that parent fail.
 
 A transition can run for hours, so the duration histograms carry explicit bucket advice up to
 4 h for an SDK with no View. The recommended configuration is a base-2 exponential histogram,

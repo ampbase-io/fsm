@@ -104,7 +104,10 @@ func entryVersion(key, prefix string) (ulid.ULID, error) {
 	if !ok || strings.Contains(action, "/") {
 		return ulid.ULID{}, fmt.Errorf("%w: malformed key %s", errEntryUnusable, key)
 	}
-	inverted, err := ulid.ParseStrict(segment)
+	inverted, err := canonicalVersion(segment)
+	if err == nil {
+		_, err = canonicalSegment(action)
+	}
 	if err != nil {
 		return ulid.ULID{}, fmt.Errorf("%w: malformed key %s: %w", errEntryUnusable, key, err)
 	}
@@ -210,7 +213,7 @@ func (s *objectStore) parseLockKey(lockKey string) (lockHold, error) {
 	case 3:
 	case 4:
 		hold.suffix = segments[3]
-		if _, err := ulid.ParseStrict(hold.suffix); err != nil {
+		if _, err := canonicalVersion(hold.suffix); err != nil {
 			return lockHold{}, fmt.Errorf("%w: key %s: %w", errLockMalformed, lockKey, err)
 		}
 	default:
@@ -218,7 +221,7 @@ func (s *objectStore) parseLockKey(lockKey string) (lockHold, error) {
 	}
 	for i, part := range []*string{&hold.typeName, &hold.id, &hold.action} {
 		var err error
-		if *part, err = unescapeSegment(segments[i]); err != nil {
+		if *part, err = canonicalSegment(segments[i]); err != nil {
 			return lockHold{}, fmt.Errorf("%w: key %s: %w", errLockMalformed, lockKey, err)
 		}
 	}

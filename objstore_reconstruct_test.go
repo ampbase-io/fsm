@@ -281,6 +281,90 @@ func TestReconstructionYieldsToNoOtherRunsRecord(t *testing.T) {
 	}
 }
 
+// TestReconstructionHoldsTheManifest: rebuilding from the manifest alone is a last resort, not a way
+// round the records that contradict it. Each leaves the run whole and writes no history.
+func TestReconstructionHoldsTheManifest(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	foreign := ulid.Make()
+	// left writes a FINISH event of an attempt of the run's own beside the lost one.
+	left := func(change func(*fsmv1.StateEvent)) func(*testing.T, *objectStore, Run) {
+		return func(t *testing.T, s *objectStore, run Run) {
+			event := reconstructedFinish(mustManifest(t, s, run.StartVersion))
+			change(event)
+			body, err := proto.Marshal(event)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := s.putIfAbsent(ctx, s.eventKey(run.ID, run.Action, run.StartVersion, ulid.Make()), body); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	manifest := func(change func(*objectStore, Run, *fsmv1.RunManifest)) func(*testing.T, *objectStore, Run) {
+		return func(t *testing.T, s *objectStore, run Run) {
+			setManifest(t, s, run.StartVersion, func(m *fsmv1.RunManifest) { change(s, run, m) })
+		}
+	}
+	for name, tc := range map[string]struct {
+		contradict func(*testing.T, *objectStore, Run)
+		want       archiveResult
+	}{
+		"nothing":                        {func(*testing.T, *objectStore, Run) {}, archiveCompacted},
+		"an attempt that ended it alike": {left(func(*fsmv1.StateEvent) {}), archiveCompacted},
+		"an attempt that halted":         {left(func(e *fsmv1.StateEvent) { e.Error, e.HaltKind = "boom", fsmv1.HaltKind_HALT_KIND_ABORT }), archiveFailed},
+		"an attempt of another state":    {left(func(e *fsmv1.StateEvent) { e.State = "other" }), archiveFailed},
+		"an attempt of another response": {left(func(e *fsmv1.StateEvent) { e.Response = []byte("other") }), archiveFailed},
+		"another parent":                 {manifest(func(_ *objectStore, _ Run, m *fsmv1.RunManifest) { m.Parent = versionBytes(foreign) }), archiveFailed},
+		"an end that is no event's key": {manifest(func(_ *objectStore, _ Run, m *fsmv1.RunManifest) {
+			m.EndEventKey = append(m.EndEventKey, "/x"...)
+			m.LatestEventKey = m.EndEventKey
+		}), archiveFailed},
+		"another end than its last event": {manifest(func(s *objectStore, r Run, m *fsmv1.RunManifest) {
+			m.EndEventKey = []byte(s.eventKey(r.ID, r.Action, r.StartVersion, foreign))
+		}), archiveFailed},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			s := newLeaseHarness(t).store("node-a", 10*time.Second)
+			run := startChild(t, s, "lost", ulid.Make())
+			finishRun(t, s, run)
+			ageRun(t, s, run.StartVersion, pastRetention)
+			loseFinish(t, s, run)
+			tc.contradict(t, s, run)
+			events := len(listed(t, s, s.eventPrefix(run.ID, run.Action, run.StartVersion)))
+
+			marker := markerOf(t, s, run.StartVersion)
+			result, err := visit(s, marker)
+			if result != tc.want || (tc.want == archiveFailed) != errors.Is(err, errRecordMismatch) {
+				t.Fatalf("the pass made %q of the marker, %v; want %q", result, err, tc.want)
+			}
+			if tc.want == archiveCompacted {
+				return
+			}
+			if _, err := s.readHistory(ctx, run.StartVersion); !errors.Is(err, ErrFsmNotFound) {
+				t.Errorf("history: %v, want none written", err)
+			}
+			if objectGone(t, s, marker) || isArchived(t, s, run.StartVersion) || len(listed(t, s, s.eventPrefix(run.ID, run.Action, run.StartVersion))) != events {
+				t.Error("the run was not left whole")
+			}
+			if entries := listed(t, s, s.completionPrefix(foreign)); len(entries) != 0 {
+				t.Errorf("the pass wrote %q", entries)
+			}
+		})
+	}
+}
+
+// TestArchiveNeedsStoragesWordThatTheEventIsGone: with a record there, an event that could not be read
+// has not been held against it, so nothing is deleted.
+func TestArchiveNeedsStoragesWordThatTheEventIsGone(t *testing.T) {
+	t.Parallel()
+	s, wire := newLeaseHarness(t).wiredStore("node-a")
+	run := dueRun(t, s, "due", time.Hour)
+	wire.on("GET "+string(mustManifest(t, s, run.StartVersion).GetEndEventKey()), 1, answers(http.StatusNotFound, ""))
+	assertWhole(t, s, run, markerOf(t, s, run.StartVersion), 3)
+}
+
 // TestCompactRecordDecidesEveryField: each field of a manifest is either copied to the compact record
 // or listed here as dropped, so that adding one to the message takes a decision.
 func TestCompactRecordDecidesEveryField(t *testing.T) {
@@ -351,4 +435,50 @@ func populated(m protoreflect.Message) (n int) {
 		return true
 	})
 	return n
+}
+
+// TestReconstructionOutlivesTheRegistration ends the node's registration while a pass rebuilds a
+// record from the manifest alone, as it learns that the FINISH event is gone and as it writes what it
+// made. Rebuilding needs no registration: that run and the one after it get their records.
+func TestReconstructionOutlivesTheRegistration(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	for why, end := range map[string]error{"fenced": errNodeDead, "superseded": ErrNodeSuperseded} {
+		for at, request := range map[string]func(*testing.T, *objectStore, Run) string{
+			"asks for the event": func(t *testing.T, s *objectStore, run Run) string {
+				return "GET " + string(mustManifest(t, s, run.StartVersion).GetEndEventKey())
+			},
+			"writes the record": func(_ *testing.T, s *objectStore, run Run) string {
+				return "PUT " + s.historyKey(historyDate(run.StartVersion), run.StartVersion)
+			},
+		} {
+			t.Run(why+" as the pass "+at, func(t *testing.T) {
+				t.Parallel()
+				h := newNodeHarness(t)
+				h.s3.PageSize = 1 // the second run's visit begins after the first's
+				first, second := dueRun(t, h.self, "first", time.Hour), dueRun(t, h.self, "second", 0)
+				loseFinish(t, h.peer, first)
+				loseFinish(t, h.peer, second)
+
+				ended := false
+				h.next(request(t, h.self, first), after(func() {
+					h.self.endRegistration(ctx, h.self.currentRegistration(), end)
+					ended = true
+				}))
+				h.self.runArchive(ctx)
+				if !ended || h.self.currentRegistration() != nil {
+					t.Fatal("the registration did not end under the pass, so this tests nothing")
+				}
+
+				for _, run := range []Run{first, second} {
+					if !isArchived(t, h.peer, run.StartVersion) {
+						t.Errorf("%s was not archived", run.ID)
+					}
+					if record, err := h.peer.History(ctx, run.StartVersion); err != nil || !record.GetReconstructed() {
+						t.Errorf("history of %s = %v, %v; want one rebuilt from the manifest", run.ID, record, err)
+					}
+				}
+			})
+		}
+	}
 }
