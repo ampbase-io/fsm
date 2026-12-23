@@ -230,7 +230,8 @@ func TestContradictoryLockRunsNoOtherFSM(t *testing.T) {
 }
 
 // TestClaimScanPassesAnUnusableLock: what will read the same again costs a claim scan that lock
-// alone, on its own type and on the ones after it, and is reported and left. The queries refuse it.
+// alone, on its own type and on the ones after it, and is reported and left. It is no failure of the
+// scan, so the next pass begins where this one did. The queries refuse it.
 func TestClaimScanPassesAnUnusableLock(t *testing.T) {
 	t.Parallel()
 	bad := Run{ID: "bad-1", Action: "deploy", TypeName: "orderReq", StartVersion: ulid.Make()}
@@ -241,10 +242,12 @@ func TestClaimScanPassesAnUnusableLock(t *testing.T) {
 	for _, tc := range []struct {
 		name           string
 		lock, manifest []byte
+		spell          func(key string) string // nil for the library's own spelling
 	}{
 		{name: "a manifest that does not decode", lock: version, manifest: []byte{0xff}},
 		{name: "a manifest that names no run", lock: version, manifest: []byte{}},
 		{name: "a lock that names no run", lock: []byte("not a version")},
+		{name: "a key spelled another way", lock: version, spell: func(key string) string { return strings.Replace(key, "/deploy", "/%64eploy", 1) }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -256,7 +259,11 @@ func TestClaimScanPassesAnUnusableLock(t *testing.T) {
 			if err := appendStartedWith(s, &next, &startRecord{Resource: []byte("{}"), Transitions: []string{"created", "done"}, Unowned: true}); err != nil {
 				t.Fatal(err)
 			}
-			seed(t, h.s3, s.lockKey(bad), tc.lock)
+			lockKey := s.lockKey(bad)
+			if tc.spell != nil {
+				lockKey = tc.spell(lockKey)
+			}
+			seed(t, h.s3, lockKey, tc.lock)
 			if tc.manifest != nil {
 				seed(t, h.s3, s.manifestKey(bad.StartVersion), tc.manifest)
 			}
@@ -268,7 +275,10 @@ func TestClaimScanPassesAnUnusableLock(t *testing.T) {
 			if n := lockViolations(t, reader); n != 1 {
 				t.Errorf("%d violations counted, want 1", n)
 			}
-			if objectGone(t, s, s.lockKey(bad)) {
+			if last := s.failedScan.Load(); last != nil {
+				t.Errorf("the next pass begins after type %q, as if its scan had failed", *last)
+			}
+			if objectGone(t, s, lockKey) {
 				t.Error("the claim scan freed the resource of a run it could not read")
 			}
 			if active, err := s.ListActive(ctx); err == nil {
