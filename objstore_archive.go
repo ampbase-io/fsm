@@ -397,6 +397,10 @@ func (s *objectStore) ensureHistory(ctx context.Context, version ulid.ULID, mani
 		return checkRecordedFinish(history, finishEvent)
 	}
 
+	// The history and the completion entry made from the manifest are for good.
+	if err := s.checkLockLeft(ctx, version, manifest); err != nil {
+		return err
+	}
 	if err := s.checkParent(ctx, version, manifest); err != nil {
 		return err
 	}
@@ -414,10 +418,26 @@ func (s *objectStore) ensureHistory(ctx context.Context, version ulid.ULID, mani
 	return err
 }
 
-// checkParent holds the parent of a run with no history record to what its START or its finish wrote
-// under that parent: the link, or the completion entry that took over from it. The manifest is
-// otherwise the only record of it, and both the history and the entry made from it are for good. The
-// link is read first, because it goes only once the entry is there.
+// checkLockLeft holds a run with no history record to its lock, if its finisher crashed before
+// deleting it. Nothing else tells of a parent or a queue option that the manifest has lost, so a lock
+// nobody can read keeps the run too: waiting for its repair costs a marker, and compaction is for good.
+func (s *objectStore) checkLockLeft(ctx context.Context, version ulid.ULID, manifest *fsmv1.RunManifest) error {
+	lockKey, held, err := s.lockOf(ctx, version, manifest)
+	if errors.Is(err, ErrFsmNotFound) {
+		return nil
+	}
+	if err == nil {
+		err = s.checkLock(lockKey, held, manifest)
+	}
+	if unusableRecord(err) {
+		return fmt.Errorf("%w: %w", errRecordMismatch, err)
+	}
+	return err
+}
+
+// checkParent holds the parent a manifest names to what the run's START or its finish wrote under
+// that parent: the link, or the completion entry that took over from it. The link is read first,
+// because it goes only once the entry is there.
 func (s *objectStore) checkParent(ctx context.Context, version ulid.ULID, manifest *fsmv1.RunManifest) error {
 	parent, err := manifestParent(manifest)
 	if err != nil || parent == (ulid.ULID{}) {
@@ -448,6 +468,9 @@ func (s *objectStore) readHistoryOf(ctx context.Context, version ulid.ULID, mani
 // first stands: a peer's pass wrote it from the event and then deleted that, between this pass's
 // reads of the two.
 func (s *objectStore) reconstructHistory(ctx context.Context, version ulid.ULID, manifest *fsmv1.RunManifest) error {
+	if err := s.checkResourceEntry(ctx, version, manifest); err != nil {
+		return err
+	}
 	if err := s.checkLeftEvents(ctx, version, manifest); err != nil {
 		return err
 	}
@@ -464,6 +487,17 @@ func (s *objectStore) reconstructHistory(ctx context.Context, version ulid.ULID,
 	s.instruments.archiveReconstruction(ctx)
 	s.logger.WarnContext(ctx, "archive: finish event is gone, rebuilt the run's history from its manifest", versionAttr(version))
 	return nil
+}
+
+// checkResourceEntry holds a finished run's manifest to the entry its FINISH wrote for its resource
+// before the flip, and which is for good: with no event left, it is what else tells the run's type.
+func (s *objectStore) checkResourceEntry(ctx context.Context, version ulid.ULID, manifest *fsmv1.RunManifest) error {
+	key := s.runEntryKey(manifest.GetResourceType(), manifest.GetResourceId(), manifest.GetAction(), version)
+	_, _, err := s.getObject(ctx, key)
+	if errors.Is(err, ErrFsmNotFound) {
+		return fmt.Errorf("%w: finished run %s has no entry %s", errRecordMismatch, version, key)
+	}
+	return err
 }
 
 // checkLeftEvents holds a manifest whose FINISH event is gone to the run's other FINISH events. One

@@ -318,6 +318,9 @@ func TestReconstructionHoldsTheManifest(t *testing.T) {
 		"an attempt of another state":    {left(func(e *fsmv1.StateEvent) { e.State = "other" }), archiveFailed},
 		"an attempt of another response": {left(func(e *fsmv1.StateEvent) { e.Response = []byte("other") }), archiveFailed},
 		"another parent":                 {manifest(func(_ *objectStore, _ Run, m *fsmv1.RunManifest) { m.Parent = versionBytes(foreign) }), archiveFailed},
+		"another type":                   {manifest(func(_ *objectStore, _ Run, m *fsmv1.RunManifest) { m.ResourceType = "other" }), archiveFailed},
+		"another id":                     {manifest(func(_ *objectStore, _ Run, m *fsmv1.RunManifest) { m.ResourceId = "other" }), archiveFailed},
+		"another action":                 {manifest(func(_ *objectStore, _ Run, m *fsmv1.RunManifest) { m.Action = "other" }), archiveFailed},
 		"an end that is no event's key": {manifest(func(_ *objectStore, _ Run, m *fsmv1.RunManifest) {
 			m.EndEventKey = append(m.EndEventKey, "/x"...)
 			m.LatestEventKey = m.EndEventKey

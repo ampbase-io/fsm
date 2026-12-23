@@ -174,7 +174,7 @@ func (s *objectStore) readLock(ctx context.Context, lockKey string) (*heldLock, 
 	if err != nil {
 		return nil, err
 	}
-	version, _, err := s.lockOwner(ctx, lockKey)
+	held, _, err := s.readLockRecord(ctx, lockKey)
 	switch {
 	case errors.Is(err, ErrFsmNotFound):
 		return nil, nil
@@ -182,7 +182,8 @@ func (s *objectStore) readLock(ctx context.Context, lockKey string) (*heldLock, 
 		return nil, err
 	}
 
-	manifest, err := s.lockHolder(ctx, lockKey, version)
+	version := held.version
+	manifest, err := s.lockHolder(ctx, lockKey, held)
 	switch {
 	case errors.Is(err, ErrFsmNotFound):
 		return &heldLock{action: action, version: version}, nil
