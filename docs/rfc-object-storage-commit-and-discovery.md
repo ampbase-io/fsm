@@ -225,7 +225,7 @@ and 8 are merged, and rows 6 and 9 are in review.
 | 8 | Bounded `Runs` | Merged: #105 |
 | 9 | Archive | Merged in preparation: #97, #103, #117, #120. In review: #111, #116 |
 | 10 | Administrative `settle` (`release` accepted, may be left out) | |
-| 11 | Migration tool, verification, runbook. Must leave no format 1 lock behind | |
+| 11 | Migration tool, verification, runbook. Must leave no format 1 lock behind, and say how to remove one that lands later | |
 | 12 | Release: the format 2 generation becomes 2. Approved jointly | |
 
 **Two lines.** v0.1.0 was cut from `main` with rows 1 to 3 in it, except #84. v0.1.0 is what
@@ -261,7 +261,7 @@ Accepted on 2026-12-21, from revision 7: fencing tokens preserved through conver
 incremented only by an acquisition; a durable queue admission identity as its own row, with
 execution capacity a soft limit and unadmitted execution measured; an independent source
 inventory required for verification, checked in both directions; a narrow recovery rule for late
-format 1 locks (not built; see below); the shared lock, manifest and roster schema reviewed jointly before START
+format 1 locks (replaced on 2026-12-23, below); the shared lock, manifest and roster schema reviewed jointly before START
 arbitration; joint approval of activation.
 
 Decided on 2026-12-22: v0.1.0 is released first, and format 2 is then built in place on `main`; a
@@ -282,5 +282,7 @@ v0.1.1 is planned; #102 is parked as a draft until the migration tool is designe
 Answered on 2026-12-22: Tigris answers a listing with every field the start-up check requires, as
 measured on one bucket (#118, in review).
 
-Open: what happens to a format 1 lock that lands after activation, now that the rule for it is not
-built; and how storage pages over delete markers.
+Decided on 2026-12-23: no rule is built for a format 1 lock that lands after activation. Row 11's
+runbook has an operator find and remove it.
+
+Open: how storage pages over delete markers.

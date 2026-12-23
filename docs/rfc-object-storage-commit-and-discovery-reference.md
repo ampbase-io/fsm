@@ -34,7 +34,7 @@ model, the layouts or the migration's conversion changes.
 | A check that keeps v0.1 off a prefix with a format record is deferred to the cutover's design. Revision 7 had abandoned the idea | *Abandoned Ideas* |
 | Rows 1 to 5b, 7 and 8 are recorded as merged, as of 2026-12-23 | *Implementation Plan* |
 | Generations are numbered by JP's rule, and the numbers in use are listed | *The storage format record* |
-| `main` has no rule for a format 1 lock. Row 11 must convert or remove every one | *Ownership*, *Quiescence* |
+| `main` has no rule for a format 1 lock. Row 11 must convert or remove every one, and its runbook covers one that lands after activation | *Ownership*, *Quiescence* |
 | `lease_expiry` is gone from the schema, so the migration needs its own definition of format 1 | *Ownership*, *Implementation Plan* |
 | What JP decided on 2026-12-22 and 23 | *Decisions* |
 | Cross-region LIST is no longer listed as unmeasured, which contradicted *What storage must provide* | *Open* |
@@ -361,8 +361,17 @@ none.
 
 **That does not cover a lock that lands later.** A format 2 reader can still meet one, one way only: a
 lock create that the old fleet sent before it stopped and that lands after activation (see
-*Quiescence*). The rule accepted for it on 2026-12-21 is narrow, and is **not built**. Whether row 11
-builds it or its runbook has an operator remove such a lock is open (*Open*):
+*Quiescence*). **The runbook covers it, and no rule is built** (JP, 2026-12-23): an operator finds the
+lock and removes it.
+
+- **How it shows.** `fsm.object_storage.violations` counts it as `fsm.violation` = `lock`, on every
+  claim pass of its type and at every START over it. Each time "resource lock is unusable, leaving it"
+  is logged at Error with the lock's key. The resource's STARTs fail with "malformed resource lock",
+  and not with `AlreadyRunningError`, which names a run that holds the resource.
+- **What the operator checks** before deleting it: its body is a bare textual ULID, and there is no
+  run at `runs/<that version>`.
+
+The rule accepted on 2026-12-21, kept here as the design that was not built:
 
 - **Recognition.** The lock decoder accepts a format 2 message, or a body that is exactly one
   textual ULID. The second is a *legacy lock*: it names that version, with no parent. Any other
@@ -696,7 +705,7 @@ What a format 1 request can do if it completes late, at any time, including afte
 | **manifest create** (a START's last write) | refused | Every version that reached a START's second write has a START event. Conversion fills the key of every such version, with an exclusion record if nothing else belongs there, **before** it deletes any lock |
 | manifest CAS (transition, FINISH, heartbeat, release, claim) | refused | Conversion rewrites every non-terminal manifest, so no earlier ETag matches |
 | lock delete (release, reap) | refused | They are conditional, and conversion rewrites every lock it keeps |
-| lock create (a START's first write) | lands. **On `main`: blocks its resource** | A legacy lock over an empty key. By the rule in *Ownership*, a format 2 scan or START recognizes it and aborts the version, conditionally. That rule is not built: `main` reports the lock as malformed and leaves it. Its process is gone, so nothing follows it |
+| lock create (a START's first write) | lands. **On `main`: blocks its resource** | A legacy lock over an empty key. By the rule in *Ownership*, a format 2 scan or START recognizes it and aborts the version, conditionally. That rule is not built: `main` reports the lock as malformed and leaves it, and an operator removes it by row 11's runbook. Its process is gone, so nothing follows it |
 | event, index marker, history create | lands; harmless | Inert, unread, or what an archive pass would have written |
 | parent link create | lands; harmless | A link whose child key is empty, aborted or excluded reads as not a child. It is an accepted orphan (see *Lifecycle*) |
 | queue roster CAS | lands or is refused; harmless | An admission for a node that no longer exists, carrying no admission identity, matches no format 2 holder and lapses by the roster's own timeout |
@@ -1074,7 +1083,7 @@ fixtures are still owed, with row 11.
 | A heartbeat that finds its roster entry gone while the run's FINISH is committing | No admission is created for a finished run: the manifest is terminal, or the local acquisition is gone by the time the roster CAS runs |
 | A source run missing from the destination, every surviving record valid | Fatal: verification walks the inventory as well as the destination |
 | An archived run with only a history record | A compact record with no token; nothing to compare, and its inventory entry requires only that the record exists |
-| A format 1 lock create landing after activation | By the rule in *Ownership*, a legacy lock: recognized narrowly, the version aborted, the lock deleted under its observed ETag. Malformed bodies fail closed. **Not built:** `main` treats this one as malformed too |
+| A format 1 lock create landing after activation | By the rule in *Ownership*, a legacy lock: recognized narrowly, the version aborted, the lock deleted under its observed ETag. Malformed bodies fail closed. **Not built:** `main` treats this one as malformed too, and row 11's runbook has an operator remove it |
 | A delayed release, compensation or heartbeat after the same node re-admitted the run | Refused by admission identity; the successor stays admitted and renewable |
 | A paused owner whose roster entry was reclaimed | **Accepted limitation:** both runs execute. Capacity is a soft limit on execution |
 | A parent link or FINISH event landing after its collection | **Accepted orphan**, removed by the offline sweep |
@@ -1285,7 +1294,7 @@ The control is the rule reverted in the editor, the test shown failing, and the 
 | Format record | Each row of the start-up table. Two workers initialize an empty prefix: one record. A lost create response. A prefix holding one object is never initialized | Create without the emptiness check; create unconditionally |
 | Late requests | A format 1 manifest create replayed after conversion, for a version whose lock was deleted: refused | Delete locks before writing exclusion records |
 | | A format 1 CAS and a format 1 conditional lock delete replayed after conversion: refused | Skip the rewrite of an already-unowned manifest; keep the lock body |
-| | An actual format 1 lock create delivered after activation: the scan and a START both recognize it, the version is aborted and the resource is usable again. A resolution delayed past a new START does not delete the new lock. A body that is neither shape is reported and left. **Owed with the rule**, which is not built | Decode strictly, so the legacy lock is unreadable; delete it unconditionally |
+| | An actual format 1 lock create delivered after activation: the scan and a START both recognize it, the version is aborted and the resource is usable again. A resolution delayed past a new START does not delete the new lock. A body that is neither shape is reported and left. **Not owed:** the rule is not built, and the runbook covers it | Decode strictly, so the legacy lock is unreadable; delete it unconditionally |
 | Single executor | A second `apply` stops on `MIGRATING`. A resume requires the identifier. A lost activation response | Unconditional `MIGRATING` write; treat a lost response as failure |
 | Interruption | `apply` killed after each destructive step, then resumed: one final state; every `lease_epoch` equal to its source value | Increment in the conversion CAS |
 | Conversion | History record to compact record, field by field; a record with no halt kind; a child of an archived parent gets its completion entry | Build relationships from links |
@@ -1493,7 +1502,7 @@ Each row is one or more pull requests, reviewable alone, updating the documents 
 | 8 | Bounded `Runs` on both backends | format 2 | 7 |
 | 9 | Archive: stamped markers, compaction in place, history reconstruction, progress. Design note first | format 2 | 3, 4, 7 |
 | 10 | Administrative `settle`. `release` is accepted but may be left out to reduce work; without it a run in an invalid ownership state stays reported and unclaimed until `settle` ends it | format 2 | 5, 9 |
-| 11 | The migration tool, the source inventory and independent verification, the runbook. **Required: every format 1 lock converted or removed** before activation, a decision on one that lands after it, and the tool's own definition of the format 1 records. Its format 1 fixtures are `testdata/format1.json`, written by v0.1.0's store; there is no nested module. The liveness workstream supplies the ownership conversion rules and fixtures | migration | 4–10 |
+| 11 | The migration tool, the source inventory and independent verification, the runbook. **Required: every format 1 lock converted or removed** before activation, a runbook step by which an operator finds and removes one that lands after it (*Ownership*), and the tool's own definition of the format 1 records. Its format 1 fixtures are `testdata/format1.json`, written by v0.1.0's store; there is no nested module. The liveness workstream supplies the ownership conversion rules and fixtures | migration | 4–10 |
 | 12 | Release: the generation becomes 2, in a release that can run a migrated bucket. Approved jointly, after the storage, migration, recovery, correctness and performance checks pass | release | all above |
 
 **Who defines the shared records.** This workstream owns the format record, permanent START
@@ -1587,7 +1596,7 @@ parent-and-child and deployment sections.
 | Queue guarantee | A durable admission identity as its own change (row 5b). Execution capacity is a soft limit |
 | A live owner that lost its admission | Keeps executing. It may be admitted again only as a new admission, never from a heartbeat and never beside a successor's entry. Unadmitted execution is measured |
 | Verification across a machine change | An independent source inventory, bound to the migration identifier and kept with the recovery point, checked in both directions; no activation without it |
-| Late format 1 locks | The narrow legacy-lock rule; malformed data fails closed. Not built: see *Ownership* |
+| Late format 1 locks | The narrow legacy-lock rule; malformed data fails closed. **Replaced on 2026-12-23:** the rule is not built, and the runbook covers such a lock (below) |
 | Shared records | Discovery owns the format record; liveness proposes the lock message, `generation`, the ownership fields and the admission identity; reviewed together before row 6 |
 | Activation | Approved jointly |
 
@@ -1630,6 +1639,7 @@ decision is written down, or built.
 | A node that cannot renew its registration | Stops its own runs when the registration's expiry passes without a renewal. Decided on 2026-12-22 | #121, in review |
 | The list of signals a run left unread | Stays best effort: a signal accepted as the run finishes may be missing from it | #127, open; the wording in #131, open |
 | The same, when the listing itself fails | Documented, not changed: once the listing's own attempts have failed, the FINISH is recorded with an empty list and a warning | #131, open |
+| A format 1 lock that lands after activation | The legacy-lock rule is not built. Row 11's runbook has an operator find and remove such a lock. "Runbook is good here and it's very unlikely for this to happen during the migration IMO." Decided on 2026-12-23 | Here; the step is owed by row 11 |
 | v0.1.x | Work has stopped, and no v0.1.1 is planned. #98, #102, #108 and #114 stay drafts | Row 4's design note, on `main`; #94, open |
 
 ### Answered
@@ -1640,8 +1650,5 @@ decision is written down, or built.
 
 ### Open
 
-- **A format 1 lock that lands after activation.** The rule accepted for it is not built (*Ownership*),
-  and converting every lock beforehand cannot reach one that does not exist yet. Row 11 builds the rule,
-  or its runbook has an operator remove such a lock.
 - **How storage pages over delete markers.** Not measured: it takes a versioned bucket, and the one
   asked in #118 is not. There, a prefix just emptied answers one page with no key and nothing more.
