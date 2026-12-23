@@ -384,7 +384,7 @@ The current backend still uses per-run leases. These changes belong to the share
 
 **Concurrent epoch invalidation.** Use the existing lease mutex for both registration invalidation and checked installation. No storage call runs under that lock.
 
-**Adoption.** In the new format, reconcile a START against the specific creation attempt and its captured incarnation. The current owner-name check alone would allow a restarted node to adopt an earlier incarnation’s lease.
+**Adoption.** In the new format, reconcile a START against the specific creation attempt and its captured incarnation. The current owner-name check alone would allow a restarted node to adopt an earlier incarnation’s lease. That decides only who executes the run: the manifest under the START's own version was written by that START, so the START has succeeded whoever owns the run by the time it is read.
 
 **Dispatch.** `claimPass` (`coordinate.go`) claims a batch and then calls `f.resumeOne` per run, and the run's registration in `m.running` happens inside `runFn` (`fsm.go`). The dispatch-time re-check belongs between them, atomic with that registration, which is also where the local guard of *One execution per run per process* is decided.
 
@@ -439,7 +439,7 @@ The following scenarios specify regression coverage for the proposed protocol. F
 - A cancellation claim in flight across the fence installs no lease and settles nothing. *Control: as above, on `claimPending`.*
 - A completion that began **before** the fence landed and returns **before** the node notices still installs its lease and executes — the accepted overlap — and its first append after detection is refused.
 - Invalidation and installation are serialized: with the two driven concurrently under the race detector, the lease table never ends with an entry at an invalidated epoch, in either order.
-- A restart under a fixed node id does not adopt a previous incarnation's lease through the start path. *Control: `adoptRunManifest` admits on `owner_node` alone.*
+- A restart under a fixed node id does not adopt a previous incarnation's lease through the start path. *Control: `startCommitted` admits on `owner_node` alone.*
 
 **Ownership and write protection**
 

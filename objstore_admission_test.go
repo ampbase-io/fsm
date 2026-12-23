@@ -1,10 +1,8 @@
 package fsm
 
 import (
-	"bytes"
 	"context"
 	"fmt"
-	"io"
 	"net/http"
 	"slices"
 	"testing"
@@ -178,28 +176,6 @@ func TestUnansweredAdmission(t *testing.T) {
 			t.Errorf("the roster is %v, want one entry", jobs)
 		}
 	})
-}
-
-// keeps is a fault on a write that has yet to land when its sender is told of a failure: late sends it,
-// and returns the status storage answers.
-func keeps(late *func() int) func(*http.Request, sender) (*http.Response, error) {
-	return func(req *http.Request, send sender) (*http.Response, error) {
-		body, err := io.ReadAll(req.Body)
-		if err != nil {
-			return nil, err
-		}
-		kept := req.Clone(context.Background())
-		kept.Body = io.NopCloser(bytes.NewReader(body))
-		*late = func() int {
-			resp, err := send(kept)
-			if err != nil {
-				return 0
-			}
-			resp.Body.Close()
-			return resp.StatusCode
-		}
-		return reply(req, unanswered, ""), nil
-	}
 }
 
 // TestLateAdmissionCannotLand has storage apply an admission after its node gave up on it, under
