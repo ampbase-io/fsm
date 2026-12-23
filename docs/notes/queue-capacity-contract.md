@@ -9,20 +9,21 @@
 ## Decisions for JP
 
 JP's answers reached this session through the lead on 2026-12-23. **1 and 8 are decided: yes** (PR 139).
-**2 and 3 wait for the TLA+ model's check of F:** its first results support F as designed, and its
-larger runs are not finished (§4, *What the model says*). The rest are open.
+**2 and 3 waited for the TLA+ model's check of F, which found no violation within its bounds** (§4,
+*What the model says*). They, and the rest, are open.
 
 1. **Decided, yes. The contract.** Say that capacity bounds *admissions* exactly, and *executing
    handlers* only under stated assumptions (§6 has the README text).
-2. **Waiting for the model. Judge a roster entry by its node's registration (option F), before
+2. **Judge a roster entry by its node's registration (option F), before
    format 2 is released.** It changes the entry's layout, which costs a development generation now
    and a new storage format after the release. *Recommended: yes.* It gives one deadline instead of
    two, closes traces 2a and 2b up to a stated bound, and removes the roster heartbeat.
-3. **Waiting for the model. How long a handler may take to return once its context has ended,** before
+3. **How long a handler may take to return once its context has ended,** before
    its slot goes to another run. *Recommended: a setting, `DrainTimeout`, default 10 s.* A
    crashed node's slots then come back 10 s later than today, unless it restarts under the same id.
-4. **A handler that overruns it is reported** (metric and Error log). *Recommended: yes, and the
-   library never exits the process.*
+4. **A handler that overruns it is reported** (metric and Error log). *Recommended: yes, together with
+   2, and the library never exits the process.* Under F a handler that never returns can keep its slot
+   for good, and this report is then the only sign of it.
 5. **Slot follows the run (D), and a queue fencing token (E).** *Recommended: neither now.* Revisit E
    when a consumer needs a queue as a mutex. A mutex on one resource is `WithExclusiveQueue` already.
 6. **An own-record read before dispatch (trace 1).** *Recommended: no.* Check the registration's own
@@ -162,19 +163,20 @@ As proposed: a node gives its admission up strictly before a peer may reclaim it
 A dead owner's entry is not dropped for another run. Whoever takes the run over takes the entry.
 
 - **Guarantee:** at most `capacity` distinct runs that have begun and not finished, with no assumption
-  about clocks, **if an entry stays until FINISH once its run has begun, or once its first owner may be dead**.
-  Keeping it only for begun runs is not enough: the model found a fenced node that does not know it
-  yet dispatching v1 after a peer had dropped v1's entry as never begun, or taken it and given it back.
+  about clocks, **if an entry stays until FINISH once its run has begun, or once its first owner may
+  be dead**. Keeping it only for begun runs is not enough. A fenced node that does not know it yet can
+  still dispatch v1 after a peer has dropped v1's entry as never begun, or has taken it and given it
+  back. So whoever takes an entry over keeps it until FINISH, whether or not it began the run.
 - **The excess is not only "an old executor of the same run".** Once the new owner *finishes* v1 the
   slot is free and v2 is admitted, and v1's old handler may still be returning beside it. D puts that
   overlap off; it does not exclude it.
 - **What it really adds** is that begun runs do not interleave. Today v1 can stop after transition 1,
   v2 run from start to end, and v1 resume at transition 2. Every deploy can do that.
 - **What it costs is progress.** An admitted run that nobody can run, begun or not, blocks its slot until
-  someone repairs it: its FSM is not registered anywhere, its manifest is in violation, or its request no
-  longer decodes. A capacity-1 queue then stops. A stale entry must also be resolved
-  against its manifest (one more GET), since a finished run's cleanup may have crashed. It reverses
-  re-admission rule 2 of the reference ("never adds, replaces or re-attributes").
+  someone repairs it: its FSM is not registered anywhere, its manifest is in violation, or its request
+  no longer decodes. A capacity-1 queue then stops. A stale entry must also be resolved against its
+  manifest (one more GET), since a finished run's cleanup may have crashed. It reverses re-admission
+  rule 2 of the reference ("never adds, replaces or re-attributes").
 - **Layout:** the same generation as F, if the two are taken together.
 
 ### E. A queue fencing token
@@ -214,10 +216,10 @@ owner itself wrote.
      expiry + `G` has passed. `errRunsReturning` *(chain)* is that gate today, up to the expiry and not
      past a fence. After a crash the next process of the same id frees the slots at once, which is
      better than today: its predecessor has no handlers left.
-  2. *A live node must clear its own orphans, and only those.* Today staleness repairs a
-     removal that storage did not answer. Under F, `admit` on the owning node drops an entry that names its registration and that
-     no slot here has. A slot whose handler is still returning counts as having it. The other nodes
-     cannot do this. That alone is enough; retrying an unanswered removal only makes it sooner.
+  2. *A live node must clear its own orphans, and only those.* Today staleness repairs a removal that
+     storage did not answer. Under F, `admit` on the owning node drops an entry that names its
+     registration and that no slot here has. A slot whose handler is still returning counts as having
+     it. The other nodes cannot do this. That alone is enough; retrying an unanswered removal only makes it sooner.
   3. *No request inside the mutator.* An owner without a verdict ends the attempt and is judged
      outside, as `claimReserved` does with `errOwnerUnjudged`. Only a full or occupied roster asks.
 - **A consequence:** if a run's lease alone is lost while its node stays registered, and its handler
@@ -240,21 +242,22 @@ owner itself wrote.
 
 ### What the model says
 
-Early results from the verification session, 2026-12-23: capacity 1, two runs, every handler that has
-not returned counted, under a dead registration too. The module was not pushed when this was written.
+`docs/spec/capacity.tla` in PR 144 (`c76385c`) models F, B and D: two nodes, capacity 1, and every
+handler that has not returned counted, under a dead registration too. All of these ran to their end.
 
 | Property (§5) | Result |
 |---|---|
-| F (i) | Holds with 2 nodes and 2 runs, run to the end. With a lost answer, a re-registration and a lost lease added: no violation so far, not finished |
+| F (i), (iii) | No violation: 2 runs, one node registering twice, one unanswered write, a lease lost under a live registration (12,156,238 states). No run is taken over in it |
 | F (ii) | Each assumption dropped alone gives a counterexample: clocks, no pause, prompt handlers, one process per `NodeID`, no operator's edit |
-| F (iii), (iv) | Hold; (iv) with one run |
-| F (v) | Both rules are needed. Without rule 1, a fenced node registers again and v1's slot goes while its handler returns |
+| F (iv) | Holds with one run, a takeover included. Two runs were not finished, so nothing is claimed for them |
+| F (v) | Rules 1 and 2 are both needed. Without 1, a fenced node registers again and v1's slot goes while its handler returns |
 | B | Holds only if roster refreshes are assumed to be in time, which is 2a |
-| D | Fails as first written here. The rule above has no violation so far, not finished. The blocked queue is confirmed |
+| D | Fails as this note first had it. The rule above holds: 2 runs, a takeover, no assumption about clocks, pauses or handlers. The blocked queue is confirmed |
 
-The model has no clock. It shows that the orders between events are enough and that each is needed,
-not that `L/10 + G − s` delivers them. It takes a roster's read and write as one step, and it leaves
-out runs that skip the queue.
+**What it does not cover.** It has no clock: it shows that the orders between events are enough and
+that each is needed, not that `L/10 + G − s` delivers them. It takes the verdict on an owner, the
+roster's read and its write as one step, so F's rule 3 is unchecked. Nor does it have a capacity above
+1, a shutdown, or runs that skip the queue. PR 3 needs tests for each of these.
 
 ### Trace (1): should dispatch read the node's own record?
 
@@ -331,8 +334,8 @@ not read every handler. If that holds, a brief excess costs it load, not correct
 ## Not verified
 
 - Nothing was run on a real bucket. The tests behind §2 used the fake, one process and one clock.
-- The model's results are as the verification session reported them; I have not run it. The bound's
-  arithmetic is checked by nobody else.
+- I have not run the model; its results are as PR 144 and the verification session report them. Nobody
+  else has checked the bound's arithmetic.
 - F is a design. Its line count, and the claim that it removes more code than it adds, are estimates.
   Its request count under a full queue is reasoned, not measured.
 - How often 2a or 2c happens in production. `fsm.queue.admissions.lost` counts 2a. Nothing counts
