@@ -118,8 +118,9 @@ func (c *ObjectStorageConfig) skewAllowance() time.Duration {
 	return c.leaseTimeout() / 10
 }
 
+// heartbeatPeriod is never zero, which no ticker takes, however short the lease.
 func (c *ObjectStorageConfig) heartbeatPeriod() time.Duration {
-	return orDefault(c.HeartbeatPeriod, min(10*time.Second, c.leaseTimeout()/3))
+	return orDefault(c.HeartbeatPeriod, max(time.Millisecond, min(10*time.Second, c.leaseTimeout()/3)))
 }
 
 func (c *ObjectStorageConfig) claimInterval() time.Duration {
