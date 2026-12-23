@@ -12,7 +12,11 @@ permissions:
 jobs:
   spec:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        model: [fsm, queue]
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-java@v5
@@ -20,4 +24,4 @@ jobs:
           distribution: temurin
           java-version: "21"
       - name: Check the model, and that each broken rule is found
-        run: docs/spec/check.sh
+        run: docs/spec/check.sh ${{ matrix.model }}

@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# Checks the spec with TLC. README.md says what each name covers.
+# Checks the specs with TLC. README.md says what each name covers, and queue.md those that begin with queue.
 #
-#   check.sh              what a pull request runs: both small configurations, and every broken rule
+#   check.sh              what a pull request runs: the small configurations, and every broken rule
+#   check.sh fsm          the same of one model, fsm or queue
 #   check.sh ownership    one configuration: the others are too long for a pull request
 #   check.sh second-claim one broken rule, with the steps that show it
 #
@@ -24,7 +25,25 @@ two-writes    2     2        0        2      2
 one-restart   2     2        1        3      1
 wide          2     2        2        3      1
 '
-pull_request='ownership resource'
+
+# late, cancels and regenerated are the model's Late, Cancels and Regenerated. superseded and exclusive are how
+# many of the nodes and versions are such.
+#
+# name         nodes versions restarts leases unanswered capacity late  cancels superseded regenerated exclusive
+queue_holds='
+queue-node      2 1 1 2 1 1 true  true  1 true  0
+queue-shared    2 2 0 1 1 1 true  true  0 false 0
+queue-exclusive 2 2 0 1 1 1 true  true  0 false 2
+queue-takeover  2 2 0 2 0 1 true  false 0 false 0
+queue-wide      2 2 1 2 1 1 true  true  0 false 0'
+
+# The same columns. These are checked for what has to happen in the end, which takes no symmetry.
+queue_live='
+queue-progress-node 2 1 1 2 0 1 false false 0 false 0
+queue-progress-runs 1 2 1 2 0 1 false false 0 false 0'
+
+pull_request='ownership resource
+  queue-node queue-shared queue-exclusive queue-takeover queue-progress-node queue-progress-runs'
 
 # Each has to be found by the steps that controls.md gives, and no others.
 #
@@ -52,9 +71,45 @@ drop-live-marker       1     1        0        1      0           FinishedRunHas
 events-before-history  1     1        0        1      0           OutcomeIsKept
 '
 
+# rule                     the columns of queue_holds          property
+queue_broken='
+over-capacity            1 2 0 1 0 1 false false 0 false 0 RosterWithinLimit
+second-entry             2 1 0 1 0 2 false false 0 false 0 OneEntryPerRun
+unadmitted-claim         1 1 0 1 0 1 false false 0 false 0 ExecutingIsAdmitted
+unadmitted-claim         1 2 0 1 0 1 false false 0 false 0 ExecutingWithinLimit
+exclusive-stacks         1 2 0 1 0 1 false false 0 false 2 ExclusiveRunsAlone
+claim-keeps-entry        2 1 0 1 0 1 false true  0 false 0 NoStrandedEntry
+lost-lease-keeps-entry   1 1 0 1 0 1 false false 0 false 0 NoStrandedEntry
+no-revision              1 1 0 1 1 1 false false 0 false 0 NoStrandedEntry
+leave-writes-nothing     1 1 0 1 1 1 false false 0 false 0 NoStrandedEntry
+heartbeat-writes-nothing 2 1 0 1 1 1 true  false 0 false 0 NoStrandedEntry
+leave-by-run             1 1 1 2 1 1 false false 0 false 0 ExecutingIsAdmitted
+own-entry-reclaimed      1 1 0 1 0 1 true  false 0 false 0 ExecutingIsAdmitted
+left-while-executing     2 2 0 1 0 1 true  false 0 false 0 ExecutingWithinLimit
+readmit-on-belief        2 1 0 2 0 1 true  false 0 false 0 KeptEntryIsOurs
+readmit-without-record   2 1 0 2 0 1 true  true  0 false 0 KeptEntryIsOurs
+one-lease-ended          2 1 0 1 0 1 true  false 0 false 0 NothingAfterLoss
+registers-early          1 1 1 1 0 1 false false 0 false 0 RunsReturnFirst
+late-news                2 1 1 1 0 1 true  false 0 false 0 SuccessorIsSpared
+superseded-returns       1 1 0 1 0 1 false false 1 false 0 SupersededStaysDown
+heed-is-proof            2 1 0 2 1 2 false false 0 false 0 LiveRegistrationIsKept
+unfenced-dispatch        2 1 0 2 0 1 false true  0 false 0 DispatchedByItsOwner
+cancel-takes-started     2 1 0 2 0 1 false true  0 false 0 StartedRunIsNotSettled
+generation-ignored       1 1 0 1 0 1 false false 0 true  0 OtherGenerationIsLeft
+no-reclaim               1 1 1 1 0 1 false false 0 false 0 NoneIsStarved
+'
+
 invariants='TypeOK LiveRunHoldsLock OneRunAtATime FinishedRunHasEntry FinishedRunHasMarker OutcomeIsKept
   StartToldTheTruth FinishedByItsOwner OwnerHoldsItsRun OneLiveHolder NoLateWrite'
 properties='VersionsAreFinal EpochsAreFinal EpochsAdvance'
+
+# The last line is of fsm.tla: what its claims and registrations have to keep with the queue around them.
+queue_invariants='QTypeOK RosterWithinLimit OneEntryPerRun ExecutingWithinLimit ExecutingIsAdmitted FewAreOwed
+  NoStrandedEntry ExclusiveRunsAlone NothingAfterLoss SuccessorIsSpared SupersededStaysDown LiveRegistrationIsKept
+  RunsReturnFirst KeptEntryIsOurs DispatchedByItsOwner StartedRunIsNotSettled OtherGenerationIsLeft
+  FinishedByItsOwner OwnerHoldsItsRun OneLiveHolder NoLateWrite'
+queue_properties='EpochsAreFinal EpochsAdvance'
+queue_liveness='NoneIsStarved'
 
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
@@ -68,36 +123,81 @@ jar=${TLA2TOOLS:-$work/tla2tools.jar}
   "https://github.com/tlaplus/tlaplus/releases/download/$release/tla2tools.jar"
 sha256sum --check --quiet <<<"$sha256  $jar"
 
-# config rule nodes versions restarts leases unanswered invariants properties
-config() {
-  echo "SPECIFICATION Spec"
+names() { seq -s, -f "$1%g" "$2"; }
+
+# constants rule nodes versions restarts leases unanswered
+constants() {
   echo "CONSTANTS"
-  echo "  Nodes = {$(seq -s, -f 'n%g' "$2")}"
-  echo "  Versions = {$(seq -s, -f 'v%g' "$3")}"
+  echo "  Nodes = {$(names n "$2")}"
+  echo "  Versions = {$(names v "$3")}"
   echo "  NoNode = NoNode"
   echo "  NoVersion = NoVersion"
-  echo "  Restarting = {$(seq -s, -f 'n%g' "$4")}"
+  echo "  Restarting = {$(names n "$4")}"
   echo "  MaxLease = $5"
   echo "  MaxUnanswered = $6"
   echo "  Broken = {${1:+\"$1\"}}"
-  echo "SYMMETRY Symmetry"
-  echo "VIEW State"
-  echo "CHECK_DEADLOCK FALSE"
-  [[ -z $7 ]] || echo "INVARIANTS $7"
-  [[ -z $8 ]] || echo "PROPERTIES $8"
 }
 
-# tlc name workers runs what $work/fsm.cfg says, and leaves TLC's own words in the log of that name.
+# queue_constants capacity late cancels superseded regenerated exclusive
+queue_constants() {
+  echo "  Capacity = $1"
+  echo "  Late = ${2^^}"
+  echo "  Cancels = ${3^^}"
+  echo "  Superseded = {$(names n "$4")}"
+  echo "  Regenerated = ${5^^}"
+  echo "  Exclusive = {$(names v "$6")}"
+}
+
+# must invariants properties
+must() {
+  echo "CHECK_DEADLOCK FALSE"
+  [[ -z $1 ]] || echo "INVARIANTS $1"
+  [[ -z $2 ]] || echo "PROPERTIES $2"
+}
+
+# config rule <the columns of holds> invariants properties
+config() {
+  model=fsm
+  { echo "SPECIFICATION Spec"
+    constants "${@:1:6}"
+    echo "SYMMETRY Symmetry"
+    echo "VIEW State"
+    must "$7" "$8"; } >"$work/tlc.cfg"
+}
+
+# queue_config rule <the columns of queue_holds> invariants properties
+queue_config() {
+  model=queue
+  { echo "SPECIFICATION QSpec"
+    constants "${@:1:6}"
+    queue_constants "${@:7:6}"
+    echo "SYMMETRY QSymmetry"
+    echo "VIEW QState"
+    must "${13}" "${14}"; } >"$work/tlc.cfg"
+}
+
+# live_config rule <the columns of queue_live> properties. The steps are told apart, which costs states, only for
+# a broken rule, whose steps are compared.
+live_config() {
+  model=queue
+  { echo "SPECIFICATION QFairSpec"
+    constants "${@:1:6}"
+    queue_constants "${@:7:6}"
+    [[ -n $1 ]] || echo "  Did <- Silent"
+    must "" "${13}"; } >"$work/tlc.cfg"
+}
+
+# tlc name workers runs what the last config said, and leaves TLC's own words in the log of that name.
 tlc() {
   log=$logs/$1.log
   (cd "$here" && java -XX:+UseParallelGC -cp "$jar" tlc2.TLC -workers "$2" -metadir "$work/states" \
-    -config "$work/fsm.cfg" fsm.tla) >"$log" 2>&1 || true
+    -config "$work/tlc.cfg" "$model.tla") >"$log" 2>&1 || true
 }
 
 figures() { grep -E 'distinct states found, 0 states left|^The depth|^Finished in' "$log" | sed 's/^/    /' || true; }
 
+# check_holds name runs what the last config said, which has to hold.
 check_holds() {
-  config "" "$2" "$3" "$4" "$5" "$6" "$invariants" "$properties" >"$work/fsm.cfg"
   tlc "$1" auto
   if ! grep -q '^Model checking completed. No error has been found.' "$log"; then
     cat "$log"
@@ -108,52 +208,94 @@ check_holds() {
   figures
 }
 
-# taken prints the steps TLC took to break a property, and expected those controls.md gives for it.
-taken() { sed -n 's/^\/\\ step = <<\(.*\)>>$/\1/p' "$log" | tr -d '",' | grep -vx Init || true; }
+# taken prints the steps TLC took to break a property, and expected those controls.md gives for it. A property
+# of what has to happen in the end is broken by steps that go round for ever.
+taken() {
+  sed -n -e 's/^\/\\ step = <<\(.*\)>>$/\1/p' -e 's/^Back to state \([0-9]*\).*/back to state \1/p' "$log" |
+    tr -d '",' | grep -vx Init || true
+}
 
 expected() {
   awk -v section="## $1: $2" '/^## / { on = $0 == section } on && /^\| `/ { split($0, cell, "`"); print cell[2] }' \
     "$here/controls.md"
 }
 
-# A broken rule passes when TLC reports the one property it is meant to break, by the steps it is meant to be
-# broken by. One worker, so that TLC finds the same steps every time.
+# check_broken rule property runs what the last config said. It passes when TLC reports the one property the rule
+# is meant to break, by the steps it is meant to be broken by. One worker, so that TLC finds the same steps every
+# time.
 check_broken() {
-  local invariant="" property=""
-  if [[ " $properties " == *" $7 "* ]]; then property=$7; else invariant=$7; fi
-  config "$1" "$2" "$3" "$4" "$5" "$6" "$invariant" "$property" >"$work/fsm.cfg"
-  tlc "$1-$7" 1
-  if ! grep -qE "^Error: (Invariant|Action property) $7 is violated" "$log"; then
+  tlc "$1-$2" 1
+  if ! grep -qE "^Error: ((Invariant|Action property) $2 is|Temporal properties were) violated" "$log"; then
     cat "$log"
-    echo "FAIL $1: $7 was not found broken"
+    echo "FAIL $1: $2 was not found broken"
     return 1
   fi
-  if ! diff -u --label "$1: controls.md" --label "$1: TLC" <(expected "$1" "$7") <(taken); then
-    echo "FAIL $1: $7 is broken by other steps than controls.md gives"
+  if ! diff -u --label "$1: controls.md" --label "$1: TLC" <(expected "$1" "$2") <(taken); then
+    echo "FAIL $1: $2 is broken by other steps than controls.md gives"
     return 1
   fi
-  echo "ok   $1 breaks $7, in $(taken | wc -l) steps"
-  [[ -z ${steps:-} ]] || sed -n '/^Error: The behavior/,/^[0-9]* states generated/p' "$log"
+  echo "ok   $1 breaks $2, in $(taken | grep -vc '^back') steps"
+  [[ -z ${steps:-} ]] || sed -n '/^Error: The \(following \)*behavior/,/^[0-9]* states generated/p' "$log"
 }
 
+wanted=${1:-}
+steps=$wanted
+[[ $wanted != fsm && $wanted != queue ]] || steps=
 status=0
 found=
-while read -r name bounds; do
-  [[ -n $name ]] || continue
-  [[ ${1:-} == "$name" || ( -z ${1:-} && " $pull_request " == *" $name "* ) ]] || continue
+
+# all_of model: whether everything of that model was asked for.
+all_of() { [[ -z $wanted || $wanted == "$1" ]]; }
+
+# asked name model
+asked() { [[ -n $1 ]] && { [[ $wanted == "$1" ]] || { all_of "$2" && [[ " ${pull_request//$'\n'/ } " == *" $1 "* ]]; }; }; }
+
+while read -r name columns; do
+  asked "$name" fsm || continue
   found=yes
   # shellcheck disable=SC2086
-  check_holds "$name" $bounds || status=1
+  config "" $columns "$invariants" "$properties"
+  check_holds "$name" || status=1
 done <<<"$holds"
 
-steps=${1:-}
-while read -r rule bounds; do
-  [[ -n $rule ]] || continue
-  [[ -z ${1:-} || $1 == "$rule" ]] || continue
+while read -r name columns; do
+  asked "$name" queue || continue
   found=yes
   # shellcheck disable=SC2086
-  check_broken "$rule" $bounds || status=1
+  queue_config "" $columns "$queue_invariants" "$queue_properties"
+  check_holds "$name" || status=1
+done <<<"$queue_holds"
+
+while read -r name columns; do
+  asked "$name" queue || continue
+  found=yes
+  # shellcheck disable=SC2086
+  live_config "" $columns "$queue_liveness"
+  check_holds "$name" || status=1
+done <<<"$queue_live"
+
+while read -r rule nodes versions restarts leases unanswered property; do
+  [[ -n $rule ]] && { all_of fsm || [[ $wanted == "$rule" ]]; } || continue
+  found=yes
+  invariant="" action=""
+  if [[ " $properties " == *" $property "* ]]; then action=$property; else invariant=$property; fi
+  config "$rule" "$nodes" "$versions" "$restarts" "$leases" "$unanswered" "$invariant" "$action"
+  check_broken "$rule" "$property" || status=1
 done <<<"$broken"
 
-[[ -n $found ]] || { echo "check.sh: there is no $1" >&2; exit 2; }
+while read -r rule columns; do
+  [[ -n $rule ]] && { all_of queue || [[ $wanted == "$rule" ]]; } || continue
+  found=yes
+  property=${columns##* }
+  columns=${columns% *}
+  # shellcheck disable=SC2086
+  if [[ $property == "$queue_liveness" ]]; then
+    live_config "$rule" $columns "$property"
+  else
+    queue_config "$rule" $columns "$property" ""
+  fi
+  check_broken "$rule" "$property" || status=1
+done <<<"$queue_broken"
+
+[[ -n $found ]] || { echo "check.sh: there is no $wanted" >&2; exit 2; }
 exit "$status"
