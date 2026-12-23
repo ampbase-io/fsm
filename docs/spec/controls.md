@@ -1017,6 +1017,94 @@ The same rule, where the manifest is read once, as the refusal arrives, and not 
 | `Land COMPLETE 1` | storage | the COMPLETE arrives |
 | `Record 1 1 0` | `appendMidRun`, the CAS | the CANCEL of T1 is taken in after it |
 
+## stale-dispatch: NoneRunAgain
+
+**Of the same rule, on BoltDB, as #143 had it at bdc604e,** and as a review of it found. Two dispatches of a run are
+queued. The first records T1 and gives up at T2, whose COMPLETE and CANCEL are both refused. The second then starts
+from what the record said before T1.
+
+| Step | In the code | |
+|---|---|---|
+| `Claim 1` | `claimReserved`, `resumeOne` | execution 1 begins |
+| `Body 1 1 0` | `execute` | execution 1 runs T1 |
+| `PutEvent 1 1 0` | `appendMidRun`, its PUT | its event is written |
+| `Record 1 1 0` | `appendMidRun`, the CAS | the manifest has it |
+| `Body 1 2 0` | `execute` | execution 1 runs T2 |
+| `CancelInstead 1 2 0` | `haltOnRefusal` | its COMPLETE is refused |
+| `GiveUp 1 2 0` | `giveUp` | its CANCEL is refused too, and execution 1 returns |
+| `Claim 2` | `register`, `SetRunning` | the second dispatch starts from its snapshot |
+| `Body 2 1 0` | `execute` | it runs T1 again |
+
+## iterations-uncounted: NoneRunAgain
+
+The same, where a dispatch is refused if a transition was recorded since its snapshot, and an iteration does not
+count. T1 is repeated twice, and the snapshot is from after its first iteration.
+
+| Step | In the code | |
+|---|---|---|
+| `Claim 1` | `register`, `SetRunning` | execution 1 begins |
+| `Body 1 1 0` | `iterate` | its first iteration of T1 |
+| `PutEvent 1 1 0` | `appendMidRun`, its PUT | its event is written |
+| `Record 1 1 0` | `appendMidRun`, the CAS | it is recorded, and the second dispatch has its snapshot from here |
+| `Body 1 1 1` | `iterate` | the second iteration |
+| `PutEvent 1 1 1` | `appendMidRun`, its PUT | its event is written |
+| `Record 1 1 1` | `appendMidRun`, the CAS | it is recorded |
+| `RepeatDone 1 1 2` | `repeater` | the predicate says that T1 is done |
+| `PutEvent 1 1 2` | `appendMidRun`, its PUT | its event is written |
+| `Record 1 1 2` | `appendMidRun`, the CAS | it is recorded |
+| `Body 1 2 0` | `execute` | execution 1 runs T2 |
+| `CancelInstead 1 2 0` | `haltOnRefusal` | its COMPLETE is refused |
+| `GiveUp 1 2 0` | `giveUp` | its CANCEL is refused too, and execution 1 returns |
+| `Claim 2` | `register`, `SetRunning` | the second dispatch starts from its snapshot |
+| `Body 2 1 1` | `iterate` | it runs the second iteration again |
+
+## cancel-unheard: CancelIsKept
+
+**No rule is broken here: this is what the code does,** with #143 and without. A cancel is accepted on a node that
+does not execute the run. The finisher begins before a sweep of the owner lists the sentinel, and does not ask.
+
+| Step | In the code | |
+|---|---|---|
+| `Claim 1` | `claimReserved`, `resumeOne` | execution 1 begins |
+| `Body 1 1 0` | `execute` | execution 1 runs T1 |
+| `PutEvent 1 1 0` | `appendMidRun`, its PUT | its event is written |
+| `Record 1 1 0` | `appendMidRun`, the CAS | the manifest has it |
+| `Cancel` | `requestCancel` | the sentinel is written, and `Cancel` returns nil |
+| `Finalize 1` | `finisher` | execution 1 runs the finalizers for a run that succeeded |
+| `Finish 1` | `commitFinish` | its FINISH is the run's, and the cancel is lost |
+
+## running-asks: CancelIsKept
+
+The same across a recovery, as a review of #143 found. Here the finisher of an execution that ran something asks, so
+a cancel is lost only by one that resumes with the finisher alone. The review had the cancel before the crash, and TLC
+has it after the claim, in as many steps.
+
+| Step | In the code | |
+|---|---|---|
+| `Claim 1` | `claimReserved`, `resumeOne` | execution 1 begins |
+| `Body 1 1 0` | `execute` | execution 1 runs T1 |
+| `PutEvent 1 1 0` | `appendMidRun`, its PUT | its event is written |
+| `Record 1 1 0` | `appendMidRun`, the CAS | the manifest has it |
+| `Claim 2` | `claimReserved`, `resumeOne` | the owner crashed, and execution 2 has only the finisher left |
+| `Cancel` | `requestCancel` | the sentinel is written, and `Cancel` returns nil |
+| `Finalize 2` | `finisher` | it runs the finalizers for a run that succeeded |
+| `Finish 2` | `commitFinish` | its FINISH is the run's, and the cancel is lost |
+
+## resumed-asks: CancelIsKept
+
+The other half alone: the finisher asks when the run was resumed with nothing else left. The steps are those of
+`cancel-unheard`, with no crash in them.
+
+| Step | In the code | |
+|---|---|---|
+| `Claim 1` | `claimReserved`, `resumeOne` | execution 1 begins |
+| `Body 1 1 0` | `execute` | execution 1 runs T1 |
+| `PutEvent 1 1 0` | `appendMidRun`, its PUT | its event is written |
+| `Record 1 1 0` | `appendMidRun`, the CAS | the manifest has it |
+| `Cancel` | `requestCancel` | the sentinel is written, and `Cancel` returns nil |
+| `Finalize 1` | `finisher` | execution 1 runs the finalizers for a run that succeeded |
+| `Finish 1` | `commitFinish` | its FINISH is the run's, and the cancel is lost |
+
 ## unconfirmed-complete: EveryCompleteIsRecorded
 
 **No rule is broken here: this is what the code does.** `canceller` goes on when storage fails to record a

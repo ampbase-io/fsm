@@ -77,9 +77,14 @@ resume-recorded 2         2       2          3      2          true  -
 resume-refused  2         2       2          3      1          true  1
 resume-late     2         2       2          3      2          true  late'
 
+# The same up to halts, and which executions ask for an accepted cancel before their finisher begins. These are of
+# the rule of #143 too. Neither it nor the code compared with asks: that is what would keep a cancel.
+resume_cancels='
+resume-cancel   2         2       2          3      2          false running,resumed'
+
 pull_request='ownership resource
   queue-node queue-pair queue-exclusive queue-progress-node queue-progress-runs
-  resume-run resume-long resume-recorded resume-refused resume-late
+  resume-run resume-long resume-recorded resume-refused resume-late resume-cancel
   capacity-registration capacity-restart capacity-takeover capacity-margin capacity-follow
   capacity-progress capacity-apart'
 
@@ -164,6 +169,15 @@ goes-on-unrecorded        2 - 1 2 1 false OneRunAgain recorded
 records-again             1 - 1 1 1 false RecordedOnce recorded
 refusal-is-final          1 - 1 1 1 false RecordedOnce late
 asks-only-once            1 - 1 1 1 false RecordedOnce late
+stale-dispatch            2 - 1 2 0 false NoneRunAgain 2
+iterations-uncounted      2 1 2 2 0 false NoneRunAgain 2
+'
+
+# An accepted cancel that is lost, and which executions ask for it: none does in the code.
+resume_cancels_open='
+cancel-unheard            1 - 1 1 0 false CancelIsKept none
+running-asks              1 - 1 2 0 false CancelIsKept running
+resumed-asks              1 - 1 2 0 false CancelIsKept resumed
 '
 
 # What the protocol does not keep, with no rule broken. The steps are held to controls.md as those above are, so
@@ -297,8 +311,8 @@ live_config() {
     must "" "${13}"; } >"$work/tlc.cfg"
 }
 
-# resume_config rule <the columns of resume_holds> invariants properties [<the last column of resume_recorded>],
-# which is given for the rule of #143 alone.
+# resume_config rule <the columns of resume_holds> invariants properties [<the last column of resume_recorded>
+# [<the last column of resume_cancels>]], which are given for the rule of #143 alone.
 resume_config() {
   model=resume
   { echo "SPECIFICATION Spec"
@@ -314,6 +328,10 @@ resume_config() {
     [[ $refused == late ]] && echo "  RetryRefused = TRUE" || echo "  RetryRefused = FALSE"
     [[ $refused != late ]] || refused=
     echo "  TooLarge = {${refused#-}}"
+    [[ -n ${11:-} ]] && echo "  Cancels = TRUE" || echo "  Cancels = FALSE"
+    local asks=${11:-none}
+    [[ $asks != none ]] || asks=
+    echo "  Asks = {${asks:+\"${asks//,/\", \"}\"}}"
     echo "  Broken = {${1:+\"$1\"}}"
     echo "VIEW State"
     must "$8" "$9"; } >"$work/tlc.cfg"
@@ -468,6 +486,14 @@ while read -r name columns; do
   check_holds "$name" || status=1
 done <<<"$resume_recorded"
 
+while read -r name columns; do
+  asked "$name" resume || continue
+  found=yes
+  # shellcheck disable=SC2086
+  resume_config "" ${columns% *} "$resume_invariants $recorded_invariants CancelIsKept" "$resume_properties" - "${columns##* }"
+  check_holds "$name" || status=1
+done <<<"$resume_cancels"
+
 while read -r rule nodes versions restarts leases unanswered property; do
   [[ -n $rule ]] && { all_of fsm || [[ $wanted == "$rule" ]]; } || continue
   found=yes
@@ -491,14 +517,15 @@ while read -r rule columns; do
   check_broken "$rule" "$property" || status=1
 done <<<"$queue_broken"
 
-# check_resume rule <the columns of resume_holds and the property> [open|recorded|late], where open has no rule
-# broken, and the other two are of the rule of #143, late with a refusal of a COMPLETE that is sent again.
+# check_resume rule <the columns of resume_holds and the property> [open|recorded|<as in resume_recorded> [asks]],
+# where open has no rule broken, and the others are of the rule of #143. asks is the last column of resume_cancels,
+# and has no rule broken either.
 check_resume() {
   local rule=$1 property=$8 invariant="" action="" break=$1 refused=""
-  [[ ${9:-} != open ]] || break=""
-  case ${9:-} in recorded) refused=- ;; late) refused=late ;; esac
+  [[ ${9:-} != open && -z ${10:-} ]] || break=""
+  case ${9:-} in open) ;; recorded) refused=- ;; *) refused=${9:-} ;; esac
   if [[ " $resume_properties " == *" $property "* ]]; then action=$property; else invariant=$property; fi
-  resume_config "$break" "${@:2:6}" "$invariant" "$action" "$refused"
+  resume_config "$break" "${@:2:6}" "$invariant" "$action" "$refused" "${10:-}"
   check_broken "$rule" "$property"
 }
 
@@ -515,6 +542,13 @@ while read -r rule columns; do
   # shellcheck disable=SC2086
   check_resume "$rule" $columns || status=1
 done <<<"$resume_recorded_broken"
+
+while read -r rule columns; do
+  [[ -n $rule ]] && { all_of resume || [[ $wanted == "$rule" ]]; } || continue
+  found=yes
+  # shellcheck disable=SC2086
+  check_resume "$rule" ${columns% *} recorded "${columns##* }" || status=1
+done <<<"$resume_cancels_open"
 
 while read -r rule columns; do
   [[ -n $rule ]] && { all_of resume || [[ $wanted == "$rule" ]]; } || continue

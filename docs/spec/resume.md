@@ -89,8 +89,31 @@ A response that does not encode, and a failure that ends the retries, are a body
 
 **`events/` may still hold a COMPLETE twice.**
 
+**A second dispatch on BoltDB may start from an old snapshot** (`stale-dispatch`). There an execution is a dispatch, with
+no lease to refuse it. One queued before a transition was recorded, and started after the first gave the run up, runs
+that transition again. #143 at bdc604e lets it. It has to be refused when anything was recorded since its snapshot: an
+iteration counts as much as a transition (`iterations-uncounted`). On the object backend the claim's own write gives
+the snapshot, so there is no old one.
+
 When the rule is merged, `UntilRecorded` becomes what the code does, `unconfirmed-complete` goes, and the section above
 and the one below are changed to say so.
+
+## A cancel that was accepted
+
+`Cancel` writes a sentinel and returns nil. An execution hears of it when a sweep reads that, or at once if it is in the
+process that was asked. **Nothing asks for it before the finisher begins, so an accepted cancel can be lost**, with #143
+and without. `CancelIsKept` says that it is not, if it was accepted before the finisher of the execution that finished
+the run began. Which executions ask is the constant `Asks`:
+
+| Who asks as its finisher begins | | |
+|---|---|---|
+| None, as in the code | `cancel-unheard` | Lost, with no crash and no lost answer: the owner finishes before its next sweep |
+| Those that ran something | `running-asks` | Lost across a recovery that has only the finisher left |
+| Those that resumed with only the finisher left | `resumed-asks` | Lost as in the first |
+| All | `resume-cancel` | Kept |
+
+`resume-cancel` has 2 transitions, the second repeated twice, 3 lease epochs, 2 unanswered writes and the rule of #143:
+554,428 states, in 13 s. The sentinel is always read there. An error in reading it cannot be taken for its absence.
 
 ## How often a body can run
 
@@ -129,7 +152,7 @@ These rules were written from the guards, and not from defects found in this rep
 | The kinds of outcome | The triple is one value: where the run halted, and which execution said so. That it is written and read whole is `stamp` and `recordedRunErr`'s |
 | What finalizers do | They run once in each execution that comes to them, before its FINISH, and so more than once for a run |
 | A change of the FSM between owners | `missing`: a recorded transition that is not declared any more |
-| BoltDB | One process, and one transaction for the event and the entry |
+| BoltDB, but for a second dispatch | One process, and one transaction for the event and the entry. A cancel is in memory alone there, and a crash loses it |
 | Liveness | That a run finishes |
 
 ## Keeping it in step

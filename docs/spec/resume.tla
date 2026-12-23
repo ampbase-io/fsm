@@ -24,6 +24,9 @@ CONSTANTS
     TooLarge,           \* with that rule, the transitions whose COMPLETE storage refuses for good
     RetryRefused,       \* with that rule, whether storage may refuse a COMPLETE that is sent again, for good, after
                         \* an attempt that it did not answer
+    Cancels,            \* whether an operator may cancel the run, which is accepted before any execution hears of it
+    Asks,               \* the executions whose finisher asks for an accepted cancel before it begins: "resumed" are
+                        \* those with only the finisher left, and "running" the others. {} is the code as compared
     Broken              \* rules that are not kept, for the configurations that must fail
 
 VARIABLES
@@ -35,10 +38,14 @@ VARIABLES
     applied,            \* the events that the manifest took in, in that order: the run's record
     dropped,            \* the COMPLETEs whose execution went on without knowing that they were recorded
     ran,                \* the bodies that ran: which execution, transition and iteration
+    asked,              \* whether a cancel was accepted: the sentinel, cancel/<version>
+    unheard,            \* the executions whose finisher began without a cancel that had been accepted
     wrong,              \* what was done that may not be, by name
     step                \* the last action, for TLC to print and not part of the state (State)
 
-State == <<manifest, events, exec, flying, unanswered, applied, dropped, ran, wrong>>
+Progress == <<manifest, events, exec, flying, unanswered, applied, dropped, ran, wrong>>
+cancel == <<asked, unheard>>
+State == <<Progress, cancel>>
 vars == <<State, step>>
 Did(what) == step' = what
 
@@ -100,6 +107,8 @@ Init ==
     /\ applied = <<>>
     /\ dropped = {}
     /\ ran = {}
+    /\ asked = FALSE
+    /\ unheard = {}
     /\ wrong = {}
     /\ step = <<"Init">>
 
@@ -128,12 +137,22 @@ FoldAll(m, record) == IF record = <<>> THEN m ELSE FoldAll(Fold(m, Head(record),
 Earlier(m) == {FoldAll([m EXCEPT !.completed = <<>>, !.counts = [t \in 1..Transitions |-> 0]],
                        SubSeq(applied, 1, k)) : k \in 0..Len(applied)}
 
+(* On BoltDB an execution is a dispatch, and one may have been queued with what the record said earlier. It starts
+   once the one before it has returned (register), and SetRunning refuses it if more has been recorded since. The
+   rules broken: it does not, or it goes by the transitions recorded and not by their iterations. *)
+Snapshots(m) ==
+    LET returned == \A d \in 1..m.lease : exec[d].at = "stopped" IN
+    CASE "resume-from-earlier-read" \in Broken -> Earlier(m)
+      [] "stale-dispatch" \in Broken /\ returned -> Earlier(m)
+      [] "iterations-uncounted" \in Broken /\ returned -> {s \in Earlier(m) : s.completed = m.completed}
+      [] OTHER -> {m}
+
 Claim ==
     /\ manifest.status = "live"
     /\ manifest.lease < MaxLease
     /\ LET e == manifest.lease + 1 IN
        /\ manifest' = [manifest EXCEPT !.owner = e, !.lease = e, !.writes = @ + 1]
-       /\ \E m \in IF "resume-from-earlier-read" \in Broken THEN Earlier(manifest) ELSE {manifest} :
+       /\ \E m \in Snapshots(manifest) :
             exec' = [exec EXCEPT ![e] = Resumed(m)]
     /\ UNCHANGED <<events, flying, unanswered, applied, dropped, ran, wrong>>
 
@@ -145,10 +164,13 @@ Claim ==
 Recorded(p, by) == \E k \in 1..Len(applied) :
     applied[k].kind # "FINISH" /\ applied[k].at = p /\ applied[k].lease \in by
 
+(* An accepted cancel reaches an execution through its context (sweepCancellations, cancelRunning). *)
+MayHalt == Halts \/ asked
+
 Body(e) ==
     LET p == exec[e].place IN
     /\ exec[e].at \in {"body", "refused"}
-    /\ \E halt \in IF Halts THEN {TRUE, FALSE} ELSE {FALSE} :
+    /\ \E halt \in IF MayHalt THEN {TRUE, FALSE} ELSE {FALSE} :
          exec' = [exec EXCEPT ![e] = [at |-> "event", place |-> p,
                     halt |-> IF halt /\ HasBody(p) THEN [t |-> p.t, by |-> e] ELSE None]]
     /\ ran' = IF HasBody(p) THEN ran \cup {<<e, p>>} ELSE ran
@@ -252,8 +274,8 @@ RecordRefused(e) ==
 (* #143: an operator's cancel that arrives while the end of a transition is being recorded waits for that. The
    finalizers are next, and the FINISH carries the cancel. *)
 CancelWaits(e) ==
-    /\ UntilRecorded /\ Halts
-    /\ exec[e].at = "body"
+    /\ UntilRecorded /\ MayHalt
+    /\ exec[e].at = "body" \/ (asked /\ exec[e].at = "finalizers" /\ exec[e].halt = None)
     /\ applied # <<>> /\ applied[Len(applied)].lease = e
     /\ exec' = [exec EXCEPT ![e].at = "finalizers", ![e].halt = [t |-> exec[e].place.t, by |-> e]]
     /\ UNCHANGED <<manifest, events, flying, unanswered, applied, dropped, ran, wrong>>
@@ -305,11 +327,18 @@ GiveUp(e) ==
 -----------------------------------------------------------------------------
 (* FINISH: the finisher runs the finalizers, and then appendFinish. *)
 
+Kind(e) == IF (\E p \in Bodies : <<e, p>> \in ran) \/ (\E k \in 1..Len(applied) : applied[k].lease = e)
+           THEN "running" ELSE "resumed"
+
 Finalize(e) ==
     /\ exec[e].at = "finalizers"
     /\ events' = events \cup {Event("FINISH", e, Place(0, 0))}
-    /\ At(e, "finish")
-    /\ UNCHANGED <<manifest, flying, unanswered, applied, dropped, ran, wrong>>
+    /\ LET missed == asked /\ exec[e].halt = None
+           hears == missed /\ Kind(e) \in Asks IN
+       /\ exec' = [exec EXCEPT ![e].at = "finish",
+                               ![e].halt = IF hears THEN [t |-> exec[e].place.t, by |-> e] ELSE @]
+       /\ unheard' = IF missed /\ ~hears THEN unheard \cup {e} ELSE unheard
+    /\ UNCHANGED <<manifest, flying, unanswered, applied, dropped, ran, wrong, asked>>
 
 FinishEvent(e) == Event("FINISH", e, Place(0, 0))
 
@@ -368,10 +397,19 @@ Land(w) ==
        ELSE UNCHANGED <<manifest, applied>>
     /\ UNCHANGED <<events, exec, unanswered, dropped, ran, wrong>>
 
-Next ==
+(* requestCancel: it is durable, and the caller has been told so. *)
+Cancel ==
+    /\ Cancels
+    /\ ~asked
+    /\ manifest.status = "live"
+    /\ asked' = TRUE
+    /\ UNCHANGED <<Progress, unheard>>
+
+Moves ==
     \/ Claim /\ Did(<<"Claim", manifest.lease + 1>>)
     \/ \E e \in 1..MaxLease :
-         \/ Body(e) /\ Did(<<IF HasBody(exec[e].place) THEN "Body" ELSE "RepeatDone", e, exec[e].place.t, exec[e].place.i>>)
+         \/ Body(e) /\ Did(<<IF HasBody(exec[e].place) THEN "Body" ELSE "RepeatDone", e,
+                             exec[e].place.t, exec[e].place.i>>)
          \/ PutEvent(e) /\ Did(<<"PutEvent", e, exec[e].place.t, exec[e].place.i>>)
          \/ PutEventFails(e) /\ Did(<<"PutEventFails", e, exec[e].place.t, exec[e].place.i>>)
          \/ Record(e) /\ Did(<<"Record", e, exec[e].place.t, exec[e].place.i>>)
@@ -383,7 +421,6 @@ Next ==
          \/ RetryIsRefused(e) /\ Did(<<"RetryIsRefused", e, exec[e].place.t, exec[e].place.i>>)
          \/ FoundCompleted(e) /\ Did(<<"FoundCompleted", e, exec[e].place.t, exec[e].place.i>>)
          \/ CancelInstead(e) /\ Did(<<"CancelInstead", e, exec[e].place.t, exec[e].place.i>>)
-         \/ Finalize(e) /\ Did(<<"Finalize", e>>)
          \/ Finish(e) /\ Did(<<"Finish", e>>)
          \/ FinishRefused(e) /\ Did(<<"FinishRefused", e>>)
          \/ FinishUnanswered(e) /\ Did(<<"FinishUnanswered", e>>)
@@ -391,6 +428,11 @@ Next ==
          \/ ReleaseUnanswered(e) /\ Did(<<"ReleaseUnanswered", e>>)
          \/ ReleaseAgain(e) /\ Did(<<"ReleaseAgain", e>>)
     \/ \E w \in flying : Land(w) /\ Did(<<"Land", w.event.kind, w.event.lease>>)
+
+Next ==
+    \/ Moves /\ UNCHANGED cancel
+    \/ \E e \in 1..MaxLease : Finalize(e) /\ Did(<<"Finalize", e>>)
+    \/ Cancel /\ Did(<<"Cancel">>)
 
 Spec == Init /\ [][Next]_vars
 
@@ -452,13 +494,18 @@ OutcomeIsTheFinishers == Finished => manifest.outcome = exec[manifest.end].halt
 
 (* No finalizer runs, and nothing is finished, before the end of every body that the execution ran is recorded. *)
 FinalizersAwaitTheRecord ==
-    \A e \in 1..MaxLease : exec[e].at \in {"finalizers", "finish", "reconcile", "releasing", "finished", "won unknown"} =>
+    \A e \in 1..MaxLease :
+        exec[e].at \in {"finalizers", "finish", "reconcile", "releasing", "finished", "won unknown"} =>
         \A p \in Bodies : <<e, p>> \in ran => Recorded(p, 1..MaxLease)
 
 (* An execution runs again one body at most that an earlier one had run: the one it resumed at. *)
 OneRunAgain ==
     \A e \in 1..MaxLease :
         Cardinality({p \in Bodies : <<e, p>> \in ran /\ \E d \in 1..(e-1) : <<d, p>> \in ran}) <= 1
+
+(* A cancel that was accepted before the finisher of the execution that finished the run began is not lost: the run
+   halted, by it or by what halted it first. *)
+CancelIsKept == Finished /\ manifest.outcome = None => manifest.end \notin unheard
 
 -----------------------------------------------------------------------------
 (* These do not hold without it, and resume.md says what does. check.sh has the steps that show it. The second does
