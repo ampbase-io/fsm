@@ -38,7 +38,8 @@ the cutover. -->
 
 <!-- Delete if your base branch has no docs/spec. If the change touches a file listed in docs/spec/watched.txt, a
 check needs one of two things. Compare the change with the model and move the commit in "Last compared with" in
-docs/spec/README.md. Or write a line here, outside this comment: Model: unaffected — and the reason. -->
+docs/spec/README.md. Or write a line here, outside this comment: Model: unaffected — and the reason. It has to be a
+paragraph of its own, with a blank line before it. -->
 
 ## Not checked
 

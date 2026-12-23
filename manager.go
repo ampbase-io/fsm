@@ -197,6 +197,7 @@ type Config struct {
 	// the capacity is cluster-wide, a handler can outlast its run's place, and the value only sets
 	// the stored capacity when the queue is first used: changing it later has no effect. The README's
 	// "Queues and exclusivity" has the cases. A run with a delay or a run-after skips its queue.
+	// New copies the map: a later change to it has no effect on either backend.
 	Queues map[string]int
 
 	// NodeID uniquely identifies this node in the object storage backend's run leases, for
@@ -231,6 +232,9 @@ func New(cfg Config) (*Manager, error) {
 	if cfg.Logger == nil {
 		cfg.Logger = slog.Default()
 	}
+	// The Manager and the store read the queues from their own goroutines for as long as they run, so
+	// they get a map the caller cannot change under them.
+	cfg.Queues = maps.Clone(cfg.Queues)
 
 	if cfg.DBPath == "" && cfg.ObjectStorage == nil {
 		return nil, errors.New("a storage backend is required: set DBPath (BoltDB) or ObjectStorage")

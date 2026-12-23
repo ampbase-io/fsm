@@ -289,7 +289,7 @@ func TestCancelPendingLeavesStartedRunToTakeover(t *testing.T) {
 	if owns(peer, run.StartVersion) {
 		t.Fatal("the cancel kept a lease on a run it did not settle")
 	}
-	if _, err := peer.claimManifest(ctx, run.StartVersion, verdicts{}); err != nil {
+	if _, err := claimVersion(ctx, peer, run.StartVersion, verdicts{}); err != nil {
 		t.Fatalf("expected the takeover to claim the run, got %v", err)
 	}
 }
