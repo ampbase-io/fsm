@@ -157,7 +157,7 @@ backend's distributed-execution design is the active work.
   only when storage answers `NoSuchKey` for that event (`errKeyAbsent`, which no other 404 is) is it
   built from the manifest alone, marked `reconstructed` (`reconstructHistory`), and it never replaces
   a record. Until the pass gets there `History` answers `ErrHistoryUnavailable`, never not-found. The
-  manifest is held first to the run's resource entry (`checkResourceEntry`) and to every FINISH event left of the run (`checkLeftEvents`). A manifest field is either copied by `compactRecord` or listed as dropped in its test: a new one
+  manifest is held first to the run's resource entry (`checkResourceEntry`) and to the events left of the run that tell an end (`checkLeftEvents`). A manifest field is either copied by `compactRecord` or listed as dropped in its test: a new one
   takes a decision. Field 27, format 1's `completed_at`, is reserved: a format 1
   archive loop must find nothing due.
   **No permanent record is made from a manifest alone where another record can contradict it**: a
