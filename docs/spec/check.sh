@@ -53,24 +53,27 @@ resume-long   3           2       2          3      2          true
 '
 
 # design is the model's Design, and without the assumptions that are not made, of those in capacity_assumed. The
-# queue has one place. superseded and unrunnable are how many of the nodes and versions are such.
+# queue has one place. superseded and unrunnable are how many of the nodes and versions are such, and apart is whether
+# each run is one node's alone.
 #
-# name                 design without      nodes versions restarts leases unanswered superseded regenerated unrunnable
+# name        design without nodes versions restarts leases unanswered superseded regenerated unrunnable apart
 capacity_holds='
-capacity-registration  F      loop         2 2 0 1 0 0 true  0
-capacity-restart       F      loop         2 2 1 1 0 0 true  0
-capacity-takeover      F      loop         2 2 0 2 0 0 true  0
-capacity-wide          F      loop         2 2 1 1 1 0 true  0
-capacity-margin        B      -            2 2 0 1 0 0 false 0
-capacity-follow        D      clocks,no-pause,prompt,loop 2 2 0 2 0 0 false 0'
+capacity-registration  F      loop         2 2 0 1 0 0 true  0 false
+capacity-restart       F      loop         2 2 1 1 0 0 true  0 false
+capacity-takeover      F      loop         2 2 0 2 0 0 true  0 false
+capacity-wide          F      loop         2 2 1 1 1 0 true  0 false
+capacity-margin        B      -            2 2 0 1 0 0 false 0 false
+capacity-follow        D      clocks,no-pause,prompt,loop 2 2 0 2 0 0 false 0 false'
 capacity_live='
-capacity-progress      F      loop         2 1 0 2 0 0 true  0'
+capacity-progress      F      loop         2 1 0 2 0 0 true  0 false
+capacity-apart         F      loop         2 2 0 1 1 0 false 0 true'
 capacity_assumed='clocks no-pause prompt one-process no-edits loop'
 
 pull_request='ownership resource
   queue-node queue-pair queue-exclusive queue-progress-node queue-progress-runs
   resume-run resume-long
-  capacity-registration capacity-restart capacity-takeover capacity-margin capacity-follow capacity-progress'
+  capacity-registration capacity-restart capacity-takeover capacity-margin capacity-follow
+  capacity-progress capacity-apart'
 
 # Each has to be found by the steps that controls.md gives, and no others.
 #
@@ -155,26 +158,27 @@ orphan-event              1 - 1 2 0 false OneEventEach
 
 # rule                 the columns of capacity_holds  property
 capacity_broken='
-registers-past-fence   F loop 2 2 1 1 0 0 false 0 HandlersWithinLimit
-no-drain               F loop 2 2 0 1 0 0 false 0 HandlersWithinLimit
-clears-returning       F loop 1 2 0 1 0 0 true  0 HandlersWithinLimit
-by-heartbeat           F loop 2 1 0 1 0 0 false 0 LiveEntryIsKept
-keeps-orphans          F loop 1 1 0 1 1 0 false 0 EntriesGo
-drops-unbegun          D clocks,no-pause,prompt,loop 2 2 0 1 0 0 false 0 BegunWithinLimit
-gives-back-inherited   D clocks,no-pause,prompt,loop 2 2 0 2 0 0 false 0 BegunWithinLimit
+registers-past-fence   F loop 2 2 1 1 0 0 false 0 false HandlersWithinLimit
+no-drain               F loop 2 2 0 1 0 0 false 0 false HandlersWithinLimit
+clears-returning       F loop 1 2 0 1 0 0 true  0 false HandlersWithinLimit
+by-heartbeat           F loop 2 1 0 1 0 0 false 0 false LiveEntryIsKept
+keeps-orphans          F loop 1 1 0 1 1 0 false 0 false EntriesGo
+clears-when-admitting  F loop 2 2 0 1 1 0 false 0 true  NoneIsStarved
+drops-unbegun          D clocks,no-pause,prompt,loop 2 2 0 1 0 0 false 0 false BegunWithinLimit
+gives-back-inherited   D clocks,no-pause,prompt,loop 2 2 0 2 0 0 false 0 false BegunWithinLimit
 '
 
 # What each design does not give, with no rule of it broken: without one of its assumptions, or at all.
 capacity_open='
-without-clocks         F loop,clocks      2 2 0 1 0 0 false 0 HandlersWithinLimit
-without-no-pause       F loop,no-pause    2 2 0 1 0 0 false 0 HandlersWithinLimit
-without-prompt         F loop,prompt      2 2 0 1 0 0 false 0 HandlersWithinLimit
-without-one-process    F loop,one-process 2 2 0 1 0 1 false 0 HandlersWithinLimit
-without-no-edits       F loop,no-edits    1 2 0 1 0 0 false 0 HandlersWithinLimit
-without-loop           B loop             2 2 0 1 0 0 false 0 HandlersWithinLimit
-interleaved            F loop             1 2 0 1 0 0 false 0 BegunWithinLimit
-same-run-twice         D loop             2 1 0 2 0 0 false 0 HandlersWithinLimit
-blocked-queue          D loop             1 2 0 2 0 0 false 1 NoneIsStarved
+without-clocks         F loop,clocks      2 2 0 1 0 0 false 0 false HandlersWithinLimit
+without-no-pause       F loop,no-pause    2 2 0 1 0 0 false 0 false HandlersWithinLimit
+without-prompt         F loop,prompt      2 2 0 1 0 0 false 0 false HandlersWithinLimit
+without-one-process    F loop,one-process 2 2 0 1 0 1 false 0 false HandlersWithinLimit
+without-no-edits       F loop,no-edits    1 2 0 1 0 0 false 0 false HandlersWithinLimit
+without-loop           B loop             2 2 0 1 0 0 false 0 false HandlersWithinLimit
+interleaved            F loop             1 2 0 1 0 0 false 0 false BegunWithinLimit
+same-run-twice         D loop             2 1 0 2 0 0 false 0 false HandlersWithinLimit
+blocked-queue          D loop             1 2 0 2 0 0 false 1 false NoneIsStarved
 '
 
 invariants='TypeOK LiveRunHoldsLock OneRunAtATime FinishedRunHasEntry FinishedRunHasMarker OutcomeIsKept
@@ -298,7 +302,7 @@ capacity_config() {
   for a in $capacity_assumed; do
     [[ ",$3," == *",$a,"* ]] || assumed+="${assumed:+, }\"$a\""
   done
-  { [[ -n ${13} ]] && echo "SPECIFICATION CFairSpec" || echo "SPECIFICATION CSpec"
+  { [[ -n ${14} ]] && echo "SPECIFICATION CFairSpec" || echo "SPECIFICATION CSpec"
     constants "$1" "${@:4:5}"
     echo "  Capacity = 1"
     echo "  Design = \"$2\""
@@ -306,13 +310,14 @@ capacity_config() {
     echo "  Superseded = {$(names n "$9")}"
     echo "  Regenerated = ${10^^}"
     echo "  Unrunnable = {$(names v "${11}")}"
-    if [[ -z ${13} ]]; then
+    echo "  Apart = ${12^^}"
+    if [[ -z ${14} ]]; then
       echo "SYMMETRY CSymmetry"
       echo "VIEW CState"
-    elif [[ -z ${14:-} ]]; then
+    elif [[ -z ${15:-} ]]; then
       echo "  Did <- Silent"
     fi
-    must "${12}" "${13}"; } >"$work/tlc.cfg"
+    must "${13}" "${14}"; } >"$work/tlc.cfg"
 }
 
 # tlc name workers runs what the last config said, and leaves TLC's own words in the log of that name. Which of
@@ -478,10 +483,10 @@ done <<<"$resume_open"
 
 # check_capacity rule <the columns of capacity_holds and the property> [open], where open has no rule broken.
 check_capacity() {
-  local rule=$1 property=${12} invariant="" live="" break=$1
-  [[ ${13:-} != open ]] || break=""
+  local rule=$1 property=${13} invariant="" live="" break=$1
+  [[ ${14:-} != open ]] || break=""
   if [[ " $capacity_liveness " == *" $property "* ]]; then live=$property; else invariant=$property; fi
-  capacity_config "$break" "${@:2:10}" "$invariant" "$live" steps
+  capacity_config "$break" "${@:2:11}" "$invariant" "$live" steps
   check_broken "$rule" "$property"
 }
 

@@ -19,7 +19,8 @@ CONSTANTS
     Assumed,            \* what is taken to be so of the world: see Assumptions
     Superseded,         \* the nodes whose id another process may register, unless one-process is assumed
     Regenerated,        \* whether a manifest may be refused to its live owner, which then has lost its lease
-    Unrunnable          \* the versions that nobody can run again once they have begun
+    Unrunnable,         \* the versions that nobody can run again once they have begun
+    Apart               \* whether each run is one node's alone, as where nodes run different FSMs of a queue
 
 (* Each is an order between two moments, which the note has a number for:
      clocks       a peer that takes the expiry, or the drain time after it, to be over is right. Its clock runs
@@ -134,10 +135,21 @@ Drained(o) == ~Assume("clocks") \/ age[o.node][o.epoch] = "drained"
 -----------------------------------------------------------------------------
 (* What may be dropped from the roster, by whom. *)
 
+(* Whose run it is, where each is one node's alone. *)
+Runs(n, v) == Apart => n = (CHOOSE f \in [Versions -> Nodes] : \A u, w \in Versions : f[u] = f[w] => u = w)[v]
+
+(* The node would claim the run, if the queue had room. *)
+Wants(n, v) ==
+    /\ Runs(n, v)
+    /\ MayReserve(n, v) /\ token[n][v] = NoToken /\ exec[n][v] = 0
+    /\ Claimable(n, v)
+    /\ v \in Unrunnable => v \notin started
+
 (* Rule 2 of F: an entry that names this node's registration, and that nothing here has. A run whose handler is
    still to return has its own. *)
 OwnOrphan(m, e) ==
     /\ "keeps-orphans" \notin Broken
+    /\ "clears-when-admitting" \in Broken => \E v \in Versions : Wants(m, v)
     /\ Owner(e) = Me(m)
     /\ e \notin Has(m) \/ ("clears-returning" \in Broken /\ token[m][RunOf(e)].at = "unwinding")
 
@@ -195,9 +207,7 @@ Edit(e) ==
 Inherited(v) == IF Design = "D" THEN {e \in Of(v) : e \notin Has(e[1]) \/ Dead(Owner(e))} ELSE {}
 
 MayAdmit(n, v) ==
-    /\ MayReserve(n, v) /\ token[n][v] = NoToken /\ exec[n][v] = 0
-    /\ Claimable(n, v)
-    /\ v \in Unrunnable => v \notin started
+    /\ Wants(n, v)
     /\ Of(v) \subseteq Inherited(v)
     /\ Room \/ Of(v) # {}
 
@@ -449,6 +459,7 @@ CNext ==
 
 CSpec == CInit /\ [][CNext]_cvars
 
+(* Not for runs that are apart: there a node and its run go together. *)
 CSymmetry ==
     {p \in Alike : {p[n] : n \in Superseded} = Superseded}
     \cup {p \in Permutations(Versions) : {p[v] : v \in Unrunnable} = Unrunnable}
@@ -495,13 +506,16 @@ SomeNode == \E n \in Nodes : registered[n] # 0 /\ ~Dead(Me(n))
 Left(e) == e \notin Has(e[1]) /\ (Design = "D" => Terminal(runs[RunOf(e)]))
 EntriesGo == ~<>[](SomeNode /\ \E e \in roster : Left(e))
 
-(* No run waits for ever while there is a node, and a place no run of a live process has. One that waits only
-   because a run has come to the highest lease epoch is the model's doing. *)
+(* No run waits for ever while there is a node that can run it, and a place no run of a live process has. One that
+   waits only because a run has come to the highest lease epoch is the model's doing. *)
 Waiting(v) ==
     /\ runs[v].status = "live"
     /\ \A u \in Versions : runs[u].status = "live" => runs[u].lease < MaxLease
     /\ v \in Unrunnable => v \notin started
     /\ \A n \in Nodes : slot[n][v] = FreeSlot
 Taken == {e \in roster : e \in Has(e[1])}
-NoneIsStarved == \A v \in Versions : ~<>[](SomeNode /\ Waiting(v) /\ Cardinality(Taken) < Capacity)
+NoneIsStarved ==
+    \A v \in Versions :
+        ~<>[](/\ \E n \in Nodes : registered[n] # 0 /\ ~Dead(Me(n)) /\ Runs(n, v)
+              /\ Waiting(v) /\ Cardinality(Taken) < Capacity)
 =============================================================================
