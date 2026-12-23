@@ -409,6 +409,9 @@ backend's distributed-execution design is the active work.
   interface must stay a plain function — interfaces can't carry generic methods.
 
 ## Pull requests
+- **This repository is public, and a project that uses fsm may be private.** Put nothing of a private
+  consumer's in a file, a commit message, a PR title or description, or a comment: no name, path,
+  function, alert or config name, or other internals. Say "a consumer".
 - Branch off `main` (or stack on a parent PR's branch); PRs are squash-merged. Run the full
   verify loop before opening. Keep PRs scoped — stacked PRs are fine for a large slice.
 - Fill in `.github/pull_request_template.md`. GitHub prefills it only in the web form: a PR opened through
