@@ -155,6 +155,6 @@ Most of these rules were written from the guards. `goes-on-unrecorded` is a defe
 
 ## Keeping it in step
 
-**Compared with the Go code at `fa5d51cfd0fcf86066cad4e4fcbbb11ad7fc1e99`** (24 December 2026, storage generation
+**Compared with the Go code at `831acc89f8a9b2c6e197bf5b0f6dd441c5c9d4bf`** (24 December 2026, storage generation
 1016). `StorageGeneration` in `fsm.tla` covers this model too. The rest of *Keeping it in step* in `README.md` holds
 here as well.
