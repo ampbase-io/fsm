@@ -124,13 +124,14 @@ server, because absence always looks the same. Whether each of those is harmless
 ## How it was checked
 
 - **By reading** each site above, its callers, and every writer of its object.
-- **By running** the root test suite at 02f6fc1 against a fake that logs each body a key had held
-  before: about 25,700 accepted writes, 6,100 of them with `If-Match`. Once with an ETag for every write
-  and once with MD5 ones. Both runs passed. The only bodies the backend brought back with `If-Match`
-  were rosters, 30 times, each a drained queue. A few manifests repeated too, all written by the tests
-  themselves. Locks came back through creates, as the table says.
+- **By running** the root test suite against a fake that logs each body a key had held before, with MD5 ETags.
+  On 2026-12-24, over `main` at 60e3564 with #129's fake: 32,054 accepted writes, 8,300 of them with `If-Match`.
+  **No roster came back.** Tests themselves brought back five manifests. The backend did so once: a renewal
+  within the millisecond of the last one wrote a node record over itself, with the same expiry. Locks came
+  back through creates, 19 times, as the table says.
+- The same run on 2026-12-22 at 02f6fc1, before #110's revision, had 30 rosters come back, each a drained queue.
 
-That suite passing with MD5 ETags shows little on its own: no test at that commit sent a late
-admission across a drained queue.
+That the suite passes with MD5 ETags shows little on its own. What a returning ETag did is held by
+`TestLateAdmissionMeetsADrainedQueue`, and is R15 of the regression corpus.
 
 **Not checked:** the late write on a real bucket, `cmd/storageprobe`, and a body an operator edits by hand.
