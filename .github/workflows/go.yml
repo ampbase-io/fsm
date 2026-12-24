@@ -4,6 +4,7 @@ on:
     paths:
       - "**.go"
       - "docs/spec/**"
+      - "testdata/**"
       - "go.mod"
       - "go.sum"
       - "eventbus/nats/**"
