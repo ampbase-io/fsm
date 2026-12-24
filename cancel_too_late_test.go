@@ -2,6 +2,7 @@ package fsm
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -234,6 +235,21 @@ func testCancelTheLastStepIgnores(t *testing.T, b *backend) {
 				}
 			})
 		}
+	}
+}
+
+// TestPredicateIsNotAskedOnceCanceled verifies a cancel that lands before a predicate is asked is in time, as
+// one that lands before a body starts is: a RepeatDone given after it would make it too late.
+func TestPredicateIsNotAskedOnceCanceled(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	asked := false
+	g := gate[orderReq, orderResp]{predicate: func(context.Context, *Request[orderReq, orderResp]) (Repeat, error) {
+		asked = true
+		return RepeatDone(), nil
+	}}
+	if _, err := g.run(ctx, NewRequest(&orderReq{}, &orderResp{})); !errors.Is(err, context.Canceled) || asked {
+		t.Errorf("err = %v, asked: %v", err, asked)
 	}
 }
 
