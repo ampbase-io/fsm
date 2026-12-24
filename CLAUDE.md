@@ -535,6 +535,12 @@ backend's distributed-execution design is the active work.
   exported in `fsmtest`; keep the two in step.
 - Object-backend managers take the fake's client (`Client: s3.Client()`, static credentials), so
   nothing calls `t.Setenv` except the one test of the `Endpoint`-built client.
+- **The regression corpus** (`internal/corpus`) holds this repository's past defects, each as the
+  smallest edit that puts it back and the tests that must then fail:
+  `go test ./internal/corpus -reintroduce`. A plain `go test ./...` checks only that every edit still
+  applies, and the runner itself. A change that moves an edit's text updates the row, and never deletes it.
+  A witness is named down to the subtest, runs alone, and says what only the defect makes it say; a new row
+  has one for each way the defect shows and each backend, and a line in the `roster`.
 - **Prove a test catches its bug**: temporarily revert the fix with the editor and confirm the
   test fails — never `git checkout <file>`, which discards all uncommitted work in that file.
 
