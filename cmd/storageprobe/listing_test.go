@@ -372,8 +372,12 @@ func TestPagingFaults(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
 		pages [][]string
+		cut   bool // the page after these was not answered
 		want  []string
 	}{
+		{name: "a walk cut short owes only what it reached", pages: [][]string{{"a", "b"}}, cut: true},
+		{name: "a walk cut short that skipped a key", pages: [][]string{{"a", "c"}}, cut: true, want: []string{"b"}},
+		{name: "a walk cut short before its first page", cut: true},
 		{name: "every steady key once, in order", pages: [][]string{{"a", "b"}, {"c", "d"}}},
 		{name: "a churned key among them", pages: [][]string{{"a", "b", "b~"}, {"c", "d"}}},
 		{name: "a key skipped at a page boundary", pages: [][]string{{"a", "b"}, {"d"}}, want: []string{"c"}},
@@ -385,7 +389,7 @@ func TestPagingFaults(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
-			if got := abouts(pagingFaults(tc.pages, steady)); !slices.Equal(got, slices.Sorted(slices.Values(tc.want))) {
+			if got := abouts(pagingFaults(listing{pages: tc.pages, whole: !tc.cut}, steady)); !slices.Equal(got, slices.Sorted(slices.Values(tc.want))) {
 				t.Fatalf("faults are about %q, want %q", got, tc.want)
 			}
 		})
@@ -491,7 +495,7 @@ func TestListChecksAreInconclusiveWhenAListingIsNotAnswered(t *testing.T) {
 
 			s := bentStore(t, func(req *http.Request, resp *http.Response) *http.Response {
 				if isList(req, tc.keys) {
-					return answered(http.StatusNotImplemented, "")
+					return answered(http.StatusInternalServerError, "")
 				}
 				return resp
 			})
@@ -511,7 +515,7 @@ func TestListChecksNoteASetupWriteThatFails(t *testing.T) {
 
 	s := bentStore(t, func(req *http.Request, resp *http.Response) *http.Response {
 		if req.Method == http.MethodPut && strings.HasSuffix(req.URL.Path, "/000") {
-			return answered(http.StatusNotImplemented, "")
+			return answered(http.StatusInternalServerError, "")
 		}
 		return resp
 	})
