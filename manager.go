@@ -202,6 +202,8 @@ type Config struct {
 	// the stored capacity when the queue is first used: changing it later has no effect. The README's
 	// "Queues and exclusivity" has the cases. A run with a delay or a run-after skips its queue.
 	// New copies the map: a later change to it has no effect on either backend.
+	// With object storage New refuses a name whose object key, with the prefix, would be longer than the
+	// 1,024 bytes S3 allows.
 	Queues map[string]int
 
 	// NodeID uniquely identifies this node in the object storage backend's run leases, for
