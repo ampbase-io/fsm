@@ -94,7 +94,7 @@ backend's distributed-execution design is the active work.
   the object `SetRunning` hands back a run whose start it failed to write instead of leaving it to
   a lease nobody runs. **A settle takes only a run that never started** — manifest status PENDING
   (which only ever moves forward), or on BoltDB a row `Active` seeded from a record with no
-  progress (`resumedState`) — because a started run's cancel must reach its context so its
+  progress and no `requested_halt` (`resumedState`) — because a started run's cancel must reach its context so its
   finalizers run. A backend may also
   satisfy narrow capability views, each declared at its own call site: `appender`
   (interceptor.go), `runClaimer`, `fencer`, `cancelSweeper` (coordinate.go),

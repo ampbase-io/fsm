@@ -194,7 +194,8 @@ lost its lease, or resumed after a restart and waiting for a slot again — keep
 is executed, and then runs its finalizers and no transition. After a restart BoltDB does not know a run
 until `Resume` has found it, and `Cancel` reports `ErrFsmNotFound` until then. BoltDB knows a run has started only from
 what it recorded, so a run that crashed partway through its first transition, before recording
-anything, resumes as never started, and a cancel before it runs again settles it.
+anything, resumes as never started, and a cancel before it runs again settles it. One that was canceled
+before that crash is known to have started, and keeps that cancel.
 
 Finalizers run on a context that an operator's cancel does not end, so they can do the work the
 cancel calls for — start a compensating run and wait on it, say. It carries the values

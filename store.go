@@ -603,9 +603,10 @@ type activeResource struct {
 // resumedState is the state a resumed run's row starts in: running once it has progressed, as the
 // object backend's manifest records it, so a cancel leaves it to its own context and finalizers
 // instead of settling it as never started. BoltDB does not record a start durably, so a run that
-// crashed in its first transition before recording anything resumes pending.
+// crashed in its first transition before recording anything resumes pending, unless it was canceled
+// there: only a run that has started carries a requested halt (requestCancel).
 func resumedState(r *activeResource) fsmv1.RunState {
-	if r.progressed {
+	if r.progressed || r.active.GetRequestedHalt() != fsmv1.HaltKind_HALT_KIND_UNSPECIFIED {
 		return fsmv1.RunState_RUN_STATE_RUNNING
 	}
 	return fsmv1.RunState_RUN_STATE_PENDING

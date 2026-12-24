@@ -66,47 +66,66 @@ func TestRestartAppliesTheCancel(t *testing.T) {
 }
 
 // TestCancelMeetsAWaitingDispatch verifies a cancel of a resumed run that waits for a slot is applied when
-// it gets one, though the dispatch was made before the cancel.
+// it gets one, though the dispatch was made before the cancel. A run canceled before the restart, in its
+// first transition and with nothing recorded of that, is no run that never started: its entry says so, and
+// a second cancel neither settles it nor replaces the first.
 func TestCancelMeetsAWaitingDispatch(t *testing.T) {
-	b := newBoltBackend(t)
-	before, stop := b.newManager(map[string]int{"q": 1})
-	second := make(chan struct{}, 1)
-	start, _ := startedFSM(t, before, "waiting", make(chan struct{}, 1), second, make(chan RunErr, 1))
-	version, err := start(context.Background(), "waiting-1", NewRequest(&orderReq{}, &orderResp{}), WithQueue("q"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	within(t, second, 5*time.Second, "the second transition")
-	stop()
-
-	after, _ := b.newManager(map[string]int{"q": 1})
-	holding := make(chan struct{}, 1)
-	hold, _ := startedFSM(t, after, "holds-the-slot", make(chan struct{}, 1), holding, make(chan RunErr, 1))
-	holder, err := hold(context.Background(), "holder-1", NewRequest(&orderReq{}, &orderResp{}), WithQueue("q"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	within(t, holding, 5*time.Second, "the run that holds the slot")
-	finalized := make(chan RunErr, 1)
-	second = make(chan struct{}, 1)
-	_, resume := startedFSM(t, after, "waiting", make(chan struct{}, 1), second, finalized)
-	if err := resume(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-	for _, v := range []struct {
-		run  string
-		stop func() error
+	for name, tc := range map[string]struct {
+		unrecorded string   // the event the run crashes before
+		cancels    []string // before the restart
+		again      string   // while the resumed run waits
 	}{
-		{"the waiting run", func() error { return after.Cancel(context.Background(), version, "operator") }},
-		{"the holder", func() error { return after.Cancel(context.Background(), holder, "make room") }},
+		"canceled while it waits":                 {unrecorded: "CANCEL second", again: "operator"},
+		"canceled in its first transition, twice": {unrecorded: "COMPLETE first", cancels: []string{"operator"}, again: "another"},
 	} {
-		if err := v.stop(); err != nil {
-			t.Fatalf("Cancel of %s = %v", v.run, err)
-		}
-	}
-	mustCancelError(t, within(t, finalized, 5*time.Second, "the finalizers").Err, "operator", "the finalizers")
-	if !noSignal(second) {
-		t.Error("a transition ran after the cancel")
+		t.Run(name, func(t *testing.T) {
+			b := newBoltBackend(t)
+			before, stop := b.newManager(map[string]int{"q": 1})
+			faults := faultAppends(before)
+			faults.set(named(tc.unrecorded, errStorageDown), nil)
+			first, second := make(chan struct{}, 1), make(chan struct{}, 1)
+			start, _ := startedFSM(t, before, "waiting", first, second, make(chan RunErr, 1))
+			version, err := start(context.Background(), "waiting-1", NewRequest(&orderReq{}, &orderResp{}), WithQueue("q"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			within(t, first, 5*time.Second, "the first transition")
+			if tc.unrecorded != "COMPLETE first" {
+				within(t, second, 5*time.Second, "the second transition")
+			}
+			for _, reason := range tc.cancels {
+				if err := before.store.requestCancel(context.Background(), version, &CancelError{Reason: reason}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			stop()
+
+			after, _ := b.newManager(map[string]int{"q": 1})
+			holding := make(chan struct{}, 1)
+			hold, _ := startedFSM(t, after, "holds-the-slot", make(chan struct{}, 1), holding, make(chan RunErr, 1))
+			holder, err := hold(context.Background(), "holder-1", NewRequest(&orderReq{}, &orderResp{}), WithQueue("q"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			within(t, holding, 5*time.Second, "the run that holds the slot")
+			finalized := make(chan RunErr, 1)
+			first, second = make(chan struct{}, 1), make(chan struct{}, 1)
+			_, resume := startedFSM(t, after, "waiting", first, second, finalized)
+			if err := resume(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			if err := after.Cancel(context.Background(), version, tc.again); err != nil {
+				t.Fatalf("Cancel of the waiting run = %v", err)
+			}
+			if err := after.Cancel(context.Background(), holder, "make room"); err != nil {
+				t.Fatalf("Cancel of the holder = %v", err)
+			}
+			mustCancelError(t, waitFor(after, version), "operator", "Wait")
+			mustCancelError(t, within(t, finalized, 5*time.Second, "the finalizers").Err, "operator", "the finalizers")
+			if !noSignal(first) || !noSignal(second) {
+				t.Error("a transition ran after the cancel")
+			}
+		})
 	}
 }
 
