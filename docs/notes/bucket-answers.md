@@ -1,19 +1,18 @@
 # What a Tigris bucket answers
 
-Several open pull requests rest on how storage answers a request that the in-memory S3 answers
+The object backend rests on how storage answers a request that the in-memory S3 answers
 only by our own choice. These are the answers of a real bucket, measured on 2026-12-22 and 23.
 
 | | |
 |---|---|
-| **Bucket** | Single-region, by the owner's statement. Two APIs agree. S3's `GetBucketLocation` answers the one region `iad`, as measured here. Tigris's management API lists the bucket with regions `["iad"]`, type Regular, private, as read by the lead through the owner's Tigris connector on 2026-12-22, not by this test |
+| **Bucket** | Single-region, by the owner's statement. Two APIs agree. S3's `GetBucketLocation` answers the one region `iad`, as measured here. Tigris's management API lists the same one region, as read on 2026-12-22 and not by this test |
 | **Endpoint** | `https://t3.storage.dev`, path-style, from one machine outside the bucket's region and through its HTTPS proxy |
 | **How** | `TestBucketAnswers` (`objstore_answers_test.go`), which records the response before the SDK interprets it. Retries are off |
 | **Runs** | Four: three on 2026-12-22 and one on 2026-12-23. The key could read the lifecycle configuration only in the second, which followed the owner giving it the Admin role on the bucket. Every other question asked more than once was answered the same each time. The ETag and missing-bucket questions were asked only in the last two, and the read after each refused write only in the last |
 | **Volume** | In each run: each question 3 times with the leader-routing header and 3 times without; each read-back 50 times with and 50 without |
 | **Left behind** | Nothing: 236 objects in each of the first two runs and 242 in each of the last two, each run under a prefix of its own, deleted, and a listing of it is empty. The bucket was empty before, and is not versioned. A versioned one was asked separately (*A versioned bucket*) |
 
-**Result.** Every answer is one that #92, #104, #110, #111 and #116 expect, and that `main` expects
-since #104. One mismatch is left, on `release/v0.1`: a PUT with `If-Match` to a key that is gone
+**Result.** Every answer is one that `main` expects, as of 5a461d4 on 2026-12-24. One mismatch is left, on `release/v0.1`: a PUT with `If-Match` to a key that is gone
 answers 404, and that branch takes only 412 for "changed since it was read". **Leader routing changed no answer.** That
 says nothing about consistency between regions, since one machine asked.
 
@@ -45,7 +44,9 @@ Each was the same every time, with the header and without.
 | `GetBucketLocation` | 200, `iad` |
 | `HeadBucket` | 200. No header names a region or location type |
 
-## Against the pull requests
+## Against what `main` assumes
+
+Each row names the pull request that brought the assumption. All are merged.
 
 | Assumes | Holds? |
 |---|---|
@@ -57,6 +58,17 @@ Each was the same every time, with the header and without.
 | **#110** A missing roster is a 404 on GET, and a roster that goes between the read and the write is read again | **Holds**, through #104's `isUpdateRefused` |
 | **#111** `StartAfter` resumes a listing, together with continuation tokens. It had only been tried on the fake | **Holds**, whether or not the key it names exists |
 | **#116** A missing event is `NoSuchKey`, not a bare 404 | **Holds.** A missing *bucket* is `NoSuchBucket`, so the code tells the two apart and the status does not |
+
+**How `main` reads a 404** differs by request, and each reading rests on an answer above:
+
+| Request | `main` takes for "not there" | Rests on |
+|---|---|---|
+| GET (`getObject`) | Only the code `NoSuchKey`. Any other 404 is a failure of storage, since #116 | *GET, key never written or deleted* and *GET, a bucket that does not exist* |
+| PUT `If-Match` (`isUpdateRefused`) | Any 404, or a 412: a refusal. The caller then reads the object, by the rule above | *PUT `If-Match`, key never written, or deleted* |
+| DELETE `If-Match` (`deleteUnchanged`) | Any 404, a 412 or a 409: the object is gone or changed, and nothing is reported | *DELETE `If-Match`, key never written or deleted*, and the 412 of a deleted key in a versioned bucket |
+
+What a conditional PUT or DELETE answers for a missing *bucket* was not asked. If it is a 404 like a
+GET's, `deleteUnchanged` would take it for a finished delete.
 
 **The mismatch: `putIfMatch` on `release/v0.1`.** It maps only a 412 to `errEtagMismatch`, which makes
 `casManifest` and `casQueue` read the object again. On this bucket the object having gone is a 404, so
@@ -73,11 +85,12 @@ pass reads the object as missing:
 where this bucket answers 404 `NoSuchKey`. The backend takes either as "not there any more". Its answers
 to a GET and to an `If-Match` PUT of a missing key are the bucket's since #104.
 
-**Two more things the fake does not show.** Both are by reading the fake.
+**Two more things the fake does not show by default.** Both are by reading the fake.
 
-- **Its ETags never repeat.** They count writes to the key, where Tigris's are the MD5 of the body. So a
-  test on the fake cannot catch a conditional write or delete that an old ETag lets through because the
-  same bytes came back. `If-Match` proves what an object holds, not that nobody wrote it since. This is
+- **Its ETags do not repeat unless a test asks for it.** By default they count writes to the key, where
+  Tigris's are the MD5 of the body, so a test cannot catch a conditional write or delete that an old ETag
+  lets through because the same bytes came back. `ContentETags` makes the fake's ETags the MD5 too.
+  `If-Match` proves what an object holds, not that nobody wrote it since. This is
   the rule for `deleteUnchanged` in CLAUDE.md, and it applies to a conditional PUT too. The MD5 was
   measured only for single PUTs; a multipart upload was not asked, and the backend makes none.
 - **It has no missing bucket.** It takes a request for another bucket as one for a key it does not hold.
@@ -96,7 +109,7 @@ rules answers was not asked, since that would mean setting one.
 
 ## A versioned bucket
 
-Asked on 2026-12-23 of `fsm-verification-versioned`, which the owner made for this. On Tigris a bucket
+Asked on 2026-12-23 of a snapshot-enabled bucket, Single-region, made for this. On Tigris a bucket
 is versioned when it is created with snapshots enabled, or switched to them later, and
 `GetBucketVersioning` answers `Enabled`. `GetBucketLocation` answers `iad`. Every request carried the
 leader-routing header, from the one machine described above. The script is not committed.
@@ -192,11 +205,11 @@ None of these is fixed here. The owner decided the fourth on 2026-12-23.
 - **Follow-up: `storageprobe` does not check deletes by version id**, by reading. Its protection checks send deletes
   without one. On a versioned bucket a key that may delete versions could still destroy a permanent
   record. Whether a worker key as we scope it is refused was not asked.
-- **`storageprobe` now refuses a versioned bucket**, in #136, on top of #119. It reads
+- **`storageprobe` now refuses a versioned bucket**, in #136, merged. It reads
   `GetBucketVersioning` from both sides in every mode: Enabled or Suspended is `NOT-CONFIGURED`, and
   anything it could not read is `INCONCLUSIVE`. Run on 2026-12-23 from 6835dad, with both sides on one
-  machine, it refused `fsm-verification-versioned` for that alone (32 of 34 checks passed) and passed
-  `agent-live-spike` (34 of 34).
+  machine, it refused the snapshot-enabled bucket for that alone (32 of 34 checks passed) and passed the
+  Single-region bucket of the answers above (34 of 34).
 - **`fake.S3` has no versions.** The one answer that would differ is the 412 above, which the fake already
   gives for a missing key, so a test on it loses little.
 
@@ -222,7 +235,7 @@ from the test above and were not repeated for this note.
 **`storageprobe` from two regions.** Verify mode, built clean from #100's head, 31276a6, with
 go1.27rc1. Driver in `iad`, peer in `fra`.
 
-| | `fsm-probe-sr-1038` | `fsm-probe-mr-1038` |
+| | Single-region bucket | Multi-region bucket |
 |---|---|---|
 | Tigris lists regions | `["iad"]` | `["usa"]` |
 | `LocationConstraint` | `iad` | `usa` |
@@ -233,13 +246,13 @@ go1.27rc1. Driver in `iad`, peer in `fra`.
 | Cleanup | 586 objects deleted, 0 left | 586 objects deleted, 0 left |
 | Approved for | Cross-region deployment only | Cross-region deployment only |
 
-The first run's id is 01MAF4GTA2P5D0ZWS8VG5RBF5X. Neither approves storage format 2, because the
+Neither run approves storage format 2, because the
 protections were not checked. The same-bytes row is why `deleteUnchanged` is kept off keys whose body
 can repeat (CLAUDE.md). The probe called `usa` "a single location"; #119 corrects the sentence, and
 the verdict stands.
 
 **Benchmark, the "before" for rows 5, 7 and 9.** `main` at 6435a1a, `-benchtime 50x`, from a
-shared-cpu-2x machine in `iad` against the `iad` bucket. Built with go1.27rc1, as the probe was; the
+shared-cpu-2x machine in `iad` against a Single-region bucket there. Built with go1.27rc1, as the probe was; the
 lead will build the "after" with the same toolchain.
 
 | Operation | p50, ms | p90, ms | Reads | Writes |
