@@ -105,13 +105,16 @@ type queuedRunner struct {
 
 	queue chan queueItem
 
-	queued []func()
+	queued []queueItem
 }
 
 type queueItem struct {
 	fn func()
 
 	ack chan struct{}
+
+	// over is closed once fn has returned, or will never be called.
+	over chan struct{}
 }
 
 // occupancy logs a queue state change with the runner's current load.
@@ -119,23 +122,41 @@ func (r *queuedRunner) occupancy(logger *slog.Logger, msg string) {
 	logger.Debug(msg, "inflight", r.inflight, "queued", len(r.queued))
 }
 
+// Run returns once fn has returned, as every runner does, so that whoever waits for the run's goroutine
+// waits for its handler. For a run still waiting when the queue stops it returns without calling fn.
 func (r *queuedRunner) Run(ctx context.Context, logger *slog.Logger, ack chan struct{}, fn func()) {
 	item := queueItem{
 		fn: func() {
 			logger.DebugContext(ctx, "running queued function")
 			fn()
 		},
-		ack: ack,
+		ack:  ack,
+		over: make(chan struct{}),
 	}
 	r.queue <- item
-	<-item.ack
+	<-item.over
 }
 
 // run drives the queue. Its logger already carries the queue's name and size.
 func (r *queuedRunner) run(quit <-chan struct{}, logger *slog.Logger) {
 	logger.Info("started")
 
+	defer func() {
+		for _, item := range r.queued {
+			close(item.over)
+		}
+	}()
+
 	done := make(chan struct{}, r.size)
+	execute := func(item queueItem) {
+		r.inflight++
+		r.occupancy(logger, "executing")
+		go func() {
+			defer close(item.over)
+			item.fn()
+			done <- struct{}{}
+		}()
+	}
 	for {
 		select {
 		case <-quit:
@@ -144,33 +165,31 @@ func (r *queuedRunner) run(quit <-chan struct{}, logger *slog.Logger) {
 		case <-done:
 			r.inflight--
 			r.occupancy(logger, "done")
-			switch len(r.queued) {
-			case 0:
+			// A run stopped by the shutdown gives its slot back, and quit may not have been seen yet.
+			if len(r.queued) == 0 || closed(quit) {
 				continue
-			default:
-				f := r.queued[0]
-				r.queued = r.queued[1:]
-				r.inflight++
-				r.occupancy(logger, "executing")
-				go func() {
-					f()
-					done <- struct{}{}
-				}()
 			}
+			next := r.queued[0]
+			r.queued = r.queued[1:]
+			execute(next)
 		case item := <-r.queue:
 			switch {
 			case r.inflight >= r.size:
-				r.queued = append(r.queued, item.fn)
+				r.queued = append(r.queued, item)
 				r.occupancy(logger, "queued")
 			default:
-				r.inflight++
-				r.occupancy(logger, "executing")
-				go func() {
-					item.fn()
-					done <- struct{}{}
-				}()
+				execute(item)
 			}
 			close(item.ack)
 		}
+	}
+}
+
+func closed(ch <-chan struct{}) bool {
+	select {
+	case <-ch:
+		return true
+	default:
+		return false
 	}
 }

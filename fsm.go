@@ -41,6 +41,9 @@ type Request[R, W any] struct {
 	// stops ends when the run is stopped short of an outcome, by a shutdown or a lost lease, and not
 	// on an operator's cancel, which is all a transition's own context can say once it has come.
 	stops context.Context
+
+	// drained is what the report of a run late to return knows of this one; nil if no run loop drives it.
+	drained *drain
 }
 
 func (r *Request[_, _]) Any() any {
@@ -140,6 +143,10 @@ func (r *Request[_, _]) runContext() context.Context {
 
 func (r *Request[_, _]) withRunContext(runCtx context.Context) { r.stops = runCtx }
 
+func (r *Request[_, _]) draining() *drain { return r.drained }
+
+func (r *Request[_, _]) withDrain(d *drain) { r.drained = d }
+
 // NewRequest creates a new request to be used for starting a FSM.
 func NewRequest[R, W any](msg *R, w *W) *Request[R, W] {
 	return &Request[R, W]{
@@ -170,6 +177,10 @@ type AnyRequest interface {
 	runContext() context.Context
 
 	withRunContext(context.Context)
+
+	draining() *drain
+
+	withDrain(*drain)
 }
 
 // MockRequest takes an fsm request and customizes it with logger and run
@@ -965,9 +976,9 @@ func run(ctx context.Context, request AnyRequest, m *Manager, r runner, ri *runI
 		}
 		defer m.deregister(runVersion)
 		defer cleanup()
-		// Every run's own, watched or not: a child is started with its parent's context values.
+		// Always this run's own: the request may have carried another run before.
 		d := &drain{}
-		ctx = withDrain(ctx, d)
+		request.withDrain(d)
 		if ri.admitted {
 			defer m.watchDrain(runCtx, logger, run, d)()
 		}

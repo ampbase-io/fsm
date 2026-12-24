@@ -22,12 +22,12 @@ func (m *Manager) finisher[R, W any](finalizers []FinalizerFunc) func(context.Co
 		logger := req.Log()
 		run := req.Run()
 
-		setFinalized(ctx, false) // a retried FINISH calls them again
+		req.draining().setFinalized(false) // a retried FINISH calls them again
 		for idx, f := range finalizers {
 			logger.DebugContext(ctx, "calling finalizer", "finalizer", idx)
 			f(ctx, req, run.fsmErr)
 		}
-		setFinalized(ctx, true)
+		req.draining().setFinalized(true)
 
 		// Carry the run's response — the last a transition supplied, marshaled once by the
 		// canceller — into the terminal record, so that History, RunResult and the RPC Wait reply

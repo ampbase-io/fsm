@@ -10,22 +10,18 @@ import (
 // defaultDrainTimeout is Config.DrainTimeout's default.
 const defaultDrainTimeout = 10 * time.Second
 
-// drain is what the report of a stopped run asks of it. The finisher finds it in its context.
+// drain is what the report of a stopped run asks of it. The run's request carries it, and no context does:
+// an initializer may replace the run's.
 type drain struct {
 	// finalized is set while the run's finalizers have returned: nothing but the library's own
 	// writes is left, and a stop can be that of the lease the run's own FINISH ended.
 	finalized atomic.Bool
 }
 
-type drainKey struct{}
-
-func withDrain(ctx context.Context, d *drain) context.Context {
-	return context.WithValue(ctx, drainKey{}, d)
-}
-
-// setFinalized records whether the finalizers of ctx's run have returned.
-func setFinalized(ctx context.Context, finalized bool) {
-	if d, ok := ctx.Value(drainKey{}).(*drain); ok {
+// setFinalized records whether the run's finalizers have returned. A request that no run loop drives has
+// no drain.
+func (d *drain) setFinalized(finalized bool) {
+	if d != nil {
 		d.finalized.Store(finalized)
 	}
 }

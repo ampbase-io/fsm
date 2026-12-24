@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -20,9 +21,14 @@ import (
 // drainHarness is a manager with a short DrainTimeout, a queue of one, and its reports.
 type drainHarness struct {
 	*Manager
-	t      *testing.T
-	stop   func()
-	reader *sdkmetric.ManualReader
+	t *testing.T
+	// shutdown shuts the manager down once, whichever caller is first, and stop does with 5 seconds for it.
+	shutdown func(timeout time.Duration)
+	stop     func()
+	reader   *sdkmetric.ManualReader
+
+	// fsmOptions are of the FSM begin registers.
+	fsmOptions []StartOption[orderReq, orderResp]
 
 	mu  sync.Mutex
 	log bytes.Buffer
@@ -43,7 +49,16 @@ func newDrainHarness(t *testing.T, b *backend) *drainHarness {
 		cfg.Logger = slog.New(slog.NewTextHandler(h, nil))
 		cfg.MeterProvider = sdkmetric.NewMeterProvider(sdkmetric.WithReader(h.reader))
 	}
-	h.Manager, h.stop = b.newManager(map[string]int{"jobs": 1})
+	cfg := b.config(map[string]int{"jobs": 1})
+	b.configureManager(&cfg)
+	m, err := New(cfg)
+	if err != nil {
+		t.Fatalf("failed to create the manager: %v", err)
+	}
+	var once sync.Once
+	h.Manager, h.shutdown = m, func(timeout time.Duration) { once.Do(func() { m.Shutdown(timeout) }) }
+	h.stop = func() { h.shutdown(5 * time.Second) }
+	t.Cleanup(h.stop)
 	return h
 }
 
@@ -56,7 +71,7 @@ func (h *drainHarness) begin(body func(context.Context) error, finalizer func(co
 		Start("work", func(ctx context.Context, _ *Request[orderReq, orderResp]) (*Response[orderResp], error) {
 			entered <- struct{}{}
 			return nil, body(ctx)
-		}).
+		}, h.fsmOptions...).
 		End("done", WithFinalizers(func(ctx context.Context, _ *Request[orderReq, orderResp], _ RunErr) { finalizer(ctx) })).
 		Build(ctx)
 	if err != nil {
@@ -210,6 +225,16 @@ func TestDrainTimeoutDefault(t *testing.T) {
 // TestFinishedRunIsNoOverrun: a run's own FINISH ends its lease, so the sweep stops it like one that lost
 // its lease. Storage that holds up its cleanup then does not make it an overrun.
 func TestFinishedRunIsNoOverrun(t *testing.T) {
+	t.Run("its own context", func(t *testing.T) { testFinishedRunIsNoOverrun(t) })
+	// What the run knows of itself is not in the context an initializer may replace.
+	t.Run("a context an initializer replaced", func(t *testing.T) {
+		testFinishedRunIsNoOverrun(t, WithInitializers(func(context.Context, *Request[orderReq, orderResp]) context.Context {
+			return context.Background()
+		}))
+	})
+}
+
+func testFinishedRunIsNoOverrun(t *testing.T, opts ...StartOption[orderReq, orderResp]) {
 	lease := newLeaseHarness(t)
 	inCleanup, release := lease.holdHistoryWrite()
 	defer release()
@@ -220,6 +245,7 @@ func TestFinishedRunIsNoOverrun(t *testing.T) {
 			Queues:        queues,
 		}
 	}})
+	h.fsmOptions = opts
 	version := h.begin(func(context.Context) error { return nil }, noFinalizer, WithQueue("jobs"))
 	within(t, inCleanup, 5*time.Second, "the cleanup")
 
@@ -230,6 +256,68 @@ func TestFinishedRunIsNoOverrun(t *testing.T) {
 	}
 	if overruns, out, lines := h.reports(); overruns != 0 || out != 0 || len(lines) != 0 {
 		t.Errorf("counted %d overruns, %d out, lines %q, want none", overruns, out, lines)
+	}
+}
+
+// TestShutdownWaitsForAQueuedRun: a queued run's handler is executing until it returns, and Shutdown
+// returns no sooner unless its timeout is over, by when a handler that ignores its stop has been reported.
+// A run still waiting for the slot holds nothing up, and does not begin.
+func TestShutdownWaitsForAQueuedRun(t *testing.T) { runBackends(t, testShutdownWaitsForAQueuedRun) }
+
+func testShutdownWaitsForAQueuedRun(t *testing.T, b *backend) {
+	object := b.name == "object" // each case has a backend of its own
+	for name, tc := range map[string]struct {
+		returnsAfter, timeout time.Duration
+		overruns              int64
+	}{
+		"returns late":  {4 * testDrainTimeout, 10 * time.Second, 1},
+		"never returns": {time.Hour, 6 * testDrainTimeout, 1},
+		"returns":       {0, 10 * time.Second, 0},
+	} {
+		t.Run(name, func(t *testing.T) {
+			b := newBoltBackend(t)
+			if object {
+				b = newObjectBackend(t)
+			}
+			h := newDrainHarness(t, b)
+			release := make(chan struct{})
+			t.Cleanup(func() { close(release) })
+			var entered, returned atomic.Int32
+			start, _, err := h.Register[orderReq, orderResp]("drain").
+				Start("work", func(ctx context.Context, _ *Request[orderReq, orderResp]) (*Response[orderResp], error) {
+					entered.Add(1)
+					<-ctx.Done()
+					select {
+					case <-time.After(tc.returnsAfter):
+					case <-release:
+					}
+					returned.Add(1)
+					return nil, ctx.Err()
+				}).End("done").Build(context.Background())
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, id := range []string{"drain-1", "waiting"} {
+				if _, err := start(context.Background(), id, NewRequest(&orderReq{}, &orderResp{}), WithQueue("jobs")); err != nil {
+					t.Fatal(err)
+				}
+			}
+			eventually(t, 5*time.Second, func() bool { return entered.Load() == 1 }, "no run executes")
+
+			began := time.Now()
+			h.shutdown(tc.timeout)
+			took := time.Since(began)
+			overruns, _, lines := h.reports()
+			if overruns != tc.overruns || int64(len(lines)) != tc.overruns {
+				t.Errorf("counted %d overruns in %d lines as Shutdown returned, want %d", overruns, len(lines), tc.overruns)
+			}
+			if tc.returnsAfter < tc.timeout && (returned.Load() != 1 || took >= tc.timeout) {
+				t.Errorf("Shutdown returned after %s with %d handlers returned, want it to wait for the one", took, returned.Load())
+			}
+			if n := entered.Load(); n != 1 {
+				t.Errorf("%d handlers began, want the waiting run's not to", n)
+			}
+		})
 	}
 }
 
