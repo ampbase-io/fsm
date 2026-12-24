@@ -297,7 +297,8 @@ backend's distributed-execution design is the active work.
   malformed, or of another run) is an error to a query and to a START, and costs a claim scan that
   lock alone; it is reported (`fsm.object_storage.violations`) and never deleted. A manifest is unusable in
   one way, `errManifestUnusable`, for the scan and for its owner alike. A manifest storage
-  failed to read is none of these, and fails the scan.
+  failed to read is none of these, and fails the scan of its resource type: that ends the pass,
+  because a pass holds up the coordination loop, and the next one begins with the type after it (`failedScan`).
 - `coordinate.go` — the lease-coordinated background loop (`leaseCoordinator`): heartbeat
   (sweep for lost leases and cancels), jittered claim pass, event-driven wakeups.
   The sweep (`cancelUnleased`) stops a run whose own FINISH ended its lease too, being unable to

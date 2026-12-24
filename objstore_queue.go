@@ -32,6 +32,17 @@ func (s *objectStore) queueKey(name string) string {
 	return s.key("queues", escapeSegment(name))
 }
 
+// checkQueueKeysFit refuses a configured queue whose roster storage would not take: no node could
+// admit a run to it.
+func (s *objectStore) checkQueueKeysFit() error {
+	for name := range s.queues {
+		if n := len(s.queueKey(name)); n > maxKeyBytes {
+			return fmt.Errorf("queue %q needs a %d-byte object key and storage's limit is %d", name, n, maxKeyBytes)
+		}
+	}
+	return nil
+}
+
 // queueCapacity reports the configured capacity for a queue and whether this node knows it. The
 // roster object's stored capacity is authoritative once created; this value seeds it on the first
 // write and gates admission for a queue this node has no configuration for.

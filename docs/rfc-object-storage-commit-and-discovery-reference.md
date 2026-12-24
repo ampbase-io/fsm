@@ -1514,7 +1514,7 @@ Each row is one or more pull requests, reviewable alone, updating the documents 
 | 5 | Merged: #104, without the legacy-lock rule (*Ownership*), and #121, which stops a node's runs before its registration expires unrenewed. The design note, #95, was closed unmerged: the code replaces it |
 | 5b | Merged: #110 |
 | 6 | Merged: #124, the abort, and #125, the START outcomes. Design note: #122, open. The shared schema's review, #115, was closed unmerged: this RFC and the code record what it settled |
-| 7 | Merged: #96. In review: #126, the order a claim pass scans types in. The design note, #93, was closed unmerged: the code replaces it |
+| 7 | Merged: #96, and #126, the order a claim pass scans types in. The design note, #93, was closed unmerged: the code replaces it |
 | 8 | Merged: #105. The design note, #101, was closed unmerged: the code replaces it |
 | 9 | Merged: #97, the BoltDB archive; #103, readers of a compact record; #117, a run's last response at its FINISH; #120, not-found for a result nothing records; #111, the archive pass; #116, history reconstruction. The design note, #94, was closed unmerged: the code replaces it |
 | 10 to 12 | Not started |

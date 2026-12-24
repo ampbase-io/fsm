@@ -206,6 +206,8 @@ type Config struct {
 	// changing it later has no effect. The README's "Queues and exclusivity" has the cases. A run
 	// with a delay or a run-after skips its queue. New copies the map: a later change to it has no
 	// effect on either backend.
+	// With object storage New refuses a name whose object key, with the prefix, would be longer than the
+	// 1,024 bytes S3 allows.
 	Queues map[string]int
 
 	// DrainTimeout is how long a queued run may take to return once it is stopped, by a shutdown or
