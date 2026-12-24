@@ -4,9 +4,9 @@
 |---------------|--------------------------------------------------------------------------|
 |**Created**    |2026-12-19                                                                |
 |**Revision**   |8, condensed                                                              |
-|**Status**     |Draft, for review. Rows 1 to 5b, 7 and 8 of the plan are merged            |
+|**Status**     |Draft, for review. Rows 1 to 5b and 7 to 9 of the plan are merged           |
 |**Owner**      |JP                                                                        |
-|**Baseline**   |`main` at `85f3e1f`. Open pull requests are not baseline                    |
+|**Baseline**   |`main` at `b4c6317`. Open pull requests are not baseline                    |
 |**Detail**     |[Reference](rfc-object-storage-commit-and-discovery-reference.md): every table, case, test and cost figure|
 
 This is the whole proposal at reading length. Each section ends with the name of the reference
@@ -209,12 +209,12 @@ Risks that remain and are accepted or need a decision:
 
 ## Implementation Plan
 
-Each row is one or more pull requests, separate from the others. As of 2026-12-23, rows 1 to 5b, 7
-and 8 are merged, and rows 6 and 9 are in review.
+Each row is one or more pull requests, separate from the others. As of 2026-12-24, rows 1 to 5b
+and 7 to 9 are merged, and row 6 is in review.
 
 | # | Row | State |
 |---|---|---|
-| 1 | Storage probe checks for LIST, delete denial, revocation | Merged: #73, #84. A small fix, #87, is open |
+| 1 | Storage probe checks for LIST, delete denial, revocation | Merged: #73, #84, #87. Follow-ups, #100, #119 and #136, are open |
 | 2 | Local execution identity (with the liveness workstream) | Merged: #71, #75 |
 | 3 | FINISH outcome and recovery | Merged: #72 (design note), #80, #81, #83, #85, #86, #88, #89 |
 | 4 | The format record | Merged: #91 (design note), #92 |
@@ -223,7 +223,7 @@ and 8 are merged, and rows 6 and 9 are in review.
 | 6 | Permanent occupation and START arbitration | In review: #122 (design note), #124, #125 |
 | 7 | Committed discovery | Merged: #96. A follow-up, #126, is in review |
 | 8 | Bounded `Runs` | Merged: #105 |
-| 9 | Archive | Merged in preparation: #97, #103, #117, #120. In review: #111, #116 |
+| 9 | Archive | Merged: #97, #103, #111, #116, #117, #120 |
 | 10 | Administrative `settle` (`release` accepted, may be left out) | |
 | 11 | Migration tool, verification, runbook. Must leave no format 1 lock behind, and say how to remove one that lands later | |
 | 12 | Release: the format 2 generation becomes 2. Approved jointly | |
@@ -237,11 +237,11 @@ release its format record carries a development generation, counted from 1001 an
 change to what is stored, so two builds with different layouts refuse each other's buckets. JP's rule:
 "Assign generations in merge order, never reusing a generation previously assigned to a different
 storage layout, including unmerged branches."
-`main` is at 1013, and the next unused number is 1017. 2 is reserved for the release. A development
+`main` is at 1015, #124 and #148 hold 1016 and 1017, and the next unused number is 1018. 2 is reserved for the release. A development
 bucket is thrown away, never converted.
 
 **The two lines never share a prefix.** `main` refuses a v0.1.x store. v0.1.0 does not read the
-record, and a check for it is deferred to the design of the cutover (#102, a parked draft).
+record, and a check for it is deferred to the design of the cutover (#102, closed unmerged).
 
 *Reference: Implementation Plan.*
 
@@ -273,11 +273,14 @@ a permanent refusal.
 Also decided on 2026-12-22 and 23: how generations are numbered; the fields the abort and compact
 records keep; what a START that failed answers, and that it gives up its version at once; a halted
 run's result is its last recorded response; a node that cannot renew its registration stops its own
-runs; the list of signals a run left unread stays best effort. *Reference: Decided on 2026-12-22 and
+runs; the list of signals a run left unread stays best effort; nothing starts after a transition until
+its COMPLETE is recorded; a cancel after the last transition is too late, and one before it survives a
+takeover; a queue entry is tied to its owner's node registration, in place of the roster's heartbeat;
+FINISH stops writing the history record, which the archive pass writes. *Reference: Decided on 2026-12-22 and
 23.*
 
 Deferred on 2026-12-22: a check in v0.1 for the format record. Work on v0.1.x has stopped and no
-v0.1.1 is planned; #102 is parked as a draft until the migration tool is designed.
+v0.1.1 is planned; #102 was closed unmerged, and the design of the migration tool decides.
 
 Answered on 2026-12-22: Tigris answers a listing with every field the start-up check requires, as
 measured on one bucket (#118, in review).
