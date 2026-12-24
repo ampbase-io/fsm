@@ -415,9 +415,9 @@ func (m *Manager) stopRuns() map[ulid.ULID]runHandle {
 	return running
 }
 
-// endStarts closes done and returns the runs registered by then, in one step: a run that registers later finds
-// done closed, and stops itself (run). It comes before any run is stopped, since a slot that one gives back
-// must not go to the next in its queue.
+// endStarts closes done and then returns the registered runs, in that order: a run that registers meanwhile is
+// among them, or finds done closed and stops itself (run). It comes before any run is stopped, since a slot that
+// one gives back must not go to the next in its queue.
 func (m *Manager) endStarts() map[ulid.ULID]runHandle {
 	m.mu.Lock()
 	defer m.mu.Unlock()
