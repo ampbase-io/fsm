@@ -178,15 +178,16 @@ backend's distributed-execution design is the active work.
   run**, so a run claimed or finished since is a START that succeeded, with no lease; a START that
   failed creates an abort record at once, and that record's acknowledgement is what lets it say the
   run will never exist; `StartUnknownError` is only for one that sent its manifest's create
-  (`committing`). `loose` says a write of it may exist or come to: set by a lock's create that was not
+  (`committing`), and for each of those whose read-back is neither its manifest nor its abort record: one
+  that contradicts it may be its own run's, damaged. `loose` says a write of it may exist or come to: set by a lock's create that was not
   answered or a lock that cannot be read, and never by a refusal that names another run, which leaves
   no record. An aborted starter writes the marker, deletes its event and link, then its lock; without
   the marker it keeps the lock.
 - `objstore_abort.go` — a START that never commits. **A version is used once**: its manifest or an
   abort record (`RUN_STATE_ABORTED`) is created at `runs/<version>`, both conditionally, so one of
   them holds the key for good. `getManifest` is where a record is told from a manifest: it answers
-  one as `*startAborted` (`ErrStartAborted`), and a state or an abort cause it does not know as
-  `errManifestUnusable`, so no caller takes either for a run. `getRun` is `getManifest` for whoever
+  one as `*startAborted` (`ErrStartAborted`), and a state or an abort cause it does not know, a run with an abort cause
+  or an abort with what only a run has as `errManifestUnusable`, so no caller takes either for a run. `getRun` is `getManifest` for whoever
   asks after a run, and answers `ErrFsmNotFound`; only `Start` and `Wait` report the abort itself.
   `settleHolder` resolves the run under a lock for its two readers that write, the claim scan and a
   START the lock is in the way of: past two lease timeouts with nothing under the version it aborts,
