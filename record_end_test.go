@@ -948,7 +948,9 @@ type unsureStore struct {
 	err error
 }
 
-func (s unsureStore) recorded(context.Context, Run, *fsmv1.StateEvent) (bool, error) { return false, s.err }
+func (s unsureStore) recorded(context.Context, Run, *fsmv1.StateEvent) (bool, error) {
+	return false, s.err
+}
 
 // TestRefusalWaitsForTheRecord verifies a refusal does not end the run while storage cannot say whether
 // the event is recorded.
