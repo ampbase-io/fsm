@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -40,13 +41,14 @@ func TestCancelBeforeTheRunBegins(t *testing.T) {
 			t.Run(name+map[bool]string{false: ", not canceled", true: ", canceled"}[cancel], func(t *testing.T) {
 				t.Parallel()
 				b, wire := wiredBackend(t)
-				release := make(chan struct{})
+				releasing := make(chan struct{})
+				release := sync.OnceFunc(func() { close(releasing) })
 				var ran atomic.Int32
 				build := func(m *Manager) (Start[orderReq, orderResp], Resume) {
 					start, resume, err := m.Register[orderReq, orderResp]("begins").
 						Start("work", func(_ context.Context, req *Request[orderReq, orderResp]) (*Response[orderResp], error) {
 							if req.Run().ID == "blocker" {
-								<-release
+								<-releasing
 								return nil, nil
 							}
 							ran.Add(1)
@@ -63,6 +65,7 @@ func TestCancelBeforeTheRunBegins(t *testing.T) {
 				}
 				node, stop := b.newManager(queues)
 				t.Cleanup(stop)
+				t.Cleanup(release) // before the node stops, so that the blocker returns
 				executing := wire()
 				cancelIt := func(version ulid.ULID) {
 					canceler, stopCanceler := b.newManager(nil)
@@ -75,11 +78,7 @@ func TestCancelBeforeTheRunBegins(t *testing.T) {
 				store := node.store.(*objectStore)
 				start, _ := build(node)
 				begin := func(id string, opts ...StartOptionsFn) ulid.ULID {
-					version, err := start(context.Background(), id, NewRequest(&orderReq{}, &orderResp{}), opts...)
-					if err != nil {
-						t.Fatal(err)
-					}
-					return version
+					return startWithin(t, start, id, opts...)
 				}
 				var blocker ulid.ULID
 				if !tc.elsewhere {
@@ -90,7 +89,7 @@ func TestCancelBeforeTheRunBegins(t *testing.T) {
 				if cancel {
 					cancelIt(version)
 				}
-				close(release)
+				release()
 				waiter := node
 				if tc.elsewhere {
 					stop()
@@ -169,12 +168,38 @@ func TestCancelAsTheRunIsStarted(t *testing.T) {
 	mustCancelError(t, waitFor(m, version), "operator", "Wait")
 }
 
+// startWithin starts a run, and fails the test if Start does not answer.
+func startWithin(t *testing.T, start Start[orderReq, orderResp], id string, opts ...StartOptionsFn) ulid.ULID {
+	t.Helper()
+	type answer struct {
+		version ulid.ULID
+		err     error
+	}
+	answered := make(chan answer, 1)
+	go func() {
+		version, err := start(context.Background(), id, NewRequest(&orderReq{}, &orderResp{}), opts...)
+		answered <- answer{version, err}
+	}()
+	got := within(t, answered, 5*time.Second, "Start to answer")
+	if got.err != nil {
+		t.Fatal(got.err)
+	}
+	return got.version
+}
+
 // TestStartAnswersOnceItsRunIsReachable verifies a run started at once is registered by the time its caller
-// learns the version, so that a cancel sent then on the same node ends it at once.
+// learns the version, so that a cancel sent then on the same node ends it at once. Its goroutine is held up
+// before it registers.
 func TestStartAnswersOnceItsRunIsReachable(t *testing.T) {
 	runBackends(t, func(t *testing.T, b *backend) {
 		m, stop := b.newManager(nil)
 		t.Cleanup(stop)
+		switch s := m.store.(type) {
+		case *boltStore:
+			m.store = &lateBolt{s}
+		case *objectStore:
+			m.store = &lateObject{s}
+		}
 		release := make(chan struct{})
 		t.Cleanup(func() { close(release) })
 		start, _, err := m.Register[orderReq, orderResp]("reachable").
@@ -185,16 +210,79 @@ func TestStartAnswersOnceItsRunIsReachable(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		for i := range 50 {
-			version, err := start(context.Background(), ulid.Make().String(), NewRequest(&orderReq{}, &orderResp{}))
-			if err != nil {
-				t.Fatal(err)
-			}
-			if _, ok := m.executing(version); !ok {
-				t.Fatalf("start %d answered before its run could be canceled", i)
-			}
+		if _, ok := m.executing(startWithin(t, start, "order-1")); !ok {
+			t.Error("Start answered before its run could be canceled")
 		}
 	})
+}
+
+// lateObject and lateBolt hold a run's goroutine up before it registers the run.
+type lateObject struct{ *objectStore }
+
+func (s *lateObject) beginExecution(f fenceable) bool {
+	time.Sleep(100 * time.Millisecond)
+	return s.objectStore.beginExecution(f)
+}
+
+type lateBolt struct{ *boltStore }
+
+func (s *lateBolt) beginExecution(fenceable) bool {
+	time.Sleep(100 * time.Millisecond)
+	return true
+}
+
+func (s *lateBolt) endExecution(fenceable) {}
+
+// TestStartDoesNotWaitForItsRun verifies Start answers while its run still waits, whatever it waits for. Only
+// one that waits for nothing has Start wait until it is registered.
+func TestStartDoesNotWaitForItsRun(t *testing.T) {
+	for name, opts := range map[string]func(blocker ulid.ULID) StartOptionsFn{
+		"behind a full queue": func(ulid.ULID) StartOptionsFn { return WithQueue("jobs") },
+		"delayed":             func(ulid.ULID) StartOptionsFn { return WithDelayedStart(time.Now().Add(time.Hour)) },
+		"after another run":   func(blocker ulid.ULID) StartOptionsFn { return WithRunAfter(blocker) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			runBackends(t, func(t *testing.T, b *backend) {
+				m, stop := b.newManager(map[string]int{"jobs": 1})
+				t.Cleanup(stop)
+				release := make(chan struct{})
+				t.Cleanup(func() { close(release) }) // first, so that the blocker returns
+				start, _, err := m.Register[orderReq, orderResp]("waits").
+					Start("work", func(context.Context, *Request[orderReq, orderResp]) (*Response[orderResp], error) {
+						<-release
+						return nil, nil
+					}).End("done").Build(context.Background())
+				if err != nil {
+					t.Fatal(err)
+				}
+				blocker, err := start(context.Background(), "blocker", NewRequest(&orderReq{}, &orderResp{}), WithQueue("jobs"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				eventually(t, 5*time.Second, func() bool { _, ok := m.executing(blocker); return ok }, "the blocker")
+
+				version := startWithin(t, start, "target", opts(blocker))
+				if _, ok := m.executing(version); ok {
+					t.Error("the run did not wait")
+				}
+			})
+		})
+	}
+}
+
+// TestStartAnswersThoughItsRunIsLost verifies Start answers when the run it would dispatch at once is never
+// registered here, the node having lost its lease meanwhile.
+func TestStartAnswersThoughItsRunIsLost(t *testing.T) {
+	m, stop := newObjectBackendWith(t, quietLeases).newManager(nil)
+	t.Cleanup(stop)
+	store := m.store.(*objectStore)
+	m.store = &namedEarly{objectStore: store, committed: func(ulid.ULID) { loseRegistration(store) }}
+	start, _, err := m.Register[orderReq, orderResp]("lost").
+		Start("work", noOp[orderReq, orderResp]).End("done").Build(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	startWithin(t, start, "order-1")
 }
 
 // TestStalledReadOfTheCancelIsSentAgain verifies a run nobody canceled goes on though the read that asks is

@@ -44,33 +44,30 @@ func (m *Manager) takesSlot(opts *startOptions) bool {
 	return configured && admissionControlled(opts)
 }
 
-// startsAtOnce reports whether a run executes as soon as its START is recorded, on the node that recorded it:
-// it waits for no time, no other run and no slot, and nobody has to claim it.
-func (m *Manager) startsAtOnce(opts *startOptions) bool {
-	return opts.until.IsZero() && opts.runAfter.Compare(ulid.ULID{}) == 0 && !m.takesSlot(opts)
-}
-
-func runnerFromOpts(opts *startOptions, m *Manager) runner {
+// runnerFromOpts returns the runner a run executes through, and whether that calls the run at once, with
+// nothing to wait for. One switch says both: a Start that dispatches such a run waits for it to be registered
+// (runInstance.atOnce), and would wait as long as any other runner does.
+func runnerFromOpts(opts *startOptions, m *Manager) (r runner, atOnce bool) {
 	switch {
 	case !opts.until.IsZero():
-		return delayedRunner(opts.until, m.done)
+		return delayedRunner(opts.until, m.done), false
 	case opts.runAfter.Compare(ulid.ULID{}) != 0:
-		return runAfter(m, opts.runAfter, m.done)
+		return runAfter(m, opts.runAfter, m.done), false
 	case opts.queue != "":
 		if _, ok := m.store.(runClaimer); ok {
 			// Object backend: the queue's cluster-wide capacity was already enforced when the claim
 			// loop admitted this run, so it executes directly. The in-process queuedRunner would
 			// re-limit per node (the N×size bug) — it is bolt-only.
-			return defaultRunner()
+			return defaultRunner(), true
 		}
 		q, ok := m.runners[opts.queue]
 		if !ok {
 			m.logger.Warn("queue not found, using default runner", "queue", opts.queue)
-			return defaultRunner()
+			return defaultRunner(), true
 		}
-		return q
+		return q, false
 	default:
-		return defaultRunner()
+		return defaultRunner(), true
 	}
 }
 
