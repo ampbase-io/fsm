@@ -155,8 +155,9 @@ func TestUnreadableCounterDoesNotHideAGap(t *testing.T) {
 		want    verdict
 	}{
 		{name: "a gap", a: ran(0, 1), b: ran(0, 3), want: fails},
-		{name: "a gap a silent request explains", a: ran(1, 1), b: ran(0, 3), want: unclear},
-		{name: "a gap an abort explains", a: ran(0, 1), b: ran(0, 3), aborted: true, want: unclear},
+		{name: "a gap a silent write explains", a: unseen(1, 1), b: ran(0, 3), want: unclear},
+		{name: "a gap an aborted write explains", a: unseen(1, 1), b: ran(0, 3), aborted: true, want: unclear},
+		{name: "a gap under aborts that no write explains", a: ran(0, 1), b: ran(0, 3), aborted: true, want: fails},
 		{name: "no gap", a: ran(0, 1), b: ran(0, 2), want: unclear},
 		{name: "a value twice", a: ran(1, 1), b: ran(0, 1), want: fails},
 	} {

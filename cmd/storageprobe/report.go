@@ -383,6 +383,7 @@ type runReport struct {
 	LocationType       reportCheck   `json:"location_type"`
 	Checks             []reportCheck `json:"checks"`
 	Summary            reportSummary `json:"summary"`
+	LeftBehind         []string      `json:"left_behind"`
 }
 
 type reportRun struct {
@@ -511,6 +512,7 @@ func (d *driver) document() runReport {
 		LocationType: reported(d.eligibility, kindEligibility),
 		Checks:       []reportCheck{},
 		Summary:      reportSummary{Counted: routed, Uncounted: plain, Unproven: append([]string{}, d.unproven()...)},
+		LeftBehind:   append([]string{}, d.left...),
 	}
 	for _, o := range d.outcomes {
 		report.Checks = append(report.Checks, reported(o, o.kind()))
