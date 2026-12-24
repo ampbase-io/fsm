@@ -8,7 +8,8 @@ happen, and what it would do.
 
 **Read at** `main` 60e3564, on 2026-12-24, site by site. Line numbers are of that commit. It was first read on
 2026-12-22 at 02f6fc1 (#126), which has every change to the backend that was open then. What #111, #116, #121 and
-#143 changed since adds no request with `If-Match`. #124 to #126 are not on `main`, and what they change here is
+#143 changed since adds no request with `If-Match`, and neither does #153, merged after that: it changes which
+404 a conditional delete takes for done. #124 to #126 are not on `main`, and what they change here is
 said where it does.
 
 **Result.** One object was exposed to a returning ETag, and is no longer: the **queue roster**. A finished run could be put back on
