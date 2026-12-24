@@ -942,6 +942,7 @@ func run(ctx context.Context, request AnyRequest, m *Manager, r runner, ri *runI
 
 	logger := m.logger.With(runAttr(run))
 
+	began := false // set by runFn, which has returned by the time Run has
 	runFn := func() {
 		if !m.beginExecution(run) {
 			logger.WarnContext(ctx, "run lease lost before dispatch")
@@ -951,6 +952,7 @@ func run(ctx context.Context, request AnyRequest, m *Manager, r runner, ri *runI
 		// up: everything else it does on its way out, the span's End included, happens while a
 		// second dispatch of the run is still refused.
 		defer m.endExecution(run)
+		began = true
 
 		// What stops the run and what halts its transitions are different events: runCtx ends on
 		// a shutdown or a lost lease, ctx additionally on an operator's cancel.
@@ -1042,9 +1044,11 @@ func run(ctx context.Context, request AnyRequest, m *Manager, r runner, ri *runI
 	go func() {
 		defer m.wg.Done()
 		r.Run(ctx, logger, ack, runFn)
-		// For a run the runner gave up on, or whose lease was gone: runFn ends the span of any other, before
-		// it gives the run's slot up, and a span ends once.
-		span.End()
+		if !began {
+			// The runner gave the run up, or its lease was gone. runFn ends the span of any other, before it
+			// gives the run's slot up.
+			span.End()
+		}
 		// A finished queued run on the object backend frees a roster slot; wake the local claim
 		// loop so the next pending run is admitted at once instead of on the periodic pass. This
 		// is the no-bus path — a live bus additionally gets the subjectPending publish from the

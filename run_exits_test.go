@@ -3,7 +3,6 @@ package fsm
 import (
 	"context"
 	"log/slog"
-	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -13,7 +12,7 @@ import (
 	"go.opentelemetry.io/otel/trace/noop"
 )
 
-// spanCounter is a tracer that counts the spans it starts and those that end.
+// spanCounter is a tracer that counts the spans it starts and their ends, a second end of one included.
 type spanCounter struct {
 	noop.Tracer
 	started, ended atomic.Int32
@@ -21,16 +20,16 @@ type spanCounter struct {
 
 func (c *spanCounter) Start(ctx context.Context, _ string, _ ...trace.SpanStartOption) (context.Context, trace.Span) {
 	c.started.Add(1)
-	span := &countedSpan{end: sync.OnceFunc(func() { c.ended.Add(1) })}
+	span := &countedSpan{tracer: c}
 	return trace.ContextWithSpan(ctx, span), span
 }
 
 type countedSpan struct {
 	noop.Span
-	end func()
+	tracer *spanCounter
 }
 
-func (s *countedSpan) End(...trace.SpanEndOption) { s.end() }
+func (s *countedSpan) End(...trace.SpanEndOption) { s.tracer.ended.Add(1) }
 
 // beginning puts a step of the test's before the store records that a run started.
 type beginning struct{ before func(Run) error }
