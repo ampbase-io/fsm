@@ -379,8 +379,12 @@ lock and removes it.
   claim pass of its type and at every START over it. Each time "resource lock is unusable, leaving it"
   is logged at Error with the lock's key. The resource's STARTs fail with "malformed resource lock",
   and not with `AlreadyRunningError`, which names a run that holds the resource.
-- **What the operator checks** before deleting it: its body is a bare textual ULID, and there is no
-  run at `runs/<that version>`.
+- **What the operator checks** before deleting it: its body is a bare textual ULID, and
+  `runs/<that version>` holds no run that is still to finish. The key may be empty, or hold an abort,
+  exclusion, terminal or compact record: a repeat of a lock create can land after conversion has
+  filled the key. A manifest that is not terminal is an integrity violation, and the lock stays.
+- **How it is deleted:** conditionally, under the ETag the operator read it at, so that a lock a new
+  START has taken since is not removed.
 
 The rule accepted on 2026-12-21, kept here as the design that was not built:
 
