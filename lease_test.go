@@ -71,20 +71,22 @@ func claimVersion(ctx context.Context, s *objectStore, version ulid.ULID, seen v
 
 func anyStatus(*fsmv1.RunManifest) bool { return true }
 
-// asymmetricTimings gives the first manager a backend creates a lapsing lease (slow or
-// suppressed heartbeat, no claim loop) and every later manager aggressive claim timings, so
-// the second manager deterministically takes over the first's runs.
+// asymmetricTimings gives the first manager a backend creates a lapsing lease (a heartbeat too slow
+// for it, or none, and no claim loop) and every later manager aggressive claim timings, so the second
+// manager takes over the first's runs. The first has to start its run within its lease; the second's
+// is one that a slow machine does not cost it.
 func asymmetricTimings(ownerHeartbeat time.Duration) func(*ObjectStorageConfig) {
 	nodes := 0
 	return func(cfg *ObjectStorageConfig) {
 		nodes++
-		cfg.LeaseTimeout = 150 * time.Millisecond
 		if nodes == 1 {
+			cfg.LeaseTimeout = min(ownerHeartbeat/2, time.Second)
 			cfg.HeartbeatPeriod = ownerHeartbeat
 			cfg.ClaimInterval = time.Hour
 			return
 		}
-		cfg.HeartbeatPeriod = 75 * time.Millisecond
+		cfg.LeaseTimeout = 2 * time.Second
+		cfg.HeartbeatPeriod = 50 * time.Millisecond
 		cfg.ClaimInterval = 75 * time.Millisecond
 	}
 }
@@ -113,6 +115,8 @@ func (h *leaseHarness) storeWith(nodeID string, leaseTimeout time.Duration, clie
 		Bucket:       h.s3.Bucket(),
 		Client:       client,
 		LeaseTimeout: leaseTimeout,
+		// So that a short lease runs out under its holder.
+		HeartbeatPeriod: 10 * time.Second,
 	}, nodeID, nil, nil)
 	if err != nil {
 		h.t.Fatalf("failed to create object store: %v", err)
@@ -211,6 +215,21 @@ func declareDead(t *testing.T, s *objectStore) {
 	}
 }
 
+// expireRecord makes s's registration one a peer finds expired, while s, whose clock says otherwise,
+// still counts on it. No test then depends on how much a node gets done within a short lease.
+func expireRecord(t *testing.T, s *objectStore) {
+	t.Helper()
+	ctx := context.Background()
+	record, err := s.readNode(ctx, s.node)
+	if err != nil {
+		t.Fatalf("failed to read node %s: %v", s.node, err)
+	}
+	record.live.Expiry = time.Now().Add(-time.Millisecond).UnixMilli()
+	if _, err := s.writeNode(ctx, s.node, record.live, record.etag); err != nil {
+		t.Fatalf("failed to expire node %s: %v", s.node, err)
+	}
+}
+
 // nodeOwner is the owner a manifest names for a run s holds now.
 func nodeOwner(s *objectStore) owner {
 	return owner{node: s.node, epoch: s.currentRegistration().epoch}
@@ -241,11 +260,11 @@ func TestLeaseStampedAtStart(t *testing.T) {
 func TestFencedAppendAfterSteal(t *testing.T) {
 	h := newLeaseHarness(t)
 	ctx := context.Background()
-	a := h.store("node-a", 50*time.Millisecond)
+	a := h.store("node-a", 10*time.Second)
 	b := h.store("node-b", 10*time.Second)
 
 	run := startRun(t, a, "steal-1")
-	time.Sleep(120 * time.Millisecond)
+	expireRecord(t, a)
 
 	claimed, err := b.claimRuns(ctx, []fsmKey{deployKey})
 	if err != nil || len(claimed) != 1 {
@@ -292,12 +311,13 @@ func TestClaimEligibility(t *testing.T) {
 		t.Fatalf("expected no claims against a live lease, got %v (err=%v)", claimed, err)
 	}
 
-	// The holder itself never re-claims a run it is executing, even past expiry.
-	c := h.store("node-c", 50*time.Millisecond)
+	// Its holder counts on an expired lease no more than a peer does, and claims nothing.
+	c := h.store("node-c", 10*time.Second)
 	startRun(t, c, "self-1")
-	time.Sleep(120 * time.Millisecond)
-	if claimed, err := c.claimRuns(ctx, []fsmKey{deployKey}); err != nil || len(claimed) != 0 {
-		t.Fatalf("expected no self-claims of tracked runs, got %v (err=%v)", claimed, err)
+	expireRecord(t, c)
+	loseRegistration(c)
+	if claimed, err := c.claimRuns(ctx, []fsmKey{deployKey}); !errors.Is(err, ErrNodeUnregistered) || len(claimed) != 0 {
+		t.Fatalf("expected no claims by a node whose lease ran out, got %v (err=%v)", claimed, err)
 	}
 
 	// The expired run is claimable by a peer; the live one stays with its owner.
@@ -446,14 +466,14 @@ func TestShutdownDuringClaimPass(t *testing.T) {
 func TestClaimCarriesResumeState(t *testing.T) {
 	h := newLeaseHarness(t)
 	ctx := context.Background()
-	a := h.store("node-a", 50*time.Millisecond)
+	a := h.store("node-a", 10*time.Second)
 	b := h.store("node-b", 10*time.Second)
 
 	run := startRun(t, a, "resume-1")
 	if err := appendComplete(a, run); err != nil {
 		t.Fatalf("failed to append complete event: %v", err)
 	}
-	time.Sleep(120 * time.Millisecond)
+	expireRecord(t, a)
 
 	claimed, err := b.claimRuns(ctx, []fsmKey{deployKey})
 	if err != nil || len(claimed) != 1 {
@@ -471,9 +491,9 @@ func TestClaimCarriesResumeState(t *testing.T) {
 func TestClaimRace(t *testing.T) {
 	h := newLeaseHarness(t)
 	ctx := context.Background()
-	a := h.store("node-a", 50*time.Millisecond)
+	a := h.store("node-a", 10*time.Second)
 	startRun(t, a, "race-1")
-	time.Sleep(120 * time.Millisecond)
+	expireRecord(t, a)
 
 	b := h.store("node-b", 10*time.Second)
 	c := h.store("node-c", 10*time.Second)
@@ -499,9 +519,9 @@ func TestClaimRace(t *testing.T) {
 func TestClaimRaceSameStore(t *testing.T) {
 	h := newLeaseHarness(t)
 	ctx := context.Background()
-	a := h.store("node-a", 50*time.Millisecond)
+	a := h.store("node-a", 10*time.Second)
 	run := startRun(t, a, "selfrace-1")
-	time.Sleep(120 * time.Millisecond)
+	expireRecord(t, a)
 
 	b := h.store("node-b", 10*time.Second)
 	results := make(chan int, 2)
@@ -529,9 +549,9 @@ func TestClaimRaceSameStore(t *testing.T) {
 func TestClaimSurvivesLostResponse(t *testing.T) {
 	h := newLeaseHarness(t)
 	ctx := context.Background()
-	a := h.store("node-a", 50*time.Millisecond)
+	a := h.store("node-a", 10*time.Second)
 	run := startRun(t, a, "lost-1")
-	time.Sleep(120 * time.Millisecond)
+	expireRecord(t, a)
 
 	wire := newFormatWire(h.s3)
 	b := h.storeWith("node-b", 10*time.Second, wire.client())
@@ -584,7 +604,8 @@ func TestForgetRunReleasesLease(t *testing.T) {
 func TestForgetRunDefersReclaim(t *testing.T) {
 	h := newLeaseHarness(t)
 	ctx := context.Background()
-	a := h.store("node-a", 20*time.Millisecond) // a 200ms retry interval
+	a := h.store("node-a", time.Minute)
+	a.cfg.LeaseTimeout = 20 * time.Millisecond // a 200ms retry interval, under a registration that stands
 	b := h.store("node-b", 10*time.Second)
 
 	run := startRun(t, a, "defer-1")
@@ -955,7 +976,7 @@ func TestScanLocksBeyondFanout(t *testing.T) {
 func TestStaleOrphanLockReaped(t *testing.T) {
 	h := newLeaseHarness(t)
 	ctx := context.Background()
-	a := h.store("node-a", 50*time.Millisecond)
+	a := h.store("node-a", 10*time.Second)
 
 	staleVersion := testULID(t, uint64(time.Now().Add(-time.Minute).UnixMilli()))
 	staleKey := a.lockKey(Run{TypeName: "orderReq", ID: "stale-1", Action: "deploy", StartVersion: staleVersion})
@@ -1103,7 +1124,7 @@ func TestHeartbeatKeepsOwnership(t *testing.T) {
 func TestLeaseLossCancelsRun(t *testing.T) {
 	// The first manager heartbeats slower than its lease expires, so every extension leaves a
 	// takeover window.
-	b := newObjectBackendWith(t, asymmetricTimings(400*time.Millisecond))
+	b := newObjectBackendWith(t, asymmetricTimings(2*time.Second))
 	ctx := context.Background()
 
 	m1, _ := b.newManager(nil)
@@ -1154,15 +1175,9 @@ func TestLeaseLossCancelsRun(t *testing.T) {
 // run even when one fails: the claims are already this node's, so stopping at the first
 // failure would leave the remainder heartbeat-extended but never executed.
 func TestResumeContinuesPastFailedRun(t *testing.T) {
-	nodes := 0
 	b := newObjectBackendWith(t, func(cfg *ObjectStorageConfig) {
-		nodes++
-		cfg.LeaseTimeout = 150 * time.Millisecond
 		cfg.ClaimInterval = time.Hour // the explicit Resume is the only claim path
-		cfg.HeartbeatPeriod = 75 * time.Millisecond
-		if nodes == 1 {
-			cfg.HeartbeatPeriod = time.Hour
-		}
+		cfg.LeaseTimeout, cfg.HeartbeatPeriod = 2*time.Hour, time.Hour
 	})
 	ctx := context.Background()
 
@@ -1196,7 +1211,7 @@ func TestResumeContinuesPastFailedRun(t *testing.T) {
 		t.Fatalf("failed to corrupt resource: %v", err)
 	}
 
-	time.Sleep(300 * time.Millisecond) // let m1's undefended leases lapse
+	expireRecord(t, store)
 
 	m2, _ := b.newManager(nil)
 	resume := completingFSM(t, m2, "poison")
@@ -1220,7 +1235,7 @@ func TestResumeContinuesPastFailedRun(t *testing.T) {
 // delayed run whose lease was claimed by another node during the delay must cancel before its
 // first transition's side effects run, no matter how long after the loss it dispatches.
 func TestLostLeaseDelayedRunNeverExecutes(t *testing.T) {
-	b := newObjectBackendWith(t, asymmetricTimings(400*time.Millisecond))
+	b := newObjectBackendWith(t, asymmetricTimings(2*time.Second))
 	ctx := context.Background()
 
 	m1, _ := b.newManager(nil)
