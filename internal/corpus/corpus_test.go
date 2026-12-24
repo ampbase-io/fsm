@@ -17,8 +17,8 @@ var reintroduce = flag.Bool("reintroduce", false, "put each defect back and see 
 // library is the module the defects are of.
 var library = experiment{dir: "../..", timeout: 3 * time.Minute}
 
-// TestCorpusApplies verifies every row can be put back: its text is there once, and so are the tests
-// that catch it. It compiles nothing.
+// TestCorpusApplies verifies every row can be put back: its text is there once, and so are the
+// top-level tests that catch it, or that hold the subtest that does. It compiles nothing.
 func TestCorpusApplies(t *testing.T) {
 	if err := checkRoster(defects, roster); err != nil {
 		t.Error(err)
