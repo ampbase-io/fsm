@@ -89,7 +89,7 @@ func runAfter(w waiter, after ulid.ULID) runner {
 		case errors.Is(err, context.Canceled):
 			logger.InfoContext(ctx, "context canceled, fsm shutting down")
 			return
-		case errors.Is(err, ErrFsmNotFound):
+		case errors.Is(err, ErrFsmNotFound), errors.Is(err, ErrStartAborted):
 			logger.WarnContext(ctx, "FSM not found, immediately starting", "run_after_version", after.String())
 		case err != nil:
 			logger.ErrorContext(ctx, "failed to wait for FSM to complete, immediately starting", "error", err)
