@@ -153,9 +153,10 @@ func TestUnconfirmedFinishRelinquishes(t *testing.T) {
 // the cause the FINISH carried and the append's error.
 func committedFinish(h *leaseHarness, s *objectStore, reads *manifestReads, run Run, at func(n int) (refuse bool)) (cause, err error) {
 	cause = Abort(errors.New("the original outcome"))
-	// The event, the resource entry and the manifest CAS all land and lose their responses. The
-	// CAS reads the manifest once before its PUT; every read after that comes after the commit.
-	h.s3.LostPuts = 3
+	// The event, the resource entry, the marker and the manifest CAS all land and lose their
+	// responses. The CAS reads the manifest once before its PUT; every read after that comes after
+	// the commit.
+	h.s3.LostPuts = 4
 	reads.arm(func(n int) bool {
 		if n == 1 {
 			return false

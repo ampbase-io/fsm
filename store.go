@@ -905,6 +905,9 @@ var errRunSettled = errors.New("run settled before it started")
 // finished one; it is a different one because the run has not been found settled.
 var errRunUnverified = errors.New("run not verified as active")
 
+// errDispatchStale refuses a dispatch made before the run got to where it is.
+var errDispatchStale = errors.New("run went on since it was dispatched")
+
 // SetRunning claims the run for execution, refusing one already settled. It and takePending are
 // the two sides of the arbiter for a cancel racing a dispatch: memdb serializes writers, so the
 // check and the write cannot straddle the settle, and exactly one of them finds the run still to
@@ -933,6 +936,14 @@ func (s *boltStore) SetRunning(ctx context.Context, run Run) error {
 		return fmt.Errorf("%w: %w", errRunUnverified, err)
 	case !active:
 		return errRunSettled
+	}
+	// Another dispatch may have executed part of the run while this one waited, and given it up. No other
+	// does from here on: this one is registered.
+	switch ends, err := s.endsRecorded(ctx, run); {
+	case err != nil:
+		return fmt.Errorf("%w: %w", errRunUnverified, err)
+	case ends != run.ends:
+		return errDispatchStale
 	}
 
 	if err := txn.Insert(fsmTable, runSnapshot{Run: run, State: fsmv1.RunState_RUN_STATE_RUNNING}); err != nil {
@@ -1119,13 +1130,28 @@ func (s *boltStore) record(ctx context.Context, run Run, event *fsmv1.StateEvent
 		activeB := tx.Bucket(activeBucket)
 		eventB := tx.Bucket(eventsBucket)
 
+		// EVENT Bucket
+		// <resource_id>#<action>#<run_version>#<event_version>
+		keyOf := func(version ulid.ULID) []byte {
+			return bytes.Join([][]byte{eventIdentifier, event.GetRunVersion(), []byte(version.String())}, keySeparator)
+		}
+
+		// A commit that failed may stand all the same: bbolt writes the page that makes it current
+		// before it syncs it. An event appended again is recorded if the version of the last attempt
+		// is there, and with it all that attempt wrote.
+		if p := run.pending; p != nil && p.version != (ulid.ULID{}) && eventB.Get(keyOf(p.version)) != nil {
+			eventVersion = p.version
+			return nil
+		}
+
 		// Minted inside the transaction, so a run's event keys sort in the order
 		// bolt commits them: a version minted before another writer's commit would
 		// sort before an event committed ahead of it.
 		eventVersion = s.versions.mint()
-		// EVENT Bucket
-		// <resource_id>#<action>#<run_version>#<event_version>
-		eventKey := bytes.Join([][]byte{eventIdentifier, event.GetRunVersion(), []byte(eventVersion.String())}, keySeparator)
+		if p := run.pending; p != nil {
+			p.version = eventVersion
+		}
+		eventKey := keyOf(eventVersion)
 
 		switch event.GetType() {
 		case fsmv1.EventType_EVENT_TYPE_START:
@@ -1271,7 +1297,7 @@ func (s *boltStore) record(ctx context.Context, run Run, event *fsmv1.StateEvent
 		}
 	})
 	if err != nil {
-		s.logger.ErrorContext(ctx, "failed to append event", "error", err)
+		s.logger.Log(ctx, appendFailureLevel(run), "failed to append event", "error", err)
 		return ulid.ULID{}, err
 	}
 	if stale {
@@ -1284,6 +1310,23 @@ func (s *boltStore) record(ctx context.Context, run Run, event *fsmv1.StateEvent
 	txn.Commit()
 
 	return eventVersion, nil
+}
+
+// recorded looks for the event of the last attempt. What a mid-run event writes is all in its own
+// transaction, so an event that is there needs nothing more done.
+func (s *boltStore) recorded(_ context.Context, run Run, event *fsmv1.StateEvent) (bool, error) {
+	if run.pending.version == (ulid.ULID{}) {
+		return false, nil
+	}
+	key := bytes.Join([][]byte{
+		[]byte(event.GetId()), []byte(event.GetAction()), []byte(run.StartVersion.String()), []byte(run.pending.version.String()),
+	}, keySeparator)
+	found := false
+	err := s.db.View(func(tx *bbolt.Tx) error {
+		found = tx.Bucket(eventsBucket).Get(key) != nil
+		return nil
+	})
+	return found, err
 }
 
 // dropIncompleteRow removes the row a stale dispatch left for a run that is no longer the active
@@ -1303,6 +1346,22 @@ func dropIncompleteRow(txn *memdb.Txn, run Run) error {
 	}
 	txn.Commit()
 	return nil
+}
+
+// endsRecorded counts the ends of transitions in the run's record, as Active folds them.
+func (s *boltStore) endsRecorded(ctx context.Context, run Run) (ends int, err error) {
+	version := []byte(run.StartVersion.String())
+	err = s.db.View(func(tx *bbolt.Tx) error {
+		folded := s.foldEvents(ctx, tx.Bucket(eventsBucket), &fsmv1.ActiveEvent{
+			ResourceId:   run.ID,
+			Action:       run.Action,
+			StartVersion: version,
+			StartEvent:   eventPrefix(run.ID, run.Action, version),
+		})
+		ends = len(folded.completedTransitions)
+		return nil
+	})
+	return ends, err
 }
 
 // History answers from the run's ARCHIVE entry until the archive loop has moved the run, and from

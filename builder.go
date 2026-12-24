@@ -290,7 +290,7 @@ func (s *fsmTransition[R, W]) To(name string, transition Transition[R, W], opts 
 func (s *fsmTransition[R, W]) build(d declaration[R, W], every []TransitionInterceptorFunc) *transition {
 	d.cfg.interceptors = slices.Concat(
 		[]TransitionInterceptorFunc{
-			canceller(s.m.store, s.f.wCodec),
+			canceller(s.m.store, s.m.instruments, s.f.wCodec),
 			retry(s.m.tracer, s.m.instruments, s.m.store),
 		},
 		signalAttempts(s.f.signals),

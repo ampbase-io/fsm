@@ -67,6 +67,12 @@ Tigris (Fly.io's S3-compatible object storage) supports both primitives, plus a 
 > checks pass whether or not requests carry `X-Tigris-Consistent`; on a Global bucket setting it
 > on writes as well as reads made every check pass, but Tigris does not document the header as
 > applying to writes, so that is a measurement and not a guarantee to build on.
+>
+> **The bucket must also have no versioning**, which on Tigris means created without snapshots or
+> Object Lock. A versioned bucket answers the backend correctly, but keeps the old bytes at every
+> overwrite and delete, and Tigris does not support expiration on one, so storage never shrinks.
+> `cmd/storageprobe` reads the setting from both regions and approves no bucket that has versioning
+> enabled or suspended.
 
 ### Prior art: turbopuffer's object storage queue
 
@@ -100,6 +106,7 @@ All objects live under a configurable prefix (default `fsm/`) within a single S3
 |`children/`|`<parent_run_version>/<child_run_version>`            |Create/delete           |Link to a child that is not finished               |
 |`runs-by-resource/`|`<resource_type>/<resource_id>/<inverted run_version>/<action>`|Permanent (write-once)|A resource's finished runs, newest first|
 |`runs-by-parent/`|`<parent_run_version>/<child_run_version>`      |Permanent (write-once)  |A parent's finished children                       |
+|`archive-due/`|`<completion stamp>/<run_version>`                 |Create/delete           |Marker of a finished run the archive loop has yet to archive|
 |`history/` |`<date>/<run_version>`                                |Immutable (write-once)  |Archived completed runs                            |
 |`queues/`  |`<queue_name>`                                        |Mutable (CAS via broker)|Brokered queue state file                          |
 
@@ -144,9 +151,11 @@ message RunManifest {
 
   int64  created_at = 25;
   int64  updated_at = 26;
-  int64  completed_at = 27;     // Set on FINISH; the archive loop's retention clock
+  reserved 27;                  // completed_at, storage format 1's retention clock
   HaltKind halt_kind = 28;       // Classifies error
   map<string, uint32> iterations = 29;  // Completed iterations of each repeated transition
+  int64  completion_stamp = 34;  // Set on FINISH; names the run's marker under archive-due/
+  string final_state = 36;      // Set on FINISH; the state its event recorded
 }
 ```
 
@@ -209,13 +218,14 @@ The retry loop on the manifest CAS is bounded (e.g., 10 attempts). In practice, 
 #### FINISH (run completed)
 
 ```
-1. Write FINISH event and the run's resource entry, together:
+1. Write FINISH event, the run's resource entry and its archive marker, together:
    PUT fsm/events/<id>/<action>/<run_ver>/<evt_ver>  [If-None-Match: *]
    PUT fsm/runs-by-resource/<type>/<id>/<inverted run_ver>/<action>  [If-None-Match: *]
+   PUT fsm/archive-due/<stamp>/<run_ver>             [If-None-Match: *]
 
-2. Update manifest, once both are acknowledged:
+2. Update manifest, once all are acknowledged:
    PUT fsm/runs/<run_ver>        [If-Match: <etag>]
-   Body: RunManifest { status: "complete", end_event_key: ... }
+   Body: RunManifest { status: "complete", end_event_key: ..., completion_stamp: <stamp> }
 
 3. Delete resource lock:
    DELETE fsm/locks/<type>/<id>/<action>
@@ -276,11 +286,15 @@ On resume, a node deserializes the resource, reconstructs the `Request` object, 
 
 **Resume reads the manifest, never the event listing.** Recovering a run is exactly one consistent GET of its manifest, independent of how many events the run has produced. The Phase 3 `Append`/`Active` implementations must not call `listRunEvents` on this path — a listing plus per-event GETs is linear in run length (see Event Storage), and the manifest already carries every field recovery needs. `listRunEvents` exists for admin/history views and for reconciliation, and reconciliation's *detection* step is keys-only: a `ListObjectsV2` listing (1,000 keys per request, no body reads) compared against the manifest's `latest_event_key`. Only when a discrepancy is found are the trailing event bodies fetched, which is rare and bounded by the gap size.
 
-Transitions SHOULD be idempotent. If a node crashes mid-transition and another node resumes, the transition will execute again. The library cannot guarantee exactly-once execution at the transition level; it provides at-least-once semantics with a fencing token (`lease_epoch`) that external systems can use to reject stale operations.
+**The manifest says what is recorded, never the listing of `events/`.** An event is written before the conditional manifest write that takes it in, so an owner that loses its run between the two leaves an event object that no manifest took in: a COMPLETE, say, of a transition that the next owner executes again. It is harmless, and it is not part of the run's record. A reader of `events/` takes an event only where the manifest bears it out (`latest_event_key`, `end_event_key`, `completed_states`), and otherwise treats it as an attempt that did not count.
+
+**A transition is over once its COMPLETE is recorded, and not before.** Until then its owner starts nothing that follows it: not the next transition, the next iteration of a `RepeatWhile`, or the finisher. An append that storage did not take is sent again with backoff, under the same event key, so one that landed without an answer is found by the manifest naming it and is not recorded twice. The body does not run again for it. There is no time limit of its own: the attempts end when the event is recorded, when the run is no longer this node's (`ErrLeaseLost`), when it finished under another event, or when the node shuts down. An operator's cancel does not end them, since what the cancel leads to is recorded in the same place: the COMPLETE is recorded, then the finalizers run and the FINISH carries the cancel. A CANCEL event follows the same rule. An event that storage refuses for what it is, such as one that is too large, is not sent again, and the run is not left for a resume to run the body into the same refusal: it halts in that transition with an `UnrecordableError` (as it does for a response its codec cannot encode), recorded as a CANCEL (`HALT_KIND_UNRECORDABLE`) in place of the refused event, or with the operator's cancel if one has reached it. A refusal says nothing of an earlier attempt that had no answer, so it stands only once the owner has read the manifest and the event is not the one it names; and since a write of that event may still be on its way, the CANCEL is refused if the manifest names the event by then, and the run goes on. Whichever of the two reaches the manifest first is the transition's end; the other leaves at most an event object that the manifest never named. That CANCEL carries no response, consumes no signal and counts no iteration, as for any halt; the finalizers run and the FINISH carries the outcome. Only when nothing at all can be recorded does the node give the run up without an outcome, as it does a run it failed to resume.
+
+Transitions SHOULD be idempotent. If a node stops for any reason before the COMPLETE of the transition in progress is recorded, whoever resumes the run executes that transition again: that one alone, or in a `RepeatWhile` that iteration alone, because every one before it is recorded. A node that has lost its run may still be executing the body when the next owner starts it. The library cannot guarantee exactly-once execution at the transition level; it provides at-least-once semantics with a fencing token (`lease_epoch`) that external systems can use to reject stale operations.
 
 ### Brokered Queue (Distributed Queued Runs)
 
-The queued runner provides concurrency-limited execution: "only N runs of this queue can execute simultaneously." Distributing this requires a shared, consistent view of inflight count across all nodes.
+The queued runner provides concurrency-limited execution: within one process, only N runs of a queue execute at once. Across nodes, capacity bounds how many runs are *admitted*, not how many handlers are executing: a node that is paused, cut off from storage or slow to return can still be executing a run whose slot has gone to another. Distributing this requires a shared, consistent view of inflight count across all nodes.
 
 Following turbopuffer's pattern, each queue gets a single JSON file on object storage managed by a stateless broker process.
 
@@ -375,18 +389,35 @@ func (n *node) runDelayed(ctx context.Context, manifest *RunManifest, fn func())
 
 The background archive loop is simplified compared to the BoltDB version. There is no separate history database; history objects are written at FINISH time. The archive loop becomes a cleanup process:
 
-1. List manifests with `status: "complete"` older than a retention threshold.
-1. Verify the history object exists (write it if not, idempotently).
+1. List `archive-due/` in key order, which is the order runs fall due in, up to the retention
+   threshold, and read the manifest each marker names. The steps below are for a finished run that
+   names the marker. A marker over an archived run, or one finished under another marker that is
+   still there, is deleted; over anything else it is kept and counted. So is a marker whose key is not
+   exactly the one its stamp and version give.
+1. Verify the history object exists and is this run's: how the run was started and which event ended it
+   are the manifest's, field for field, and its last event is the FINISH event, field for field. If they
+   are not, stop, and leave the run whole. If there is none, write it from the manifest and the FINISH event it names, or, only when that event definitively does not exist, from
+   the manifest alone, with the origin `HISTORY_ORIGIN_MANIFEST`, unless another FINISH event left of the run says it ended
+   differently. For a child, first verify the parent the manifest names by the link or completion entry
+   there. A record that already exists is never replaced.
 1. For a child, verify its `runs-by-parent/` entry the same way, then delete its link under
    `children/`. The links to this run's own children are theirs, and stay.
-1. Delete event objects under `events/<id>/<action>/<run_version>/`.
+1. Delete event objects under `events/<id>/<action>/<run_version>/`, and any signals left under
+   `signals/<run_version>/`.
 1. Delete the cancel sentinel `cancel/<run_version>`, if any. A canceled run deletes its own at
    FINISH; this is the backstop for a sentinel whose cancel lost the race with FINISH.
-1. Update the manifest to `status: "archived"` (or delete it).
+1. Replace the manifest, under the ETag it was read at, with a compact record of `status:
+   "archived"`: the run's identity, how it ended and its FINISH's event key and stamp. It is never
+   deleted.
+1. Delete the marker. Until then the next pass comes back to the run, so it repairs a pass that
+   stopped at any step above.
 
-**History is readable from the manifest flip.** The history object is the last write of a finish, after the manifest turns terminal and the lock is deleted — and a waiter on another node is released at the flip. `History` therefore answers a run that has a terminal manifest but no history object from that manifest and the FINISH event it points at: the same record the finish is about to write, and the one the archive loop's verify step repairs after a crashed finish. The read writes nothing. Without it, a caller that reads "no history" as "no such run" can start a run that has just finished a second time, since its lock is already free.
+A pass stops at its interval or after 10,000 markers. Each node keeps the last marker it handled in
+memory, goes on from there, and wraps round at the threshold.
 
-S3 lifecycle policies serve as a backstop: configure auto-deletion for objects under the `events/` prefix older than N days.
+**History is readable from the manifest flip.** The history object is the last write of a finish, after the manifest turns terminal and the lock is deleted — and a waiter on another node is released at the flip. `History` therefore answers a run that has a terminal manifest but no history object from that manifest and the FINISH event it points at: the same record the finish is about to write, and the one the archive loop's verify step repairs after a crashed finish. The read writes nothing. If that event is gone too, the answer is a distinct *history unavailable* error until the archive loop has rebuilt the record. Without the fallback, a caller that reads "no history" as "no such run" can start a run that has just finished a second time, since its lock is already free.
+
+No S3 lifecycle rule may cover `events/`, `archive-due/` or `runs/`: the archive loop alone knows when an event is no longer needed to rebuild a history record. A rule on `history/` must outlast the retention threshold.
 
 ### In-Process State Cache (memdb)
 
@@ -497,7 +528,7 @@ type ObjectStorageConfig struct {
     Client   *s3.Client // Optional: a consumer-built client used as is; Endpoint/Region ignored
 
     LeaseTimeout    time.Duration // Default 30s
-    HeartbeatPeriod time.Duration // Default 10s
+    HeartbeatPeriod time.Duration // Default 10s, or a third of LeaseTimeout if that is less
 }
 ```
 

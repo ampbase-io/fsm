@@ -6,16 +6,47 @@ table, case, test and cost figure. Read the RFC first; come here for the detail 
 |               |                                                                                   |
 |---------------|-----------------------------------------------------------------------------------|
 |**Created**    |2026-12-19                                                                         |
-|**Revision**   |7. Answers the node-liveness workstream's review of revision 6; see *Changes in revision 7*|
-|**Status**     |Draft, for review. Design only: nothing here is implemented                        |
+|**Revision**   |8. Format 2 is built in place, after v0.1.0; see *Changes in revision 8*|
+|**Status**     |Draft, for review. Rows 1 to 5b and 7 to 9 are merged; see *Implementation Plan*   |
 |**Owner**      |JP                                                                                 |
 |**Parent**     |[Object Storage Backend](rfc-object-storage-backend.md), [Distributed Execution](rfc-object-storage-addendum-distributed-execution.md), [Node Liveness](rfc-addendum-node-liveness.md)|
 |**Target**     |ampbase-io/fsm v2                                                                  |
-|**Baseline**   |`main` at `e1d2915` (#65 to #71 and #73 merged). #54, #59 and #64 are open and are not baseline. #72 and #75 are in flight for rows 2 and 3|
+|**Baseline**   |`main` at `3c1197d`. Open pull requests are not baseline|
 
 This document follows the HashiCorp RFC template: Overview, Background, Proposal, Abandoned
 Ideas, then the implementation sections, grouped under **correctness**, **scalability** and
 **UX**.
+
+## Changes in revision 8
+
+JP directed on 2026-12-22 that v0.1.0 is released first and format 2 is then built in place, where
+revision 7 built it as a second implementation of `Store` that only tests could reach. Row 4's
+design note, `docs/notes/row-4-format-record.md` (#91), worked out what follows. Nothing in the
+model, the layouts or the migration's conversion changes.
+
+| Change | Section |
+|---|---|
+| Format 2 is built in the existing object store on `main`; format 1 lives on `release/v0.1` | *Implementation Plan* |
+| A development generation until the release, so a bucket written part way through never passes as format 2 | *The storage format record* |
+| The start-up table reads the record a second time after a listing that is not empty. Followed literally, revision 7's table refused a correct store that a peer had just initialized | *The storage format record* |
+| The listing does not set `max-keys=1`, follows pages that hold no key, and must prove what it is | *The storage format record* |
+| Initialization is safe only when no format 1 process can write to the prefix, an empty one included | *The storage format record* |
+| A check that keeps v0.1 off a prefix with a format record is deferred to the cutover's design. Revision 7 had abandoned the idea | *Abandoned Ideas* |
+| Rows 1 to 5b and 7 to 9 are recorded as merged, as of 2026-12-24 | *Implementation Plan* |
+| Generations are numbered by JP's rule, and the numbers in use are listed | *The storage format record* |
+| `main` has no rule for a format 1 lock. Row 11 must convert or remove every one, and its runbook covers one that lands after activation | *Ownership*, *Quiescence* |
+| `lease_expiry` is gone from the schema, so the migration needs its own definition of format 1 | *Ownership*, *Implementation Plan* |
+| What JP decided on 2026-12-22 and 23 | *Decisions* |
+| Cross-region LIST is no longer listed as unmeasured, which contradicted *What storage must provide* | *Open* |
+
+**Not covered by this revision.** Three passages are behind what has been decided. Each is updated by the
+pull request that changes the code:
+
+| Passage | Updated by |
+|---|---|
+| *START outcomes*: what a START that fails before its commit leaves | #125 |
+| *Lifecycle* and the cost tables: FINISH writes the history record | the pull request that trims a run's requests, not started |
+| The RFC's risks: queue capacity limits admissions, not running work | #148 |
 
 ## Changes in revision 7
 
@@ -53,7 +84,8 @@ every reader must choose between trusting them (wrong) and reading a manifest or
 per listed entry (correct, and linear in history length). The same ordering leaves a lock whose
 reaping is decided by elapsed time, which cannot prove the starter stopped.
 
-This RFC defines **storage format 2**. What exists on `main` is format 1. Format 2 is:
+This RFC defines **storage format 2**. What v0.1.x runs is format 1, and where this document compares
+with `main` it means `main` as it was then, before row 4. Format 2 is:
 
 1. **`runs/<version>` is decided once and stays occupied.** A START's conditional create commits
    the run; a conditional create of an *abort record* at the same key is the only way to give up
@@ -87,11 +119,11 @@ trip, and an idle run writes nothing at all.
 | #65 dispatch claims after a failed scan | merged | Every run a claim pass acquires is dispatched unless shutdown has begun |
 | #66 refuse terminal dispatch, reconcile committed event retries | merged | A terminal manifest refuses new events; only the FINISH whose event it names completes |
 | #58 node liveness addendum | merged (document, approved) | Per-run heartbeats restate one fact per node |
-| #64 node liveness implementation | **open** | Built for a mixed-format rollout this RFC removes |
+| #64 node liveness implementation | closed, not merged | Built for a mixed-format rollout this RFC removes. #104 replaced it |
 | #59 write a START's inert objects together | **open**, held | Its read repair costs one or two GETs per listed version. Its concurrent writes and tests are reused |
-| #54 held lock, START window | **open**, parked | "Lock without manifest" has two meanings |
+| #54 held lock, START window | closed, not merged | "Lock without manifest" has two meanings |
 
-### Format 1 (`main`)
+### Format 1 (v0.1.x)
 
 | Prefix | Key | Written | Deleted | Existence proves |
 |---|---|---|---|---|
@@ -147,7 +179,7 @@ Defects 6 and 8–10 are from reading the code, not from a reproduction.
 
 ### Lessons from the two references
 
-**The Ampbase configuration design** (immutable versions, one reference moved by a conditional
+**A versioned configuration store** (immutable versions, one reference moved by a conditional
 write). The reference move is the only commit; a pointer with two meanings is split; derived
 records are written from the commit and repaired from it; an entry leaves the tail only once its
 copy is confirmed.
@@ -183,7 +215,7 @@ One object, `format`, under the configured prefix:
 
 ```protobuf
 message StorageFormat {
-  int32 generation = 1;   // 2 for this RFC
+  int32 generation = 1;   // 2 at the release; a development generation until then
   State state      = 2;   // MIGRATING or ACTIVE
   string migration = 3;   // identifies the migration that wrote MIGRATING
 }
@@ -192,23 +224,74 @@ message StorageFormat {
 A worker reads it **once, at start-up**. Formats do not change while workers run, so nothing is
 gained by reading it again.
 
+**The generation.** A binary runs exactly one, *g* below. The release's is 2. Until then it is a
+development generation, counted from 1001: every pull request that changes what is stored takes the
+next unused number. A build therefore refuses a bucket whose layout is not its own, the released
+format's included. There is no conversion between development generations and none from one to 2: a
+development bucket is emptied.
+
+JP's rule for the numbers, 2026-12-22:
+
+> "Assign generations in merge order, never reusing a generation previously assigned to a different
+> storage layout, including unmerged branches."
+
+| Generation | Layout |
+|---|---|
+| 1001 | #92, the format record |
+| 1002 | #96, committed discovery |
+| 1008 | #104, node-epoch ownership |
+| 1013 | #110, admission identity |
+| 1014 | #111, archive |
+| 1015 | #116, history reconstruction. **What `main` runs** |
+| 1016 | #124, permanent occupation. In review |
+| 1017 | #148, queue entries tied to their node's registration. In review |
+| 1018 | the next unused |
+
+The numbers left out were given to layouts that changed in review, before they merged. None of them is
+used again.
+
 | What a starting worker finds | It |
 |---|---|
-| no record, and the prefix is empty | creates the record at `2 / ACTIVE` with `If-None-Match`, then starts |
-| no record, and the prefix holds any object | does not start: format 1, and the message names the migration tool |
-| `2 / MIGRATING` | does not start |
-| `2 / ACTIVE` | starts |
+| no record, and the prefix is empty | creates the record at *g* / `ACTIVE` with `If-None-Match`, then starts |
+| no record, and the prefix holds any object | reads the record again and follows this table; if there is still none, does not start. The message names the first object and what it may be |
+| *g* / `MIGRATING` | does not start |
+| *g* / `ACTIVE` | starts |
 | any other generation or state | does not start |
-| a record it cannot read or parse | does not start; the error is returned to the supervisor, which may retry |
+| an answer for the record that is an error, is empty or does not parse | does not start; an ordinary error, which the supervisor may retry |
+| a listing that fails or cannot be used | does not start; the same |
 
-- "Empty" is one LIST of the prefix with `max-keys=1`, made only after the GET answered
-  not-found. A worker never creates the record over a prefix that holds anything.
+- **Permanent refusals are one exported error**, `ErrStorageFormat`: the three rows that found
+  another format, a migration, or objects with no record. The rest may pass.
+- **"Empty" is a complete listing of the prefix**, made only after the GET answered not-found. A
+  worker never creates the record over a prefix that holds anything, a leftover of
+  `storageprobe`'s or a console's folder marker included.
+  - A page with no key that says there are more is followed. S3 allows one over a versioned prefix
+    that was emptied. Tigris was not seen to send one (*Answered*).
+  - The page size is storage's own.
+  - Every page must count its keys, say whether there are more, and hold only keys of this prefix.
+    The client reads any 200, an unrelated document included, as a page with no key.
+- **Why the second read.** A peer may initialize the prefix between this worker's GET and its
+  listing, which then returns the peer's record. A worker writes its record before anything else,
+  so the second read finds it.
 - **Concurrent initialization.** One create wins; the refused worker reads the record again and
   follows the table.
-- **Lost create response.** The worker reads the record again. `2 / ACTIVE` is success whoever
+- **Lost create response.** The worker reads the record again. *g* / `ACTIVE` is success whoever
   wrote it.
+- **The check has a deadline**, the longer of the lease timeout and the lease-release timeout: 30
+  seconds at the defaults. `New` takes no context that could end it.
 - The record is written only by conditional create and conditional replace, and worker
-  credentials cannot delete it.
+  credentials cannot delete it. No lifecycle rule may expire it: a prefix that lost it is refused.
+
+**Initialization needs a stopped format 1 fleet, on an empty prefix too.** The create proves there
+was no record, not that the prefix was still empty, and a format 1 START can land after it. An
+idle format 1 fleet writes nothing, so its prefix looks empty. Nothing in the library can check
+this; the operator ensures that no format 1 process can write to the prefix.
+
+**v0.1.x and later versions never share a prefix**, at the same time or in turn, other than
+through the migration. A later version refuses a v0.1.x store that holds data. v0.1.0 does not read
+the record, and neither does v0.2.0-alpha.0, tagged on `main` before row 4. A check for v0.1
+is deferred (#102, closed unmerged). Until there is one, only the operator's procedure and separate
+keys keep a v0.1 worker off a later version's prefix.
 
 The record identifies the protocol and an interrupted migration. It is not a coordination object,
 and it cannot stop a binary that predates it.
@@ -234,14 +317,15 @@ clock when the attempt begins; the terminal CAS writes the same value as the man
 completion time, so **a terminal manifest names its own marker**. That time is stored under a
 **new field number**. Format 1's `completed_at` is never written, like `lease_expiry`: format 1's
 archive lists `runs/` without reading any lock and skips a terminal manifest whose `completed_at`
-is zero, so a stray format 1 binary finds nothing to collect. This document keeps the name
-`completed_at` for the new field. `index/` does not exist in format 2.
+is zero, so a stray format 1 binary finds nothing to collect. The new field is
+`completion_stamp`, 34. `index/` does not exist in format 2.
 
 Shapes of `runs/<version>`:
 
 - **Manifest.** Carries `generation = 2`, written by every format 2 START and by the migration.
 - **Compact record.** Identity, parent, the outcome triple, the end event key, the completion
-  time. Status is the existing `ARCHIVED`.
+  time, and `generation`, `queue` and `exclusive` (decided on 2026-12-22). Status is the existing
+  `ARCHIVED`.
 - **Abort record.** Identity and parent from the lock, a stamped error, and a cause: *by its
   starter*, *by a scan*, or *excluded at migration*.
 
@@ -266,7 +350,9 @@ runs are unaffected. The run stays as it is until an operator reconciles it (see
 operations*). Nothing in the claim path repairs or reinterprets it.
 
 No run is heartbeated. A node renews one liveness object per period. `lease_expiry` is never
-written; its field number stays reserved.
+written: #104 removed it from the manifest and reserved its number, 23, and its name. #111 did
+the same with `completed_at`, 27. The migration therefore needs a definition of its own for the
+format 1 manifest.
 
 **A format 1 binary cannot read a format 2 lock.** Format 1 parses a lock body as a bare version
 and treats anything else as an unreadable lock, which its claim scan logs and skips and its START
@@ -276,9 +362,30 @@ without reading any lock: its cancel of a never-started run claims the manifest 
 credential isolation remains mandatory, and the unreadable lock only narrows what a mistake can
 do.
 
-**A format 2 reader can meet a format 1 lock**, one way only: a lock create that the old fleet
-sent before it stopped and that lands after activation (see *Quiescence*). Its body is a bare
-textual ULID. The rule for it is narrow:
+**`main` has no rule for a format 1 lock.** Row 5 (#104) landed without the one below. A format 1
+lock's body is a bare textual ULID, which `main` reads as a malformed lock: a claim scan logs it at
+Error, counts it and skips it; a START over it and a query that reads it fail; nothing deletes it. It
+blocks its resource until an operator removes it. So **it is a requirement on row 11 that every format 1
+lock is converted or removed before activation**, as *Conversion* lays out, and that verification finds
+none.
+
+**That does not cover a lock that lands later.** A format 2 reader can still meet one, one way only: a
+lock create that the old fleet sent before it stopped and that lands after activation (see
+*Quiescence*). **The runbook covers it, and no rule is built** (JP, 2026-12-23): an operator finds the
+lock and removes it.
+
+- **How it shows.** `fsm.object_storage.violations` counts it as `fsm.violation` = `lock`, on every
+  claim pass of its type and at every START over it. Each time "resource lock is unusable, leaving it"
+  is logged at Error with the lock's key. The resource's STARTs fail with "malformed resource lock",
+  and not with `AlreadyRunningError`, which names a run that holds the resource.
+- **What the operator checks** before deleting it: its body is a bare textual ULID, and
+  `runs/<that version>` holds no run that is still to finish. The key may be empty, or hold an abort,
+  exclusion, terminal or compact record: a repeat of a lock create can land after conversion has
+  filled the key. A manifest that is not terminal is an integrity violation, and the lock stays.
+- **How it is deleted:** conditionally, under the ETag the operator read it at, so that a lock a new
+  START has taken since is not removed.
+
+The rule accepted on 2026-12-21, kept here as the design that was not built:
 
 - **Recognition.** The lock decoder accepts a format 2 message, or a body that is exactly one
   textual ULID. The second is a *legacy lock*: it names that version, with no parent. Any other
@@ -317,7 +424,7 @@ its due marker; deletes the lock under the ETag it read.
 
 1. Take the stamp. cPUT the FINISH event, the `runs-by-resource` entry and the due marker,
    together.
-2. CAS the manifest terminal, naming the event, `completed_at` the stamp. **The commit.**
+2. CAS the manifest terminal, naming the event, `completion_stamp` the stamp. **The commit.**
 3. Establish the winner, publish done.
 4. Cleanup: release the lock; write history from the winning event; for a child, write the
    completion entry and then delete the link; delete a cancel sentinel; free the queue slot.
@@ -327,8 +434,8 @@ named key once:
 
 | The key holds | The pass |
 |---|---|
-| a terminal manifest whose `completed_at` equals the stamp | ensures history; for a child, ensures the completion entry and deletes the link; deletes the run's events, signals and cancel sentinel; CASes the manifest to its compact record; deletes the marker |
-| a terminal manifest with another `completed_at` | deletes the marker: redundant |
+| a terminal manifest whose `completion_stamp` equals the stamp | ensures history; for a child, ensures the completion entry and deletes the link; deletes the run's events, signals and cancel sentinel; CASes the manifest to its compact record; deletes the marker |
+| a terminal manifest with another `completion_stamp` | deletes the marker: redundant |
 | a compact record | deletes the marker |
 | an abort record | deletes the version's events and its link, then the marker |
 | a manifest that is not terminal | leaves the marker: a finisher may be about to rely on it |
@@ -419,9 +526,10 @@ that manifest's owner. So E is five guarantees, and no more:
 3. A takeover that succeeded refuses every later manifest mutation from the previous owner.
 4. At most one execution of a run is registered in a process, through final persistence, panic
    recovery and unwind.
-5. Two processes can overlap on one run, **with no bound**: a node cut off from storage keeps
-   executing until it can read that it was fenced, and the liveness addendum puts no limit on how
-   long a partition lasts. Nothing it writes to the run is accepted. What a transition does outside the
+5. Two processes can overlap on one run. A node cut off from storage stops its runs before its
+   registration expires (liveness addendum, *Unrenewed registrations*), so what is left is a clock
+   further ahead than the allowance, a handler that does not return when its context ends, which
+   has no bound, and a suspended machine. Nothing it writes to the run is accepted. What a transition does outside the
    bucket needs idempotence, or the fencing token checked by the external system.
 ### Retention classes
 
@@ -510,7 +618,8 @@ the event.
 | FINISH: id, type, action, run version | manifest | exact |
 | FINISH: error, halt kind, error state | manifest's outcome triple | exact |
 | FINISH: response | manifest's latest response | exact |
-| FINISH: retry count, state, iterations, consumed signals | manifest | derived: the last recorded values |
+| FINISH: state | manifest's `final_state` | exact |
+| FINISH: retry count, iterations, consumed signals | — | unset, as on every FINISH |
 | FINISH: discarded signals | — | **unavailable** |
 
 Until the pass runs, `History` returns a distinct *history unavailable* error, `RunResult` answers
@@ -540,7 +649,7 @@ Three programs exist, and none overlaps another:
 
 | Program | Runs |
 |---|---|
-| the existing binary | format 1, until the maintenance window. It is not changed |
+| a v0.1.x binary | format 1, until the maintenance window |
 | the migration tool | offline, once. It reads format 1 and writes format 2. It executes no run |
 | the upgraded binary | format 2 only |
 
@@ -612,7 +721,7 @@ What a format 1 request can do if it completes late, at any time, including afte
 | **manifest create** (a START's last write) | refused | Every version that reached a START's second write has a START event. Conversion fills the key of every such version, with an exclusion record if nothing else belongs there, **before** it deletes any lock |
 | manifest CAS (transition, FINISH, heartbeat, release, claim) | refused | Conversion rewrites every non-terminal manifest, so no earlier ETag matches |
 | lock delete (release, reap) | refused | They are conditional, and conversion rewrites every lock it keeps |
-| lock create (a START's first write) | lands; resolved | A legacy lock over an empty key. A format 2 scan or START recognizes it and aborts the version, conditionally (see *Ownership*). Its process is gone, so nothing follows it |
+| lock create (a START's first write) | lands. **On `main`: blocks its resource** | A legacy lock over an empty key. By the rule in *Ownership*, a format 2 scan or START recognizes it and aborts the version, conditionally. That rule is not built: `main` reports the lock as malformed and leaves it, and an operator removes it by row 11's runbook. Its process is gone, so nothing follows it |
 | event, index marker, history create | lands; harmless | Inert, unread, or what an archive pass would have written |
 | parent link create | lands; harmless | A link whose child key is empty, aborted or excluded reads as not a child. It is an accepted orphan (see *Lifecycle*) |
 | queue roster CAS | lands or is refused; harmless | An admission for a node that no longer exists, carrying no admission identity, matches no format 2 holder and lapses by the roster's own timeout |
@@ -736,6 +845,9 @@ unchanged.
 | a heartbeat that finds its entry gone while the run's FINISH is committing | Creates nothing that outlives the FINISH (re-admission rule 1, below) |
 | a stale holder's heartbeat arriving after a successor admitted the same run | Creates nothing. The successor's entry is untouched; the stale holder revalidates the run and finds it is superseded |
 
+**#148, in review, supersedes what this section says of the roster's heartbeat and of re-admission**:
+an entry then lasts as long as its owner's node registration (*Decided on 2026-12-22 and 23*).
+
 **Admission identity.** Format 1's roster entry holds a run version and a node name, and the
 reservation that #68 and #71 match on is a pointer in one process. Neither survives a retry
 across a replacement: a release stalls, a successor admits the same version under the same node
@@ -748,7 +860,10 @@ carrying that identity. The entry's exact shape is the liveness workstream's to 
 heartbeats stay independent of node renewal.
 
 **Capacity bounds admissions, not execution.** A paused worker keeps its manifest ownership
-while a peer reclaims its stale roster entry and admits another run; both then execute. Format
+while a peer reclaims its stale roster entry and admits another run; both then execute. The same
+follows for a worker cut off from storage or whose claim pass outlasts the lease timeout, for a run
+whose lease is lost and whose handler has yet to return, and for a peer with a shorter lease timeout
+or a clock that runs ahead, since staleness is judged by the reader's. Format
 1's refresh puts a missing entry back without looking at `capacity`. Format 2 does not. A
 heartbeat renews an entry carrying its own identity and does nothing else to the roster. When
 that identity is gone, **the heartbeat creates nothing**; the holder goes back through the
@@ -904,15 +1019,15 @@ Format 2 is the liveness addendum's steady state from its first write.
 | Which rule governs a run; the reserved far-future expiry | **Superseded.** One representation, validated by the ownership table. No sentinel |
 | Rollout, deployment ordering, unsupported combinations, the rollback preflight | **Superseded** by this migration |
 | Mixed-version regression tests | Superseded |
-| Queue rosters by node liveness | Still a separate, later phase. Roster heartbeats continue |
+| Queue rosters by node liveness | A separate phase: #148, in review. Until it merges, roster heartbeats continue |
 
 Ownership requirements this migration places on that workstream: the ownership validity table;
 the message-shaped lock body; `generation` on the manifest; an acquisition that increments `lease_epoch`
 from whatever value it finds, and a conversion that does not; a durable admission identity on the
 roster entry, checked on every roster CAS (plan row 5b); the ownership-specific conversion rules
-and fixtures for the shared migration suite. #64 as it
-stands implements the mixed-format design and would be reworked by its owner. This RFC changes
-that plan on paper and touches neither the addendum nor the pull request.
+and fixtures for the shared migration suite. #64, which implemented the mixed-format design, was
+closed unmerged. #104 and #110 built this one and updated the addendum. The conversion rules and
+fixtures are still owed, with row 11.
 
 ## Abandoned Ideas
 
@@ -922,8 +1037,14 @@ that plan on paper and touches neither the addendum nor the pull request.
   run archived between two listings is missed, and an entry prepared from a history record can
   outlive it. It may return as an optimization if a measured window demands one. It is not
   designed here.
-- **A transitional release that runs format 1 and understands the format record.** The fleet is
-  stopped by the operator, so nothing needs it.
+- **A transitional release that runs format 1 and writes or follows the format record.** The fleet
+  is stopped by the operator, so nothing needs it. One part of the idea is deferred
+  and not abandoned: a v0.1 release that refuses to start when a record exists (#102, closed unmerged). Two
+  incompatible lines are in use at once for as long as format 2 takes to build, and a deployment
+  rolled back by reflex is otherwise stopped by credentials alone. The cutover's design decides.
+- **Building format 2 as a second `Store` implementation until activation** (revision 7). `main`
+  would have stayed releasable for format 1, at the price of two object stores and a switch at the
+  end. The v0.1 line does the same with one.
 - **Reading the format record on every renewal.** One request per node per period, to detect a
   transition that is prohibited while workers run.
 - **`abandon`.** Deleting the record does not undo a conversion.
@@ -984,7 +1105,7 @@ that plan on paper and touches neither the addendum nor the pull request.
 | A heartbeat that finds its roster entry gone while the run's FINISH is committing | No admission is created for a finished run: the manifest is terminal, or the local acquisition is gone by the time the roster CAS runs |
 | A source run missing from the destination, every surviving record valid | Fatal: verification walks the inventory as well as the destination |
 | An archived run with only a history record | A compact record with no token; nothing to compare, and its inventory entry requires only that the record exists |
-| A format 1 lock create landing after activation | A legacy lock: recognized narrowly, the version aborted, the lock deleted under its observed ETag. Malformed bodies fail closed |
+| A format 1 lock create landing after activation | By the rule in *Ownership*, a legacy lock: recognized narrowly, the version aborted, the lock deleted under its observed ETag. Malformed bodies fail closed. **Not built:** `main` treats this one as malformed too, and row 11's runbook has an operator remove it |
 | A delayed release, compensation or heartbeat after the same node re-admitted the run | Refused by admission identity; the successor stays admitted and renewable |
 | A paused owner whose roster entry was reclaimed | **Accepted limitation:** both runs execute. Capacity is a soft limit on execution |
 | A parent link or FINISH event landing after its collection | **Accepted orphan**, removed by the offline sweep |
@@ -1063,7 +1184,7 @@ a GET and a create; each further transition adds two DELETEs.
 | 1 million | 6,944 | 7M | **6,944** | 1.0B | **11M** |
 | 10 million | 69,444 | 70M | **69,444** | 10B | **110M** |
 
-**`completed_at`** is the winning attempt's start by its node's clock: an approximation of the
+**`completion_stamp`** is the winning attempt's start by its node's clock: an approximation of the
 commit. Skew, a pause or a delayed request can put it arbitrarily earlier than the flip, so a run
 can become eligible for collection early. That cannot compromise recovery, because the pass
 ensures history before deleting anything.
@@ -1195,7 +1316,7 @@ The control is the rule reverted in the editor, the test shown failing, and the 
 | Format record | Each row of the start-up table. Two workers initialize an empty prefix: one record. A lost create response. A prefix holding one object is never initialized | Create without the emptiness check; create unconditionally |
 | Late requests | A format 1 manifest create replayed after conversion, for a version whose lock was deleted: refused | Delete locks before writing exclusion records |
 | | A format 1 CAS and a format 1 conditional lock delete replayed after conversion: refused | Skip the rewrite of an already-unowned manifest; keep the lock body |
-| | An actual format 1 lock create delivered after activation: the scan and a START both recognize it, the version is aborted and the resource is usable again. A resolution delayed past a new START does not delete the new lock. A body that is neither shape is reported and left | Decode strictly, so the legacy lock is unreadable; delete it unconditionally |
+| | An actual format 1 lock create delivered after activation: the scan and a START both recognize it, the version is aborted and the resource is usable again. A resolution delayed past a new START does not delete the new lock. A body that is neither shape is reported and left. **Not owed:** the rule is not built, and the runbook covers it | Decode strictly, so the legacy lock is unreadable; delete it unconditionally |
 | Single executor | A second `apply` stops on `MIGRATING`. A resume requires the identifier. A lost activation response | Unconditional `MIGRATING` write; treat a lost response as failure |
 | Interruption | `apply` killed after each destructive step, then resumed: one final state; every `lease_epoch` equal to its source value | Increment in the conversion CAS |
 | Conversion | History record to compact record, field by field; a record with no halt kind; a child of an archived parent gets its completion entry | Build relationships from links |
@@ -1286,13 +1407,32 @@ key prefix, where a correctly scoped key works: outside it a working key is refu
 would read as revoked. As controls, the worker key must write and delete beside the permanent
 prefixes, list under each of them and read each permanent key before a refused delete counts.
 
+#### What the probe leaves
+
+The probe deletes every object it wrote before it reports, whether the run was approved, refused,
+lost its peer or was told to end by `SIGINT` or `SIGTERM`. A delete that goes unanswered is sent
+again, and an object that could not be deleted is named in the output and in the report's
+`left_behind`. A probe that is killed, by a second signal, `SIGKILL` or the loss of its machine,
+deletes nothing and leaves no report; neither does one stopped by a platform that allows less time
+than the cleanup needs, though the objects under the store's prefix go first. A run told to end sends nothing more and
+gives the requests already out two seconds to finish; a write that takes longer, or one whose
+answer was lost, may land after the cleanup.
+
+What it can leave is under `fsm-probe/<run id>/` at the root of the bucket and, with protections
+required, under `fsm-probe/<run id>/` inside the store's key prefix. No store reads either. But a
+worker creates the format record only in a prefix that holds nothing at all (the start-up table),
+so one left object there makes a new store refuse to start. Once no probe is running, delete what
+is under both, with the probe's own key: the worker key need not be allowed to.
+
 #### The probe report
 
 Every run writes one JSON report, approved or not, to `FSM_PROBE_REPORT` or, with none given, to
 `storageprobe-<run id>.<result>.json` in the working directory, where the result is
 `approved-format-2`, `approved-deployment-only` or `not-approved`. Every run that begins leaves
 one: a run whose peer was never ready stops there, and its report is `NOT APPROVED`, refused as
-`INCONCLUSIVE`, with the peer's side unidentified. Settings the probe refuses, no bucket name, or
+`INCONCLUSIVE`, with the peer's side unidentified. A run whose peer stops answering part-way is
+refused as `INCONCLUSIVE` too: the checks still to come are not run, and the report holds those
+that were. So is a run told to end by `SIGINT` or `SIGTERM`. Settings the probe refuses, no bucket name, or
 an AWS configuration that cannot be loaded end it before there is a run to describe, with no
 report; so does killing the process. A run whose report cannot be written exits non-zero whatever
 it found, and nothing that reads as an approval is printed until the report is stored. The report is the record an activation keeps: it names the bucket, the
@@ -1358,7 +1498,8 @@ Schema `fsm.storageprobe.report/v1`. Verdicts are the printed strings: `PASS`, `
 | `location_type` | The eligibility check, in the shape of a check |
 | `checks` | Every check in the order it ran. `name`; `kind`: `verification`, `protection`, `control` (an unrouted run, which decides nothing) or `eligibility`; `counted`, whether it decides the result; `verdict` and its `meaning`; `detail`; `findings`, each with a `class` of `broken`, `misconfigured` or `unanswered`, what it is `about` and its `text`; `notes`, for a check that does not sort its observations; `controls`; `measures` |
 | `controls` | What a protection check established before trusting a refusal, each with a `name`, whether it `held` and what it `saw`. One that held is recorded too. The revocation check has none |
-| `measures` | The numbers behind a check that injects a failure: for the counter, increments sent and acknowledged per side, the highest acknowledged value, the final counter and the abort in milliseconds; for the ambiguous write, how many were interrupted, landed, were left untouched or finished first |
+| `measures` | The numbers behind a check that injects a failure: for the counter, increments sent and acknowledged per side, the writes nobody answered, the highest acknowledged value, the final counter and the abort in milliseconds; for the ambiguous write, how many were interrupted, landed, were left untouched or finished first |
+| `left_behind` | Each object the run wrote and could not delete. Empty when it left the bucket as it found it |
 | `summary` | `counted` and `uncounted`, the checks by verdict; `unproven`, each protection with no recorded pass from a side, which are also refusals |
 
 ### Benchmark acceptance
@@ -1371,43 +1512,75 @@ and `verify` on a copy of the real bucket, which sets the window.
 
 ## Implementation Plan
 
-Each row is its own pull request, reviewable alone, updating the documents it touches. This list
-authorizes none. As of revision 7: row 1 is merged as #73, with its run against a real bucket from
-two regions still owed; row 2 is #71 (the acquisition model, merged) with #75 (execution
-registration) open on top of it; row 3's design note is #72 and its code waits for row 2. No
-format 2 row is begun, and none begins before this revision is approved.
+Each row is one or more pull requests, reviewable alone, updating the documents they touch. As of
+2026-12-24:
+
+| Row | State |
+|---|---|
+| 1 | Merged: #73; #84, the probe's report; #87, on how a missing answer is reported; #100, follow-ups to it; #119, no approval for a location the probe does not know; #136, none for a versioned bucket. The two-region run against a real bucket was made on 2026-12-21 (*Storage verification*). |
+| 2 | Merged: #71, the acquisition model, and #75, execution registration |
+| 3 | Merged: #72, the design note; #80, #81, #83, #85, #86, #88 and #89 |
+| 4 | Merged: #92, and #91, the design note |
+| 5 | Merged: #104, without the legacy-lock rule (*Ownership*), and #121, which stops a node's runs before its registration expires unrenewed. The design note, #95, was closed unmerged: the code replaces it |
+| 5b | Merged: #110 |
+| 6 | In review: #124, the abort, and #125, the START outcomes. Design note: #122, open. The shared schema's review, #115, was closed unmerged: this RFC and the code record what it settled |
+| 7 | Merged: #96. In review: #126, the order a claim pass scans types in. The design note, #93, was closed unmerged: the code replaces it |
+| 8 | Merged: #105. The design note, #101, was closed unmerged: the code replaces it |
+| 9 | Merged: #97, the BoltDB archive; #103, readers of a compact record; #117, a run's last response at its FINISH; #120, not-found for a result nothing records; #111, the archive pass; #116, history reconstruction. The design note, #94, was closed unmerged: the code replaces it |
+| 10 to 12 | Not started |
+
+#99, #106 and #133, all merged, only repair tests and belong to no row. Neither does #107, merged, by which
+`New` copies the configured queues.
 
 | # | Pull request | Kind | Depends on |
 |---|---|---|---|
 | 1 | `storageprobe` LIST, key-scoped delete denial (measured by hand; automated here), revocation and lifecycle checks; `fake.S3` pagination, denial and held requests | independent | — |
 | 2 | Local execution identity: identified reservations, the running registration until return, owned → deferred in one step, queue release by identity as far as one process can check it. #71 and #75. The durable half of queue identity is row 5b | independent fix | — |
 | 3 | FINISH outcome, local precedence and recovery. Design note first | independent fix | 2 |
-| 4 | The format record and fresh-prefix initialization | format 2 | — |
-| 5 | Epoch-based ownership: the validity table, the lock body and its legacy-lock rule, `generation`. Owned by the liveness workstream | format 2 | 2, 4 |
+| 4 | The format record and fresh-prefix initialization. After v0.1.0 is tagged | format 2 | — |
+| 5 | Epoch-based ownership: the validity table, the lock body, `generation`. The legacy-lock rule was planned here and not built. Owned by the liveness workstream | format 2 | 2, 4 |
 | 5b | Durable queue admission identity: the entry's shape, checked admission, compensation, release and heartbeat, no re-add over capacity. Owned by the liveness workstream | format 2 | 2, 4 |
 | 6 | Permanent occupation: abort arbitration, START outcomes. Reuses #59's concurrent writes and tests. Starts after the shared schema of rows 4, 5 and 5b is reviewed together | format 2 | 4, 5, 5b |
 | 7 | Committed discovery: resource entry at FINISH, child completion and link eviction, read paths, query error propagation | format 2 | 3, 4 |
 | 8 | Bounded `Runs` on both backends | format 2 | 7 |
 | 9 | Archive: stamped markers, compaction in place, history reconstruction, progress. Design note first | format 2 | 3, 4, 7 |
 | 10 | Administrative `settle`. `release` is accepted but may be left out to reduce work; without it a run in an invalid ownership state stays reported and unclaimed until `settle` ends it | format 2 | 5, 9 |
-| 11 | The migration tool, the source inventory and independent verification, the runbook. The liveness workstream supplies the ownership conversion rules and fixtures | migration | 4–10 |
-| 12 | Activation: the library constructs the format 2 store, and the format 1 store is deleted in the same change. Approved jointly, after the storage, migration, recovery, correctness and performance checks pass | activation | all above |
+| 11 | The migration tool, the source inventory and independent verification, the runbook. **Required: every format 1 lock converted or removed** before activation, a runbook step by which an operator finds and removes one that lands after it (*Ownership*), and the tool's own definition of the format 1 records. Its format 1 fixtures are `testdata/format1.json`, written by v0.1.0's store; there is no nested module. The liveness workstream supplies the ownership conversion rules and fixtures | migration | 4–10 |
+| 12 | Release: the generation becomes 2, in a release that can run a migrated bucket. Approved jointly, after the storage, migration, recovery, correctness and performance checks pass | release | all above |
+
 **Who defines the shared records.** This workstream owns the format record, permanent START
 occupation, the discovery entries and queries, archive, administrative settlement, the migration
 tool and the runbook. The liveness workstream proposes the lock message, the manifest's
 `generation` and ownership fields, and the admission identity. The three are one schema and are
 reviewed together before row 6.
 
-**How development stays safe without a compatibility path.** Rows 4–10 build the format 2 store
-as its own implementation of `Store`, exercised only against fresh fake and scratch prefixes. The
-library's constructor keeps building the format 1 store, unchanged, until row 12, so every
-release cut from `main` before then is the existing binary. No binary ever chooses a format at
-run time. Row 12 switches the constructor and removes format 1 in one change; the migration tool
-keeps the format 1 readers it needs. A production bucket meets format 2 only after rows 4–11 are
-complete.
+**Two lines.** v0.1.0 is tagged at `8a8dac6`, after rows 1 to 3 apart from #84. `release/v0.1`
+starts there, for fixes to format 1; work on v0.1.x has stopped, and no further release of it is
+planned. `main` is tagged
+v0.2.0-alpha.0 just after, so that a module update does not move a user of `main` to v0.1.x, and
+from row 4 on it is format 2.
 
-Rows 2 and 3 fix defects in process-local code and are worth having on format 1. If the cutover
-is close they could instead be built only into the format 2 store; that is a scheduling choice.
+**How development stays safe without a compatibility path.** Format 2 is built in the existing
+object store, one row at a time, and reached through `New` like any other version. What keeps it
+from real data:
+
+| Risk | What stops it |
+|---|---|
+| A build of `main` runs on a format 1 bucket | It finds objects and no record, and refuses |
+| A build of `main` runs on another build's layout | The generation differs, and it refuses. This holds only if every pull request that changes what is stored takes a number no other layout has had |
+| A bucket from before the release passes as format 2 | Its generation is a development one, which the release refuses |
+| v0.1.x runs on a bucket of `main`'s | Nothing in code: the prefix must be one no older worker can write to. A check is deferred (#102, closed unmerged) |
+
+What this costs, and is accepted:
+
+- **No release can be cut from `main` for a user with format 1 data** until the migration tool
+  exists. A fix such a user needs would mean taking `release/v0.1` up again.
+- **A pre-release of `main` cannot be upgraded from.** Its buckets are thrown away.
+
+No binary ever chooses a format at run time. Row 12 sets the generation to 2 and removes the
+development warning; there is no constructor to switch and no second store to delete. The migration
+tool reads format 1 with readers of its own, taken from v0.1. A production bucket meets format 2
+only after rows 4–11 are complete.
 
 **Made unnecessary.** The liveness plan's expand release, sentinel, mixed-format claim rules and
 tests. A transitional runtime release. An intermediate optimization of the legacy model, which is
@@ -1432,7 +1605,7 @@ parent-and-child and deployment sections.
 | Way back | The recovery point only. Forward only once an upgraded worker has run |
 | Model | Manifest authority; permanent occupation; entry before the flip; newest-first keys; locks first |
 | Children | Permanent, built from the child's own record; completion entry after the flip, then the link removed |
-| Archive | Markers ordered by completion stamp; `completed_at` is approximate |
+| Archive | Markers ordered by completion stamp; `completion_stamp` is approximate |
 | Ownership | Node epochs only; invalid states are never claimed; the counter stays; `lease_epoch` preserved |
 | Conflicting owners | Reported, never chosen. Cancelled online, else settled by an operator |
 | Unreconstructable history | Excluded with its uncertainty recorded; never called aborted |
@@ -1466,11 +1639,72 @@ parent-and-child and deployment sections.
 | Queue guarantee | A durable admission identity as its own change (row 5b). Execution capacity is a soft limit |
 | A live owner that lost its admission | Keeps executing. It may be admitted again only as a new admission, never from a heartbeat and never beside a successor's entry. Unadmitted execution is measured |
 | Verification across a machine change | An independent source inventory, bound to the migration identifier and kept with the recovery point, checked in both directions; no activation without it |
-| Late format 1 locks | The narrow legacy-lock rule; malformed data fails closed |
+| Late format 1 locks | The narrow legacy-lock rule; malformed data fails closed. **Replaced on 2026-12-23:** the rule is not built, and the runbook covers such a lock (below) |
 | Shared records | Discovery owns the format record; liveness proposes the lock message, `generation`, the ownership fields and the admission identity; reviewed together before row 6 |
 | Activation | Approved jointly |
 
+### Decided on 2026-12-22
+
+By JP, relayed by the lead, on the questions row 4's design note asked.
+
+| | Decision |
+|---|---|
+| Releases | v0.1.0 first, from `main`; then format 2 in place on `main`. Row 4 starts before this amendment is written |
+| Second read of the record after a listing that is not empty | Yes |
+| Deadline on the start-up check | The longer of the lease timeout and the lease-release timeout |
+| Development generation | From 1001, a new number for every change to what is stored; 2 reserved for the release. How they are numbered was decided later, below |
+| `ErrStorageFormat` | Exported |
+| A format record that is empty or does not parse | An ordinary error, never "no record". Decided after the others; it was a permanent refusal before |
+| v0.1.x and the record | Deferred. No v0.1.1 is planned. #102, which refuses to start if a record exists and starts as before if the read fails, was closed unmerged on 2026-12-23. The design of the cutover (row 11) decides |
+| A pre-release tag on `main` after v0.1.0 | Yes: v0.2.0-alpha.0 |
+
+Left to row 11's runbook: the wording of the stopped-fleet requirement, the probe's approval of a
+fresh bucket, how a mistaken record is removed, and the order of the probe and the first worker.
+
+### Decided on 2026-12-22 and 23
+
+By JP, relayed by the lead. None has a comment or review of JP's on GitHub; *Recorded in* is where the
+decision is written down, or built.
+
+| | Decision | Recorded in |
+|---|---|---|
+| Numbering generations | "Assign generations in merge order, never reusing a generation previously assigned to a different storage layout, including unmerged branches." | *The storage format record*; `CLAUDE.md`, with #124, in review |
+| Schema of the abort record | `RunState` 5 and manifest field 35. It carries `generation` and the completion stamp | Built in #124, in review |
+| The compact record | Keeps `generation`, `queue` and `exclusive` | Built in #111, merged |
+| `completed_at` | Reserved, in row 9 | Built in #111, merged |
+| Reconstructed history | Marked by `HistoryEvent` field 3, an enum: `HistoryOrigin origin` | Built in #116, merged |
+| A proto field that names a state or a kind | An enum with an `UNSPECIFIED` zero, never a bool. Decided on 2026-12-23 | Here; first applied in #116, merged |
+| Names for a START that failed | `ErrStartAborted` and `StartUnknownError`; `aborted` and `unknown` over the RPC | #122, open; built in #124 and #125, in review |
+| A START whose manifest create fails | Aborts its version at once, and does not try the create again | #122; built in #125, in review |
+| Which failed STARTs leave an abort record | Every one that fails after its first write was sent | #122; built in #125, in review |
+| `Cancel` and `SendSignal` for an aborted version | `ErrFsmNotFound`. Only `Start` and `Wait` answer `ErrStartAborted` | #122; built in #124, in review |
+| A halted run's `RunResult` | The last response it recorded, on both backends, before and after archival | Built in #117, merged |
+| `RunResult` of a run nothing is recorded of | `ErrFsmNotFound` | Built in #120, merged |
+| A node that cannot renew its registration | Stops its own runs once the registration goes unrenewed, a tenth of the lease timeout before it expires. A renewal that succeeds after that deadline extends nothing: the node registers again, at a new epoch. The stop was decided on 2026-12-22; the late renewal is from review of #121 | Built in #121, merged |
+| A transition's COMPLETE | Retried until it is recorded, and nothing starts after the transition until then. A transition that fails for good without a halt is recorded as a CANCEL. Decided on 2026-12-23 | #143, in review |
+| A cancel after the last transition | Too late, and the finisher reads no sentinel. "cancel on a fsm that's completed all transitions to me means 'too late'". Decided on 2026-12-23 | #143, in review |
+| A cancel accepted while transitions are left | Survives a takeover: the next owner reads the sentinel once, when it dispatches the run. Decided on 2026-12-23 | #151, a draft |
+| The same on BoltDB | A durable cancel marker on the ACTIVE entry. Decided on 2026-12-23 | Here; not started |
+| Queue capacity | An entry is tied to its owner's node registration and the roster has no heartbeat (option F). `DrainTimeout` says how long a stopped run may take to return, and one that takes longer is reported. Decided on 2026-12-23 | #147 and #148, in review |
+| Fewer requests for a run | FINISH stops writing the history record, which the archive pass writes, and the owner keeps the ETags of its manifest and lock in memory. Removing the FINISH event separately, and a single child link, were considered and dropped. Decided on 2026-12-23 | Here; one pull request after those in review, not started |
+| The list of signals a run left unread | Stays best effort: a signal accepted as the run finishes may be missing from it | #127, open; the wording in #131, open |
+| The same, when the listing itself fails | Documented, not changed: once the listing's own attempts have failed, the FINISH is recorded with an empty list and a warning | #131, open |
+| A format 1 lock that lands after activation | The legacy-lock rule is not built. Row 11's runbook has an operator find and remove such a lock. "Runbook is good here and it's very unlikely for this to happen during the migration IMO." Decided on 2026-12-23 | Here; the step is owed by row 11 |
+| v0.1.x | Work has stopped, and no v0.1.1 is planned. #98, #102, #108 and #114 were closed unmerged on 2026-12-23 | Row 4's design note, on `main` |
+
+### Answered
+
+- **A listing from Tigris carries `KeyCount` and `IsTruncated` on every page**, an empty prefix's
+  included, and names a continuation token exactly when there is more. Measured on 2026-12-22 over 120
+  listing pages a run, on one Single-region bucket (`docs/notes/bucket-answers.md`).
+
+- **Tigris steps over delete markers in a listing.** 1,200 deleted keys in a row cost no page, and no
+  page was short or empty while saying there was more. A create-if-absent over a deleted key succeeds.
+  Measured on 2026-12-23 on one versioned Single-region bucket (the same note).
+- **A snapshot-enabled bucket is not one to run fsm on.** On Tigris that is a versioned bucket: every
+  overwrite and delete keeps the old bytes, and Tigris documents object expiration as not supported
+  there. An idle node alone adds about 10,000 versions a day.
+
 ### Open
 
-Cross-region LIST behaviour is still unmeasured, and no probe has run against a real bucket from
-two regions; row 1 automates the check and the run is owed.
+Nothing.

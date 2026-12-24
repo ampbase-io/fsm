@@ -26,11 +26,12 @@ const bucket = "test-bucket"
 
 // S3 is a minimal path-style S3 server covering the operations the object storage backend uses:
 // conditional PUT (If-None-Match: * and If-Match compare-and-swap), GET, HEAD, DELETE, DeleteObjects,
-// paginated ListObjectsV2, and a read of the lifecycle configuration. It answers instantly and
-// holds everything in memory. What it answers is what Tigris answered to the same requests, which
-// fsm's TestFakeAnswersLikeTigris holds it to. The fault hooks let a test land a write at an exact point inside a
-// CAS loop, or fail one operation, instead of racing on timing; Hold parks any request, and
-// DenyDeletes, Confine and Revoke make what an access key may do part of what the bucket answers.
+// paginated ListObjectsV2, and a read of the lifecycle and versioning configurations. It answers
+// instantly and holds everything in memory. What it answers is what Tigris answered to the same
+// requests, which fsm's TestFakeAnswersLikeTigris holds it to. The fault hooks let a test land a write
+// at an exact point inside a CAS loop, or fail one operation, instead of racing on timing; Hold parks
+// any request, and DenyDeletes, Confine and Revoke make what an access key may do part of what the
+// bucket answers.
 type S3 struct {
 	t       testing.TB
 	mu      sync.Mutex
@@ -79,6 +80,9 @@ type S3 struct {
 	revoked   map[string]bool
 	holds     []*Held
 	lifecycle []LifecycleRule
+
+	// versioning is the status a read of the versioning configuration gives.
+	versioning string
 
 	failDelete string
 	failPut    string
@@ -436,7 +440,7 @@ func (f *S3) head(w http.ResponseWriter, key string) {
 	}
 }
 
-// get answers a lifecycle read, a ListObjectsV2 or a single object read. Callers hold f.mu.
+// get answers a lifecycle or versioning read, a ListObjectsV2 or a single object read. Callers hold f.mu.
 func (f *S3) get(w http.ResponseWriter, r *http.Request, bucket, key string) {
 	f.countRead(r)
 	if f.failGet != "" && key == f.failGet {
@@ -447,6 +451,9 @@ func (f *S3) get(w http.ResponseWriter, r *http.Request, bucket, key string) {
 	switch {
 	case query.Has("lifecycle"):
 		f.readLifecycle(w)
+		return
+	case query.Has("versioning"):
+		f.readVersioning(w)
 		return
 	case query.Get("list-type") == "2":
 		f.list(w, bucket, query)
