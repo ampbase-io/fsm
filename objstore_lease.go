@@ -420,7 +420,7 @@ func checkOwnership(version ulid.ULID, m *fsmv1.RunManifest) error {
 // at a death — no grace period; the epochs fence the stale owner (see the RFC's no-grace-period
 // trade-off note).
 func (s *objectStore) claimable(version ulid.ULID, m *fsmv1.RunManifest, reg *registration, seen verdicts) error {
-	if manifestTerminal(m) {
+	if !runnable(m) {
 		return errClaimLost
 	}
 	if err := checkOwnership(version, m); err != nil {
@@ -573,11 +573,17 @@ func unstarted(m *fsmv1.RunManifest) bool {
 	return m.GetStatus() == fsmv1.RunState_RUN_STATE_PENDING
 }
 
+// runnable is the states a claim may take a run in. Any other is refused, one this version does not
+// know included.
+func runnable(m *fsmv1.RunManifest) bool {
+	return m.GetStatus() == fsmv1.RunState_RUN_STATE_PENDING || m.GetStatus() == fsmv1.RunState_RUN_STATE_RUNNING
+}
+
 // underLock reports whether a manifest is still the one the scan held to the run's lock: the claim
 // reads it again, and what it reads is what the run is resumed from. One that is not is reported.
 func (s *objectStore) underLock(ctx context.Context, e lockEntry) func(*fsmv1.RunManifest) bool {
 	return func(m *fsmv1.RunManifest) bool {
-		err := s.checkLock(e.key, e.held, m)
+		err := s.checkLock(e.lockHold, m)
 		if err != nil {
 			s.reportUnusableLock(ctx, e.key, err)
 		}
@@ -918,7 +924,7 @@ func (s *objectStore) clearOwner(ctx context.Context, token *acquisition) releas
 	})
 	rel := release{began: true}
 	switch {
-	case errors.Is(err, ErrLeaseLost), errors.Is(err, ErrFsmNotFound):
+	case errors.Is(err, ErrLeaseLost), errors.Is(err, ErrFsmNotFound), errors.Is(err, ErrStartAborted):
 	case err != nil:
 		s.logger.ErrorContext(ctx, "failed to release lease, trying again later", "error", err, versionAttr(token.version))
 		rel.unconfirmed = true
