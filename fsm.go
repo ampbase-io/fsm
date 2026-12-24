@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"log/slog"
 	"strings"
+	"sync"
 	"time"
 
 	fsmv1 "github.com/ampbase-io/fsm/gen/fsm/v1"
@@ -806,6 +807,7 @@ func (m *Manager) start[R, W any](f *fsm) func(ctx context.Context, id string, r
 			transitions:  transitions,
 			signals:      f.signals,
 			admitted:     m.takesSlot(&startOpt),
+			atOnce:       m.startsAtOnce(&startOpt),
 		})
 
 		return runVersion, nil
@@ -890,6 +892,9 @@ type runInstance struct {
 
 	// admitted is whether the run executes in a slot of its queue (admissionControlled).
 	admitted bool
+
+	// atOnce is whether the Start that made the run dispatches it, with nothing to wait for (startsAtOnce).
+	atOnce bool
 }
 
 func run(ctx context.Context, request AnyRequest, m *Manager, r runner, ri *runInstance) {
@@ -947,7 +952,10 @@ func run(ctx context.Context, request AnyRequest, m *Manager, r runner, ri *runI
 	logger := m.logger.With(runAttr(run))
 
 	began := false // set by runFn, which has returned by the time Run has
+	reachable := make(chan struct{})
+	reached := sync.OnceFunc(func() { close(reachable) })
 	runFn := func() {
+		defer reached()
 		if !m.beginExecution(run) {
 			logger.WarnContext(ctx, "run lease lost before dispatch")
 			return
@@ -979,6 +987,7 @@ func run(ctx context.Context, request AnyRequest, m *Manager, r runner, ri *runI
 			cleanup()
 			return
 		}
+		reached()
 		defer m.deregister(runVersion)
 		defer cleanup()
 		if closed(m.done) {
@@ -1001,7 +1010,9 @@ func run(ctx context.Context, request AnyRequest, m *Manager, r runner, ri *runI
 			stop(err)
 			return
 		}
-		m.applyRecordedCancel(ctx, request, ri.transitions)
+		if !ri.atOnce {
+			m.applyRecordedCancel(ctx, request, ri.transitions)
+		}
 
 		logger.InfoContext(ctx, "starting fsm")
 
@@ -1064,7 +1075,10 @@ func run(ctx context.Context, request AnyRequest, m *Manager, r runner, ri *runI
 	}()
 
 	<-ack
-	return
+	if ri.atOnce {
+		// The caller of Start is told the version next, and a cancel it sends here has to find the run.
+		<-reachable
+	}
 }
 
 // beginRun settles whether the run may execute on this node and records that it has. A
@@ -1107,10 +1121,10 @@ type cancelReader interface {
 var errCancelUnread = errors.New("recorded cancel unread")
 
 // applyRecordedCancel halts a run that was canceled before this execution, so that it goes straight to
-// its finisher. A run with no transition left is past canceling, and is not asked about. No other dispatch
-// may do without the read, that of a run started at once included: a start of the same id elsewhere, or a
-// listing, can name the run before the node that made it has registered it. The read follows the
-// registration, so a cancel sent here is read or finds the run there.
+// its finisher. A run with no transition left is past canceling, and is not asked about, and neither
+// is one its Start dispatches at once (runInstance.atOnce): a cancel recorded before that dispatch reaches the
+// run as one recorded just after does, by the sweep or the bus. Every other run has waited or moved. The read
+// follows the registration, so a cancel sent here is read or finds the run there.
 //
 // Storage that fails has not said there is no cancel: it is asked until it answers, or ctx ends. That is a
 // cancel that reached this execution meanwhile, or a stop, which the first transition then finds.
