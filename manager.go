@@ -96,11 +96,11 @@ type Store interface {
 	// attempt was answered.
 	recorded(ctx context.Context, run Run, event *fsmv1.StateEvent) (bool, error)
 	// requestCancel records a cancel durably, the first one of a run standing, and returns the one that
-	// stands. On a backend with several nodes it broadcasts it. BoltDB settles a run that never started
-	// instead. It never drives a started run. Reports ErrFsmNotFound for a terminal or unknown run.
+	// stands, which is the only one to act on, or none if the run finished before that one could be read. On
+	// a backend with several nodes it broadcasts it. BoltDB settles a run that never started instead. It
+	// never drives a started run. Reports ErrFsmNotFound for a terminal or unknown run.
 	requestCancel(ctx context.Context, version ulid.ULID, cause error) (*CancelError, error)
-	// recordedCancel returns the cancel recorded for the run, nil if there is none that an earlier
-	// execution can have left unread.
+	// recordedCancel returns the cancel recorded for the run, nil if there is none.
 	recordedCancel(ctx context.Context, run Run) (*CancelError, error)
 	// cancelPending settles a run waiting to start — behind a full queue, or a delay — with the
 	// given cause, so its waiters resolve and its resource frees rather than the cancel waiting
@@ -414,9 +414,9 @@ func (m *Manager) stopRuns() map[ulid.ULID]runHandle {
 	return running
 }
 
-// endStarts closes done and returns the runs registered by then, in one step: a run that registers later finds
-// done closed, and stops itself (run). It comes before any run is stopped, since a slot that one gives back
-// must not go to the next in its queue.
+// endStarts closes done and then returns the registered runs, in that order: a run that registers meanwhile is
+// among them, or finds done closed and stops itself (run). It comes before any run is stopped, since a slot that
+// one gives back must not go to the next in its queue.
 func (m *Manager) endStarts() map[ulid.ULID]runHandle {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -641,13 +641,18 @@ func (m *Manager) ActiveChildren(ctx context.Context, parent ulid.ULID) ([]Run, 
 // it reaches the run: at once in the process that runs it, else at the owner's next heartbeat or the bus
 // event. A run that finishes before then keeps its own outcome. So does one whose last transition returns
 // success, even if the cancel reached it while it executed: its work is done and the cancel is too late,
-// whether the run goes on or is resumed after a crash. A cancel its owner stopped before applying is
-// applied when the run is next executed, if a transition is left. Read the outcome from Wait.
+// whether the run goes on or is resumed after a crash. A cancel recorded before a node begins or resumes
+// the run is applied there, if a transition is left. Read the outcome from Wait.
+//
+// A run has one cancel, the first: a later call returns nil too, and the outcome carries the first one's
+// cause. On a lease-coordinated backend that call reads the cause, and if storage does not answer the
+// read it is tried again until ctx ends: give ctx a deadline. The error then says that the run was canceled
+// before; that cancel stands.
 func (m *Manager) Cancel(ctx context.Context, version ulid.ULID, cause string) error {
 	// Record durably first — while the run is still active — so that whoever executes the run applies it,
 	// another node or this one after a restart; then cancel locally for immediacy if we hold it.
 	standing, err := m.store.requestCancel(ctx, version, &CancelError{Reason: cause})
-	if err != nil {
+	if err != nil || standing == nil {
 		return err
 	}
 	if !m.cancelRunning(version, standing) {

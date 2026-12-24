@@ -182,19 +182,17 @@ var defects = []defect{
 		edits: []edit{
 			{
 				file: "objstore_cancel.go",
-				old: `version ulid.ULID, cause error) (*CancelError, error) {
-	if err := s.begin(); err != nil {
-		return nil, err
-	}
-	defer s.end()
-
-	if _, err := s.liveRun(ctx, version); err != nil {`,
-				new: `version ulid.ULID, cause error) (*CancelError, error) {
-	if err := s.begin(); err == nil {
+				old: `		if err := s.begin(); err != nil {
+			return backoff.Permanent(err)
+		}
 		defer s.end()
-	}
 
-	if _, err := s.liveRun(ctx, version); err != nil {`,
+		if !recorded {`,
+				new: `		if err := s.begin(); err == nil {
+			defer s.end()
+		}
+
+		if !recorded {`,
 			},
 			{
 				file: "objstore_signal.go",
@@ -703,6 +701,35 @@ func (e *UnrecordableError) Error() string {`,
 			{"TestLockNotDeletedByOtherNotFound/no_such_bucket/start_over_a_finished_run's_lock", "START = <nil>, want the failed delete"},
 		},
 	},
+	{
+		id: "R46", from: "#148", what: "a shutdown ends the lease-loss watcher and is then held up before it stops a run, which a peer takes",
+		edits: []edit{{
+			file: "coordinate.go",
+			old:  `		case <-m.runsStopped:`,
+			new:  `		case <-m.done:`,
+		}, {
+			file: "manager.go",
+			old: `	for _, run := range running {
+		run.stop(ErrShutdown)
+`,
+			new: `	for id, run := range running {
+		m.logger.Info("shutting down fsm", versionAttr(id))
+		run.stop(ErrShutdown)
+`,
+		}, {
+			file: "manager.go",
+			old: `	for id := range running {
+		m.logger.Info("shutting down fsm", versionAttr(id))
+`,
+			new: `	for range running {
+`,
+		}},
+		caught: []witness{
+			{"TestReview148ShutdownBeforeCancel", "two handlers active before first cancellation"},
+			{"TestShutdownStopsRunsAsItEndsTheWatchers/bolt", "20 of 20 runs had yet to be stopped when their watcher was gone"},
+			{"TestShutdownStopsRunsAsItEndsTheWatchers/object", "20 of 20 runs had yet to be stopped when their watcher was gone"},
+		},
+	},
 }
 
 // passSeparators has a walk over a run's events yield whatever shares their prefix, which with an id
@@ -785,4 +812,5 @@ R42 #143
 R43 #143
 R44 #143
 R45 #118
+R46 #148
 `

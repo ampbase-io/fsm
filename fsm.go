@@ -1104,9 +1104,13 @@ func (m *Manager) beginRun(ctx context.Context, request AnyRequest) error {
 var errCancelUnread = errors.New("recorded cancel unread")
 
 // applyRecordedCancel halts a run that was canceled before this execution, so that it goes straight to
-// its finisher. A run with no transition left is past canceling, and is not asked about. Storage that
-// fails has not said there is no cancel: it is asked until it answers, or ctx ends. That is a cancel that
-// reached this execution meanwhile, or a stop, which the first transition then finds.
+// its finisher. A run with no transition left is past canceling, and is not asked about. No other dispatch
+// may do without the read, that of a run started at once included: a start of the same id elsewhere, or a
+// listing, can name the run before the node that made it has registered it. The read follows the
+// registration, so a cancel sent here is read or finds the run there.
+//
+// Storage that fails has not said there is no cancel: it is asked until it answers, or ctx ends. That is a
+// cancel that reached this execution meanwhile, or a stop, which the first transition then finds.
 func (m *Manager) applyRecordedCancel(ctx context.Context, request AnyRequest, left *immutable.List[*transition]) {
 	if left.Len() == 0 || left.Get(0).finishes || request.Run().fsmErr.Err != nil {
 		return

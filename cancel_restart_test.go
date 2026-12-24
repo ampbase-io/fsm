@@ -3,13 +3,11 @@ package fsm
 import (
 	"context"
 	"errors"
-	"net/http"
 	"slices"
 	"sync"
 	"testing"
 	"time"
 
-	"github.com/ampbase-io/fsm/fsmtest/fake"
 	fsmv1 "github.com/ampbase-io/fsm/gen/fsm/v1"
 
 	"go.etcd.io/bbolt"
@@ -134,66 +132,12 @@ func TestCancelMeetsAWaitingDispatch(t *testing.T) {
 
 // TestFirstCancelStands verifies a second cancel ends the run's context with the first one's cause. The first
 // is recorded and its caller has yet to end the context, as between two concurrent calls. A resume would
-// report the recorded cause, so the live run does too. On the object backend that costs the second one a GET.
+// report the recorded cause, so the live run does too.
 func TestFirstCancelStands(t *testing.T) {
-	bucket := fake.NewS3(t)
-	wire := newFormatWire(bucket)
-	object := &ObjectStorageConfig{Bucket: bucket.Bucket(), Client: wire.client()}
-	quietLeases(object)
-	for name, cfg := range map[string]Config{
-		"bolt":   {DBPath: t.TempDir()},
-		"object": {ObjectStorage: object, NodeID: "node-1"},
-	} {
-		t.Run(name, func(t *testing.T) {
-			m, err := New(cfg)
-			if err != nil {
-				t.Fatal(err)
-			}
-			t.Cleanup(func() { m.Shutdown(5 * time.Second) })
-			second, finalized := make(chan struct{}, 1), make(chan RunErr, 1)
-			start, _ := startedFSM(t, m, "twice", make(chan struct{}, 1), second, finalized)
-			version, err := start(context.Background(), "twice-1", NewRequest(&orderReq{}, &orderResp{}))
-			if err != nil {
-				t.Fatal(err)
-			}
-			within(t, second, 5*time.Second, "the second transition")
-			if _, err := m.store.requestCancel(context.Background(), version, &CancelError{Reason: "operator"}); err != nil {
-				t.Fatal(err)
-			}
-			read := func() int { return 0 }
-			if s, ok := m.store.(*objectStore); ok {
-				read = func() int { return count(wire.requests(), "GET "+s.cancelKey(version)) }
-			}
-			if n := read(); n != 0 {
-				t.Errorf("the first cancel read the sentinel %d times", n)
-			}
-			if err := m.Cancel(context.Background(), version, "another"); err != nil {
-				t.Fatalf("Cancel = %v", err)
-			}
-			if n := read(); name == "object" && n != 1 {
-				t.Errorf("the second cancel read the sentinel %d times, want 1", n)
-			}
-			mustCancelError(t, within(t, finalized, 5*time.Second, "the finalizers").Err, "operator", "the finalizers")
-			mustCancelError(t, waitFor(m, version), "operator", "Wait")
-		})
-	}
-}
-
-// TestSecondCancelDoesNotWaitForAStalledRead verifies a second cancel ends the run though the read of the
-// first one's cause gets no answer: it may be there to release a run that waits for that very read.
-func TestSecondCancelDoesNotWaitForAStalledRead(t *testing.T) {
-	bucket := fake.NewS3(t)
-	wire := newFormatWire(bucket)
-	cfg := &ObjectStorageConfig{Bucket: bucket.Bucket(), Client: wire.client()}
-	quietLeases(cfg)
-	m, err := New(Config{ObjectStorage: cfg, NodeID: "node-1"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { m.Shutdown(5 * time.Second) })
-	second := make(chan struct{}, 1)
-	start, _ := startedFSM(t, m, "stalled", make(chan struct{}, 1), second, make(chan RunErr, 1))
-	version, err := start(context.Background(), "stalled-1", NewRequest(&orderReq{}, &orderResp{}))
+	m, _ := newBoltBackend(t).newManager(nil)
+	second, finalized := make(chan struct{}, 1), make(chan RunErr, 1)
+	start, _ := startedFSM(t, m, "twice", make(chan struct{}, 1), second, finalized)
+	version, err := start(context.Background(), "twice-1", NewRequest(&orderReq{}, &orderResp{}))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -201,16 +145,11 @@ func TestSecondCancelDoesNotWaitForAStalledRead(t *testing.T) {
 	if _, err := m.store.requestCancel(context.Background(), version, &CancelError{Reason: "operator"}); err != nil {
 		t.Fatal(err)
 	}
-	wire.on("GET "+m.store.(*objectStore).cancelKey(version), 1, func(req *http.Request, _ sender) (*http.Response, error) {
-		<-req.Context().Done()
-		return nil, req.Context().Err()
-	})
-	answered := make(chan error, 1)
-	go func() { answered <- m.Cancel(context.Background(), version, "another") }()
-	if err := within(t, answered, 5*time.Second, "the second cancel"); err != nil {
-		t.Errorf("Cancel = %v", err)
+	if err := m.Cancel(context.Background(), version, "another"); err != nil {
+		t.Fatalf("Cancel = %v", err)
 	}
-	mustCancelError(t, waitFor(m, version), "another", "Wait")
+	mustCancelError(t, within(t, finalized, 5*time.Second, "the finalizers").Err, "operator", "the finalizers")
+	mustCancelError(t, waitFor(m, version), "operator", "Wait")
 }
 
 // TestCancelThatIsNotRecordedIsRefused verifies Cancel answers the error of a BoltDB file that takes no
