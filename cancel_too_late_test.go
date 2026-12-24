@@ -276,7 +276,10 @@ func TestCancelWhileTheStartIsRecorded(t *testing.T) {
 				}
 				mustCancelError(t, waitFor(m, version), "operator", "Wait")
 				if b.name == "bolt" && !takenOver {
-					stop() // returns once the dispatch has
+					eventually(t, 5*time.Second, func() bool {
+						_, executing := m.executing(version)
+						return !executing
+					}, "the dispatch to return")
 					if len(first) != 0 || len(finalized) != 0 {
 						t.Errorf("a run settled before it started ran %d transitions and %d finalizers", len(first), len(finalized))
 					}
