@@ -30,8 +30,9 @@ func (s *objectStore) cancelPrefix() string {
 	return s.key("cancel") + "/"
 }
 
-// cancelReadTimeout bounds one read of a recorded cancel, for a caller that reads it again.
-const cancelReadTimeout = time.Second
+// cancelReadTimeout bounds one read of a recorded cancel. Whoever sends it sends it again, so one that is
+// never answered holds nobody up for longer.
+const cancelReadTimeout = 2 * time.Second
 
 // requestCancel records a cancel durably, broadcasts it, and returns the one that stands. The sentinel is
 // write-once, so of several cancels of a run the first one's reason stands, and every use of a reason, here
@@ -67,9 +68,7 @@ func (s *objectStore) requestCancel(ctx context.Context, version ulid.ULID, caus
 				return nil
 			}
 		}
-		readCtx, cancel := context.WithTimeout(ctx, cancelReadTimeout)
-		defer cancel()
-		if standing, unread = s.readCancel(readCtx, version); unread != nil {
+		if standing, unread = s.readCancel(ctx, version); unread != nil {
 			// Gone, it went with a run that finished meanwhile, which recording it again finds out.
 			recorded = !errors.Is(unread, ErrFsmNotFound)
 			return errCancelUnread
@@ -99,6 +98,8 @@ func (s *objectStore) recordCancel(ctx context.Context, version ulid.ULID, reaso
 
 // readCancel reads the run's cancel sentinel, ErrFsmNotFound if it has none.
 func (s *objectStore) readCancel(ctx context.Context, version ulid.ULID) (*CancelError, error) {
+	ctx, cancel := context.WithTimeout(ctx, cancelReadTimeout)
+	defer cancel()
 	body, _, err := s.getObject(ctx, s.cancelKey(version))
 	if err != nil {
 		return nil, err
@@ -143,7 +144,7 @@ func (s *objectStore) pendingCancellations(ctx context.Context) (map[fenceable]e
 	return cancels, nil
 }
 
-// recordedCancel reads the run's own sentinel, whichever lease the run is on: a run on its first one can have
+// recordedCancel reads the run's own sentinel, whichever lease the run is on: one on its first can have
 // waited unowned, or for its delay, while it was canceled.
 func (s *objectStore) recordedCancel(ctx context.Context, run Run) (*CancelError, error) {
 	recorded, err := s.readCancel(ctx, run.StartVersion)

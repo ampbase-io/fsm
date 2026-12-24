@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"log/slog"
 	"strings"
-	"sync"
 	"time"
 
 	fsmv1 "github.com/ampbase-io/fsm/gen/fsm/v1"
@@ -807,7 +806,6 @@ func (m *Manager) start[R, W any](f *fsm) func(ctx context.Context, id string, r
 			transitions:  transitions,
 			signals:      f.signals,
 			admitted:     m.takesSlot(&startOpt),
-			immediate:    startsAtOnce(&startOpt) && !m.takesSlot(&startOpt),
 		})
 
 		return runVersion, nil
@@ -892,10 +890,6 @@ type runInstance struct {
 
 	// admitted is whether the run executes in a slot of its queue (admissionControlled).
 	admitted bool
-
-	// immediate is whether the Start that made the run dispatches it with nothing to wait for, and returns
-	// its version only once it is registered. No other dispatch can say that nobody canceled the run before.
-	immediate bool
 }
 
 func run(ctx context.Context, request AnyRequest, m *Manager, r runner, ri *runInstance) {
@@ -953,10 +947,7 @@ func run(ctx context.Context, request AnyRequest, m *Manager, r runner, ri *runI
 	logger := m.logger.With(runAttr(run))
 
 	began := false // set by runFn, which has returned by the time Run has
-	reachable := make(chan struct{})
-	cancelable := sync.OnceFunc(func() { close(reachable) })
 	runFn := func() {
-		defer cancelable()
 		if !m.beginExecution(run) {
 			logger.WarnContext(ctx, "run lease lost before dispatch")
 			return
@@ -988,7 +979,6 @@ func run(ctx context.Context, request AnyRequest, m *Manager, r runner, ri *runI
 			cleanup()
 			return
 		}
-		cancelable()
 		defer m.deregister(runVersion)
 		defer cleanup()
 		if closed(m.done) {
@@ -1011,9 +1001,7 @@ func run(ctx context.Context, request AnyRequest, m *Manager, r runner, ri *runI
 			stop(err)
 			return
 		}
-		if !ri.immediate {
-			m.applyRecordedCancel(ctx, request, ri.transitions)
-		}
+		m.applyRecordedCancel(ctx, request, ri.transitions)
 
 		logger.InfoContext(ctx, "starting fsm")
 
@@ -1076,10 +1064,7 @@ func run(ctx context.Context, request AnyRequest, m *Manager, r runner, ri *runI
 	}()
 
 	<-ack
-	if ri.immediate {
-		// Start's caller is told the version next, and a cancel it sends has to find the run here.
-		<-reachable
-	}
+	return
 }
 
 // beginRun settles whether the run may execute on this node and records that it has. A
@@ -1122,9 +1107,13 @@ type cancelReader interface {
 var errCancelUnread = errors.New("recorded cancel unread")
 
 // applyRecordedCancel halts a run that was canceled before this execution, so that it goes straight to
-// its finisher. A run with no transition left is past canceling, and is not asked about. Storage that
-// fails has not said there is no cancel: it is asked until it answers, or ctx ends. That is a cancel that
-// reached this execution meanwhile, or a stop, which the first transition then finds.
+// its finisher. A run with no transition left is past canceling, and is not asked about. No other dispatch
+// may do without the read, that of a run started at once included: a start of the same id elsewhere, or a
+// listing, can name the run before the node that made it has registered it. The read follows the
+// registration, so a cancel sent here is read or finds the run there.
+//
+// Storage that fails has not said there is no cancel: it is asked until it answers, or ctx ends. That is a
+// cancel that reached this execution meanwhile, or a stop, which the first transition then finds.
 func (m *Manager) applyRecordedCancel(ctx context.Context, request AnyRequest, left *immutable.List[*transition]) {
 	reader, ok := m.store.(cancelReader)
 	if !ok || left.Len() == 0 || left.Get(0).finishes || request.Run().fsmErr.Err != nil {

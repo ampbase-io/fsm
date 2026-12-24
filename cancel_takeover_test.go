@@ -93,9 +93,6 @@ func TestTakeoverAppliesTheCancel(t *testing.T) {
 				stop()
 			}
 			read := "GET " + owner.store.(*faultyObject).cancelKey(version)
-			if n := count(wire.requests(), read); n != 0 {
-				t.Errorf("a fresh start read the cancel %d times", n)
-			}
 
 			taker, wire, _ := node("node-3")
 			for n := range tc.fails {

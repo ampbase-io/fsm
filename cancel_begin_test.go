@@ -22,22 +22,18 @@ import (
 func TestCancelBeforeTheRunBegins(t *testing.T) {
 	for name, tc := range map[string]struct {
 		opts      func(blocker ulid.ULID) []StartOptionsFn
-		immediate bool // nobody can cancel it before it begins
+		atOnce    bool // it is canceled before its own node knows that it started it
 		elsewhere bool // another node executes it
-		reads     int
 	}{
-		"started at once":           {immediate: true, opts: func(ulid.ULID) []StartOptionsFn { return nil }},
-		"queued":                    {reads: 1, opts: func(ulid.ULID) []StartOptionsFn { return []StartOptionsFn{WithQueue("jobs")} }},
-		"queued, claimed by a peer": {reads: 1, elsewhere: true, opts: func(ulid.ULID) []StartOptionsFn { return []StartOptionsFn{WithQueue("jobs")} }},
-		"delayed": {reads: 1, opts: func(ulid.ULID) []StartOptionsFn {
+		"started at once":           {atOnce: true, opts: func(ulid.ULID) []StartOptionsFn { return nil }},
+		"queued":                    {opts: func(ulid.ULID) []StartOptionsFn { return []StartOptionsFn{WithQueue("jobs")} }},
+		"queued, claimed by a peer": {elsewhere: true, opts: func(ulid.ULID) []StartOptionsFn { return []StartOptionsFn{WithQueue("jobs")} }},
+		"delayed": {opts: func(ulid.ULID) []StartOptionsFn {
 			return []StartOptionsFn{WithDelayedStart(time.Now().Add(time.Second))}
 		}},
-		"after another run": {reads: 1, opts: func(after ulid.ULID) []StartOptionsFn { return []StartOptionsFn{WithRunAfter(after)} }},
+		"after another run": {opts: func(after ulid.ULID) []StartOptionsFn { return []StartOptionsFn{WithRunAfter(after)} }},
 	} {
 		for _, cancel := range []bool{false, true} {
-			if cancel && tc.immediate {
-				continue
-			}
 			t.Run(name+map[bool]string{false: ", not canceled", true: ", canceled"}[cancel], func(t *testing.T) {
 				t.Parallel()
 				b, wire := wiredBackend(t)
@@ -65,6 +61,23 @@ func TestCancelBeforeTheRunBegins(t *testing.T) {
 				node, stop := b.newManager(queues)
 				t.Cleanup(stop)
 				executing := wire()
+				cancelIt := func(version ulid.ULID) {
+					canceler, stopCanceler := b.newManager(nil)
+					t.Cleanup(stopCanceler)
+					loseRegistration(canceler.store.(*objectStore))
+					if err := canceler.Cancel(context.Background(), version, "operator"); err != nil {
+						t.Errorf("Cancel = %v", err)
+					}
+				}
+				store := node.store.(*objectStore)
+				if tc.atOnce && cancel {
+					started := 0
+					node.store = &namedEarly{objectStore: store, committed: func(version ulid.ULID) {
+						if started++; started == 2 { // after the blocker
+							cancelIt(version)
+						}
+					}}
+				}
 				start, _ := build(node)
 				begin := func(id string, opts ...StartOptionsFn) ulid.ULID {
 					version, err := start(context.Background(), id, NewRequest(&orderReq{}, &orderResp{}), opts...)
@@ -79,13 +92,8 @@ func TestCancelBeforeTheRunBegins(t *testing.T) {
 					eventually(t, 5*time.Second, func() bool { _, ok := node.executing(blocker); return ok }, "the blocker")
 				}
 				version := begin("target", tc.opts(blocker)...)
-				if cancel {
-					canceler, stopCanceler := b.newManager(nil)
-					t.Cleanup(stopCanceler)
-					loseRegistration(canceler.store.(*objectStore))
-					if err := canceler.Cancel(context.Background(), version, "operator"); err != nil {
-						t.Fatalf("Cancel = %v", err)
-					}
+				if cancel && !tc.atOnce {
+					cancelIt(version)
 				}
 				close(release)
 				waiter := node
@@ -108,8 +116,8 @@ func TestCancelBeforeTheRunBegins(t *testing.T) {
 				if got, want := ran.Load() == 0, cancel; got != want {
 					t.Errorf("the handler ran %d times, canceled: %v", ran.Load(), cancel)
 				}
-				if n := count(executing.requests(), "GET "+waiter.store.(*objectStore).cancelKey(version)); n != tc.reads {
-					t.Errorf("the cancel was read %d times, want %d", n, tc.reads)
+				if n := count(executing.requests(), "GET "+store.cancelKey(version)); n != 1 {
+					t.Errorf("the cancel was read %d times, want once", n)
 				}
 			})
 		}
@@ -129,32 +137,50 @@ func wiredBackend(t *testing.T) (*backend, func() *formatWire) {
 	return b, func() *formatWire { return wire }
 }
 
-// TestStartAnswersOnceItsRunIsReachable verifies a run started at once is registered by the time its caller
-// learns the version, so that a cancel sent then ends it: no read of a recorded cancel covers that run.
-func TestStartAnswersOnceItsRunIsReachable(t *testing.T) {
-	runBackends(t, func(t *testing.T, b *backend) {
-		m, stop := b.newManager(nil)
-		t.Cleanup(stop)
-		release := make(chan struct{})
-		t.Cleanup(func() { close(release) })
-		start, _, err := m.Register[orderReq, orderResp]("reachable").
-			Start("work", func(context.Context, *Request[orderReq, orderResp]) (*Response[orderResp], error) {
-				<-release
-				return nil, nil
-			}).End("done").Build(context.Background())
-		if err != nil {
-			t.Fatal(err)
-		}
-		for i := range 50 {
-			version, err := start(context.Background(), ulid.Make().String(), NewRequest(&orderReq{}, &orderResp{}))
-			if err != nil {
-				t.Fatal(err)
-			}
-			if _, ok := m.executing(version); !ok {
-				t.Fatalf("start %d answered before its run could be canceled", i)
-			}
-		}
-	})
+// TestStalledReadOfTheCancelIsSentAgain verifies a run nobody canceled goes on though the read that asks is
+// never answered.
+func TestStalledReadOfTheCancelIsSentAgain(t *testing.T) {
+	b, wire := wiredBackend(t)
+	m, stop := b.newManager(nil)
+	t.Cleanup(stop)
+	start, _, err := m.Register[orderReq, orderResp]("stalled").
+		Start("work", noOp[orderReq, orderResp]).End("done").Build(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	version, err := start(context.Background(), "order-1", NewRequest(&orderReq{}, &orderResp{}), WithDelayedStart(time.Now().Add(500*time.Millisecond)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	neverAnswer(wire(), "GET "+m.store.(*objectStore).cancelKey(version), 1)
+	if err := waitFor(m, version); err != nil {
+		t.Errorf("Wait = %v", err)
+	}
+}
+
+// neverAnswer leaves the first sends of a request unanswered.
+func neverAnswer(wire *formatWire, name string, sends int) {
+	for n := range sends {
+		wire.on(name, n+1, func(req *http.Request, _ sender) (*http.Response, error) {
+			<-req.Context().Done()
+			return nil, req.Context().Err()
+		})
+	}
+}
+
+// namedEarly is a store that has something happen between the commit of a run's START and the answer to it,
+// when other nodes can already learn the run's version.
+type namedEarly struct {
+	*objectStore
+	committed func(ulid.ULID)
+}
+
+func (s *namedEarly) Start(ctx context.Context, run Run, event *fsmv1.StateEvent, start *startRecord) (ulid.ULID, error) {
+	version, err := s.objectStore.Start(ctx, run, event, start)
+	if err == nil {
+		s.committed(run.StartVersion)
+	}
+	return version, err
 }
 
 // TestFirstReasonStands verifies the first cancel's reason is the only one used, wherever a second cancel for
@@ -239,21 +265,12 @@ func TestFirstReasonStands(t *testing.T) {
 		}
 	})
 
-	// The first read of the recorded reason gets no answer.
-	stall := func(t *testing.T, wire *formatWire, m *Manager, version ulid.ULID, reads int) {
-		for n := range reads {
-			wire.on("GET "+m.store.(*objectStore).cancelKey(version), n+1, func(req *http.Request, _ sender) (*http.Response, error) {
-				<-req.Context().Done()
-				return nil, req.Context().Err()
-			})
-		}
-	}
 	t.Run("a stalled read of it is sent again", func(t *testing.T) {
 		b, wire := wiredBackend(t)
 		version := recorded(t, b)
 		m, stop := b.newManager(nil)
 		t.Cleanup(stop)
-		stall(t, wire(), m, version, 1)
+		neverAnswer(wire(), "GET "+m.store.(*objectStore).cancelKey(version), 1)
 		if err := m.Cancel(context.Background(), version, "second"); err != nil {
 			t.Fatalf("Cancel = %v", err)
 		}
@@ -282,7 +299,7 @@ func TestFirstReasonStands(t *testing.T) {
 		version := recorded(t, b)
 		m, stop := b.newManager(nil)
 		t.Cleanup(stop)
-		stall(t, wire(), m, version, 100)
+		neverAnswer(wire(), "GET "+m.store.(*objectStore).cancelKey(version), 100)
 		ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
 		defer cancel()
 		err := m.Cancel(ctx, version, "second")

@@ -34,11 +34,6 @@ func admissionControlled(opts *startOptions) bool {
 	return queueGated(opts.queue, !opts.until.IsZero(), opts.runAfter.Compare(ulid.ULID{}) != 0)
 }
 
-// startsAtOnce reports whether a run to be started has neither a time nor another run to wait for.
-func startsAtOnce(opts *startOptions) bool {
-	return opts.until.IsZero() && opts.runAfter.Compare(ulid.ULID{}) == 0
-}
-
 // takesSlot reports whether a run executes in a slot of its queue. On BoltDB one of a queue this process has
 // not configured executes without (runnerFromOpts).
 func (m *Manager) takesSlot(opts *startOptions) bool {
