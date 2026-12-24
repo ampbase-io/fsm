@@ -439,8 +439,8 @@ type Attributable interface {
 func newTransition[R, W any](name string, transitionFn func(context.Context, *Request[R, W]) (*Response[W], error), cfg TransitionConfig[R, W]) *transition {
 	// Wrap the strongly-typed implementation so we can apply interceptors.
 	untyped := TransitionFunc(func(ctx context.Context, request AnyRequest) (AnyResponse, error) {
-		if ctx.Err() != nil {
-			return nil, ctx.Err()
+		if err := endOf(ctx); err != nil {
+			return nil, err
 		}
 		typed, ok := request.(*Request[R, W])
 		if !ok {

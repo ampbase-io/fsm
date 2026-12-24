@@ -456,6 +456,174 @@ func TestReturnedContextEndsForItsOwnReason(t *testing.T) {
 	}
 }
 
+// TestNoStepBeginsAfterTheEnd: once the run or the context an initializer returned has ended, whoever learns it
+// first, no handler begins, no predicate is asked and no attempt is made again, under the step's context or one
+// that an interceptor derived from it, before that end or after. Err says how it ended wherever it is asked.
+func TestNoStepBeginsAfterTheEnd(t *testing.T) {
+	oneP(t)
+	reason := errors.New("its own reason")
+	// Each makes the context a step runs under and what ends it, which returns once that is so for all to see.
+	ends := map[string]struct {
+		make func() (ctx context.Context, end func())
+		err  error
+	}{
+		"the run's cancel": {err: context.Canceled, make: func() (context.Context, func()) {
+			return canceledRun(context.Background())
+		}},
+		"the returned context's cancel": {err: context.Canceled, make: func() (context.Context, func()) {
+			returned, end := context.WithCancelCause(context.Background())
+			return rejoin(context.Background(), returned), func() { end(reason) }
+		}},
+		"its deadline": {err: context.DeadlineExceeded, make: func() (context.Context, func()) {
+			returned, stop := context.WithTimeout(context.Background(), 100*time.Microsecond)
+			return rejoin(context.Background(), returned), func() { <-returned.Done(); stop() }
+		}},
+		"an end before its deadline": {err: context.Canceled, make: func() (context.Context, func()) {
+			returned, end := context.WithCancel(context.Background())
+			return rejoin(context.Background(), earlyContext{returned}), end
+		}},
+		"the end of an earlier initializer's": {err: context.Canceled, make: func() (context.Context, func()) {
+			returned, end := context.WithCancel(context.Background())
+			second, stop := context.WithCancel(rejoin(context.Background(), returned))
+			t.Cleanup(stop)
+			return rejoin(context.Background(), second), end
+		}},
+	}
+	type derive func(context.Context) (context.Context, context.CancelFunc)
+	cancelable := derive(context.WithCancel)
+	itself := derive(func(ctx context.Context) (context.Context, context.CancelFunc) { return ctx, func() {} })
+
+	began := 0
+	begins := func(context.Context, *Request[orderReq, orderResp]) (*Response[orderResp], error) {
+		began++
+		return nil, nil
+	}
+	steps := map[string]TransitionFunc{
+		"a handler": newTransition("work", begins, TransitionConfig[orderReq, orderResp]{}).impl,
+		"a predicate": repeater(func(context.Context, *Request[orderReq, orderResp]) (Repeat, error) {
+			began++
+			return RepeatDone(), nil
+		})(nil),
+	}
+	m, _ := newBoltBackend(t).newManager(nil)
+	req := NewRequest(&orderReq{}, &orderResp{})
+	req.withLogger(slog.New(slog.DiscardHandler))
+
+	const times = 50
+	for how, tc := range ends {
+		for when, d := range map[string]struct{ before, after derive }{
+			"itself":         {itself, itself},
+			"derived before": {cancelable, itself},
+			"derived after":  {itself, cancelable},
+		} {
+			for what, step := range steps {
+				began = 0
+				wrong := 0
+				for range times {
+					ctx, end := tc.make()
+					ctx, stopBefore := d.before(ctx)
+					end()
+					ctx, stopAfter := d.after(ctx)
+					if _, err := step(ctx, req); err != tc.err {
+						wrong++
+					}
+					stopAfter()
+					stopBefore()
+				}
+				if began != 0 || wrong != 0 {
+					t.Errorf("%s, %s: %s began %d of %d times, and %d answers were not %v", how, when, what, began, times, wrong, tc.err)
+				}
+			}
+		}
+
+		var appended noAppends
+		tries := 0
+		for range times {
+			ctx, end := tc.make()
+			_, _ = retry(m.tracer, m.instruments, &appended)(func(context.Context, AnyRequest) (AnyResponse, error) {
+				tries++
+				end()
+				return nil, errors.New("cut short")
+			})(ctx, req)
+		}
+		if tries != times || appended != 0 {
+			t.Errorf("%s: %d attempts of %d, %d errors recorded", how, tries, times, appended)
+		}
+	}
+}
+
+// TestNoStepBeginsWhileTheEndIsTold: a context that has ended tells those derived from it one after another. A
+// step under one that is yet to be told does not begin. This needs more than one processor.
+func TestNoStepBeginsWhileTheEndIsTold(t *testing.T) {
+	began := 0
+	step := newTransition("work", func(context.Context, *Request[orderReq, orderResp]) (*Response[orderResp], error) {
+		began++
+		return nil, nil
+	}, TransitionConfig[orderReq, orderResp]{}).impl
+	req := NewRequest(&orderReq{}, &orderResp{})
+	const times = 1500
+	for range times {
+		returned, stop := context.WithTimeout(context.Background(), 200*time.Microsecond)
+		ctx := rejoin(context.Background(), returned)
+		var derived []context.Context
+		for range 100 {
+			child, stop := context.WithCancel(ctx)
+			defer stop()
+			derived = append(derived, child)
+		}
+		<-returned.Done()
+		_, _ = step(derived[0], req)
+		stop()
+	}
+	if began != 0 {
+		t.Errorf("the handler began %d of %d times after the deadline", began, times)
+	}
+}
+
+// TestStuckReturnedContext: a handler gets to wait for its run's end though the context an initializer returned
+// answers nothing, nobody asks that once the run has ended, and the finalizers begin without it.
+func TestStuckReturnedContext(t *testing.T) {
+	var stuck atomic.Bool
+	release := make(chan struct{})
+	t.Cleanup(func() { close(release) })
+	ctx, cancel := canceledRun(stuckContext{Context: context.Background(), stuck: &stuck, release: release})
+	stuck.Store(true)
+	heard := make(chan struct{})
+	go func() {
+		<-ctx.Done()
+		close(heard)
+	}()
+	time.Sleep(20 * time.Millisecond) // for Done to be asked before the end
+	finalizers, stop := finalizerContext(ctx, context.Background())
+	defer stop()
+	asked := make(chan error, 1)
+	go func() { asked <- endOf(finalizers) }() // the run's own cancel has yet to come
+	if err := within(t, asked, 5*time.Second, "a finalizer to begin"); err != nil {
+		t.Errorf("a finalizer's context has ended with %v", err)
+	}
+	cancel()
+	within(t, heard, 5*time.Second, "the run's end")
+	go func() { asked <- ctx.Err() }()
+	if err := within(t, asked, 5*time.Second, "Err once the run has ended"); err == nil {
+		t.Error("Err is nil once the run has ended")
+	}
+}
+
+// TestWaitersHearAMomentLater: what is waiting already when the returned context ends hears of it with nobody
+// asking, and how it ended.
+func TestWaitersHearAMomentLater(t *testing.T) {
+	for range 100 {
+		returned, stop := context.WithTimeout(context.Background(), 100*time.Microsecond)
+		child, stopChild := context.WithCancel(rejoin(context.Background(), returned))
+		within(t, child.Done(), time.Second, "the deadline")
+		if child.Err() != context.DeadlineExceeded {
+			t.Fatalf("a derived context ended with %v", child.Err())
+		}
+		stopChild()
+		stop()
+	}
+}
+
 // TestEndedRunHoldsNoReturnedContext: an initializer may return a context that outlives every run.
 func TestEndedRunHoldsNoReturnedContext(t *testing.T) {
 	released := make(chan string, 1)

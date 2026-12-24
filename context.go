@@ -56,25 +56,44 @@ var ending, _ = context.WithCancel(context.Background())
 // Value answers from Context only what the context package asks to find what a context ends with: context.Cause
 // does, and so does a context derived from this one, to end in the same call.
 func (c joined) Value(key any) any {
-	if ending.Value(key) != nil {
+	switch {
+	case key == followKey{}:
+		return nil // the end of the context whose values these are is not this one's
+	case ending.Value(key) != nil:
 		return c.Context.Value(key)
 	}
 	return c.values.Value(key)
 }
 
-// returnedContext is what an initializer returned, as the run goes on with it (rejoin).
+// returnedContext is what an initializer returned, as the run goes on with it (rejoin). Err and endOf have it
+// follow the returned one first. Done does not: the returned one may be of a type that answers late, and a
+// handler has to get to wait for its run's end.
 type returnedContext struct {
 	joined
 	follow func() // ends it if the returned context has ended
 }
 
-// Err follows first, so a step is not begun under a context that the initializer's own code has ended.
 func (c returnedContext) Err() error {
-	if err := c.Context.Err(); err != nil {
-		return err
-	}
 	c.follow()
 	return c.Context.Err()
+}
+
+func (c returnedContext) Value(key any) any {
+	if key == (followKey{}) {
+		c.follow()
+	}
+	return c.joined.Value(key)
+}
+
+// followKey is the key that endOf asks for. It has no value.
+type followKey struct{}
+
+// endOf is ctx.Err for whoever is about to begin something under ctx. A context that an interceptor derived from
+// a step's hears of the end of what an initializer returned a moment later; this has the step's follow first,
+// which ends those derived from it too.
+func endOf(ctx context.Context) error {
+	ctx.Value(followKey{})
+	return ctx.Err()
 }
 
 // endedWith is why a run's step ends once returned has. That may be since own did, whose cause it may not have,
@@ -86,14 +105,18 @@ func endedWith(own, returned context.Context) error {
 	return context.Cause(returned)
 }
 
+// timerSkew bounds the wait for a timer that is due, should the clock have been set in between.
+const timerSkew = time.Second
+
 // rejoin is the context an initializer returned, as the run goes on with it: with its values, deadline
 // and cancellation, and with the run's own end, retries, restart and span, though it may not derive from
 // the run's context own. A run whose context does not end with it could be neither canceled nor stopped.
 // A span the initializer started stays.
 //
 // It is a child of own and follows the returned context, and not the other way round: a cancel or a stop of the
-// run has ended it by the time that returns, and no step is begun, repeated or tried again under it. It hears a
-// moment later of an end of the returned context's own, unless asked for Err. It holds nothing once own has ended.
+// run has ended it, and all derived from it, by the time that returns. An end of the returned context's own is
+// known to whoever asks this one for Err, or endOf. Who waits on Done, or asks a derived context, hears of it a
+// moment later. It holds nothing once own has ended.
 func rejoin(own, returned context.Context) context.Context {
 	ends, cancel := context.WithCancelCause(own)
 	stopTimer := func() {}
@@ -101,12 +124,29 @@ func rejoin(own, returned context.Context) context.Context {
 	if timed {
 		ends, stopTimer = context.WithDeadline(ends, deadline)
 	}
+	// Once told returns, ends has told all that is derived from it: Cause waits for a cancel under way.
+	told := func() { _ = context.Cause(ends) }
 	follow := func() {
-		err := returned.Err()
-		if err == nil || (timed && errors.Is(err, context.DeadlineExceeded) && time.Until(deadline) <= 0) {
-			return // the deadline is this one's too, and ends it as one
+		if ends.Err() != nil {
+			told()
+			return
+		}
+		err := endOf(returned)
+		if err == nil {
+			return
+		}
+		if timed && errors.Is(err, context.DeadlineExceeded) && time.Until(deadline) <= 0 {
+			// The deadline is this one's too, and its timer is due, which ends it as a deadline does. Of two
+			// timers for one instant either may be first.
+			select {
+			case <-ends.Done():
+				told()
+				return
+			case <-time.After(timerSkew):
+			}
 		}
 		cancel(endedWith(own, returned))
+		told() // another may have been first
 	}
 	follow() // it may have ended already, and AfterFunc does not wait
 	unlink := context.AfterFunc(returned, follow)

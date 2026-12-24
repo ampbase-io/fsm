@@ -169,6 +169,11 @@ func (o initializerOption[R, W]) applyStart(cfg *TransitionConfig[R, W]) *Transi
 // a span of its own. Values a caller put in the context it was given are kept only if it derives from that.
 // Its deadline ends it with the cause context.DeadlineExceeded, also if it was given another. If it ends in
 // another way, Err is context.Canceled in a transition, whatever it was, and context.Cause says why.
+//
+// Once it has ended by itself no transition or repeat predicate begins, and Err of a transition's context says
+// so. Its Done, its cause and the contexts a handler derives from it follow a moment later. A cancel or a stop of
+// the run is known to all of them when it returns.
+//
 // A finalizer's context has the returned one's values and neither its deadline nor its cancellation.
 type Initializer[R, W any] func(context.Context, *Request[R, W]) context.Context
 
