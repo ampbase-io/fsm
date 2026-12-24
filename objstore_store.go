@@ -92,7 +92,7 @@ var (
 
 // unusableRecord tells a lock or manifest that is unusable for good from a read that failed.
 func unusableRecord(err error) bool {
-	for _, unusable := range []error{errManifestUnusable, errLockMalformed, errLockMismatch} {
+	for _, unusable := range []error{errManifestUnusable, errLockMalformed, errLockMismatch, errObjectTooLarge} {
 		if errors.Is(err, unusable) {
 			return true
 		}
@@ -105,6 +105,9 @@ func unusableRecord(err error) bool {
 // know of aborts gets an error and never a run.
 func (s *objectStore) getManifest(ctx context.Context, runVersion ulid.ULID) (*fsmv1.RunManifest, string, error) {
 	body, etag, err := s.getObject(ctx, s.manifestKey(runVersion))
+	if errors.Is(err, errObjectTooLarge) {
+		return nil, "", fmt.Errorf("%w: manifest %s: %w", errManifestUnusable, runVersion, err)
+	}
 	if err != nil {
 		return nil, "", err
 	}
@@ -1260,6 +1263,9 @@ const scanFanout = 8
 // overdue, and a lock whose manifest is terminal is deleted. Queries use readLocks, which deletes nothing and
 // skips nothing it could not read.
 func (s *objectStore) scanLocks(ctx context.Context, prefix string) ([]lockEntry, error) {
+	ctx, cancel := context.WithTimeout(ctx, s.cfg.scanTimeout())
+	defer cancel()
+
 	lockKeys, err := s.listKeys(ctx, prefix)
 	if err != nil {
 		return nil, err

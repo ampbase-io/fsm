@@ -8,6 +8,7 @@ import (
 	"io"
 	"log/slog"
 	"maps"
+	"math"
 	"net/http"
 	"net/url"
 	"os"
@@ -40,6 +41,21 @@ type ObjectStorageConfig struct {
 	// the bucket path-style. When nil, one is built from Endpoint and Region with the SDK's
 	// default credential chain and retryer.
 	Client *s3.Client
+
+	// MaxObjectBytes is the largest object body the backend reads or writes. Reads enforce the
+	// declared Content-Length before allocation and also limit the stream, because compatible
+	// storage can omit or misstate it. Default 16 MiB.
+	MaxObjectBytes int64
+
+	// MaxListKeys and MaxListPages bound one logical prefix listing. A listing that still has more
+	// after either limit fails instead of returning a partial answer. Raise both for prefixes that
+	// legitimately contain more records or whose storage returns unusually small pages.
+	MaxListKeys  int // Default 1000
+	MaxListPages int // Default 16
+
+	// ScanTimeout bounds one periodic resource-lock scan or one archive-record pass, including its
+	// listing and record reads. It does not shorten caller-driven discovery queries. Default 5s.
+	ScanTimeout time.Duration
 
 	// LeaseTimeout is how long a node's registration stands without a renewal, after which a peer
 	// may take its runs. The node stops them itself a tenth earlier. HeartbeatPeriod is how often it
@@ -99,6 +115,52 @@ func (c *ObjectStorageConfig) prefix() string {
 		return c.Prefix
 	}
 	return "fsm/"
+}
+
+const (
+	defaultMaxObjectBytes int64 = 16 << 20
+	defaultMaxListKeys          = 1000
+	defaultMaxListPages         = 16
+)
+
+func (c *ObjectStorageConfig) maxObjectBytes() int64 {
+	if c.MaxObjectBytes > 0 && c.MaxObjectBytes < math.MaxInt64 {
+		return c.MaxObjectBytes
+	}
+	return defaultMaxObjectBytes
+}
+
+func (c *ObjectStorageConfig) maxListKeys() int {
+	if c.MaxListKeys > 0 {
+		return c.MaxListKeys
+	}
+	return defaultMaxListKeys
+}
+
+func (c *ObjectStorageConfig) maxListPages() int {
+	if c.MaxListPages > 0 {
+		return c.MaxListPages
+	}
+	return defaultMaxListPages
+}
+
+func (c *ObjectStorageConfig) scanTimeout() time.Duration {
+	return orDefault(c.ScanTimeout, 5*time.Second)
+}
+
+func (c *ObjectStorageConfig) validateResourceLimits() error {
+	switch {
+	case c.MaxObjectBytes < 0:
+		return errors.New("object storage MaxObjectBytes cannot be negative")
+	case c.MaxObjectBytes == math.MaxInt64:
+		return errors.New("object storage MaxObjectBytes must leave room for an overflow byte")
+	case c.MaxListKeys < 0:
+		return errors.New("object storage MaxListKeys cannot be negative")
+	case c.MaxListPages < 0:
+		return errors.New("object storage MaxListPages cannot be negative")
+	default:
+		return nil
+	}
 }
 
 // orDefault returns d when set (positive), def otherwise.
@@ -239,6 +301,9 @@ func newObjectStore(ctx context.Context, logger *slog.Logger, instruments *instr
 
 	if cfg.Bucket == "" {
 		return nil, errors.New("object storage bucket is required")
+	}
+	if err := cfg.validateResourceLimits(); err != nil {
+		return nil, err
 	}
 	if nodeID == "" {
 		host, _ := os.Hostname()
@@ -494,6 +559,9 @@ func (s *objectStore) waitBackoff(ctx context.Context) backoff.BackOff {
 // on 409 Conflict, which S3 returns when concurrent conditional writes race on a key. It returns
 // the object's new ETag, or the raw PutObject error; callers map a 412 to their own sentinel.
 func (s *objectStore) putConditional(ctx context.Context, key string, body []byte, set func(*s3.PutObjectInput)) (string, error) {
+	if int64(len(body)) > s.cfg.maxObjectBytes() {
+		return "", fmt.Errorf("put object %s: %w: body is %d bytes, limit is %d", key, errObjectTooLarge, len(body), s.cfg.maxObjectBytes())
+	}
 	var etag string
 	op := func() error {
 		in := &s3.PutObjectInput{Bucket: &s.cfg.Bucket, Key: &key, Body: bytes.NewReader(body)}
@@ -622,6 +690,11 @@ func (s *objectStore) deletePrefix(ctx context.Context, prefix string) error {
 	return nil
 }
 
+var (
+	errObjectTooLarge  = errors.New("object exceeds configured size limit")
+	errListingTooLarge = errors.New("object listing exceeds configured limit")
+)
+
 // getObject reads an object and returns its body and ETag. The error is ErrFsmNotFound only when
 // storage says that there is no such key (isNoSuchKey).
 func (s *objectStore) getObject(ctx context.Context, key string) ([]byte, string, error) {
@@ -640,13 +713,30 @@ func (s *objectStore) getObject(ctx context.Context, key string) ([]byte, string
 	}
 	defer resp.Body.Close()
 
-	body, err := io.ReadAll(resp.Body)
+	body, err := readObjectBody(key, resp.Body, resp.ContentLength, s.cfg.maxObjectBytes())
 	if err != nil {
-		return nil, "", fmt.Errorf("read object %s: %w", key, err)
+		return nil, "", err
 	}
 
 	etag := aws.ToString(resp.ETag)
 	return body, etag, nil
+}
+
+// readObjectBody distrusts Content-Length in both directions: an oversized declaration is refused
+// before allocation, while a missing or falsely small declaration can consume only limit+1 bytes.
+func readObjectBody(key string, body io.Reader, contentLength *int64, limit int64) ([]byte, error) {
+	if contentLength != nil && *contentLength > limit {
+		return nil, fmt.Errorf("read object %s: %w: declared size is %d bytes, limit is %d", key, errObjectTooLarge, *contentLength, limit)
+	}
+
+	read, err := io.ReadAll(io.LimitReader(body, limit+1))
+	if err != nil {
+		return nil, fmt.Errorf("read object %s: %w", key, err)
+	}
+	if int64(len(read)) > limit {
+		return nil, fmt.Errorf("read object %s: %w: body exceeds %d bytes", key, errObjectTooLarge, limit)
+	}
+	return read, nil
 }
 
 // listKeys returns all object keys under the given prefix in lexicographic order.
@@ -685,13 +775,24 @@ func (s *objectStore) firstKey(ctx context.Context, prefix string) (string, erro
 // no more. Every page has to be usable (usablePage), and one that says there are more must not send
 // the listing back to where that page started. The SDK's paginator checks neither: it ends the
 // listing without an error at a page that does not say where the rest is, which passes a partial
-// listing off as a whole one, and asks for a repeated page for ever.
+// listing off as a whole one, and asks for a repeated page for ever. One logical listing is also
+// bounded by the configured key and page budgets; exhausting either is an error, never a partial
+// successful answer.
 func (s *objectStore) listPages(ctx context.Context, prefix, after string, pageSize *int32, visit func([]s3types.Object) bool) error {
-	in := &s3.ListObjectsV2Input{Bucket: &s.cfg.Bucket, Prefix: &prefix, MaxKeys: pageSize}
+	in := &s3.ListObjectsV2Input{Bucket: &s.cfg.Bucket, Prefix: &prefix}
 	if after != "" {
 		in.StartAfter = &after
 	}
-	for {
+	keyLimit, pageLimit := s.cfg.maxListKeys(), s.cfg.maxListPages()
+	listed := 0
+	for pages := 1; ; pages++ {
+		remaining := keyLimit - listed
+		maxKeys := int32(min(remaining, maxPageKeys))
+		if pageSize != nil {
+			maxKeys = min(maxKeys, *pageSize)
+		}
+		in.MaxKeys = &maxKeys
+
 		start := time.Now()
 		page, err := s.client.ListObjectsV2(ctx, in, leaderRouted)
 		s.instruments.observeStorage(ctx, "list", start, err)
@@ -701,6 +802,10 @@ func (s *objectStore) listPages(ctx context.Context, prefix, after string, pageS
 		if err := s.usablePage(page, prefix); err != nil {
 			return fmt.Errorf("list objects with prefix %s: unusable answer: %w", prefix, err)
 		}
+		if len(page.Contents) > remaining {
+			return fmt.Errorf("list objects with prefix %s: %w: response exceeds the %d-key limit", prefix, errListingTooLarge, keyLimit)
+		}
+		listed += len(page.Contents)
 		if !visit(page.Contents) || !aws.ToBool(page.IsTruncated) {
 			return nil
 		}
@@ -708,6 +813,12 @@ func (s *objectStore) listPages(ctx context.Context, prefix, after string, pageS
 		next := aws.ToString(page.NextContinuationToken)
 		if next == aws.ToString(in.ContinuationToken) {
 			return fmt.Errorf("list objects with prefix %s: unusable answer: it says there are more where it started", prefix)
+		}
+		if listed >= keyLimit {
+			return fmt.Errorf("list objects with prefix %s: %w: more than %d keys", prefix, errListingTooLarge, keyLimit)
+		}
+		if pages >= pageLimit {
+			return fmt.Errorf("list objects with prefix %s: %w: more than %d pages", prefix, errListingTooLarge, pageLimit)
 		}
 		in.ContinuationToken = &next
 	}
@@ -731,12 +842,9 @@ func (s *objectStore) appendEvent(ctx context.Context, resourceID, action string
 	return s.putIdempotent(ctx, s.eventKey(resourceID, action, runVersion, eventVersion), body)
 }
 
-// listEventFetchers bounds the concurrent object reads performed by listRunEvents.
-const listEventFetchers = 8
-
 // listRunEvents lists all events for a run in chronological order (ULID lexicographic order).
 //
-// Cost: one GET per event body (object storage has no batch GET), fetched listEventFetchers at
+// Cost: one GET per event body (object storage has no batch GET), fetched scanFanout at
 // a time — linear in run length. This is intended for audit/history views and crash
 // reconciliation only; resume must read the run manifest instead, which materializes the same
 // state in a single GET (see the "Resumability" section of the object storage RFC).
@@ -750,40 +858,19 @@ func (s *objectStore) listRunEvents(ctx context.Context, resourceID, action stri
 		return nil, err
 	}
 
-	var (
-		events   = make([]*fsmv1.StateEvent, len(keys))
-		sem      = make(chan struct{}, listEventFetchers)
-		wg       sync.WaitGroup
-		mu       sync.Mutex
-		fetchErr error
-	)
-	for i, key := range keys {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			sem <- struct{}{}
-			defer func() { <-sem }()
-
-			body, _, err := s.getObject(ctx, key)
-			if err == nil {
-				var event fsmv1.StateEvent
-				if uerr := proto.Unmarshal(body, &event); uerr != nil {
-					err = fmt.Errorf("unmarshal event %s: %w", key, uerr)
-				} else {
-					events[i] = &event
-					return
-				}
-			}
-
-			mu.Lock()
-			fetchErr = errors.Join(fetchErr, err)
-			mu.Unlock()
-		}()
-	}
-	wg.Wait()
-
-	if fetchErr != nil {
-		return nil, fetchErr
+	events, err := fanOut(keys, func(key string) (*fsmv1.StateEvent, error) {
+		body, _, err := s.getObject(ctx, key)
+		if err != nil {
+			return nil, err
+		}
+		var event fsmv1.StateEvent
+		if err := proto.Unmarshal(body, &event); err != nil {
+			return nil, fmt.Errorf("unmarshal event %s: %w", key, err)
+		}
+		return &event, nil
+	})
+	if err != nil {
+		return nil, err
 	}
 	return events, nil
 }

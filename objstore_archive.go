@@ -255,6 +255,8 @@ func (s *objectStore) archiveRun(ctx context.Context, m archiveMarker) (archiveR
 	if m.malformed != nil {
 		return archiveUnknown, m.malformed
 	}
+	ctx, cancel := context.WithTimeout(ctx, s.cfg.scanTimeout())
+	defer cancel()
 
 	manifest, etag, err := s.getManifest(ctx, m.version)
 	if aborted, ok := errors.AsType[*startAborted](err); ok {

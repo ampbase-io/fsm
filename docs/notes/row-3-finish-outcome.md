@@ -143,7 +143,7 @@ after it still run, and the repair is the one that already serves a crash at tha
 | Step | What repairs it | Until then |
 |---|---|---|
 | Lock | `acquireRunLock`, when a start meets a lock whose holder is terminal, and the lock scan behind the claim pass and `Active` (`reapTerminalLock`) | While the manifest exists nothing is blocked: a start reaps the lock and proceeds, provided its own delete works. **Once the archive loop has reaped the manifest, a start is refused** as already running until a lock scan removes the lock (below) |
-| Cancel sentinel | Only the archive loop (`reapRun`), after `ArchiveRetention` (seven days by default) | Inert, but every heartbeat sweep lists it |
+| Cancel sentinel | Only the archive loop (`reapRun`), after `ArchiveRetention` (seven days by default) | Inert and no longer probed once its terminal run is unowned |
 | History record | Only the archive loop: `ensureHistory` rebuilds it from the terminal manifest and the FINISH event before `reapRun` deletes anything. **Nothing rewrites it sooner** | `History` and `RunResult` answer from the terminal manifest. A reader of `history/` objects themselves does not see the run. If the FINISH event is gone too the record cannot be rebuilt, and `reapRun` skips the run on every pass rather than delete it |
 | Roster entry | `reclaimStaleJobs`, on any node's next admission or heartbeat of that queue once the entry is a lease timeout old | The queue runs one short of its capacity, and no `pending` event wakes a peer |
 

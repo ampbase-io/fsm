@@ -302,7 +302,7 @@ If the fence cannot be confirmed — storage unreachable, retries exhausted — 
 
 ## Distributed cancel
 
-Unchanged. The heartbeat tick remains; only what it writes changes. On every tick, and on a cancel broadcast, the owner lists `cancel/` once and intersects it with the runs it holds — an in-memory set, as now — canceling an executing run through its context and settling an owned-but-idle one directly.
+Unchanged. The heartbeat tick remains; only what it writes changes. On every tick, and on a cancel broadcast, the owner probes the canonical `cancel/<run_version>` key for each run it holds, canceling an executing run through its context and settling an owned-but-idle one directly. Unrelated keys under `cancel/` are never scanned.
 
 A cancel for a run whose owner is dead waits, as today, for the takeover: the sentinel is durable, and the new owner's first sweep finds it. A cancel for a run no node has started (`cancelPending`) claims it under the same rules as above, restricted to a `PENDING` manifest, so a cancel and an admission still cannot both win, and a run that has started is never settled past its finalizers because its owner happened to be fenced.
 

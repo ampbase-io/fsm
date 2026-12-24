@@ -165,6 +165,66 @@ func TestGetObjectNotFound(t *testing.T) {
 	}
 }
 
+func TestReadObjectBodyIsBounded(t *testing.T) {
+	const limit = int64(4)
+	declaredLarge, declaredSmall, declaredExact := int64(5), int64(1), int64(4)
+	for _, tc := range []struct {
+		name     string
+		body     string
+		declared *int64
+		tooLarge bool
+	}{
+		{name: "declared oversized", body: "ok", declared: &declaredLarge, tooLarge: true},
+		{name: "missing length", body: "12345", tooLarge: true},
+		{name: "falsely small", body: "12345", declared: &declaredSmall, tooLarge: true},
+		{name: "at limit", body: "1234", declared: &declaredExact},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body, err := readObjectBody("fsm/test", strings.NewReader(tc.body), tc.declared, limit)
+			if errors.Is(err, errObjectTooLarge) != tc.tooLarge {
+				t.Fatalf("readObjectBody error = %v, oversized = %t", err, tc.tooLarge)
+			}
+			if !tc.tooLarge && string(body) != tc.body {
+				t.Fatalf("readObjectBody = %q, want %q", body, tc.body)
+			}
+		})
+	}
+}
+
+func TestListKeysRefusesPartialResultAtLimit(t *testing.T) {
+	store, storage := newTestObjectStore(t)
+	ctx := context.Background()
+	const prefix = "fsm/list-limit/"
+	for _, key := range []string{"a", "b", "c"} {
+		if err := store.putIfAbsent(ctx, prefix+key, nil); err != nil {
+			t.Fatalf("planting %s: %v", key, err)
+		}
+	}
+
+	store.cfg.MaxListKeys = 2
+	if keys, err := store.listKeys(ctx, prefix); !errors.Is(err, errListingTooLarge) || keys != nil {
+		t.Fatalf("limited listing = %v, %v; want no partial result and errListingTooLarge", keys, err)
+	}
+
+	store.cfg.MaxListKeys = 3
+	keys, err := store.listKeys(ctx, prefix)
+	if err != nil || len(keys) != 3 {
+		t.Fatalf("listing at the configured limit = %v, %v; want all three keys", keys, err)
+	}
+
+	storage.PageSize = 1
+	store.cfg.MaxListPages = 2
+	if keys, err := store.listKeys(ctx, prefix); !errors.Is(err, errListingTooLarge) || keys != nil {
+		t.Fatalf("page-limited listing = %v, %v; want no partial result and errListingTooLarge", keys, err)
+	}
+
+	store.cfg.MaxListPages = 3
+	keys, err = store.listKeys(ctx, prefix)
+	if err != nil || len(keys) != 3 {
+		t.Fatalf("listing at the configured page limit = %v, %v; want all three keys", keys, err)
+	}
+}
+
 func TestEventRoundTrip(t *testing.T) {
 	store, s3 := newTestObjectStore(t)
 	ctx := context.Background()

@@ -137,7 +137,7 @@ The SIGNAL event is part of the run's durable event log. The current `History` A
 - **A mailbox addressed to the running transition.** Signals would be lost between transitions or read by the wrong one. Addressing the run and buffering per name is the workflow-signal model.
 - **Consume on hand-off.** Deleting a signal when it is handed to the transition loses it if the node dies before the handler acts. Consumption at COMPLETE matches the at-least-once contract transitions already have.
 - **An explicit `Ack`.** A per-signal durable write mid-transition would give at-most-once from that point. The consumer's own fenced record can dedupe on the signal ID with no library write; add `Ack` if a consumer needs it without such a record.
-- **Cancel as a reserved signal.** Cancel ends a run and a signal never does, and cancel's first-cancel-wins sentinel is the point. They share only the sweep's listing shape.
+- **Cancel as a reserved signal.** Cancel ends a run and a signal never does, and cancel's first-cancel-wins sentinel is the point. They share the durable heartbeat floor, but cancel probes canonical owned-run keys while signals list one run's bounded marker prefix.
 - **Run-level pause and resume.** A pause usually lands mid-step, where only the transition can honor it; a run-level pause would still need a signal to reach the step.
 
 ## Future work
