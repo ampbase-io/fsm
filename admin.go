@@ -262,7 +262,8 @@ func (s *adminServer) History(ctx context.Context, req *connect.Request[fsmv1.Hi
 
 // What a handler answers a client is the library's own words, or is about what the client sent. The
 // text of any other error may be storage's, which names buckets, keys and requests: it is logged here
-// and not sent. An embedding caller, who has the store's credentials, gets it from the Manager.
+// and not sent. An embedding caller, who has the store's credentials, gets it from the Manager. An error a
+// handler halted its run with is the run's outcome and is sent as it is: what it says is the handler's.
 
 // internalError answers for a failure of storage's or the library's own.
 func (s *adminServer) internalError(ctx context.Context, doing string, err error) error {
@@ -311,8 +312,12 @@ func startError(err error) error {
 	case refusedByNode(err) != nil:
 		// Refused before anything was written, so the client can send it again, to any worker.
 		return connect.NewError(connect.CodeUnavailable, refusedByNode(err))
+	case errors.Is(err, errResourceHeld):
+		return connect.NewError(connect.CodeInternal, errResourceHeld)
+	case eventRefused(err):
+		return connect.NewError(connect.CodeInvalidArgument, errors.New("the run cannot be recorded: its id or request is too large, or its text is not UTF-8"))
 	default:
-		return connect.NewError(connect.CodeInternal, errors.New("start failed, and its resource may stay locked for a while"))
+		return connect.NewError(connect.CodeInternal, errors.New("start failed"))
 	}
 }
 

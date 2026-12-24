@@ -13,6 +13,7 @@ import (
 
 	"connectrpc.com/connect"
 	"github.com/oklog/ulid/v2"
+	"go.etcd.io/bbolt"
 )
 
 // storageWords is what a client must never be told: storage's text names buckets, keys and requests.
@@ -129,6 +130,8 @@ func testRPCTellsNoStorageWords(t *testing.T, b *backend) {
 		"superseded":          {behind(ErrNodeSuperseded), withCode(answeredBy(connect.CodeUnavailable, "Start", "Cancel", "Signal"), "Wait", connect.CodeUnavailable)},
 		"already running":     {behind(&AlreadyRunningError{Version: version}), map[string]connect.Code{"Start": connect.CodeAlreadyExists, "Wait": connect.CodeUnavailable}},
 		"start unknown":       {&StartUnknownError{Version: version, Err: words}, map[string]connect.Code{"Start": connect.CodeUnknown, "Wait": connect.CodeUnavailable}},
+		"resource held":       {behind(errResourceHeld), map[string]connect.Code{"Wait": connect.CodeUnavailable}},
+		"too large":           {fmt.Errorf("%w: %w", bbolt.ErrKeyTooLarge, words), map[string]connect.Code{"Start": connect.CodeInvalidArgument, "Wait": connect.CodeUnavailable}},
 		"start aborted":       {&startAborted{record: aborted, cause: words}, answeredBy(connect.CodeAborted, "Start", "Wait")},
 	}
 	for name, failure := range failures {
@@ -145,6 +148,9 @@ func testRPCTellsNoStorageWords(t *testing.T, b *backend) {
 				t.Errorf("%s, %s: %v, want code %s", rpc, name, err, want)
 			}
 			if err != nil && strings.Contains(err.Error(), storageWords) {
+				t.Errorf("%s, %s: the client is told %q", rpc, name, err)
+			}
+			if held := strings.Contains(fmt.Sprint(err), errResourceHeld.Error()); held != (name == "resource held" && rpc == "Start") {
 				t.Errorf("%s, %s: the client is told %q", rpc, name, err)
 			}
 			if name == "nothing known" && !strings.Contains(logged.String(), storageWords) {
