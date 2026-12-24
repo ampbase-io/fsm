@@ -24,7 +24,7 @@ func (h *leaseHarness) busStore(nodeID string, bus EventBus) *objectStore {
 	store, err := newObjectStore(context.Background(), slog.Default(), testInstruments(h.t), &ObjectStorageConfig{
 		Bucket: h.s3.Bucket(),
 		Client: h.s3.Client(),
-	}, nodeID, bus, nil)
+	}, nodeID, bus, nil, defaultDrainTimeout)
 	if err != nil {
 		h.t.Fatalf("failed to create object store: %v", err)
 	}

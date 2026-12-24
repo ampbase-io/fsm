@@ -5,7 +5,7 @@ registration does to both. `README.md` says how to run it, and `controls.md` has
 
 **It is of the design of #148** (storage generation 1017): a roster entry names the registration it was added under, and
 while that stands nobody but its node may remove it. Before that an entry went stale by a heartbeat, and a run could be
-admitted a second time. The model of that is in this file's history, up to #148.
+admitted a second time. The model of that is in the commits of #140, up to `d658616`.
 
 **It extends `fsm.tla`.** Claims, releases, a claim's lost answer, fencing, lapses, crashes and registrations are
 that module's actions, used as they are, with what they do to the queue beside them. Four things are not reused:
@@ -37,6 +37,13 @@ that any length of time gives them: that the margins and the drain time add up i
 
 **The rest holds without them**, but for `no-edits`. So with a pause or a wrong clock the queue can run too many
 handlers. It does not lose its count, strand a place, or drop the entry of a node that is not dead.
+
+**Two other designs were modelled and not built.** #144, which was closed unmerged, has the model and its steps:
+
+- **B**, longer heartbeats, gives the same limit, and needs a sixth assumption: that a registered node's roster
+  heartbeats are in time.
+- **D**, an entry that stays until its run is finished, limits the runs that have begun and are not finished, and not the
+  handlers. It needs none of `clocks`, `no-pause` and `prompt`. A run that nobody can run again blocks its queue.
 
 ## What was run
 
@@ -180,5 +187,5 @@ way the code can go: a node that had crashed closed itself. The model was correc
 
 ## Keeping it in step
 
-**Compared with the Go code of #148 at `8cffcad`** (24 December 2026, storage generation 1017). `StorageGeneration` is in `fsm.tla` and covers both. The rest of *Keeping it in step* in `README.md` holds
-here too.
+**Compared with the Go code at `c7e68d13f981fdcf07f51a8abd76c86a1b361f7f`** (24 December 2026, storage generation 1017).
+`StorageGeneration` is in `fsm.tla` and covers both. The rest of *Keeping it in step* in `README.md` holds here too.

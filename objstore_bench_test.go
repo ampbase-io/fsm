@@ -111,7 +111,7 @@ func openBenchBucket(b testing.TB) (*ObjectStorageConfig, *requestCounter) {
 func newBenchStore(b testing.TB, cfg *ObjectStorageConfig, bus EventBus) *objectStore {
 	b.Helper()
 
-	store, err := newObjectStore(context.Background(), slog.New(slog.DiscardHandler), testInstruments(b), cfg, "bench", bus, nil)
+	store, err := newObjectStore(context.Background(), slog.New(slog.DiscardHandler), testInstruments(b), cfg, "bench", bus, nil, defaultDrainTimeout)
 	if err != nil {
 		b.Fatalf("failed to create object store: %v", err)
 	}
