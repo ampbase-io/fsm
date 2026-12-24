@@ -165,8 +165,11 @@ takes effect when it reaches the run. On BoltDB that is at once. On the object b
 the process that runs it, and from any other node at the owner's next heartbeat, or sooner with an
 `EventBus`. A run that finishes before then finishes with its own outcome, and one that has completed its
 last transition is past canceling, whether it goes on or is resumed after a crash. A cancel recorded
-before the run begins, or is resumed or taken over, is applied there before another transition runs. After an
-error the cancel may not have been taken: call `Cancel` again. Read the outcome from `Wait`.
+while the run waits (for a slot, a delay, another run or a node to claim it), or before a node resumes it or
+takes it over, is applied there before another transition runs. A run started with nothing to wait for begins
+at once: a cancel that another node records before `Start` has returned reaches the running handler, as one
+recorded just after does. After an error the cancel may not have been taken: call `Cancel` again. Read the
+outcome from `Wait`.
 
 **A run has one cancel, the first.** The outcome carries its cause on every node, whatever later calls give.
 On the object backend a later `Cancel` has to read that cause. While storage does not answer the read, it is

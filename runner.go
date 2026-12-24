@@ -44,6 +44,12 @@ func (m *Manager) takesSlot(opts *startOptions) bool {
 	return configured && admissionControlled(opts)
 }
 
+// startsAtOnce reports whether a run executes as soon as its START is recorded, on the node that recorded it:
+// it waits for no time, no other run and no slot, and nobody has to claim it.
+func (m *Manager) startsAtOnce(opts *startOptions) bool {
+	return opts.until.IsZero() && opts.runAfter.Compare(ulid.ULID{}) == 0 && !m.takesSlot(opts)
+}
+
 func runnerFromOpts(opts *startOptions, m *Manager) runner {
 	switch {
 	case !opts.until.IsZero():

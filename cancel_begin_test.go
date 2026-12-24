@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"net/http"
-	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -16,13 +15,14 @@ import (
 )
 
 // TestCancelBeforeTheRunBegins verifies, for each way a run comes to its first transition at its first lease
-// epoch, that a cancel accepted before then is applied and what asking for it costs. The canceling node has
-// lost its registration, so it can record the cancel and not settle the run. TestTakeoverAppliesTheCancel
-// has the later epochs.
+// epoch, that a cancel accepted while it waited is applied, and what asking for it costs. The canceling node
+// has lost its registration, so it can record the cancel and not settle the run. A run started at once has not
+// waited, and nothing is read for it. TestCancelAsTheRunIsStarted has its cancel, TestTakeoverAppliesTheCancel
+// the later epochs.
 func TestCancelBeforeTheRunBegins(t *testing.T) {
 	for name, tc := range map[string]struct {
 		opts      func(blocker ulid.ULID) []StartOptionsFn
-		atOnce    bool // it is canceled before its own node knows that it started it
+		atOnce    bool
 		elsewhere bool // another node executes it
 	}{
 		"started at once":           {atOnce: true, opts: func(ulid.ULID) []StartOptionsFn { return nil }},
@@ -34,6 +34,9 @@ func TestCancelBeforeTheRunBegins(t *testing.T) {
 		"after another run": {opts: func(after ulid.ULID) []StartOptionsFn { return []StartOptionsFn{WithRunAfter(after)} }},
 	} {
 		for _, cancel := range []bool{false, true} {
+			if cancel && tc.atOnce {
+				continue
+			}
 			t.Run(name+map[bool]string{false: ", not canceled", true: ", canceled"}[cancel], func(t *testing.T) {
 				t.Parallel()
 				b, wire := wiredBackend(t)
@@ -70,14 +73,6 @@ func TestCancelBeforeTheRunBegins(t *testing.T) {
 					}
 				}
 				store := node.store.(*objectStore)
-				if tc.atOnce && cancel {
-					started := 0
-					node.store = &namedEarly{objectStore: store, committed: func(version ulid.ULID) {
-						if started++; started == 2 { // after the blocker
-							cancelIt(version)
-						}
-					}}
-				}
 				start, _ := build(node)
 				begin := func(id string, opts ...StartOptionsFn) ulid.ULID {
 					version, err := start(context.Background(), id, NewRequest(&orderReq{}, &orderResp{}), opts...)
@@ -92,7 +87,7 @@ func TestCancelBeforeTheRunBegins(t *testing.T) {
 					eventually(t, 5*time.Second, func() bool { _, ok := node.executing(blocker); return ok }, "the blocker")
 				}
 				version := begin("target", tc.opts(blocker)...)
-				if cancel && !tc.atOnce {
+				if cancel {
 					cancelIt(version)
 				}
 				close(release)
@@ -116,8 +111,12 @@ func TestCancelBeforeTheRunBegins(t *testing.T) {
 				if got, want := ran.Load() == 0, cancel; got != want {
 					t.Errorf("the handler ran %d times, canceled: %v", ran.Load(), cancel)
 				}
-				if n := count(executing.requests(), "GET "+store.cancelKey(version)); n != 1 {
-					t.Errorf("the cancel was read %d times, want once", n)
+				want := 1
+				if tc.atOnce {
+					want = 0
+				}
+				if n := count(executing.requests(), "GET "+store.cancelKey(version)); n != want {
+					t.Errorf("the cancel was read %d times, want %d", n, want)
 				}
 			})
 		}
@@ -135,6 +134,67 @@ func wiredBackend(t *testing.T) (*backend, func() *formatWire) {
 		cfg.Bucket, cfg.Client = bucket.Bucket(), wire.client()
 	})
 	return b, func() *formatWire { return wire }
+}
+
+// TestCancelAsTheRunIsStarted verifies a cancel that another node records between the commit of a run's START
+// and the answer to it ends the run as one that arrives just after does: the handler has begun, and the
+// owner's sweep ends its context.
+func TestCancelAsTheRunIsStarted(t *testing.T) {
+	b := newObjectBackendWith(t, quietLeases)
+	m, stop := b.newManager(nil)
+	t.Cleanup(stop)
+	m.store = &namedEarly{objectStore: m.store.(*objectStore), committed: func(version ulid.ULID) {
+		canceler, stopCanceler := b.newManager(nil)
+		t.Cleanup(stopCanceler)
+		if err := canceler.Cancel(context.Background(), version, "operator"); err != nil {
+			t.Errorf("Cancel = %v", err)
+		}
+	}}
+	began := make(chan struct{})
+	start, _, err := m.Register[orderReq, orderResp]("window").
+		Start("work", func(ctx context.Context, _ *Request[orderReq, orderResp]) (*Response[orderResp], error) {
+			close(began)
+			<-ctx.Done()
+			return nil, ctx.Err()
+		}).End("done").Build(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	version, err := start(context.Background(), "order-1", NewRequest(&orderReq{}, &orderResp{}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	within(t, began, 5*time.Second, "the handler")
+	m.sweepCancellations(context.Background(), m.store.(cancelSweeper)) // as the next heartbeat does
+	mustCancelError(t, waitFor(m, version), "operator", "Wait")
+}
+
+// TestStartAnswersOnceItsRunIsReachable verifies a run started at once is registered by the time its caller
+// learns the version, so that a cancel sent then on the same node ends it at once.
+func TestStartAnswersOnceItsRunIsReachable(t *testing.T) {
+	runBackends(t, func(t *testing.T, b *backend) {
+		m, stop := b.newManager(nil)
+		t.Cleanup(stop)
+		release := make(chan struct{})
+		t.Cleanup(func() { close(release) })
+		start, _, err := m.Register[orderReq, orderResp]("reachable").
+			Start("work", func(context.Context, *Request[orderReq, orderResp]) (*Response[orderResp], error) {
+				<-release
+				return nil, nil
+			}).End("done").Build(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i := range 50 {
+			version, err := start(context.Background(), ulid.Make().String(), NewRequest(&orderReq{}, &orderResp{}))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, ok := m.executing(version); !ok {
+				t.Fatalf("start %d answered before its run could be canceled", i)
+			}
+		}
+	})
 }
 
 // TestStalledReadOfTheCancelIsSentAgain verifies a run nobody canceled goes on though the read that asks is
@@ -308,7 +368,7 @@ func TestFirstReasonStands(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
 		defer cancel()
 		err := m.Cancel(ctx, version, "second")
-		if !errors.Is(err, context.DeadlineExceeded) || !strings.Contains(err.Error(), "was canceled before") {
+		if !errors.Is(err, context.DeadlineExceeded) || !errors.Is(err, errCanceledBefore) {
 			t.Errorf("Cancel = %v, want its deadline, and that the run was canceled before", err)
 		}
 		if status := mustManifest(t, m.store.(*objectStore), version).GetStatus(); status != fsmv1.RunState_RUN_STATE_PENDING {

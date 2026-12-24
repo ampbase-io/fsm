@@ -641,8 +641,12 @@ func (m *Manager) ActiveChildren(ctx context.Context, parent ulid.ULID) ([]Run, 
 // it reaches the run: at once in the process that runs it, else at the owner's next heartbeat or the bus
 // event. A run that finishes before then keeps its own outcome. So does one whose last transition returns
 // success, even if the cancel reached it while it executed: its work is done and the cancel is too late,
-// whether the run goes on or is resumed after a crash. A cancel recorded before a node begins or resumes
-// the run is applied there, if a transition is left. Read the outcome from Wait.
+// whether the run goes on or is resumed after a crash. A cancel
+// recorded while the run waits — for a slot, a time, another run or a node to claim it — or before a node
+// resumes it or takes it over is applied there, if a transition is left. A run started with nothing to wait for
+// can be named by a listing, or by a start of the same id elsewhere, before its Start has returned: a cancel
+// recorded then is one that arrives just after its handler began, and the owner's next heartbeat or the bus
+// event applies it. Read the outcome from Wait.
 //
 // A run has one cancel, the first: a later call returns nil too, and the outcome carries the first one's
 // cause. On a lease-coordinated backend that call reads the cause, and if storage does not answer the

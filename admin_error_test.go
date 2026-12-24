@@ -127,6 +127,7 @@ func testRPCTellsNoStorageWords(t *testing.T, b *backend) {
 		only map[string]connect.Code // the handlers that know the error; any other answers internal
 	}{
 		"nothing known":       {words, map[string]connect.Code{"Wait": connect.CodeUnavailable}},
+		"canceled before":     {behind(errCanceledBefore), answeredBy(connect.CodeUnavailable, "Cancel", "Wait")},
 		"no run":              {behind(ErrFsmNotFound), answeredBy(connect.CodeNotFound, "Wait", "Cancel", "Signal", "History")},
 		"history unavailable": {behind(ErrHistoryUnavailable), map[string]connect.Code{"History": connect.CodeFailedPrecondition, "Wait": connect.CodeUnavailable}},
 		"another's record":    {behind(errRecordMismatch), answeredBy(connect.CodeDataLoss, "Wait", "History")},

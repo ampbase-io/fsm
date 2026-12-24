@@ -30,6 +30,9 @@ func (s *objectStore) cancelPrefix() string {
 	return s.key("cancel") + "/"
 }
 
+// errCanceledBefore answers a cancel of a run whose earlier one stands, when that one's reason could not be read.
+var errCanceledBefore = errors.New("the run was canceled before, and that cancel stands: its reason could not be read")
+
 // cancelReadTimeout bounds one read of a recorded cancel. Whoever sends it sends it again, so one that is
 // never answered holds nobody up for longer.
 const cancelReadTimeout = 2 * time.Second
@@ -78,7 +81,7 @@ func (s *objectStore) requestCancel(ctx context.Context, version ulid.ULID, caus
 	}, backoff.WithContext(expBackoff(20*time.Millisecond, 100*time.Millisecond), ctx))
 	switch {
 	case err != nil && unread != nil && ctx.Err() != nil:
-		return nil, fmt.Errorf("%w: the run was canceled before, and with what reason could not be read: %w", ctx.Err(), unread)
+		return nil, fmt.Errorf("%w: %w: %w", errCanceledBefore, ctx.Err(), unread)
 	case err != nil:
 		return nil, err
 	}
