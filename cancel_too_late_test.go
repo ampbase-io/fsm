@@ -90,7 +90,8 @@ func TestLateCancelOfARepeatedLastTransition(t *testing.T) {
 			t.Run(landed, func(t *testing.T) {
 				m, stop := b.newManager(nil)
 				t.Cleanup(stop)
-				at, release := loseAnswer(t, faultAppends(m), landed)
+				faults := faultAppends(m)
+				at, release := loseAnswer(t, faults, landed)
 				start, _, err := m.Register[orderReq, orderResp]("repeats-last").
 					Start("first", noOp[orderReq, orderResp]).
 					To("stage", noOp[orderReq, orderResp], RepeatWhile(fewerThan(2))).
@@ -107,6 +108,9 @@ func TestLateCancelOfARepeatedLastTransition(t *testing.T) {
 				release()
 				if err := waitFor(m, version); isA[*CancelError](err) != canceled {
 					t.Errorf("Wait = %v, canceled: %v", err, canceled)
+				}
+				if n := faults.times("CANCEL stage"); n != 0 {
+					t.Error("another iteration began after the cancel")
 				}
 			})
 		}
