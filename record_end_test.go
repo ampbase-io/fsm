@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"math"
 	"net/http"
 	"slices"
@@ -941,6 +942,16 @@ func TestConfirmedCompleteDeletesItsMarkers(t *testing.T) {
 	}
 }
 
+// unsureStore cannot say whether an event is recorded.
+type unsureStore struct {
+	endRecorder
+	err error
+}
+
+func (s unsureStore) recorded(context.Context, Run, *fsmv1.StateEvent) (bool, error) {
+	return false, s.err
+}
+
 // TestRefusalWaitsForTheRecord verifies a refusal does not end the run while storage cannot say whether
 // the event is recorded.
 func TestRefusalWaitsForTheRecord(t *testing.T) {
@@ -960,6 +971,11 @@ func TestRefusalWaitsForTheRecord(t *testing.T) {
 		t.Errorf("storage that cannot say: %v, want the event left unanswered", err)
 	}
 	h.s3.SetFailGet("")
+	for _, answer := range []error{refusal, ErrLeaseLost, errRunSettled, bbolt.ErrDatabaseNotOpen, backoff.Permanent(refusal)} {
+		if err := confirmRefusal(ctx, unsureStore{s, answer}, run, event, refusal); classifyAppend(err) != appendUnanswered || !strings.Contains(err.Error(), answer.Error()) {
+			t.Errorf("a read answered %q: %v, want the event left unanswered, and why", answer, err)
+		}
+	}
 }
 
 // floatResponse has values JSON cannot encode, and encodes to Err if it is set.
@@ -1086,6 +1102,87 @@ func TestShutdownRecordsWhatFinishesMeanwhile(t *testing.T) {
 			t.Errorf("ran %q, want it once", got)
 		}
 	})
+}
+
+// TestReadThatFailsRefusesNothing verifies a read of the manifest whose error looks like the refusal of an
+// event is storage that failed: nothing is known of the COMPLETE, so nothing follows until it is. Object
+// backend only: BoltDB has no such read.
+func TestReadThatFailsRefusesNothing(t *testing.T) {
+	for name, refuses := range map[string]bool{
+		"the confirmation of a refused event": true,  // the append lands and is refused, and the read that confirms it fails
+		"the read an append makes":            false, // the append itself fails on it
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			bucket := fake.NewS3(t)
+			wire := newFormatWire(bucket)
+			cfg := &ObjectStorageConfig{Bucket: bucket.Bucket(), Client: wire.client()}
+			quietLeases(cfg)
+			m, err := New(Config{ObjectStorage: cfg, NodeID: "node-1"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { m.Shutdown(5 * time.Second) })
+			faults := faultAppends(m)
+			var failing atomic.Bool
+			failed := make(chan struct{}, 100)
+			fail := func(event *fsmv1.StateEvent) {
+				if eventName(event) != "COMPLETE first" || !failing.CompareAndSwap(false, true) {
+					return
+				}
+				m.mu.RLock()
+				version := slices.Collect(maps.Keys(m.running))[0]
+				m.mu.RUnlock()
+				read := "GET " + m.store.(*faultyObject).manifestKey(version)
+				sent := count(wire.requests(), read)
+				for n := range 3 {
+					wire.on(read, sent+n+1, func(req *http.Request, send sender) (*http.Response, error) {
+						failed <- struct{}{}
+						return answers(http.StatusRequestURITooLong, "")(req, send)
+					})
+				}
+			}
+			faults.set(func(event *fsmv1.StateEvent) error {
+				if !refuses {
+					fail(event)
+				}
+				return nil
+			}, func(event *fsmv1.StateEvent) error {
+				if !refuses || eventName(event) != "COMPLETE first" {
+					return nil
+				}
+				fail(event)
+				return &statusError{http.StatusRequestEntityTooLarge}
+			})
+			ran := &steps{}
+			start, _, _ := stagedFSM(t, m, ran)
+			version := startStaged(t, start)
+			for range 3 {
+				within(t, failed, 5*time.Second, "a read that fails")
+				if got := ran.all(); !slices.Equal(got, allSteps[:1]) {
+					t.Errorf("ran %q while the COMPLETE was in doubt", got)
+				}
+			}
+			if err := waitFor(m, version); err != nil {
+				t.Errorf("Wait = %v, want the run to go on from its COMPLETE", err)
+			}
+			if n := faults.times("CANCEL first"); n != 0 {
+				t.Errorf("%d CANCELs were appended", n)
+			}
+			if got := ran.all(); !slices.Equal(got, allSteps) {
+				t.Errorf("ran %q, want %q", got, allSteps)
+			}
+		})
+	}
+}
+
+func count(sent []string, name string) (n int) {
+	for _, s := range sent {
+		if s == name {
+			n++
+		}
+	}
+	return n
 }
 
 // TestStaleDispatchRunsNothing verifies a dispatch that waited for a runner while another one executed

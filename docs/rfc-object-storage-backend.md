@@ -149,6 +149,7 @@ message RunManifest {
   HaltKind halt_kind = 28;       // Classifies error
   map<string, uint32> iterations = 29;  // Completed iterations of each repeated transition
   int64  completion_stamp = 34;  // Set on FINISH; names the run's marker under archive-due/
+  string final_state = 36;      // Set on FINISH; the state its event recorded
 }
 ```
 
@@ -387,10 +388,12 @@ The background archive loop is simplified compared to the BoltDB version. There 
    names the marker. A marker over an archived run, or one finished under another marker that is
    still there, is deleted; over anything else it is kept and counted. So is a marker whose key is not
    exactly the one its stamp and version give.
-1. Verify the history object exists (write it if not, idempotently) and is this run's: how the run was
-   started and which event ended it are the manifest's, field for field, and its last event is the
-   FINISH event, field for field. If they are not, stop, and leave the run whole. Before writing a
-   missing one for a child, verify the parent the manifest names by the link or completion entry there.
+1. Verify the history object exists and is this run's: how the run was started and which event ended it
+   are the manifest's, field for field, and its last event is the FINISH event, field for field. If they
+   are not, stop, and leave the run whole. If there is none, write it from the manifest and the FINISH event it names, or, only when that event definitively does not exist, from
+   the manifest alone, with the origin `HISTORY_ORIGIN_MANIFEST`, unless another FINISH event left of the run says it ended
+   differently. For a child, first verify the parent the manifest names by the link or completion entry
+   there. A record that already exists is never replaced.
 1. For a child, verify its `runs-by-parent/` entry the same way, then delete its link under
    `children/`. The links to this run's own children are theirs, and stay.
 1. Delete event objects under `events/<id>/<action>/<run_version>/`, and any signals left under
@@ -406,7 +409,7 @@ The background archive loop is simplified compared to the BoltDB version. There 
 A pass stops at its interval or after 10,000 markers. Each node keeps the last marker it handled in
 memory, goes on from there, and wraps round at the threshold.
 
-**History is readable from the manifest flip.** The history object is the last write of a finish, after the manifest turns terminal and the lock is deleted — and a waiter on another node is released at the flip. `History` therefore answers a run that has a terminal manifest but no history object from that manifest and the FINISH event it points at: the same record the finish is about to write, and the one the archive loop's verify step repairs after a crashed finish. The read writes nothing. Without it, a caller that reads "no history" as "no such run" can start a run that has just finished a second time, since its lock is already free.
+**History is readable from the manifest flip.** The history object is the last write of a finish, after the manifest turns terminal and the lock is deleted — and a waiter on another node is released at the flip. `History` therefore answers a run that has a terminal manifest but no history object from that manifest and the FINISH event it points at: the same record the finish is about to write, and the one the archive loop's verify step repairs after a crashed finish. The read writes nothing. If that event is gone too, the answer is a distinct *history unavailable* error until the archive loop has rebuilt the record. Without the fallback, a caller that reads "no history" as "no such run" can start a run that has just finished a second time, since its lock is already free.
 
 No S3 lifecycle rule may cover `events/`, `archive-due/` or `runs/`: the archive loop alone knows when an event is no longer needed to rebuild a history record. A rule on `history/` must outlast the retention threshold.
 
