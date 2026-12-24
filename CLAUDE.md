@@ -86,8 +86,9 @@ backend's distributed-execution design is the active work.
   (`applyRecordedCancel`), once per dispatch and only with a transition left: a read that fails is no
   answer. One with none left is past canceling, and the finisher never asks. **The lease epoch does not say whether
   a run can have been canceled before**: every run that waited or moved is asked about, at its first epoch too. Only the
-  dispatch by the Start that made the run, with nothing to wait for, skips the read (`runInstance.atOnce`, decided in
-  `startsAtOnce` alone and carried, never derived again): a cancel recorded in that window is one that arrives just after
+  dispatch by the Start that made the run, with nothing to wait for, skips the read (`runInstance.atOnce`, said by
+  `runnerFromOpts` with the runner it picks and carried, never derived again: a Start waits for such a run to be
+  registered, so it must not be said of a runner that waits): a cancel recorded in that window is one that arrives just after
   the handler began, and the sweep or the bus applies it. That Start returns once the run is registered, so that a
   cancel sent on its own node finds it. **A run has one reason, its first cancel's**:
   `requestCancel` returns the cancel that stands, read from the sentinel if another wrote it, and every use of a

@@ -595,7 +595,7 @@ func (m *Manager) resumeOne[R, W any](f *fsm) func(ctx context.Context, resource
 
 		ctx = (propagation.TraceContext{}).Extract(ctx, propagation.MapCarrier(resource.active.TraceContext))
 
-		runner := runnerFromOpts(&startOpt, m)
+		runner, _ := runnerFromOpts(&startOpt, m) // a run that is resumed or claimed has waited, whatever its runner
 
 		request := NewRequest(&req, &w)
 		request.run = r
@@ -784,7 +784,7 @@ func (m *Manager) start[R, W any](f *fsm) func(ctx context.Context, id string, r
 
 		ctx = withRestart(ctx, false)
 
-		r := runnerFromOpts(&startOpt, m)
+		r, atOnce := runnerFromOpts(&startOpt, m)
 
 		transitions := immutable.NewList[*transition]()
 		iter := f.transitions.Iterator()
@@ -807,7 +807,7 @@ func (m *Manager) start[R, W any](f *fsm) func(ctx context.Context, id string, r
 			transitions:  transitions,
 			signals:      f.signals,
 			admitted:     m.takesSlot(&startOpt),
-			atOnce:       m.startsAtOnce(&startOpt),
+			atOnce:       atOnce,
 		})
 
 		return runVersion, nil
@@ -893,7 +893,7 @@ type runInstance struct {
 	// admitted is whether the run executes in a slot of its queue (admissionControlled).
 	admitted bool
 
-	// atOnce is whether the Start that made the run dispatches it, with nothing to wait for (startsAtOnce).
+	// atOnce is whether the Start that made the run dispatches it, through a runner that waits for nothing (runnerFromOpts).
 	atOnce bool
 }
 
@@ -955,7 +955,6 @@ func run(ctx context.Context, request AnyRequest, m *Manager, r runner, ri *runI
 	reachable := make(chan struct{})
 	reached := sync.OnceFunc(func() { close(reachable) })
 	runFn := func() {
-		defer reached()
 		if !m.beginExecution(run) {
 			logger.WarnContext(ctx, "run lease lost before dispatch")
 			return
@@ -1061,6 +1060,7 @@ func run(ctx context.Context, request AnyRequest, m *Manager, r runner, ri *runI
 	go func() {
 		defer m.wg.Done()
 		r.Run(ctx, logger, ack, runFn)
+		reached() // whatever became of the run, nobody waits for it past this
 		if !began {
 			// The runner gave the run up, or its lease was gone. runFn ends the span of any other, before it
 			// gives the run's slot up.
