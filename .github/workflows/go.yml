@@ -45,6 +45,21 @@ jobs:
         # coordination bugs the plain suite missed.
         run: go test -race ./...
 
+  # Puts each defect of internal/corpus back and sees its tests fail. Each is a build of the root
+  # package, so it runs beside the go job and not in it.
+  corpus:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-go@v6
+        with:
+          go-version: stable
+      - name: Allow go.mod's RC toolchain
+        # See the go job.
+        run: echo "GOTOOLCHAIN=auto" >> "$GITHUB_ENV"
+      - name: Reintroduce every defect
+        run: go test ./internal/corpus -reintroduce -v -timeout 20m
+
   # The NATS EventBus adapter (eventbus/nats) is a nested module so nats.go stays
   # out of the core module's dependency graph — the root job's ./... never descends
   # into it, hence this separate job rather than a matrix entry (a matrix would
