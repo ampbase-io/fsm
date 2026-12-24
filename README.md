@@ -152,7 +152,8 @@ return nil, ctx.Err()
 ```
 
 A handler that returned success before the cancel reached it has finished: its result is recorded
-first, however long storage takes to answer, and then the run halts and its finalizers run.
+first, however long storage takes to answer, and then the run halts and its finalizers run. If it was
+the run's last transition, the cancel came too late, and the run finishes with its own outcome.
 
 **`Cancel` returning nil means the request is taken, not that the run will end canceled.** A cancel
 takes effect when it reaches the run. On BoltDB that is at once. On the object backend it is at once in

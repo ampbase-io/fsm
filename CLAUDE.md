@@ -303,7 +303,10 @@ backend's distributed-execution design is the active work.
   as a CANCEL, except when the run stops here. **What a store or a codec answers is data**: only
   `classifyAppend` reads it, backoff never sees it (`errAppendUnanswered`), and `UnrecordableError` does
   not unwrap. The writes end with the run's context too (`writeContext`), a shutdown leaving them
-  `recordGrace`, so an event with a `pendingAppend` brings its own context to the store. Only a
+  `recordGrace`, so an event with a `pendingAppend` brings its own context to the store. A read that
+  failed refuses nothing, whatever its error looks like (`confirmRefusal`, `eventRefused`). **A cancel is
+  too late once the last transition's COMPLETE is recorded**, here as after a resume (`execute`'s `last`);
+  one that came before that COMPLETE was sent is the outcome (`canceller`). Only a
   store that takes no write, or that refuses the halt too, has the run given up (`giveUp`,
   `errGivenUp`), which `execute` takes for a stop, not a halt: its lease goes back, and on BoltDB its row
   stays, since `ForgetRun` would tell its waiters there is no run.

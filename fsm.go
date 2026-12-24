@@ -976,9 +976,8 @@ func run(ctx context.Context, request AnyRequest, m *Manager, r runner, ri *runI
 		finalizerCtx, release := finalizerContext(ctx, runCtx)
 		defer release()
 
-		iter := ri.transitions.Iterator()
-		for !iter.Done() {
-			_, t := iter.Next()
+		for i := range ri.transitions.Len() {
+			t := ri.transitions.Get(i)
 			if !t.finishes && request.Run().fsmErr.Err != nil {
 				// A halted run goes straight to its finisher.
 				continue
@@ -987,7 +986,8 @@ func run(ctx context.Context, request AnyRequest, m *Manager, r runner, ri *runI
 			if t.finishes {
 				transitionCtx = finalizerCtx
 			}
-			if !iterate(runCtx, transitionCtx, request, t, int(ri.iterations[t.name])) {
+			last := i+1 < ri.transitions.Len() && ri.transitions.Get(i+1).finishes
+			if !iterate(runCtx, transitionCtx, request, t, int(ri.iterations[t.name]), last) {
 				return
 			}
 		}
@@ -1049,10 +1049,10 @@ func (m *Manager) beginRun(ctx context.Context, request AnyRequest) error {
 }
 
 // iterate runs a transition's iterations from first until the run moves on, and reports whether
-// it does: false when the run stopped.
-func iterate(runCtx, ctx context.Context, req AnyRequest, t *transition, first int) bool {
+// it does: false when the run stopped. last says that only the finisher comes after t.
+func iterate(runCtx, ctx context.Context, req AnyRequest, t *transition, first int, last bool) bool {
 	for iteration := first; ; iteration++ {
-		switch execute(runCtx, ctx, req, t, iteration) {
+		switch execute(runCtx, ctx, req, t, iteration, last) {
 		case stepStop:
 			return false
 		case stepNext:
@@ -1064,7 +1064,7 @@ func iterate(runCtx, ctx context.Context, req AnyRequest, t *transition, first i
 // execute runs one iteration of a transition (the only one unless it repeats) under ctx and
 // reports what the run does next; a halt it records on req. runCtx ends when the run is stopped
 // short of an outcome.
-func execute(runCtx, ctx context.Context, req AnyRequest, t *transition, iteration int) step {
+func execute(runCtx, ctx context.Context, req AnyRequest, t *transition, iteration int, last bool) step {
 	req.withTransition(t, ulid.Make(), iteration)
 	logger := req.Log()
 
@@ -1087,7 +1087,11 @@ func execute(runCtx, ctx context.Context, req AnyRequest, t *transition, iterati
 		return stepStop
 	}
 
-	if cancel, canceled := errors.AsType[*CancelError](context.Cause(ctx)); canceled && succeeded(err) {
+	// Once its last transition is recorded, a run leaves nothing to cancel. A resume would find that in the
+	// record and finish the run, and so does this execution, whenever it learned of it. A cancel that came
+	// before the transition's end was sent to be recorded is in err by now (canceller).
+	over := last && succeeded(err) && !(err == nil && t.repeats)
+	if cancel, canceled := errors.AsType[*CancelError](context.Cause(ctx)); canceled && succeeded(err) && !over {
 		// The handler finished its work after the cancel landed. The cancel is still the run's
 		// outcome: Cancel has already answered its caller.
 		err = halt(cancel)
