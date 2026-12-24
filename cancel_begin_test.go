@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"net/http"
-	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -369,7 +368,7 @@ func TestFirstReasonStands(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
 		defer cancel()
 		err := m.Cancel(ctx, version, "second")
-		if !errors.Is(err, context.DeadlineExceeded) || !strings.Contains(err.Error(), "was canceled before") {
+		if !errors.Is(err, context.DeadlineExceeded) || !errors.Is(err, errCanceledBefore) {
 			t.Errorf("Cancel = %v, want its deadline, and that the run was canceled before", err)
 		}
 		if status := mustManifest(t, m.store.(*objectStore), version).GetStatus(); status != fsmv1.RunState_RUN_STATE_PENDING {
