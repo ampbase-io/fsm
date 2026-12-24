@@ -159,6 +159,6 @@ the owner, and took a release for refused where `clearOwner` does not. The model
 
 ## Keeping it in step
 
-**Compared with the Go code at `fa5d51cfd0fcf86066cad4e4fcbbb11ad7fc1e99`** (23 December 2026, storage generation
+**Compared with the Go code at `fa5d51cfd0fcf86066cad4e4fcbbb11ad7fc1e99`** (24 December 2026, storage generation
 1016). `StorageGeneration` is in `fsm.tla` and covers both. The rest of *Keeping it in step* in `README.md` holds
 here too.
