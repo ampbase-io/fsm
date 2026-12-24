@@ -100,19 +100,32 @@ and the one below are changed to say so.
 
 ## A cancel that was accepted
 
-`Cancel` returning nil says that the request is taken, and not that the run will end canceled. It takes effect when it
-reaches the execution before the last transition is over: at once in the process that has the run, or when the owner
-next sweeps. #143 has that in its README, and `CancelWaits` and a body that halts are it here. So a run may succeed
-though a cancel was accepted before its finisher began. Three traces are kept in `check.sh`, with no rule broken:
+`Cancel` returning nil says that the request is taken, and not that the run will end canceled. The model has the rules
+of #143 at 9ac2484, #151 at 8124fc5 (object storage) and #152 at 41c0dea (BoltDB). None of them is in the code compared
+here.
 
-| Trace | The cancel was accepted | |
+- **The record decides** (`RecordDecides`). Once the last transition is recorded as done, the run ends with its own
+  outcome, whichever execution finishes it. A cancel that the last handler ignored is too late.
+- A cancel that reaches an execution before that halts it: the handler returns an error, no further body or predicate
+  runs, or the run goes to its finalizers once a transition that ignored it is recorded.
+- **An execution that takes a run over asks for an accepted cancel** before it runs a transition, until that is answered
+  (`KeptByTheNextOwner`). With none left it does not ask.
+
+| Configuration | Unanswered writes | Also | Distinct states | Time, 4 cores |
+|---|---|---|---|---|
+| `resume-cancel` | 2 | | 4,184,975 | 1 min 28 s |
+| `resume-cancel-late` | 1 | storage may refuse a COMPLETE that is sent again | 2,946,272 | 56 s |
+
+Both have 2 transitions, the second repeated twice, and 3 lease epochs, and everything above holds in them.
+
+| Trace | | |
 |---|---|---|
-| `cancel-unheard` | When the last transition was over, or too late for the owner's next sweep | No crash is needed |
-| `cancel-while-finishing` | The same, and the owner crashed | The next owner has only the finisher left, and does not ask |
-| `cancel-before-takeover` | While transitions were left, and the owner crashed | The next owner runs them before its first sweep |
-
-`resume-cancel` has everything else hold with such a cancel: 2 transitions, the second repeated twice, 3 lease epochs, 2
-unanswered writes and the rule of #143, in 1,432,587 states and 25 s.
+| `cancel-unheard` | Allowed | The cancel comes too late for the owner's next sweep. No crash is needed |
+| `cancel-while-finishing` | Allowed | The same, and the next owner has only the finisher left |
+| `cancel-ignored` | Allowed | It reaches the last handler, which succeeds all the same |
+| `takes-over-unasked` | A rule broken | The next owner does not ask, as before #151 and #152 |
+| `unread-is-none` | A rule broken | It asks, and takes a failed read for none |
+| `cancel-after-the-end` | A rule broken | The execution that ran the last handler goes by the cancel and not by the record, as #143 did at cfb9a17 |
 
 ## How often a body can run
 
@@ -151,8 +164,8 @@ These rules were written from the guards, and not from defects found in this rep
 | The kinds of outcome | The triple is one value: where the run halted, and which execution said so. That it is written and read whole is `stamp` and `recordedRunErr`'s |
 | What finalizers do | They run once in each execution that comes to them, before its FINISH, and so more than once for a run |
 | A change of the FSM between owners | `missing`: a recorded transition that is not declared any more |
-| How a cancel travels | The sweep, the broadcast and how long they take, a sentinel that cannot be read, and a cancel of a run that never started, which `queue.tla` has. |
-| BoltDB, but for a second dispatch | One process, and one transaction for the event and the entry. A cancel is in memory alone there, and a crash loses it |
+| How a cancel travels | The sweep, the broadcast and how long they take, a second cancel, and a cancel of a run that never started, which `queue.tla` has |
+| BoltDB, but for a second dispatch and the rules above | One process, and one transaction for the event and the entry. Which run it takes for one that never started, whose cancel settles it |
 | Liveness | That a run finishes |
 
 ## Keeping it in step

@@ -1089,10 +1089,26 @@ past canceling, and the owner after it does not ask.
 | `Finalize 2` | `finisher` | execution 2 runs the finalizers for a run that succeeded |
 | `Finish 2` | `commitFinish` | its FINISH is the run's |
 
-## cancel-before-takeover: KeptByTheNextOwner
+## cancel-ignored: HeardIsKept
 
-**What the code does.** The cancel is accepted while transitions are left, and the owner crashes. The next one runs what
-is left before its first sweep.
+**The contract too.** The cancel ends the context of the last transition's handler, which returns success all the same.
+That is recorded, and the record decides.
+
+| Step | In the code | |
+|---|---|---|
+| `Claim 1` | `claimReserved`, `resumeOne` | execution 1 begins |
+| `Body 1 1 0` | `execute` | execution 1 runs T1 |
+| `PutEvent 1 1 0` | `appendMidRun`, its PUT | its event is written |
+| `Cancel` | `requestCancel` | the sentinel is written, and `Cancel` returns nil |
+| `Hear 1` | `sweepCancellations`, `cancelRunning` | the cancel ends the context of execution 1 |
+| `Record 1 1 0` | `appendMidRun`, the CAS | the manifest has it |
+| `Finalize 1` | `finisher` | execution 1 runs the finalizers for a run that succeeded |
+| `Finish 1` | `commitFinish` | its FINISH is the run's |
+
+## takes-over-unasked: KeptByTheNextOwner
+
+**What the code did before #151 and #152.** The cancel is accepted while a transition is left, and the owner crashes. The
+next one runs what is left before its first sweep.
 
 | Step | In the code | |
 |---|---|---|
@@ -1104,6 +1120,38 @@ is left before its first sweep.
 | `Record 2 1 0` | `appendMidRun`, the CAS | the manifest has it |
 | `Finalize 2` | `finisher` | execution 2 runs the finalizers for a run that succeeded |
 | `Finish 2` | `commitFinish` | its FINISH is the run's |
+
+## unread-is-none: KeptByTheNextOwner
+
+The next owner asks, and takes a read that failed for none.
+
+| Step | In the code | |
+|---|---|---|
+| `Claim 1` | `claimReserved`, `resumeOne` | execution 1 begins |
+| `Cancel` | `requestCancel` | the sentinel is written, and `Cancel` returns nil |
+| `Claim 2` | `claimReserved`, `resumeOne` | the owner crashed, and execution 2 takes the run |
+| `Ask 2` | `applyRecordedCancel` | storage does not answer, and execution 2 goes on |
+| `Body 2 1 0` | `execute` | execution 2 runs T1 |
+| `PutEvent 2 1 0` | `appendMidRun`, its PUT | its event is written |
+| `Record 2 1 0` | `appendMidRun`, the CAS | the manifest has it |
+| `Finalize 2` | `finisher` | execution 2 runs the finalizers for a run that succeeded |
+| `Finish 2` | `commitFinish` | its FINISH is the run's |
+
+## cancel-after-the-end: RecordDecides
+
+**#143 as it was at cfb9a17.** A cancel that the last handler ignored is the outcome of the execution that ran it. The
+record says that the transition succeeded, and an owner after it would finish the run as succeeded.
+
+| Step | In the code | |
+|---|---|---|
+| `Claim 1` | `claimReserved`, `resumeOne` | execution 1 begins |
+| `Body 1 1 0` | `execute` | execution 1 runs T1 |
+| `PutEvent 1 1 0` | `appendMidRun`, its PUT | its event is written |
+| `Cancel` | `requestCancel` | the sentinel is written, and `Cancel` returns nil |
+| `Hear 1` | `sweepCancellations`, `cancelRunning` | the cancel ends the context of execution 1 |
+| `Record 1 1 0` | `appendMidRun`, the CAS | the manifest has it |
+| `Finalize 1` | `finisher` | execution 1 runs the finalizers for a run that was canceled |
+| `Finish 1` | `commitFinish` | its FINISH is the run's |
 
 ## unconfirmed-complete: EveryCompleteIsRecorded
 

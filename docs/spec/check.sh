@@ -77,13 +77,15 @@ resume-recorded 2         2       2          3      2          true  -
 resume-refused  2         2       2          3      1          true  1
 resume-late     2         2       2          3      2          true  late'
 
-# The columns of resume_holds. An operator may cancel the run, with the rule of #143.
+# The columns of resume_recorded. An operator may cancel the run, with the rules of #143, #151 and #152.
 resume_cancels='
-resume-cancel   2         2       2          3      2          false'
+resume-cancel      2      2       2          3      2          false -
+resume-cancel-late 2      2       2          3      1          false late'
 
 pull_request='ownership resource
   queue-node queue-pair queue-exclusive queue-progress-node queue-progress-runs
-  resume-run resume-long resume-recorded resume-refused resume-late resume-cancel
+  resume-run resume-long resume-recorded resume-refused resume-late
+  resume-cancel resume-cancel-late
   capacity-registration capacity-restart capacity-takeover capacity-margin capacity-follow
   capacity-progress capacity-apart'
 
@@ -176,7 +178,14 @@ iterations-uncounted      2 1 2 2 0 false NoneRunAgain 2
 resume_cancels_open='
 cancel-unheard            1 - 1 1 0 false AcceptedIsKept
 cancel-while-finishing    1 - 1 2 0 false KeptWhenOnlyFinishing
-cancel-before-takeover    1 - 1 2 0 false KeptByTheNextOwner
+cancel-ignored            1 - 1 1 0 false HeardIsKept
+'
+
+# Rules about an accepted cancel, broken.
+resume_cancels_broken='
+takes-over-unasked        1 - 1 2 0 false KeptByTheNextOwner
+unread-is-none            1 - 1 2 0 false KeptByTheNextOwner
+cancel-after-the-end      1 - 1 1 0 false RecordDecides
 '
 
 # What the protocol does not keep, with no rule broken. The steps are held to controls.md as those above are, so
@@ -227,7 +236,8 @@ queue_liveness='NoneIsStarved'
 resume_invariants='TypeOK RecordedOnce RecordedEventExists NoneSkipped NoneRunAgain OncePerExecution RefusalStops
   HaltIsFinal FinishedOnce WinnerIsTold FinishedAfterLast OutcomeIsTheFinishers'
 resume_properties='RecordOnlyGrows'
-recorded_invariants='EveryCompleteIsRecorded FinalizersAwaitTheRecord OneRunAgain'
+recorded_invariants='EveryCompleteIsRecorded FinalizersAwaitTheRecord OneRunAgain RecordDecides'
+cancel_invariants='KeptByTheNextOwner'
 
 # D bounds the runs that have begun, and the other two the handlers.
 capacity_invariants='CTypeOK RosterWithinLimit OneEntryPerRun'
@@ -486,7 +496,7 @@ while read -r name columns; do
   asked "$name" resume || continue
   found=yes
   # shellcheck disable=SC2086
-  resume_config "" $columns "$resume_invariants $recorded_invariants" "$resume_properties" - cancels
+  resume_config "" ${columns% *} "$resume_invariants $recorded_invariants $cancel_invariants" "$resume_properties" "${columns##* }" cancels
   check_holds "$name" || status=1
 done <<<"$resume_cancels"
 
@@ -515,10 +525,10 @@ done <<<"$queue_broken"
 
 # check_resume rule <the columns of resume_holds and the property> [open|recorded|<as in resume_recorded> [cancels]],
 # where open has no rule broken, and the others are of the rule of #143. With cancels an operator may cancel the run,
-# and no rule is broken either.
+# and so with open in its place, where no rule is broken.
 check_resume() {
   local rule=$1 property=$8 invariant="" action="" break=$1 refused=""
-  [[ ${9:-} != open && -z ${10:-} ]] || break=""
+  [[ ${9:-} != open && ${10:-} != open ]] || break=""
   case ${9:-} in open) ;; recorded) refused=- ;; *) refused=${9:-} ;; esac
   if [[ " $resume_properties " == *" $property "* ]]; then action=$property; else invariant=$property; fi
   resume_config "$break" "${@:2:6}" "$invariant" "$action" "$refused" "${10:-}"
@@ -543,8 +553,15 @@ while read -r rule columns; do
   [[ -n $rule ]] && { all_of resume || [[ $wanted == "$rule" ]]; } || continue
   found=yes
   # shellcheck disable=SC2086
-  check_resume "$rule" $columns recorded cancels || status=1
+  check_resume "$rule" $columns recorded open || status=1
 done <<<"$resume_cancels_open"
+
+while read -r rule columns; do
+  [[ -n $rule ]] && { all_of resume || [[ $wanted == "$rule" ]]; } || continue
+  found=yes
+  # shellcheck disable=SC2086
+  check_resume "$rule" $columns recorded cancels || status=1
+done <<<"$resume_cancels_broken"
 
 while read -r rule columns; do
   [[ -n $rule ]] && { all_of resume || [[ $wanted == "$rule" ]]; } || continue
