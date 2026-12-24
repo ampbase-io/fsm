@@ -261,6 +261,9 @@ func (s *objectStore) attemptRegistration(ctx context.Context) (nodeRecord, time
 		return found, time.Now().Add(left), nil
 	case epoch > held && held > 0 && !mine:
 		return nodeRecord{}, time.Time{}, ErrNodeSuperseded
+	case s.draining(held):
+		// Whatever the record says: a later epoch gives those runs' queue slots away at once.
+		return nodeRecord{}, time.Time{}, s.awaitRuns(ctx, found)
 	case epoch == held && mine && !found.live.GetFenced() && !expired(found.live) && s.returning(epoch):
 		// Peers leave those runs alone until the record expires, but take a later epoch for the death
 		// of this one at once.
@@ -278,6 +281,20 @@ func (s *objectStore) attemptRegistration(ctx context.Context) (nodeRecord, time
 		Registrant: s.registrant,
 	}, found.etag)
 	return record, s.reliableUntil(sent), err
+}
+
+// awaitRuns puts a registration off, and first restores a record found missing, or below the epoch this
+// node last held: with none to fence, a process that ended while it waits would leave its runs to nobody.
+func (s *objectStore) awaitRuns(ctx context.Context, found nodeRecord) error {
+	if found.live.GetEpoch() >= s.liveness.live.GetEpoch() {
+		return errRunsReturning
+	}
+	record, err := s.writeNode(ctx, s.node, s.liveness.live, found.etag)
+	if err != nil {
+		return err
+	}
+	s.liveness = record
+	return errRunsReturning
 }
 
 func (s *objectStore) wroteRecord(live *fsmv1.NodeLiveness) bool {
@@ -356,6 +373,24 @@ func (s *objectStore) returning(epoch int64) bool {
 	return false
 }
 
+// draining reports whether a run admitted to a queue under the registration at epoch, which has ended,
+// is still returning and has time left to: until its drain time is over, counted from the expiry of the
+// last renewal storage acknowledged. A peer that fenced the node gives the slot away no sooner.
+func (s *objectStore) draining(epoch int64) bool {
+	s.leaseMu.Lock()
+	defer s.leaseMu.Unlock()
+	for _, l := range s.leases {
+		if !l.state.running() || l.token.admission == nil || l.token.registration.epoch != epoch {
+			continue
+		}
+		expiry := l.token.registration.until.Add(s.cfg.skewAllowance())
+		if time.Since(expiry) < s.drainTimeout {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *objectStore) currentRegistration() *registration {
 	s.leaseMu.Lock()
 	defer s.leaseMu.Unlock()
@@ -427,33 +462,6 @@ func (s *objectStore) invalidate(reg *registration, why error) (leases []*acquis
 		return s.retireLocked(ErrNodeSuperseded), true
 	}
 	return s.loseRegistration(), true
-}
-
-// checkRegistration reads this node's record for whoever holds a run by its registration reg and
-// cannot wait for the next renewal to judge it. It reports whether the record says reg is over, and
-// then has ended it. The renewal is asked to run now, to register again.
-//
-// A record that was not returned, is missing or is unusable ends nothing here: the renewal is asked to
-// judge it, which believes it only once storage has refused its write as well.
-func (s *objectStore) checkRegistration(ctx context.Context, reg *registration) bool {
-	ctx, cancel := context.WithTimeout(ctx, min(leaseReleaseTimeout, s.renewalTimeout()))
-	defer cancel()
-	found, err := s.readNode(ctx, s.node)
-	switch {
-	case s.currentRegistration() != reg:
-		// Ended by another meanwhile, and the record found may be the next registration's.
-		return false
-	case err != nil:
-		s.logger.ErrorContext(ctx, "failed to read this node's record", "error", err)
-		signal(s.renewSoon)
-		return false
-	}
-	if err := s.superseded(ctx, reg.epoch, found.live); err != nil {
-		s.endRegistration(ctx, reg, err)
-		signal(s.renewSoon)
-		return true
-	}
-	return false
 }
 
 // signal leaves word on a channel with room for one, for a receiver that needs no count.
@@ -648,11 +656,12 @@ func (s *objectStore) superseded(ctx context.Context, held int64, found *fsmv1.N
 	return nil
 }
 
-// fence establishes whether o is dead, starting from its record as known, or by reading it. It is
-// dead once fenced at its epoch or registered again at a later one. An unfenced record is fenced
-// here when due allows, and only that write landing makes the node dead. A missing, unusable or
-// earlier record is an error and never a death.
-func (s *objectStore) fence(ctx context.Context, o owner, known nodeRecord, due func(*fsmv1.NodeLiveness) bool) (dead bool, err error) {
+// fence establishes whether o is dead, starting from its record as known, or by reading it, and
+// returns the record that says so, or nil. It is dead once fenced at its epoch or registered again at a
+// later one. An unfenced record is fenced here when due allows, which may change the copy it is given,
+// and only that write landing makes the node dead. A missing, unusable or earlier record is an error
+// and never a death.
+func (s *objectStore) fence(ctx context.Context, o owner, known nodeRecord, due func(*fsmv1.NodeLiveness) bool) (death *fsmv1.NodeLiveness, err error) {
 	op := func() error {
 		record := known
 		known = nodeRecord{}
@@ -668,37 +677,45 @@ func (s *objectStore) fence(ctx context.Context, o owner, known nodeRecord, due 
 		case epoch < o.epoch:
 			return backoff.Permanent(fmt.Errorf("%w: node %s is at epoch %d, below %d", errRecordUnusable, o.node, epoch, o.epoch))
 		case epoch > o.epoch, record.live.GetFenced():
-			dead = true
-			return nil
-		case !due(record.live):
+			death = record.live
 			return nil
 		}
 
 		live := cloneLiveness(record.live)
+		if !due(live) {
+			return nil
+		}
 		live.Fenced = true
 		// Refused or unanswered, the record says what became of it.
 		if _, err := s.writeNode(ctx, o.node, live, record.etag); err != nil {
 			return err
 		}
-		dead = true
+		death = live
 		return nil
 	}
 	err = backoff.Retry(op, retryBackoff(ctx, maxNodeAttempts))
-	return dead, err
+	return death, err
 }
 
-// verdicts are the owners one claim pass has judged, true for a dead one. A death is for good; a
-// node found alive, or that could not be judged, is left alone for the pass.
-type verdicts map[owner]bool
+// verdicts are the owners one claim pass has judged, each with the record that is its death. A death is
+// for good; a node found alive, or that could not be judged, has nil and is left alone for the pass.
+type verdicts map[owner]*fsmv1.NodeLiveness
 
 // judge decides o for the pass, reading its liveness once however many runs it owns.
 func (s *objectStore) judge(ctx context.Context, o owner, seen verdicts) {
 	if _, judged := seen[o]; judged {
 		return
 	}
-	dead, err := s.fence(ctx, o, nodeRecord{}, expired)
-	seen[o] = dead
-	attrs := []any{"error", err, "owner_node", o.node, "owner_epoch", o.epoch}
+	attrs := []any{"owner_node", o.node, "owner_epoch", o.epoch}
+	if o.node == "" || o.epoch < 1 {
+		// Of a queue entry: a manifest's owner is held to checkOwnership first.
+		seen[o] = nil
+		s.violation(ctx, violationOwnership, "queue entry names no registration, leaving it", attrs...)
+		return
+	}
+	death, err := s.fence(ctx, o, nodeRecord{}, expired)
+	seen[o] = death
+	attrs = append(attrs, "error", err)
 	switch {
 	case err == nil:
 	case errors.Is(err, ErrFsmNotFound), errors.Is(err, errRecordUnusable):
@@ -709,14 +726,42 @@ func (s *objectStore) judge(ctx context.Context, o owner, seen verdicts) {
 }
 
 // fenceSelf ends this node's registration on its record, so peers take its runs at once, and
-// reports whether that is established.
+// reports whether that is established. No run is left here, so the record has expired as well: a queue
+// entry this node could not remove has nothing to wait for.
 func (s *objectStore) fenceSelf(ctx context.Context) bool {
 	self := owner{node: s.node, epoch: s.liveness.live.GetEpoch()}
-	dead, err := s.fence(ctx, self, s.liveness, func(*fsmv1.NodeLiveness) bool { return true })
+	death, err := s.fence(ctx, self, s.liveness, func(live *fsmv1.NodeLiveness) bool {
+		live.Expiry = 0
+		return true
+	})
 	if err != nil {
 		s.logger.ErrorContext(ctx, "failed to fence this node, its runs wait out its lease", "error", err)
 	}
-	return dead
+	if death.GetEpoch() == self.epoch && death.GetExpiry() != 0 {
+		s.clearExpiry(ctx, self)
+	}
+	return death != nil
+}
+
+// clearExpiry has the record of this node's registration, which a peer fenced with the expiry it had, say
+// what fenceSelf's own does. It is only for the entries left on a roster: the registration is over.
+func (s *objectStore) clearExpiry(ctx context.Context, self owner) {
+	op := func() error {
+		record, err := s.readNode(ctx, self.node)
+		if err != nil {
+			return backoff.Permanent(err)
+		}
+		if record.live.GetEpoch() != self.epoch || record.live.GetExpiry() == 0 {
+			return nil // a later registration frees them itself
+		}
+		live := cloneLiveness(record.live)
+		live.Expiry = 0
+		_, err = s.writeNode(ctx, self.node, live, record.etag)
+		return err
+	}
+	if err := backoff.Retry(op, retryBackoff(ctx, maxNodeAttempts)); err != nil {
+		s.logger.WarnContext(ctx, "failed to clear this node's expiry, queue entries it left wait out its drain time", "error", err)
+	}
 }
 
 // begin counts a storage operation that can write a run's state, and refuses one once the store

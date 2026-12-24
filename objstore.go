@@ -178,6 +178,9 @@ type objectStore struct {
 	// fallback. Nil when no queues are configured.
 	queues map[string]int
 
+	// drainTimeout is Config.DrainTimeout, which each queue entry of this node's carries.
+	drainTimeout time.Duration
+
 	// leases tracks this node's claim on each run: mid-claim (reserved, so concurrent
 	// same-store claimers cannot both win) or held at the epoch that every run-mutating
 	// manifest CAS re-verifies. Any loss — a fence tripped in Append, the node's registration
@@ -193,9 +196,6 @@ type objectStore struct {
 	retired      error
 	lost         chan struct{}
 	renewSoon    chan struct{} // asks for a renewal now, not at the next tick
-
-	// unadmitted is the queues this node last reported runs without an admission in, under leaseMu.
-	unadmitted map[string]struct{}
 
 	// operations counts the storage operations in flight that can write a run's state, under
 	// leaseMu; settled is signaled as each ends. Only Close reads them.
@@ -235,7 +235,7 @@ type objectStore struct {
 	archivedThrough string
 }
 
-func newObjectStore(ctx context.Context, logger *slog.Logger, instruments *instruments, cfg *ObjectStorageConfig, nodeID string, bus EventBus, queues map[string]int) (*objectStore, error) {
+func newObjectStore(ctx context.Context, logger *slog.Logger, instruments *instruments, cfg *ObjectStorageConfig, nodeID string, bus EventBus, queues map[string]int, drainTimeout time.Duration) (*objectStore, error) {
 	// The store reads its own copy: the format check below is of one bucket and prefix, and a caller
 	// that changed its config later would otherwise move the store to one nobody checked.
 	own := *cfg
@@ -255,18 +255,19 @@ func newObjectStore(ctx context.Context, logger *slog.Logger, instruments *instr
 	}
 
 	s := &objectStore{
-		logger:      logger.With("node_id", nodeID),
-		instruments: instruments,
-		client:      client,
-		cfg:         cfg,
-		node:        nodeID,
-		bus:         busOrNoop(bus),
-		queues:      maps.Clone(queues),
-		leases:      map[ulid.ULID]lease{},
-		lost:        make(chan struct{}, 1),
-		renewSoon:   make(chan struct{}, 1),
-		registrant:  versionBytes(ulid.Make()),
-		finishes:    map[ulid.ULID]*runFinish{},
+		logger:       logger.With("node_id", nodeID),
+		instruments:  instruments,
+		client:       client,
+		cfg:          cfg,
+		node:         nodeID,
+		bus:          busOrNoop(bus),
+		queues:       maps.Clone(queues),
+		drainTimeout: drainTimeout,
+		leases:       map[ulid.ULID]lease{},
+		lost:         make(chan struct{}, 1),
+		renewSoon:    make(chan struct{}, 1),
+		registrant:   versionBytes(ulid.Make()),
+		finishes:     map[ulid.ULID]*runFinish{},
 	}
 	s.settled = sync.NewCond(&s.leaseMu)
 

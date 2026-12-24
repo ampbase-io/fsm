@@ -90,7 +90,7 @@ func (h *nodeHarness) tryOpen(configure func(*ObjectStorageConfig)) (*objectStor
 	if configure != nil {
 		configure(cfg)
 	}
-	s, err := newObjectStore(context.Background(), slog.New(slog.DiscardHandler), h.instruments, cfg, "self", h.bus, map[string]int{"deploys": 4})
+	s, err := newObjectStore(context.Background(), slog.New(slog.DiscardHandler), h.instruments, cfg, "self", h.bus, map[string]int{"deploys": 4}, defaultDrainTimeout)
 	if err != nil {
 		return nil, err
 	}
@@ -1149,7 +1149,6 @@ func TestNodeRequests(t *testing.T) {
 	}
 	expect("a heartbeat over three idle runs", []string{putSelf}, func() {
 		h.self.maintain(ctx)
-		h.self.heartbeatQueues(ctx)
 	})
 
 	other := h.store("other", time.Minute)
@@ -1189,7 +1188,7 @@ func TestConfigIsCopied(t *testing.T) {
 	h := newLeaseHarness(t)
 	cfg := &ObjectStorageConfig{Bucket: h.s3.Bucket(), Client: h.s3.Client(), LeaseTimeout: time.Minute}
 	queues := map[string]int{"deploys": 2}
-	s, err := newObjectStore(t.Context(), slog.New(slog.DiscardHandler), testInstruments(t), cfg, "self", nil, queues)
+	s, err := newObjectStore(t.Context(), slog.New(slog.DiscardHandler), testInstruments(t), cfg, "self", nil, queues, defaultDrainTimeout)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1822,7 +1821,7 @@ func TestNodeIDMustFitItsKey(t *testing.T) {
 		room := maxKeyBytes - len((&objectStore{cfg: cfg}).nodeKey(""))
 		// Two of them are escaped, to three bytes each: it is the key that has to fit.
 		id := "//" + strings.Repeat("n", room-6+over)
-		s, err := newObjectStore(context.Background(), slog.New(slog.DiscardHandler), testInstruments(t), cfg, id, nil, nil)
+		s, err := newObjectStore(context.Background(), slog.New(slog.DiscardHandler), testInstruments(t), cfg, id, nil, nil, defaultDrainTimeout)
 		if err == nil {
 			s.Close()
 		}

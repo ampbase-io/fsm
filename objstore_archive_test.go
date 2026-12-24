@@ -362,7 +362,7 @@ func TestArchiveDisabledStartsNoLoop(t *testing.T) {
 		Bucket:          s3.Bucket(),
 		Client:          s3.Client(),
 		ArchiveDisabled: true,
-	}, "node-a", nil, nil)
+	}, "node-a", nil, nil, defaultDrainTimeout)
 	if err != nil {
 		t.Fatalf("failed to create object store: %v", err)
 	}

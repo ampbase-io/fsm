@@ -74,9 +74,6 @@ type instruments struct {
 	leaseRenewals   metric.Int64Counter
 	depth           metric.Int64Gauge
 	queueCommits    metric.Int64Counter
-	unadmitted      metric.Int64Gauge
-	admissionsLost  metric.Int64Counter
-	readmitRefused  metric.Int64Counter
 	cleanupFailures metric.Int64Counter
 	archiveMarkers  metric.Int64Counter
 	archiveOldest   metric.Int64Gauge
@@ -102,9 +99,6 @@ func newInstruments(meter metric.Meter) (*instruments, error) {
 	oldest, err := meter.Int64Gauge("fsm.archive.oldest_due", metric.WithUnit("s"), metric.WithDescription("How long the oldest marker of a finished run has been due for archival, 0 when none is."))
 	errs = append(errs, err)
 
-	unadmitted, err := meter.Int64Gauge("fsm.queue.unadmitted", metric.WithUnit("{run}"), metric.WithDescription("Runs this node executes without an entry on their queue's roster, over its capacity."))
-	errs = append(errs, err)
-
 	overrunning, err := meter.Int64UpDownCounter("fsm.run.overrunning", metric.WithUnit("{run}"), metric.WithDescription("Queued runs counted in fsm.run.overruns that have still not returned."))
 	errs = append(errs, err)
 
@@ -121,9 +115,6 @@ func newInstruments(meter metric.Meter) (*instruments, error) {
 		leaseRenewals:      counter("fsm.lease.renewals", "{renewal}", "Lease renewal outcomes, by result."),
 		depth:              depth,
 		queueCommits:       counter("fsm.queue.commits", "{commit}", "Queue-roster writes storage acknowledged, by queue."),
-		unadmitted:         unadmitted,
-		admissionsLost:     counter("fsm.queue.admissions.lost", "{admission}", "Admissions of executing runs found gone from their queue's roster, by queue."),
-		readmitRefused:     counter("fsm.queue.readmissions.refused", "{admission}", "Attempts to admit an executing run again that found its queue full, by queue."),
 		cleanupFailures:    counter("fsm.run.cleanup.failures", "{failure}", "Cleanup steps that failed after a run finished, by step."),
 		archiveMarkers:     counter("fsm.archive.markers", "{marker}", "Due markers of finished runs and aborted starts the archive pass visited, by result."),
 		archiveOldest:      oldest,
@@ -229,18 +220,6 @@ func (i *instruments) queueDepth(ctx context.Context, queue string, n int) {
 
 func (i *instruments) queueCommit(ctx context.Context, queue string) {
 	i.queueCommits.Add(ctx, 1, metric.WithAttributes(attrQueue.String(queue)))
-}
-
-func (i *instruments) queueUnadmitted(ctx context.Context, queue string, n int) {
-	i.unadmitted.Record(ctx, int64(n), metric.WithAttributes(attrQueue.String(queue)))
-}
-
-func (i *instruments) admissionLost(ctx context.Context, queue string) {
-	i.admissionsLost.Add(ctx, 1, metric.WithAttributes(attrQueue.String(queue)))
-}
-
-func (i *instruments) readmissionRefused(ctx context.Context, queue string) {
-	i.readmitRefused.Add(ctx, 1, metric.WithAttributes(attrQueue.String(queue)))
 }
 
 // cleanupFailure counts a step of a finished run's cleanup that failed and was left to repair.
