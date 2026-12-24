@@ -102,6 +102,37 @@ To("stage", stage, fsm.RepeatWhile(func(ctx context.Context, req *fsm.Request[Ro
   none of those interceptors; it records the transition finished, as a COMPLETE with zero
   iterations completed, so a resumed run does not re-enter it.
 
+## What runs again
+
+Transitions run at least once. A transition is over once its result is recorded, and nothing after it
+starts before that: not the next transition, the next iteration, or the finalizers. While storage does
+not take the record, the run waits and tries again without running the handler again. So a run that is
+resumed, after a crash, a shutdown or a lost lease, executes at most the one transition that was in
+progress a second time (in a `RepeatWhile`, that one iteration), and its handler should be safe to
+repeat. On the object backend the node that lost the run may still be inside the handler then.
+
+The wait has no limit of its own. On the object backend it ends when the node loses the run, or shuts
+down, a request that storage has yet to answer included: a shutdown leaves that a second to land; BoltDB has no lease, so with a disk that keeps refusing writes it lasts until the process shuts
+down. The first failure is logged as a warning, and `fsm.transition.record.retries` counts each.
+
+A result that cannot be recorded for what it is, a response larger than storage takes or one its codec
+cannot encode, say, ends the run: it
+halts in that transition with a `*fsm.UnrecordableError`, its finalizers run, and `Wait` returns the
+error on every node. The handler's work is done by then and is not repeated. The refused response is
+not recorded, so `RunResult` answers with the one before it, and the signals the handler received are
+not consumed: the FINISH lists them as discarded. Finalizers on the node that ran the handler still see
+the refused response in `req.W`; if the run is resumed before it finishes, they see the recorded one. If
+the run was canceled meanwhile, its outcome is the cancel.
+
+If storage refuses the record of that failure too, the run is given up without an outcome, and whoever
+resumes it runs the handler again into the same refusal; a cancel ends that only if it reaches the run
+while it is executing and storage takes the record of the cancel. Otherwise it needs an operator, to
+have storage take the record.
+
+A BoltDB file that takes no more writes at all, closed, read-only or no longer mapped, can record neither
+result nor error. The run then stops without an outcome, `Cancel` cannot reach it and `Wait` goes on
+waiting, until the process restarts and resumes it.
+
 ## Cancellation
 
 A transition's context ends for one of three reasons, and `context.Cause(ctx)` names which:
@@ -120,14 +151,32 @@ if cancel, ok := errors.AsType[*fsm.CancelError](context.Cause(ctx)); ok {
 return nil, ctx.Err()
 ```
 
+A handler that returned success before the cancel reached it has finished: its result is recorded
+first, however long storage takes to answer, and then the run halts and its finalizers run. A handler that
+returns success although the cancel reached it is treated the same.
+
+**The last transition is different: if its handler returns success, any cancel is too late**, and the run
+finishes with its own outcome, also when the cancel arrived while the handler was executing. A handler
+that is to be stopped by a cancel must return an error when its context ends. A repeated last transition
+is over when its predicate returns `RepeatDone`; until then a cancel still ends the run between iterations.
+
+**`Cancel` returning nil means the request is taken, not that the run will end canceled.** A cancel
+takes effect when it reaches the run. On BoltDB that is at once. On the object backend it is at once in
+the process that runs it, and from any other node at the owner's next heartbeat, or sooner with an
+`EventBus`. A run that finishes before then finishes with its own outcome, and one that has completed its
+last transition is past canceling, whether it goes on or is resumed after a crash. BoltDB keeps the cancel of a
+running run in memory only, so a crash loses it. Read the outcome from `Wait`.
+
 Those three are every cause the library sets. A later version may add one — always an exported
 value, never an anonymous error — so treat a cause you do not recognize as a reason to stop, not
 as an operator's intent. A context an initializer derived can also end for reasons of its own.
 
 A run's outcome is typed on every node. `Wait` returns the same `*fsm.CancelError`,
-`*fsm.AbortError` or `*fsm.UnrecoverableError` whether the run finished in this process, on
+`*fsm.AbortError`, `*fsm.UnrecoverableError` or `*fsm.UnrecordableError` whether the run finished in this process, on
 another node, or before its record was archived, so `errors.AsType[*fsm.CancelError](err)` is
-the way to ask "was that a cancel?" — never the message text. The FINISH event `History`
+the way to ask "was that a cancel?" — never the message text. An outcome arrives wrapped, so match it
+with `errors.Is` or `errors.As`, not `==`; an error of your own can be matched only in the process that
+ran the run, since its message is all that is recorded. The FINISH event `History`
 returns carries the same classification as `halt_kind`, with `error_state` naming the
 transition the run halted in.
 
@@ -140,8 +189,8 @@ either starts and is canceled through its context, or is settled and never start
 
 Only a run that has never started is settled this way. One that has — taken over from a node that
 lost its lease, or resumed after a restart and waiting for a slot again — is canceled through its
-context once it runs, so its finalizers run. On the object backend the cancel is recorded and
-applied when the run resumes; BoltDB keeps no durable cancel, so there `Cancel` reports
+context once it runs, so its finalizers run. On the object backend the cancel is recorded, and the
+node that resumes the run applies it at its next heartbeat; BoltDB keeps no durable cancel, so there `Cancel` reports
 `ErrFsmNotFound` for such a run until it is executing. BoltDB knows a run has started only from
 what it recorded, so a run that crashed partway through its first transition, before recording
 anything, resumes as never started, and a cancel before it runs again settles it.
@@ -415,8 +464,9 @@ handlers execute than its capacity. The report changes nothing: the run is not e
 process. An operator's cancel does not start the clock, since finalizers go on after one. A process that
 exits before `DrainTimeout` is over reports nothing, so give `Shutdown` more than that to see it. A run
 with no queue, or whose delay or run-after lets it skip its queue, is not reported, and nor is one whose
-finalizers have returned. One held in the write that records a finished transition, by storage that does
-not answer, is.
+finalizers have returned. The write that records a finished transition ends with the run's context, a
+second later on a shutdown, so storage that does not answer makes such a run late only under a shorter
+`DrainTimeout` than that. One held in the write that records a failed attempt is reported.
 
 To hold the resource however a run is started, declare it on the FSM instead of at each call site:
 
@@ -470,12 +520,13 @@ come from the global tracer provider.
 
 | Instrument | Kind | Attributes |
 |---|---|---|
-| `fsm.run.completed` | counter | `fsm.action`, `fsm.resource`, `fsm.status` (`ok`, `canceled`, `abort`, `unrecoverable`, `fsm_handoff_error`, `error`), `fsm.error.kind` |
+| `fsm.run.completed` | counter | `fsm.action`, `fsm.resource`, `fsm.status` (`ok`, `canceled`, `abort`, `unrecoverable`, `unrecordable`, `fsm_handoff_error`, `error`), `fsm.error.kind` |
 | `fsm.run.duration` (s) | histogram | same |
 | `fsm.transition.completed` | counter | `fsm.action`, `fsm.state`, `fsm.resource`, `fsm.status` |
 | `fsm.transition.duration` (s) | histogram | same |
 | `fsm.run.overruns` | counter | `fsm.action`, `fsm.queue` |
 | `fsm.run.overrunning` | up-down counter | `fsm.action`, `fsm.queue` |
+| `fsm.transition.record.retries` | counter | `fsm.action`, `fsm.state`, `fsm.resource` |
 | `fsm.object_storage.operation.duration` (s) | histogram | `fsm.storage.op`, `fsm.storage.outcome` |
 | `fsm.object_storage.cas.retries` | counter | `fsm.cas.kind` |
 | `fsm.object_storage.violations` | counter | `fsm.violation` (`ownership`, `lock`, `resource_entry`, `key`, `run_record`, `node_liveness`, `epoch_counter`) |

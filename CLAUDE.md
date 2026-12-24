@@ -101,7 +101,8 @@ backend's distributed-execution design is the active work.
 - `store.go` — the BoltDB implementation. `boltStore` is memdb-backed and private; the object
   impl is `objectStore`. A dispatch can be stale — a Resume's scan outlived the run — so `SetRunning`
   and FINISH both ask whether the run is still the one its ACTIVE entry names (`activeIn`), read
-  under the index writer: `SetRunning` refuses any other run, and a FINISH from one writes nothing
+  under the index writer: `SetRunning` refuses any other run, and one that recorded more ends of transitions
+  than the dispatch was made from (`Run.ends`, `errDispatchStale`), and a FINISH from one writes nothing
   and drops only an incomplete row. A missing row is never the evidence — `ForgetRun` leaves one
   for a run whose start is still to dispatch it. An id may hold the key separator, so `Runs` asks
   the event, not the key, whose run it is when the key has more parts than its form (`eventRun`), and
@@ -187,7 +188,7 @@ backend's distributed-execution design is the active work.
   abort record (`RUN_STATE_ABORTED`) is created at `runs/<version>`, both conditionally, so one of
   them holds the key for good. `getManifest` is where a record is told from a manifest: it answers
   one as `*startAborted` (`ErrStartAborted`), and a state or an abort cause it does not know, a run with an abort cause
-  or an abort with what only a run has as `errManifestUnusable`, so no caller takes either for a run. `getRun` is `getManifest` for whoever
+  or an abort with any field an abort is not written with (`onlyAbort`) as `errManifestUnusable`, so no caller takes either for a run. `getRun` is `getManifest` for whoever
   asks after a run, and answers `ErrFsmNotFound`; only `Start` and `Wait` report the abort itself.
   `settleHolder` resolves the run under a lock for its two readers that write, the claim scan and a
   START the lock is in the way of: past two lease timeouts with nothing under the version it aborts,
@@ -332,6 +333,29 @@ backend's distributed-execution design is the active work.
   response returned together with the halting error is not recorded. Nil means none supplied: `marshalResponse` is the one place a response is encoded and
   never returns nil. Test a response for nil, never for length, and in a test never with
   `bytes.Equal` alone (`sameResponse`).
+  **A transition is over once its COMPLETE (or CANCEL) is recorded**: the canceller, outermost and so
+  outside retry, returns only when `recordEnd` (record_end.go) says so, and appends the event again
+  until then without running the body again. `classifyAppend` is the one place that decides which
+  errors are tried again; one it does not know is. The attempts end with the run's own context
+  (`runContext`: shutdown, lost lease), never on an operator's cancel. An event that is refused for
+  what is in it halts the run: a CANCEL with an `UnrecordableError`, or the operator's cancel if one is
+  pending, is recorded in its place (`haltOnRefusal`), with no response, signals or iteration; a response
+  that does not encode takes the same way. **A refusal answers one attempt only**: it stands once the
+  store says the event is not `recorded`, and the CANCEL carries the version it `replaces`, which the
+  manifest CAS refuses to follow (`errReplacedRecorded`). Every error the canceller is given is recorded
+  as a CANCEL, except when the run stops here. **What a store or a codec answers is data**: only
+  `classifyAppend` reads it, backoff never sees it (`errAppendUnanswered`), and `UnrecordableError` does
+  not unwrap. The writes end with the run's context too (`writeContext`), a shutdown leaving them
+  `recordGrace`, so an event with a `pendingAppend` brings its own context to the store. A read that
+  failed refuses nothing, whatever its error looks like (`confirmRefusal`, `eventRefused`). **A cancel is
+  too late once the last transition succeeded**, even one its handler saw and ignored: the record holds the
+  COMPLETE and no cancel, so this execution ends as a resume from it would (`execute`'s `last`). Decide it
+  on nothing that is only in memory. Only a
+  store that takes no write, or that refuses the halt too, has the run given up (`giveUp`,
+  `errGivenUp`), which `execute` takes for a stop, not a halt: its lease goes back, and on BoltDB its row
+  stays, since `ForgetRun` would tell its waiters there is no run.
+  The attempts share a `pendingAppend` on the `Run`: it carries the event's version, by which either
+  backend finds what an unanswered attempt recorded, so an append that is tried again must go through it.
   An append that finds the run finished under another event (`errRunSettled`) stops the run like a
   lost lease does, in `retry`, `canceller` and `execute`: no retry, no outcome, no run metric. On
   the object backend the losing FINISH also gives up its lease and roster entry (`endSettled`,
@@ -358,7 +382,11 @@ backend's distributed-execution design is the active work.
   sweep or the `fsm.run.signal` broadcast.
 - `admin.go` — the Connect-RPC service (control API and admin listings). `Manager.ServiceHandler`
   returns it as a path and handler for a consumer's own listener; the admin unix socket serves the
-  same one. Proto sources in `proto/fsm/v1/`; generated code in `gen/`.
+  same one. Proto sources in `proto/fsm/v1/`; generated code in `gen/`. **A client is told the library's
+  own words, or what is about its own input, and never the text of another error**, which may be storage's:
+  send the sentinel and not what wraps it, and log the rest (`internalError`). A run's `UnrecordableError`
+  has storage's answer in it too (`outcomeText`). An embedding caller gets every error whole. A test
+  fails each handler with storage's words behind each known error: a new handler goes in its table.
 - `metrics.go` — the OTel `instruments`, built once in `New` from the Meter and threaded like
   the tracer (`Manager`, `retry`, `objectStore`); attribute keys and bucket advice live there.
 - `fsmtest/fake` — the in-memory S3 (`fake.S3`, with fault hooks and counters; paginated

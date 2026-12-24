@@ -109,6 +109,8 @@ enum HaltKind {
   HALT_KIND_HANDOFF = 5;
   // HALT_KIND_ERROR is a halt whose error is none of the types above.
   HALT_KIND_ERROR = 6;
+  // HALT_KIND_UNRECORDABLE is a run whose transition ended in a way storage refuses to record.
+  HALT_KIND_UNRECORDABLE = 7;
 }
 
 enum EventType {
