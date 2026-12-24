@@ -231,11 +231,10 @@ func testEveryExitOfARun(t *testing.T, b *backend) {
 				time.Sleep(50 * time.Millisecond)
 				fn()
 			})
+			h.beginning.before = func(Run) error { h.late.Add(1); return nil }
 			req := NewRequest(&orderReq{}, &orderResp{})
 			req.run = Run{ID: "a", StartVersion: ulid.Make(), Action: "exits", TypeName: "orderReq"}
-			run(context.Background(), req, h.Manager, late, &runInstance{initializers: []InitializerFunc{
-				func(ctx context.Context, _ AnyRequest) context.Context { h.inits.Add(1); return ctx },
-			}})
+			run(context.Background(), req, h.Manager, late, &runInstance{})
 		}, 0, 0},
 		"its lease lost before the dispatch": {"object", func(t *testing.T, h *exitHarness) {
 			h.begin("a", WithDelayedStart(time.Now().Add(100*time.Millisecond)))
@@ -257,7 +256,12 @@ func testEveryExitOfARun(t *testing.T, b *backend) {
 		}, 0, 0},
 		"stopped in its first initializer": {"", func(t *testing.T, h *exitHarness) {
 			reached := make(chan struct{})
-			h.initialized = func(ctx context.Context, _ int) { h.shutDown(ctx); close(reached) }
+			h.initialized = func(ctx context.Context, n int) {
+				if n == 1 {
+					h.shutDown(ctx)
+					close(reached)
+				}
+			}
 			h.begin("a")
 			within(t, reached, 5*time.Second, "the initializer")
 		}, 1, 0},
