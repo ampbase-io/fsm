@@ -58,6 +58,13 @@ func abortRecordOf(run Run) *fsmv1.RunManifest {
 	}
 }
 
+// becomeAborted makes a run's manifest the abort record of its version, with nothing of the run left.
+func becomeAborted(m *fsmv1.RunManifest) {
+	run := lockedRun(ulid.MustParse(string(m.GetRunVersion())), m)
+	proto.Reset(m)
+	proto.Merge(m, abortRecordOf(run))
+}
+
 func (h *nodeHarness) storeRecord(run Run, record *fsmv1.RunManifest) {
 	h.t.Helper()
 	seed(h.t, h.s3, h.peer.manifestKey(run.StartVersion), objectOf(h.t, record))
@@ -113,7 +120,7 @@ func TestClaimTakesOnlyRunnableStates(t *testing.T) {
 					setManifest(t, h.peer, run.StartVersion, func(m *fsmv1.RunManifest) {
 						m.Status = state
 						if state == fsmv1.RunState_RUN_STATE_ABORTED {
-							m.AbortCause, m.CompletionStamp = fsmv1.StartAbortCause_START_ABORT_CAUSE_READER, 1700000000
+							becomeAborted(m)
 						}
 					})
 				}
@@ -513,6 +520,12 @@ func TestContradictoryLockAbortsNothing(t *testing.T) {
 		{"a record of an unknown cause", record(func(m *fsmv1.RunManifest) { m.AbortCause = 3 })},
 		{"a record of a parent that is none", record(func(m *fsmv1.RunManifest) { m.Parent = []byte("x") })},
 		{"a record that names no marker", record(func(m *fsmv1.RunManifest) { m.CompletionStamp = 0 })},
+		{"a record that names a start event", record(func(m *fsmv1.RunManifest) { m.StartEventKey = []byte("event") })},
+		{"a record that names an owner", record(func(m *fsmv1.RunManifest) { m.OwnerNode, m.OwnerEpoch, m.LeaseEpoch = "self", 1, 1 })},
+		{"a record of a pending run", record(func(m *fsmv1.RunManifest) { m.Status = fsmv1.RunState_RUN_STATE_PENDING })},
+		{"a record of a running run", record(func(m *fsmv1.RunManifest) { m.Status = fsmv1.RunState_RUN_STATE_RUNNING })},
+		{"a record of a finished run", record(func(m *fsmv1.RunManifest) { m.Status = fsmv1.RunState_RUN_STATE_COMPLETE })},
+		{"a record of an archived run", record(func(m *fsmv1.RunManifest) { m.Status = fsmv1.RunState_RUN_STATE_ARCHIVED })},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -657,9 +670,7 @@ func TestSurplusMarkerOfAnAbort(t *testing.T) {
 func TestOwnerStopsAtAnAbortRecord(t *testing.T) {
 	t.Parallel()
 	for name, become := range map[string]func(*fsmv1.RunManifest){
-		"aborted": func(m *fsmv1.RunManifest) {
-			m.Status, m.AbortCause, m.CompletionStamp = fsmv1.RunState_RUN_STATE_ABORTED, fsmv1.StartAbortCause_START_ABORT_CAUSE_READER, 1
-		},
+		"aborted":       becomeAborted,
 		"unknown state": func(m *fsmv1.RunManifest) { m.Status = 99 },
 	} {
 		for op, do := range map[string]func(*objectStore, Run) error{
@@ -783,6 +794,7 @@ func TestArchivePassLeavesAnUnusableAbort(t *testing.T) {
 		"another generation":   func(m *fsmv1.RunManifest) { m.Generation++ },
 		"a parent that is not": func(m *fsmv1.RunManifest) { m.Parent = []byte("x") },
 		"an unknown cause":     func(m *fsmv1.RunManifest) { m.AbortCause = 99 },
+		"a start event":        func(m *fsmv1.RunManifest) { m.StartEventKey = []byte("event") },
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
