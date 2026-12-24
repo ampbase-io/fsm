@@ -56,6 +56,8 @@ type archiveResult string
 const (
 	// The run was archived, and its marker deleted.
 	archiveCompacted archiveResult = "compacted"
+	// What an aborted START left was deleted, and its marker.
+	archiveAborted archiveResult = "aborted"
 	// The run was archived already, or finished under another marker: this one was deleted.
 	archiveRedundant archiveResult = "redundant"
 	// The marker of a FINISH that did not end its run, which is still live. Kept: the FINISH may
@@ -255,6 +257,9 @@ func (s *objectStore) archiveRun(ctx context.Context, m archiveMarker) (archiveR
 	}
 
 	manifest, etag, err := s.getManifest(ctx, m.version)
+	if aborted, ok := errors.AsType[*startAborted](err); ok {
+		return s.archiveAbort(ctx, m, aborted.record)
+	}
 	switch {
 	case errors.Is(err, ErrFsmNotFound):
 		return archiveMissing, fmt.Errorf("run %s has a marker and no manifest", m.version)
@@ -282,7 +287,7 @@ func (s *objectStore) archiveRun(ctx context.Context, m archiveMarker) (archiveR
 		default:
 			return s.dropOutrunMarker(ctx, m, manifest)
 		}
-	default:
+	default: // getManifest returns no other
 		return archiveUnknown, fmt.Errorf("run %s is in state %s", m.version, status)
 	}
 }
@@ -422,12 +427,12 @@ func (s *objectStore) ensureHistory(ctx context.Context, version ulid.ULID, mani
 // deleting it. Nothing else tells of a parent or a queue option that the manifest has lost, so a lock
 // nobody can read keeps the run too: waiting for its repair costs a marker, and compaction is for good.
 func (s *objectStore) checkLockLeft(ctx context.Context, version ulid.ULID, manifest *fsmv1.RunManifest) error {
-	lockKey, held, err := s.lockOf(ctx, version, manifest)
+	hold, err := s.lockOf(ctx, version, manifest)
 	if errors.Is(err, ErrFsmNotFound) {
 		return nil
 	}
 	if err == nil {
-		err = s.checkLock(lockKey, held, manifest)
+		err = s.checkLock(hold, manifest)
 	}
 	if unusableRecord(err) {
 		return fmt.Errorf("%w: %w", errRecordMismatch, err)
