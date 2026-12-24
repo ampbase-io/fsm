@@ -69,6 +69,9 @@ type gate[R, W any] struct {
 }
 
 func (g gate[R, W]) run(ctx context.Context, req AnyRequest) (AnyResponse, error) {
+	if ctx.Err() != nil {
+		return nil, ctx.Err() // as for a body (newTransition)
+	}
 	typed, ok := req.(*Request[R, W])
 	if !ok {
 		return nil, fmt.Errorf("unexpected predicate request type %T", req)

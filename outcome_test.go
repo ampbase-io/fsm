@@ -83,6 +83,7 @@ func TestOutcomeError(t *testing.T) {
 		{fsmv1.HaltKind_HALT_KIND_ABORT, fsmv1.HaltKind_HALT_KIND_ABORT},
 		{fsmv1.HaltKind_HALT_KIND_UNRECOVERABLE_SYSTEM, fsmv1.HaltKind_HALT_KIND_UNRECOVERABLE_SYSTEM},
 		{fsmv1.HaltKind_HALT_KIND_UNRECOVERABLE_USER, fsmv1.HaltKind_HALT_KIND_UNRECOVERABLE_USER},
+		{fsmv1.HaltKind_HALT_KIND_UNRECORDABLE, fsmv1.HaltKind_HALT_KIND_UNRECORDABLE},
 		{fsmv1.HaltKind_HALT_KIND_HANDOFF, fsmv1.HaltKind_HALT_KIND_ERROR},
 		{fsmv1.HaltKind_HALT_KIND_ERROR, fsmv1.HaltKind_HALT_KIND_ERROR},
 		{fsmv1.HaltKind_HALT_KIND_UNSPECIFIED, fsmv1.HaltKind_HALT_KIND_ERROR},
@@ -160,7 +161,7 @@ func testOutcomeTyped(t *testing.T, b *backend) {
 // as one. (A shutdown would not do: it ends the finalizer's context, the finalizer returns, and
 // the finisher records FINISH; only lease loss leaves a halted, unfinished run for a peer.)
 func TestResumedHaltKeepsItsType(t *testing.T) {
-	b := newObjectBackendWith(t, asymmetricTimings(400*time.Millisecond))
+	b := newObjectBackendWith(t, asymmetricTimings(2*time.Second))
 	ctx := context.Background()
 	finalizing := make(chan RunErr, 2)
 

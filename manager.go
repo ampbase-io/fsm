@@ -90,6 +90,10 @@ type Store interface {
 	SetRunning(ctx context.Context, run Run) error
 	// ForgetRun discards local run state after a failed resume so waiters consult the backend.
 	ForgetRun(run Run) error
+
+	// recorded reports whether an attempt to append the event is in the run's record, whatever that
+	// attempt was answered.
+	recorded(ctx context.Context, run Run, event *fsmv1.StateEvent) (bool, error)
 	// cancelPending settles a run waiting to start — behind a full queue, or a delay — with the
 	// given cause, so its waiters resolve and its resource frees rather than the cancel waiting
 	// for a run to begin that may never get a slot. Settling and starting are mutually
@@ -192,7 +196,12 @@ type Config struct {
 	AdminSocketPath string
 
 	// Queues defines which queues are available for FSMs to use. The key is the queue name and the
-	// value is the maximum number of FSMs that can run concurrently.
+	// value is its capacity: how many of its runs are admitted at once. With DBPath a run keeps its
+	// place until its handlers have returned, so that is also how many execute. With object storage
+	// the capacity is cluster-wide, a handler can outlast its run's place, and the value only sets
+	// the stored capacity when the queue is first used: changing it later has no effect. The README's
+	// "Queues and exclusivity" has the cases. A run with a delay or a run-after skips its queue.
+	// New copies the map: a later change to it has no effect on either backend.
 	Queues map[string]int
 
 	// NodeID uniquely identifies this node in the object storage backend's run leases, for
@@ -227,6 +236,9 @@ func New(cfg Config) (*Manager, error) {
 	if cfg.Logger == nil {
 		cfg.Logger = slog.Default()
 	}
+	// The Manager and the store read the queues from their own goroutines for as long as they run, so
+	// they get a map the caller cannot change under them.
+	cfg.Queues = maps.Clone(cfg.Queues)
 
 	if cfg.DBPath == "" && cfg.ObjectStorage == nil {
 		return nil, errors.New("a storage backend is required: set DBPath (BoltDB) or ObjectStorage")
@@ -585,6 +597,12 @@ func (m *Manager) ActiveChildren(ctx context.Context, parent ulid.ULID) ([]Run, 
 // resource and releases its waiters without running, since nothing else would apply the cancel
 // until it begins — and a run queued behind a full queue may never begin. Its finalizers do not
 // run; nothing has happened that needs finalizing.
+//
+// A nil error means the request is taken, not that the run will end canceled. The cancel takes effect when
+// it reaches the run: at once in the process that runs it, else at the owner's next heartbeat or the bus
+// event. A run that finishes before then keeps its own outcome. So does one whose last transition returns
+// success, even if the cancel reached it while it executed: its work is done and the cancel is too late,
+// whether the run goes on or is resumed after a crash. Read the outcome from Wait.
 func (m *Manager) Cancel(ctx context.Context, version ulid.ULID, cause string) error {
 	cerr := &CancelError{Reason: cause}
 	if rec, ok := m.store.(cancelRecorder); ok {

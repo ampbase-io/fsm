@@ -299,15 +299,9 @@ func TestQueueCapacityClusterWide(t *testing.T) {
 // slot within the timeout and drive the run to completion, even though the queue's capacity is one.
 func TestQueueSlotReclaimedAfterNodeDeath(t *testing.T) {
 	bus := fake.NewBus()
-	nodes := 0
 	b := newObjectBackendWithBus(t, bus, func(cfg *ObjectStorageConfig) {
-		nodes++
-		cfg.LeaseTimeout = 150 * time.Millisecond
 		cfg.ClaimInterval = time.Hour // only the pending wakeup claims, for determinism
-		cfg.HeartbeatPeriod = 75 * time.Millisecond
-		if nodes == 1 {
-			cfg.HeartbeatPeriod = time.Hour // node-1's lease and queue slot lapse undefended
-		}
+		cfg.LeaseTimeout, cfg.HeartbeatPeriod = 2*time.Hour, time.Hour
 	})
 	ctx := context.Background()
 
@@ -323,7 +317,14 @@ func TestQueueSlotReclaimedAfterNodeDeath(t *testing.T) {
 	}
 	<-entered // node-1 admitted, claimed, and is running the sole slot
 
-	time.Sleep(300 * time.Millisecond) // let node-1's undefended lease and queue slot lapse
+	dead := m1.store.(*objectStore)
+	expireRecord(t, dead)
+	if _, err := dead.casQueue(ctx, "deploys", func(q *fsmv1.QueueFile) error {
+		q.Jobs[0].Heartbeat = 1
+		return nil
+	}); err != nil {
+		t.Fatalf("failed to age the queue slot: %v", err)
+	}
 
 	m2, _ := b.newManager(map[string]int{"deploys": 1})
 	completingFSM(t, m2, "reclaimq")
@@ -419,7 +420,7 @@ func TestClaimQueuedReleasesSlotOnLostRace(t *testing.T) {
 	e := scanOne(t, a) // a's claimable snapshot, captured before b takes the manifest
 
 	// b wins the manifest first, so a's later claimReserved loses the race.
-	if _, err := b.claimManifest(ctx, run.StartVersion, verdicts{}); err != nil {
+	if _, err := claimVersion(ctx, b, run.StartVersion, verdicts{}); err != nil {
 		t.Fatalf("node-b claim: %v", err)
 	}
 

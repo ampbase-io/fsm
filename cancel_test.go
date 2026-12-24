@@ -321,7 +321,8 @@ func testShutdownReleasesFinalizer(t *testing.T, b *backend) {
 
 // TestCancelLandingOnCompletedHandler verifies an accepted cancel is the run's outcome even when
 // the handler it landed on never read its context and returned success: Cancel has already
-// answered its caller, so the run must not finish as a success behind it.
+// answered its caller, so the run must not go on as if it had not. A cancel the last transition's handler
+// ignores is too late instead (TestCancelTheLastStepIgnores).
 func TestCancelLandingOnCompletedHandler(t *testing.T) {
 	runBackends(t, testCancelLandingOnCompletedHandler)
 }
@@ -339,6 +340,7 @@ func testCancelLandingOnCompletedHandler(t *testing.T, b *backend) {
 			<-release
 			return NewResponse(&orderResp{Status: "ok"}), nil
 		}).
+		To("after", noOp[orderReq, orderResp]).
 		End("done", WithFinalizers(func(ctx context.Context, req *Request[orderReq, orderResp], runErr RunErr) {
 			finalized <- runErr
 		})).
