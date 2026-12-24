@@ -39,6 +39,16 @@ model, the layouts or the migration's conversion changes.
 | What JP decided on 2026-12-22 and 23 | *Decisions* |
 | Cross-region LIST is no longer listed as unmeasured, which contradicted *What storage must provide* | *Open* |
 
+**Not covered by this revision.** Four passages are behind what has been decided. Each is updated by the
+pull request that changes the code:
+
+| Passage | Updated by |
+|---|---|
+| *START outcomes*: what a START that fails before its commit leaves | #125 |
+| *Invariants*, E.5, and the RFC's risks: how long a node cut off from storage keeps executing | #121 |
+| *Lifecycle* and the cost tables: FINISH writes the history record | the pull request that trims a run's requests, not started |
+| The RFC's risks: queue capacity limits admissions, not running work | #148 |
+
 ## Changes in revision 7
 
 Revision 6 was reviewed by the node-liveness workstream at `442b76a`. Each finding was checked
@@ -308,8 +318,8 @@ clock when the attempt begins; the terminal CAS writes the same value as the man
 completion time, so **a terminal manifest names its own marker**. That time is stored under a
 **new field number**. Format 1's `completed_at` is never written, like `lease_expiry`: format 1's
 archive lists `runs/` without reading any lock and skips a terminal manifest whose `completed_at`
-is zero, so a stray format 1 binary finds nothing to collect. This document keeps the name
-`completed_at` for the new field. `index/` does not exist in format 2.
+is zero, so a stray format 1 binary finds nothing to collect. The new field is
+`completion_stamp`, 34. `index/` does not exist in format 2.
 
 Shapes of `runs/<version>`:
 
@@ -411,7 +421,7 @@ its due marker; deletes the lock under the ETag it read.
 
 1. Take the stamp. cPUT the FINISH event, the `runs-by-resource` entry and the due marker,
    together.
-2. CAS the manifest terminal, naming the event, `completed_at` the stamp. **The commit.**
+2. CAS the manifest terminal, naming the event, `completion_stamp` the stamp. **The commit.**
 3. Establish the winner, publish done.
 4. Cleanup: release the lock; write history from the winning event; for a child, write the
    completion entry and then delete the link; delete a cancel sentinel; free the queue slot.
@@ -421,8 +431,8 @@ named key once:
 
 | The key holds | The pass |
 |---|---|
-| a terminal manifest whose `completed_at` equals the stamp | ensures history; for a child, ensures the completion entry and deletes the link; deletes the run's events, signals and cancel sentinel; CASes the manifest to its compact record; deletes the marker |
-| a terminal manifest with another `completed_at` | deletes the marker: redundant |
+| a terminal manifest whose `completion_stamp` equals the stamp | ensures history; for a child, ensures the completion entry and deletes the link; deletes the run's events, signals and cancel sentinel; CASes the manifest to its compact record; deletes the marker |
+| a terminal manifest with another `completion_stamp` | deletes the marker: redundant |
 | a compact record | deletes the marker |
 | an abort record | deletes the version's events and its link, then the marker |
 | a manifest that is not terminal | leaves the marker: a finisher may be about to rely on it |
@@ -604,7 +614,8 @@ the event.
 | FINISH: id, type, action, run version | manifest | exact |
 | FINISH: error, halt kind, error state | manifest's outcome triple | exact |
 | FINISH: response | manifest's latest response | exact |
-| FINISH: retry count, state, iterations, consumed signals | manifest | derived: the last recorded values |
+| FINISH: state | manifest's `final_state` | exact |
+| FINISH: retry count, iterations, consumed signals | — | unset, as on every FINISH |
 | FINISH: discarded signals | — | **unavailable** |
 
 Until the pass runs, `History` returns a distinct *history unavailable* error, `RunResult` answers
@@ -1169,7 +1180,7 @@ a GET and a create; each further transition adds two DELETEs.
 | 1 million | 6,944 | 7M | **6,944** | 1.0B | **11M** |
 | 10 million | 69,444 | 70M | **69,444** | 10B | **110M** |
 
-**`completed_at`** is the winning attempt's start by its node's clock: an approximation of the
+**`completion_stamp`** is the winning attempt's start by its node's clock: an approximation of the
 commit. Skew, a pause or a delayed request can put it arbitrarily earlier than the flip, so a run
 can become eligible for collection early. That cannot compromise recovery, because the pass
 ensures history before deleting anything.
@@ -1590,7 +1601,7 @@ parent-and-child and deployment sections.
 | Way back | The recovery point only. Forward only once an upgraded worker has run |
 | Model | Manifest authority; permanent occupation; entry before the flip; newest-first keys; locks first |
 | Children | Permanent, built from the child's own record; completion entry after the flip, then the link removed |
-| Archive | Markers ordered by completion stamp; `completed_at` is approximate |
+| Archive | Markers ordered by completion stamp; `completion_stamp` is approximate |
 | Ownership | Node epochs only; invalid states are never claimed; the counter stays; `lease_epoch` preserved |
 | Conflicting owners | Reported, never chosen. Cancelled online, else settled by an operator |
 | Unreconstructable history | Excluded with its uncertainty recorded; never called aborted |
@@ -1665,7 +1676,7 @@ decision is written down, or built.
 | `Cancel` and `SendSignal` for an aborted version | `ErrFsmNotFound`. Only `Start` and `Wait` answer `ErrStartAborted` | #122; built in #124, in review |
 | A halted run's `RunResult` | The last response it recorded, on both backends, before and after archival | Built in #117, merged |
 | `RunResult` of a run nothing is recorded of | `ErrFsmNotFound` | Built in #120, merged |
-| A node that cannot renew its registration | Stops its own runs once the registration goes unrenewed, a tenth of the lease timeout before it expires. A renewal that succeeds after that deadline extends nothing: the node registers again, at a new epoch. The stop was decided on 2026-12-22, the late renewal on 2026-12-23 | #121, in review |
+| A node that cannot renew its registration | Stops its own runs once the registration goes unrenewed, a tenth of the lease timeout before it expires. A renewal that succeeds after that deadline extends nothing: the node registers again, at a new epoch. The stop was decided on 2026-12-22; the late renewal is from review of #121 | #121, in review |
 | A transition's COMPLETE | Retried until it is recorded, and nothing starts after the transition until then. A transition that fails for good without a halt is recorded as a CANCEL. Decided on 2026-12-23 | #143, in review |
 | A cancel after the last transition | Too late, and the finisher reads no sentinel. "cancel on a fsm that's completed all transitions to me means 'too late'". Decided on 2026-12-23 | #143, in review |
 | A cancel accepted while transitions are left | Survives a takeover: the next owner reads the sentinel once, when it dispatches the run. Decided on 2026-12-23 | #151, a draft |
