@@ -1,6 +1,7 @@
 package fsm
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -143,6 +144,8 @@ type Manager struct {
 	// there and cannot stand in for queues.
 	runners map[string]*queuedRunner
 
+	drainTimeout time.Duration
+
 	done chan struct{}
 
 	// claimNudge pulls a claim pass forward after an opaque Start persists an unowned run, so the
@@ -205,6 +208,12 @@ type Config struct {
 	// 1,024 bytes S3 allows.
 	Queues map[string]int
 
+	// DrainTimeout is how long a queued run may take to return once it is stopped, by a shutdown or
+	// a lost lease, before it is reported: at Error, and in fsm.run.overruns and
+	// fsm.run.overrunning. Nothing else happens to the run. On the object storage backend its queue
+	// may have admitted another run in its place by then. Defaults to 10 seconds.
+	DrainTimeout time.Duration
+
 	// NodeID uniquely identifies this node in the object storage backend's run leases, for
 	// fencing and observability. It is an identity, never a network address; no component
 	// needs a routable address for any other. No two live processes may share one: the later to
@@ -247,6 +256,9 @@ func New(cfg Config) (*Manager, error) {
 	if cfg.DBPath != "" && cfg.ObjectStorage != nil {
 		return nil, errors.New("DBPath and ObjectStorage are mutually exclusive; set exactly one")
 	}
+	if cfg.DrainTimeout < 0 {
+		return nil, fmt.Errorf("DrainTimeout must not be negative, got %s", cfg.DrainTimeout)
+	}
 
 	tracer := otel.GetTracerProvider().Tracer(instrumentationName,
 		trace.WithInstrumentationVersion(instrumentationVersion),
@@ -268,18 +280,19 @@ func New(cfg Config) (*Manager, error) {
 	done := make(chan struct{})
 
 	man := &Manager{
-		logger:      cfg.Logger.With("sys", "fsm"),
-		tracer:      tracer,
-		instruments: instruments,
-		orderedIDs:  newOrderedIDs(ulid.Now),
-		store:       store,
-		bus:         busOrNoop(cfg.EventBus),
-		fsms:        map[fsmKey]*fsm{},
-		runners:     make(map[string]*queuedRunner, len(cfg.Queues)),
-		queues:      cfg.Queues,
-		done:        done,
-		claimNudge:  make(chan struct{}, 1),
-		running:     map[ulid.ULID]runHandle{},
+		logger:       cfg.Logger.With("sys", "fsm"),
+		tracer:       tracer,
+		instruments:  instruments,
+		orderedIDs:   newOrderedIDs(ulid.Now),
+		store:        store,
+		bus:          busOrNoop(cfg.EventBus),
+		fsms:         map[fsmKey]*fsm{},
+		runners:      make(map[string]*queuedRunner, len(cfg.Queues)),
+		queues:       cfg.Queues,
+		drainTimeout: cmp.Or(cfg.DrainTimeout, defaultDrainTimeout),
+		done:         done,
+		claimNudge:   make(chan struct{}, 1),
+		running:      map[ulid.ULID]runHandle{},
 	}
 
 	// A store that coordinates run ownership via leases runs the background coordinate loop and
@@ -296,11 +309,12 @@ func New(cfg Config) (*Manager, error) {
 			q := &queuedRunner{
 				name:   name,
 				size:   size,
+				quit:   done,
 				queue:  make(chan queueItem),
-				queued: make([]func(), 0, size),
+				queued: make([]queueItem, 0, size),
 			}
 			man.runners[name] = q
-			go q.run(done, cfg.Logger.With("queue", name, "size", size))
+			go q.run(cfg.Logger.With("queue", name, "size", size))
 		}
 	}
 
@@ -388,14 +402,16 @@ func (m *Manager) serveAdmin(socket string) error {
 func (m *Manager) Shutdown(timeout time.Duration) {
 	m.logger.Info("shutting down", "shutdown_timeout", timeout)
 
+	// Before any run is stopped: a slot that one gives back must not go to the next in its queue, and a run
+	// that registers too late to be found below stops itself (run).
+	close(m.done)
+
 	m.mu.RLock()
 	for id, run := range m.running {
 		m.logger.Info("shutting down fsm", versionAttr(id))
 		run.stop(ErrShutdown)
 	}
 	m.mu.RUnlock()
-
-	close(m.done)
 
 	wait := make(chan struct{})
 	go func() {
