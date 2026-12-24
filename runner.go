@@ -34,12 +34,22 @@ func admissionControlled(opts *startOptions) bool {
 	return queueGated(opts.queue, !opts.until.IsZero(), opts.runAfter.Compare(ulid.ULID{}) != 0)
 }
 
+// takesSlot reports whether a run executes in a slot of its queue. On BoltDB one of a queue this process has
+// not configured executes without (runnerFromOpts).
+func (m *Manager) takesSlot(opts *startOptions) bool {
+	if _, ok := m.store.(runClaimer); ok {
+		return admissionControlled(opts)
+	}
+	_, configured := m.runners[opts.queue]
+	return configured && admissionControlled(opts)
+}
+
 func runnerFromOpts(opts *startOptions, m *Manager) runner {
 	switch {
 	case !opts.until.IsZero():
-		return delayedRunner(opts.until)
+		return delayedRunner(opts.until, m.done)
 	case opts.runAfter.Compare(ulid.ULID{}) != 0:
-		return runAfter(m, opts.runAfter)
+		return runAfter(m, opts.runAfter, m.done)
 	case opts.queue != "":
 		if _, ok := m.store.(runClaimer); ok {
 			// Object backend: the queue's cluster-wide capacity was already enforced when the claim
@@ -64,7 +74,8 @@ func defaultRunner() runner {
 	})
 }
 
-func delayedRunner(delayUntil time.Time) runner {
+// delayedRunner calls fn once delayUntil has come, unless quit closes first.
+func delayedRunner(delayUntil time.Time, quit <-chan struct{}) runner {
 	return runnerFn(func(ctx context.Context, logger *slog.Logger, fn func()) {
 		delay := delayUntil.Sub(time.Now())
 		logger.DebugContext(ctx, "delaying start", "delay", delay)
@@ -74,6 +85,8 @@ func delayedRunner(delayUntil time.Time) runner {
 			fn()
 		case <-ctx.Done():
 			t.Stop()
+		case <-quit:
+			t.Stop()
 		}
 	})
 }
@@ -82,8 +95,20 @@ type waiter interface {
 	Wait(context.Context, ulid.ULID) error
 }
 
-func runAfter(w waiter, after ulid.ULID) runner {
+// runAfter calls fn once the run it follows has finished, unless quit closes first: that run may be one the
+// shutdown stopped, which will not finish here.
+func runAfter(w waiter, after ulid.ULID, quit <-chan struct{}) runner {
 	return runnerFn(func(ctx context.Context, logger *slog.Logger, fn func()) {
+		ctx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		go func() {
+			select {
+			case <-quit:
+				cancel()
+			case <-ctx.Done():
+			}
+		}()
+
 		err := w.Wait(ctx, after)
 		switch {
 		case errors.Is(err, context.Canceled):
@@ -103,15 +128,21 @@ type queuedRunner struct {
 
 	inflight, size int
 
+	// quit ends the queue: what executes goes on, and nothing else begins.
+	quit <-chan struct{}
+
 	queue chan queueItem
 
-	queued []func()
+	queued []queueItem
 }
 
 type queueItem struct {
 	fn func()
 
 	ack chan struct{}
+
+	// over is closed once fn has returned, or will never be called.
+	over chan struct{}
 }
 
 // occupancy logs a queue state change with the runner's current load.
@@ -119,58 +150,79 @@ func (r *queuedRunner) occupancy(logger *slog.Logger, msg string) {
 	logger.Debug(msg, "inflight", r.inflight, "queued", len(r.queued))
 }
 
+// Run returns once fn has returned, as every runner does, so that whoever waits for the run's goroutine
+// waits for its handler. For a run still waiting when the queue stops it returns without calling fn.
 func (r *queuedRunner) Run(ctx context.Context, logger *slog.Logger, ack chan struct{}, fn func()) {
 	item := queueItem{
 		fn: func() {
 			logger.DebugContext(ctx, "running queued function")
 			fn()
 		},
-		ack: ack,
+		ack:  ack,
+		over: make(chan struct{}),
 	}
-	r.queue <- item
-	<-item.ack
+	select {
+	case r.queue <- item:
+	case <-r.quit:
+		close(ack)
+		return
+	}
+	<-item.over
 }
 
 // run drives the queue. Its logger already carries the queue's name and size.
-func (r *queuedRunner) run(quit <-chan struct{}, logger *slog.Logger) {
+func (r *queuedRunner) run(logger *slog.Logger) {
 	logger.Info("started")
 
+	defer func() {
+		for _, item := range r.queued {
+			close(item.over)
+		}
+	}()
+
 	done := make(chan struct{}, r.size)
+	execute := func(item queueItem) {
+		r.inflight++
+		r.occupancy(logger, "executing")
+		go func() {
+			defer close(item.over)
+			item.fn()
+			done <- struct{}{}
+		}()
+	}
 	for {
 		select {
-		case <-quit:
+		case <-r.quit:
 			logger.Info("exiting")
 			return
 		case <-done:
 			r.inflight--
 			r.occupancy(logger, "done")
-			switch len(r.queued) {
-			case 0:
+			// A run stopped by the shutdown gives its slot back, and quit may not have been seen yet.
+			if len(r.queued) == 0 || closed(r.quit) {
 				continue
-			default:
-				f := r.queued[0]
-				r.queued = r.queued[1:]
-				r.inflight++
-				r.occupancy(logger, "executing")
-				go func() {
-					f()
-					done <- struct{}{}
-				}()
 			}
+			next := r.queued[0]
+			r.queued = r.queued[1:]
+			execute(next)
 		case item := <-r.queue:
 			switch {
-			case r.inflight >= r.size:
-				r.queued = append(r.queued, item.fn)
+			case r.inflight >= r.size, closed(r.quit):
+				r.queued = append(r.queued, item)
 				r.occupancy(logger, "queued")
 			default:
-				r.inflight++
-				r.occupancy(logger, "executing")
-				go func() {
-					item.fn()
-					done <- struct{}{}
-				}()
+				execute(item)
 			}
 			close(item.ack)
 		}
+	}
+}
+
+func closed(ch <-chan struct{}) bool {
+	select {
+	case <-ch:
+		return true
+	default:
+		return false
 	}
 }

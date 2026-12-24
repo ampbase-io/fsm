@@ -241,8 +241,8 @@ JP's rule for the numbers, 2026-12-22:
 | 1008 | #104, node-epoch ownership |
 | 1013 | #110, admission identity |
 | 1014 | #111, archive |
-| 1015 | #116, history reconstruction. **What `main` runs** |
-| 1016 | #124, permanent occupation. In review |
+| 1015 | #116, history reconstruction |
+| 1016 | #124, permanent occupation. **What `main` runs** |
 | 1017 | #148, queue entries tied to their node's registration. In review |
 | 1018 | the next unused |
 
@@ -1531,8 +1531,8 @@ Each row is one or more pull requests, reviewable alone, updating the documents 
 | 4 | Merged: #92, and #91, the design note |
 | 5 | Merged: #104, without the legacy-lock rule (*Ownership*), and #121, which stops a node's runs before its registration expires unrenewed. The design note, #95, was closed unmerged: the code replaces it |
 | 5b | Merged: #110 |
-| 6 | In review: #124, the abort, and #125, the START outcomes. Design note: #122, open. The shared schema's review, #115, was closed unmerged: this RFC and the code record what it settled |
-| 7 | Merged: #96. In review: #126, the order a claim pass scans types in. The design note, #93, was closed unmerged: the code replaces it |
+| 6 | Merged: #124, the abort, and #125, the START outcomes. Design note: #122, open. The shared schema's review, #115, was closed unmerged: this RFC and the code record what it settled |
+| 7 | Merged: #96, and #126, the order a claim pass scans types in. The design note, #93, was closed unmerged: the code replaces it |
 | 8 | Merged: #105. The design note, #101, was closed unmerged: the code replaces it |
 | 9 | Merged: #97, the BoltDB archive; #103, readers of a compact record; #117, a run's last response at its FINISH; #120, not-found for a result nothing records; #111, the archive pass; #116, history reconstruction. The design note, #94, was closed unmerged: the code replaces it |
 | 10 to 12 | Not started |
@@ -1676,24 +1676,24 @@ decision is written down, or built.
 
 | | Decision | Recorded in |
 |---|---|---|
-| Numbering generations | "Assign generations in merge order, never reusing a generation previously assigned to a different storage layout, including unmerged branches." | *The storage format record*; `CLAUDE.md`, with #124, in review |
-| Schema of the abort record | `RunState` 5 and manifest field 35. It carries `generation` and the completion stamp | Built in #124, in review |
+| Numbering generations | "Assign generations in merge order, never reusing a generation previously assigned to a different storage layout, including unmerged branches." | *The storage format record*; `CLAUDE.md` |
+| Schema of the abort record | `RunState` 5 and manifest field 35. It carries `generation` and the completion stamp | Built in #124 |
 | The compact record | Keeps `generation`, `queue` and `exclusive` | Built in #111, merged |
 | `completed_at` | Reserved, in row 9 | Built in #111, merged |
 | Reconstructed history | Marked by `HistoryEvent` field 3, an enum: `HistoryOrigin origin` | Built in #116, merged |
 | A proto field that names a state or a kind | An enum with an `UNSPECIFIED` zero, never a bool. Decided on 2026-12-23 | Here; first applied in #116, merged |
-| Names for a START that failed | `ErrStartAborted` and `StartUnknownError`; `aborted` and `unknown` over the RPC | #122, open; built in #124 and #125, in review |
-| A START whose manifest create fails | Aborts its version at once, and does not try the create again | #122; built in #125, in review |
-| Which failed STARTs leave an abort record | Every one that fails after its first write was sent | #122; built in #125, in review |
-| `Cancel` and `SendSignal` for an aborted version | `ErrFsmNotFound`. Only `Start` and `Wait` answer `ErrStartAborted` | #122; built in #124, in review |
+| Names for a START that failed | `ErrStartAborted` and `StartUnknownError`; `aborted` and `unknown` over the RPC | #122, open; built in #124 and #125 |
+| A START whose manifest create fails | Aborts its version at once, and does not try the create again | #122; built in #125 |
+| Which failed STARTs leave an abort record | Every one that fails after its first write was sent | #122; built in #125 |
+| `Cancel` and `SendSignal` for an aborted version | `ErrFsmNotFound`. Only `Start` and `Wait` answer `ErrStartAborted` | #122; built in #124 |
 | A halted run's `RunResult` | The last response it recorded, on both backends, before and after archival | Built in #117, merged |
 | `RunResult` of a run nothing is recorded of | `ErrFsmNotFound` | Built in #120, merged |
 | A node that cannot renew its registration | Stops its own runs once the registration goes unrenewed, a tenth of the lease timeout before it expires. A renewal that succeeds after that deadline extends nothing: the node registers again, at a new epoch. The stop was decided on 2026-12-22; the late renewal is from review of #121 | Built in #121, merged |
-| A transition's COMPLETE | Retried until it is recorded, and nothing starts after the transition until then. A transition that fails for good without a halt is recorded as a CANCEL. Decided on 2026-12-23 | #143, in review |
-| A cancel after the last transition | Too late, and the finisher reads no sentinel. "cancel on a fsm that's completed all transitions to me means 'too late'". Decided on 2026-12-23 | #143, in review |
+| A transition's COMPLETE | Retried until it is recorded, and nothing starts after the transition until then. A transition that fails for good without a halt is recorded as a CANCEL. Decided on 2026-12-23 | #143 |
+| A cancel after the last transition | Too late, and the finisher reads no sentinel. "cancel on a fsm that's completed all transitions to me means 'too late'". Decided on 2026-12-23 | #143 |
 | A cancel accepted while transitions are left | Survives a takeover: the next owner reads the sentinel once, when it dispatches the run. Decided on 2026-12-23 | #151, a draft |
 | The same on BoltDB | A durable cancel marker on the ACTIVE entry. Decided on 2026-12-23 | Here; not started |
-| Queue capacity | An entry is tied to its owner's node registration and the roster has no heartbeat (option F). `DrainTimeout` says how long a stopped run may take to return, and one that takes longer is reported. Decided on 2026-12-23 | #147 and #148, in review |
+| Queue capacity | An entry is tied to its owner's node registration and the roster has no heartbeat (option F). `DrainTimeout` says how long a stopped run may take to return, and one that takes longer is reported. Decided on 2026-12-23 | #147, the report; #148, the entries, in review |
 | Fewer requests for a run | FINISH stops writing the history record, which the archive pass writes, and the owner keeps the ETags of its manifest and lock in memory. Removing the FINISH event separately, and a single child link, were considered and dropped. Decided on 2026-12-23 | Here; one pull request after those in review, not started |
 | The list of signals a run left unread | Stays best effort: a signal accepted as the run finishes may be missing from it | #127, open; the wording in #131, open |
 | The same, when the listing itself fails | Documented, not changed: once the listing's own attempts have failed, the FINISH is recorded with an empty list and a warning | #131, open |
