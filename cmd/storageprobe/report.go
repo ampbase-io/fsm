@@ -383,6 +383,7 @@ type runReport struct {
 	LocationType       reportCheck   `json:"location_type"`
 	Checks             []reportCheck `json:"checks"`
 	Summary            reportSummary `json:"summary"`
+	LeftBehind         []string      `json:"left_behind"`
 }
 
 type reportRun struct {
@@ -461,7 +462,7 @@ func resultOf(approves string) (result, suffix string) {
 // doesNotEstablish is what a reader must not take a report for, by what it approved.
 func doesNotEstablish(approved string) []string {
 	always := []string{
-		"anything about another bucket, or about this bucket after its location type, keys, key prefix or lifecycle rules change",
+		"anything about another bucket, or about this bucket after its location type, versioning, keys, key prefix or lifecycle rules change",
 		"that a plain or a multi-object delete of format or nodes-epoch is refused: neither is ever sent",
 		"how long a key change takes to apply, or that a revoked key had ever worked",
 	}
@@ -511,6 +512,7 @@ func (d *driver) document() runReport {
 		LocationType: reported(d.eligibility, kindEligibility),
 		Checks:       []reportCheck{},
 		Summary:      reportSummary{Counted: routed, Uncounted: plain, Unproven: append([]string{}, d.unproven()...)},
+		LeftBehind:   append([]string{}, d.left...),
 	}
 	for _, o := range d.outcomes {
 		report.Checks = append(report.Checks, reported(o, o.kind()))

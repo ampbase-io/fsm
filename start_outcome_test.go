@@ -669,47 +669,66 @@ func TestStartResumedAfterItsArchive(t *testing.T) {
 	}
 }
 
-// TestStartOverAnotherRecord sends a START whose version's key is taken by something that is not its
-// run. Another resource's record settles it: the START never commits. What cannot be read settles
-// nothing, since it may be the run's. Neither is written over, and both are reported.
+// TestStartOverAnotherRecord sends a START whose version's key is taken by a record that is not its
+// run's. It says nothing about the START's create once that was sent: the record may be its own run's,
+// damaged since. A START that never sent it has no run, whatever is there. The record is not written
+// over, and is reported.
 func TestStartOverAnotherRecord(t *testing.T) {
 	t.Parallel()
-	for name, tc := range map[string]struct {
-		stored  func(t *testing.T, h *nodeHarness, run Run) []byte
-		unknown bool
-	}{
-		"another's run": {func(t *testing.T, h *nodeHarness, run Run) []byte {
+	another := func(change func(m *fsmv1.RunManifest, version []byte)) func(*testing.T, *nodeHarness, Run) []byte {
+		return func(t *testing.T, h *nodeHarness, run Run) []byte {
 			other := mustManifest(t, h.peer, h.unowned("other").StartVersion)
-			other.RunVersion = versionBytes(run.StartVersion)
+			change(other, versionBytes(run.StartVersion))
 			return objectOf(t, other)
-		}, false},
-		"another's abort": {func(t *testing.T, _ *nodeHarness, run Run) []byte {
+		}
+	}
+	records := map[string]func(t *testing.T, h *nodeHarness, run Run) []byte{
+		"another's run":            another(func(m *fsmv1.RunManifest, version []byte) { m.RunVersion = version }),
+		"a run of another version": another(func(*fsmv1.RunManifest, []byte) {}),
+		"another's abort": func(t *testing.T, _ *nodeHarness, run Run) []byte {
 			run.ID = "other"
 			return objectOf(t, abortRecordOf(run))
-		}, false},
-		"garbage": {func(*testing.T, *nodeHarness, Run) []byte { return []byte{0xff} }, true},
-	} {
-		t.Run(name, func(t *testing.T) {
-			t.Parallel()
-			h := newNodeHarness(t)
-			run := deployRun("taken")
-			stored := tc.stored(t, h, run)
-			seed(t, h.s3, h.self.manifestKey(run.StartVersion), stored)
+		},
+		"garbage": func(*testing.T, *nodeHarness, Run) []byte { return []byte{0xff} },
+	}
+	for name, stored := range records {
+		for fault, tc := range map[string]struct {
+			place   func(h *nodeHarness, run Run)
+			unknown bool
+		}{
+			// The abort is not tried: the manifest's create was refused.
+			"create refused": {func(*nodeHarness, Run) {}, true},
+			// The abort's create, the second, is refused by the record.
+			"create not answered": {func(h *nodeHarness, run Run) { h.next(putRun(run), answers(unanswered, "")) }, true},
+			"create not sent": {func(h *nodeHarness, run Run) {
+				h.wire.refuse("PUT " + h.self.eventPrefix(run.ID, run.Action, run.StartVersion))
+			}, false},
+		} {
+			t.Run(name+"/"+fault, func(t *testing.T) {
+				t.Parallel()
+				h := newNodeHarness(t)
+				run := deployRun("taken")
+				body := stored(t, h, run)
+				seed(t, h.s3, h.self.manifestKey(run.StartVersion), body)
+				tc.place(h, run)
 
-			err := startOutcome(h.self, &run, false)
-			_, unknown := errors.AsType[*StartUnknownError](err)
-			if err == nil || unknown != tc.unknown || errors.Is(err, errLockMismatch) == tc.unknown || errors.Is(err, ErrStartAborted) {
-				t.Errorf("the START = %v, want unknown %t", err, tc.unknown)
-			}
-			if owns(h.self, run.StartVersion) {
-				t.Error("the START holds a lease")
-			}
-			if n := h.violations(violationLock); n != 1 {
-				t.Errorf("%d violations counted, want 1", n)
-			}
-			if got := objectAt(t, h.s3, h.self.manifestKey(run.StartVersion)); !slices.Equal(got, stored) || len(h.markers()) != 0 {
-				t.Error("the record was written over, or marked")
-			}
-		})
+				err := startOutcome(h.self, &run, false)
+				if _, unknown := errors.AsType[*StartUnknownError](err); err == nil || unknown != tc.unknown {
+					t.Errorf("the START = %v, want unknown %t", err, tc.unknown)
+				}
+				if errors.Is(err, ErrStartAborted) || tc.unknown && errors.Is(err, errLockMismatch) {
+					t.Errorf("the START = %v, which passes for an answer", err)
+				}
+				if owns(h.self, run.StartVersion) {
+					t.Error("the START holds a lease")
+				}
+				if n := h.violations(violationLock); n != 1 {
+					t.Errorf("%d violations counted, want 1", n)
+				}
+				if got := objectAt(t, h.s3, h.self.manifestKey(run.StartVersion)); !slices.Equal(got, body) || len(h.markers()) != 0 {
+					t.Error("the record was written over, or marked")
+				}
+			})
+		}
 	}
 }

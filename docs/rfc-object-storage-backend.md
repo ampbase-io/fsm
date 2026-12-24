@@ -67,6 +67,12 @@ Tigris (Fly.io's S3-compatible object storage) supports both primitives, plus a 
 > checks pass whether or not requests carry `X-Tigris-Consistent`; on a Global bucket setting it
 > on writes as well as reads made every check pass, but Tigris does not document the header as
 > applying to writes, so that is a measurement and not a guarantee to build on.
+>
+> **The bucket must also have no versioning**, which on Tigris means created without snapshots or
+> Object Lock. A versioned bucket answers the backend correctly, but keeps the old bytes at every
+> overwrite and delete, and Tigris does not support expiration on one, so storage never shrinks.
+> `cmd/storageprobe` reads the setting from both regions and approves no bucket that has versioning
+> enabled or suspended.
 
 ### Prior art: turbopuffer's object storage queue
 
@@ -280,11 +286,15 @@ On resume, a node deserializes the resource, reconstructs the `Request` object, 
 
 **Resume reads the manifest, never the event listing.** Recovering a run is exactly one consistent GET of its manifest, independent of how many events the run has produced. The Phase 3 `Append`/`Active` implementations must not call `listRunEvents` on this path — a listing plus per-event GETs is linear in run length (see Event Storage), and the manifest already carries every field recovery needs. `listRunEvents` exists for admin/history views and for reconciliation, and reconciliation's *detection* step is keys-only: a `ListObjectsV2` listing (1,000 keys per request, no body reads) compared against the manifest's `latest_event_key`. Only when a discrepancy is found are the trailing event bodies fetched, which is rare and bounded by the gap size.
 
-Transitions SHOULD be idempotent. If a node crashes mid-transition and another node resumes, the transition will execute again. The library cannot guarantee exactly-once execution at the transition level; it provides at-least-once semantics with a fencing token (`lease_epoch`) that external systems can use to reject stale operations.
+**The manifest says what is recorded, never the listing of `events/`.** An event is written before the conditional manifest write that takes it in, so an owner that loses its run between the two leaves an event object that no manifest took in: a COMPLETE, say, of a transition that the next owner executes again. It is harmless, and it is not part of the run's record. A reader of `events/` takes an event only where the manifest bears it out (`latest_event_key`, `end_event_key`, `completed_states`), and otherwise treats it as an attempt that did not count.
+
+**A transition is over once its COMPLETE is recorded, and not before.** Until then its owner starts nothing that follows it: not the next transition, the next iteration of a `RepeatWhile`, or the finisher. An append that storage did not take is sent again with backoff, under the same event key, so one that landed without an answer is found by the manifest naming it and is not recorded twice. The body does not run again for it. There is no time limit of its own: the attempts end when the event is recorded, when the run is no longer this node's (`ErrLeaseLost`), when it finished under another event, or when the node shuts down. An operator's cancel does not end them, since what the cancel leads to is recorded in the same place: the COMPLETE is recorded, then the finalizers run and the FINISH carries the cancel. A CANCEL event follows the same rule. An event that storage refuses for what it is, such as one that is too large, is not sent again, and the run is not left for a resume to run the body into the same refusal: it halts in that transition with an `UnrecordableError` (as it does for a response its codec cannot encode), recorded as a CANCEL (`HALT_KIND_UNRECORDABLE`) in place of the refused event, or with the operator's cancel if one has reached it. A refusal says nothing of an earlier attempt that had no answer, so it stands only once the owner has read the manifest and the event is not the one it names; and since a write of that event may still be on its way, the CANCEL is refused if the manifest names the event by then, and the run goes on. Whichever of the two reaches the manifest first is the transition's end; the other leaves at most an event object that the manifest never named. That CANCEL carries no response, consumes no signal and counts no iteration, as for any halt; the finalizers run and the FINISH carries the outcome. Only when nothing at all can be recorded does the node give the run up without an outcome, as it does a run it failed to resume.
+
+Transitions SHOULD be idempotent. If a node stops for any reason before the COMPLETE of the transition in progress is recorded, whoever resumes the run executes that transition again: that one alone, or in a `RepeatWhile` that iteration alone, because every one before it is recorded. A node that has lost its run may still be executing the body when the next owner starts it. The library cannot guarantee exactly-once execution at the transition level; it provides at-least-once semantics with a fencing token (`lease_epoch`) that external systems can use to reject stale operations.
 
 ### Brokered Queue (Distributed Queued Runs)
 
-The queued runner provides concurrency-limited execution: "only N runs of this queue can execute simultaneously." Distributing this requires a shared, consistent view of inflight count across all nodes.
+The queued runner provides concurrency-limited execution: within one process, only N runs of a queue execute at once. Across nodes, capacity bounds how many runs are *admitted*, not how many handlers are executing: a node that is paused, cut off from storage or slow to return can still be executing a run whose slot has gone to another. Distributing this requires a shared, consistent view of inflight count across all nodes.
 
 Following turbopuffer's pattern, each queue gets a single JSON file on object storage managed by a stateless broker process.
 
@@ -387,7 +397,7 @@ The background archive loop is simplified compared to the BoltDB version. There 
 1. Verify the history object exists and is this run's: how the run was started and which event ended it
    are the manifest's, field for field, and its last event is the FINISH event, field for field. If they
    are not, stop, and leave the run whole. If there is none, write it from the manifest and the FINISH event it names, or, only when that event definitively does not exist, from
-   the manifest alone, marked `reconstructed`, unless another FINISH event left of the run says it ended
+   the manifest alone, with the origin `HISTORY_ORIGIN_MANIFEST`, unless another FINISH event left of the run says it ended
    differently. For a child, first verify the parent the manifest names by the link or completion entry
    there. A record that already exists is never replaced.
 1. For a child, verify its `runs-by-parent/` entry the same way, then delete its link under
