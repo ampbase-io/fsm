@@ -563,7 +563,7 @@ var defects = []defect{
 		}},
 		caught: []witness{
 			{"TestRefusalAfterALostAnswer/bolt", "run failed: transition stage cannot be recorded"},
-			{"TestRefusalAfterALostAnswer/object", "run failed: context deadline exceeded"},
+			{"TestRefusalAfterALostAnswer/object", "context deadline exceeded"}, // which may come from a read it cut off
 			{"TestReview143LostThenRefused/object", "committed COMPLETE should allow progress"},
 		},
 	},
