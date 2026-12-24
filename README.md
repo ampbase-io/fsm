@@ -295,6 +295,14 @@ A consumer that already operates an S3 client — with its own credentials, retr
 middleware — passes it as `ObjectStorageConfig.Client` and the library uses it as is; `Endpoint`
 and `Region` are then the client's. The client must address the bucket path-style.
 
+Object storage limits each read and write to 16 MiB by default. Before upgrading, check the
+largest stored objects under the prefix and allow room for growth. The limit applies to the
+entire serialized record. A run manifest can hold both the original resource and the latest
+response, and a history record combines run data with the FINISH event. Either can exceed
+the limit even if each payload fits on its own. Set `MaxObjectBytes` consistently across
+workers sharing a prefix. Oversized writes are refused before upload. Existing oversized
+records remain unreadable until the limit is raised.
+
 Use a bucket without versioning, which on Tigris means one created without snapshots or Object Lock:
 a versioned bucket keeps the old bytes at every overwrite and delete, so its storage never shrinks.
 A cluster that spans regions also needs a Multi-region or Single-region bucket. `cmd/storageprobe`
