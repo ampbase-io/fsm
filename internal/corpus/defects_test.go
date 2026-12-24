@@ -182,14 +182,14 @@ var defects = []defect{
 		edits: []edit{
 			{
 				file: "objstore_cancel.go",
-				old: `version ulid.ULID, cause error) error {
+				old: `version ulid.ULID, cause error) (*CancelError, error) {
 	if err := s.begin(); err != nil {
-		return err
+		return nil, err
 	}
 	defer s.end()
 
 	if _, err := s.liveRun(ctx, version); err != nil {`,
-				new: `version ulid.ULID, cause error) error {
+				new: `version ulid.ULID, cause error) (*CancelError, error) {
 	if err := s.begin(); err == nil {
 		defer s.end()
 	}
