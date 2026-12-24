@@ -15,7 +15,7 @@ import (
 
 // TestTakeoverAppliesTheCancel verifies a cancel that its owner stopped before reading is applied by the
 // node that takes the run over, before another transition runs, and that asking for it costs one GET, sent
-// only where it can matter: for a run that had an owner before, with a transition left.
+// only for a run with a transition left. TestCancelBeforeTheRunBegins has the ways to a first execution.
 func TestTakeoverAppliesTheCancel(t *testing.T) {
 	for name, tc := range map[string]struct {
 		unrecorded string // the event the owner stops before recording, or none if it loses the run before it starts
@@ -24,7 +24,7 @@ func TestTakeoverAppliesTheCancel(t *testing.T) {
 		fails      int      // how many reads of the cancel storage refuses
 		ran        []string // by the node that takes the run over
 		canceled   bool
-		reads      int // -1 for any number, with a second cancel sent to the new owner
+		reads      int // -1 for any number, with a second cancel, for another reason, sent to the new owner
 	}{
 		"in the first transition":           {unrecorded: "COMPLETE first", cancel: true, ran: []string{"finalizer"}, canceled: true, reads: 1},
 		"between two iterations":            {unrecorded: "COMPLETE stage 2", cancel: true, ran: []string{"finalizer"}, canceled: true, reads: 1},
@@ -33,8 +33,9 @@ func TestTakeoverAppliesTheCancel(t *testing.T) {
 		"too late, no transition left":      {unrecorded: "FINISH done", cancel: true, ran: []string{"finalizer"}},
 		"not canceled, transitions left":    {unrecorded: "COMPLETE stage 2", ran: []string{"stage 2", "last", "finalizer"}, reads: 1},
 		"before it started":                 {delayed: 1, cancel: true, ran: []string{"finalizer"}, canceled: true, reads: 1},
-		"not canceled, never owned":         {delayed: 0, ran: []string{"first", "stage 1", "stage 2", "last", "finalizer"}},
-		"canceled again, the read refused":  {unrecorded: "COMPLETE last", cancel: true, fails: 1000, ran: []string{"finalizer"}, canceled: true, reads: -1},
+		"not canceled, never owned":         {delayed: 0, ran: []string{"first", "stage 1", "stage 2", "last", "finalizer"}, reads: 1},
+		"never owned":                       {delayed: 0, cancel: true, ran: []string{"finalizer"}, canceled: true, reads: 1},
+		"canceled again, the read refused":  {unrecorded: "COMPLETE last", cancel: true, fails: 20, ran: []string{"finalizer"}, canceled: true, reads: -1},
 		"not canceled, no transitions left": {unrecorded: "FINISH done", ran: []string{"finalizer"}},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -92,9 +93,6 @@ func TestTakeoverAppliesTheCancel(t *testing.T) {
 				stop()
 			}
 			read := "GET " + owner.store.(*faultyObject).cancelKey(version)
-			if n := count(wire.requests(), read); n != 0 {
-				t.Errorf("a fresh start read the cancel %d times", n)
-			}
 
 			taker, wire, _ := node("node-3")
 			for n := range tc.fails {
@@ -108,7 +106,7 @@ func TestTakeoverAppliesTheCancel(t *testing.T) {
 			}
 			if tc.reads < 0 {
 				eventually(t, 5*time.Second, func() bool { return count(wire.requests(), read) > 0 }, "the cancel is not read")
-				if err := taker.Cancel(context.Background(), version, "operator"); err != nil {
+				if err := taker.Cancel(context.Background(), version, "another"); err != nil {
 					t.Fatalf("Cancel = %v", err)
 				}
 			}
