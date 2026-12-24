@@ -42,6 +42,11 @@ var (
 	// registering again. A later Start can succeed.
 	ErrNodeUnregistered = errors.New("node is not registered")
 
+	// ErrStartAborted reports a run version that has no run and never will: its Start failed or stopped
+	// before it made the run, and the version was given up. From a Start it means that trying again is safe;
+	// a new Start has a version of its own. From Wait it means there is nothing to wait for.
+	ErrStartAborted = errors.New("start aborted")
+
 	// ErrIDTooLong reports that a Start was refused because the object storage backend could never
 	// finish the run: a key it would come to write, built from the bucket prefix and the run's type,
 	// id, action or queue, would be longer than storage allows. Nothing was written, and trying again
@@ -273,3 +278,19 @@ func outcomeError(kind fsmv1.HaltKind, msg string) error {
 		return halt(errors.New(msg))
 	}
 }
+
+// StartUnknownError reports a Start whose run may or may not exist: the write that creates it was
+// sent, and storage would not say what became of it. Starting again may do the work twice. Wait on
+// Version tells: ErrStartAborted is no run and never will be one, and ErrFsmNotFound is none yet,
+// until a claim pass or another Start of the resource settles it, two lease timeouts on.
+type StartUnknownError struct {
+	Version ulid.ULID
+
+	Err error
+}
+
+func (e *StartUnknownError) Error() string {
+	return fmt.Sprintf("FSM may have started, version = %s: %v", e.Version, e.Err)
+}
+
+func (e *StartUnknownError) Unwrap() error { return e.Err }

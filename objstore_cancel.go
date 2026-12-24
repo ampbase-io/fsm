@@ -125,7 +125,7 @@ func (s *objectStore) cancelOwnedRun(ctx context.Context, token fenceable, cause
 		return nil
 	}
 	version := token.fence().RunVersion
-	manifest, _, err := s.getManifest(ctx, version)
+	manifest, err := s.getRun(ctx, version)
 	switch {
 	case errors.Is(err, ErrFsmNotFound):
 		s.endSettled(ctx, acquisitionOf(token))

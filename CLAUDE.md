@@ -52,7 +52,8 @@ backend's distributed-execution design is the active work.
   **A change to what the object backend
   stores raises `storageGeneration` (objstore_format.go) by one in the same pull request** — a key,
   a manifest field's meaning, an event a reader must not ignore. Development generations count from
-  1001 and are never reused; 2 is reserved for the release, which sets it there. There is no
+  1001 and are never reused. Assign generations in merge order, never reusing a generation previously
+  assigned to a different storage layout, including unmerged branches. 2 is reserved for the release, which sets it there. There is no
   conversion between development generations: a refused development bucket is emptied.
 - **Logging is `log/slog` via `Config.Logger`; metrics are OpenTelemetry via
   `Config.MeterProvider`** (the global provider by default). Never import a logging framework or a
@@ -174,6 +175,34 @@ backend's distributed-execution design is the active work.
   A pass reports `fsm.archive.oldest_due` only if it reached the oldest marker or ended its round.
   **Archiving a run must not change what `RunResult` or `History` answers for it.** That
   rests on every FINISH carrying the run's last response: history keeps it, the compact record does not.
+- `objstore_start.go` — a START's three writes and its outcome. The lock; the event and the parent's
+  link **together**, both returned before anything else is sent; the manifest, which commits. They
+  have one lease timeout in all (`writeStart`), and each request that settles a failure has time of
+  its own. Any failure ends in `settleStart`: **committed is what the key says, never who owns the
+  run**, so a run claimed or finished since is a START that succeeded, with no lease; a START that
+  failed creates an abort record at once, and that record's acknowledgement is what lets it say the
+  run will never exist; `StartUnknownError` is only for one that sent its manifest's create
+  (`committing`), and for each of those whose read-back is neither its manifest nor its abort record: one
+  that contradicts it may be its own run's, damaged. `loose` says a write of it may exist or come to: set by a lock's create that was not
+  answered or a lock that cannot be read, and never by a refusal that names another run, which leaves
+  no record. An aborted starter writes the marker, deletes its event and link, then its lock; without
+  the marker it keeps the lock.
+- `objstore_abort.go` — a START that never commits. **A version is used once**: its manifest or an
+  abort record (`RUN_STATE_ABORTED`) is created at `runs/<version>`, both conditionally, so one of
+  them holds the key for good. `getManifest` is where a record is told from a manifest: it answers
+  one as `*startAborted` (`ErrStartAborted`), and a state or an abort cause it does not know, a run with an abort cause
+  or an abort with any field an abort is not written with (`onlyAbort`) as `errManifestUnusable`, so no caller takes either for a run. `getRun` is `getManifest` for whoever
+  asks after a run, and answers `ErrFsmNotFound`; only `Start` and `Wait` report the abort itself.
+  `settleHolder` resolves the run under a lock for its two readers that write, the claim scan and a
+  START the lock is in the way of: past two lease timeouts with nothing under the version it aborts,
+  **record, then marker, then the lock**, and whoever meets a lock over a record does the last two
+  again. The marker is at the record's `completion_stamp`, never at the clock, so there is one.
+  `lockHolder` tells it whose lock it is, over an abort record by the resource and parent the record names. A
+  record this version cannot go by (`checkAbort`: another generation, no marker, a parent that is
+  none) is `errManifestUnusable` to every reader. Age is why an abort is tried and never the verdict: a refused create goes by what is stored.
+  An abort that fails is logged by the scan and returned to the START. The archive pass deletes the
+  START's events and link (`archiveAbort`); the record stays. `claimable` names the states a claim
+  takes a run in (`runnable`): never write that as the states it does not.
 - `objstore_queue.go` — queue rosters. **An entry belongs to one admission**, an identity recorded
   on the acquisition before the write that adds it; `owner_node` there is for operators, and nothing
   matches on it. Admit, release and heartbeat each go by identity, so a late one never touches a
@@ -261,7 +290,8 @@ backend's distributed-execution design is the active work.
   storage error**: a listed key that does not parse, an object that contradicts the one that led to
   it, a page that is not a whole answer (`listPages`, `usablePage`). A lock or link with no manifest
   is a START that has not made its run, and not a run; `ActiveRuns` alone reports the lock, in
-  `RUN_STATE_UNSPECIFIED`. A limit on `Runs` (`WithNewest`) reads the newest entries off the
+  `RUN_STATE_UNSPECIFIED`. One over an abort record is nothing at all. `lockOwner` reads a lock whole:
+  the holder is the one its body names, and a key that names another is a violation. A limit on `Runs` (`WithNewest`) reads the newest entries off the
   listing's order, so `newestEntries` refuses keys that are out of it and two entries of one run
   (`errEntryUnusable`, reported as a violation), over the whole of each page it reads; it reads every lock whatever
   the limit, and an unfinished run older than the newest *n* is left out. Queries read locks through `readLocks`. `scanLocks` is the claim pass's:
@@ -269,9 +299,9 @@ backend's distributed-execution design is the active work.
   **`checkLock` alone decides whether a lock is that of the run it names**, by its key (type, id,
   action, whether the run stacks) and its body (the parent): go from a lock to a manifest only through
   `lockHolder`, which asks it. **A run rebuilt from its manifest has been held to its lock first**:
-  the claim asks again in its CAS (`underLock`), and a settle reads the lock (`checkOwnLock`, found by `lockOf`). A START
-  that stalled until its lock was reaped leaves a run that has none and that only a cancel can end: what
-  else its START wrote is asked instead (`checkUnlocked`). The queue's name is the one lock option neither key nor body holds. A lock or manifest unusable for good (`unusableRecord`: undecodable,
+  the claim asks again in its CAS (`underLock`), and a settle reads the lock (`checkOwnLock`, found by `lockOf`). A lock
+  goes only once its version is finished or aborted, so a run with none had it deleted by hand: only a cancel
+  can end it, and what else its START wrote is asked instead (`checkUnlocked`). The queue's name is the one lock option neither key nor body holds. A lock or manifest unusable for good (`unusableRecord`: undecodable,
   malformed, or of another run) is an error to a query and to a START, and costs a claim scan that
   lock alone; it is reported (`fsm.object_storage.violations`) and never deleted. A manifest is unusable in
   one way, `errManifestUnusable`, for the scan and for its owner alike. A manifest storage
@@ -351,7 +381,11 @@ backend's distributed-execution design is the active work.
   sweep or the `fsm.run.signal` broadcast.
 - `admin.go` — the Connect-RPC service (control API and admin listings). `Manager.ServiceHandler`
   returns it as a path and handler for a consumer's own listener; the admin unix socket serves the
-  same one. Proto sources in `proto/fsm/v1/`; generated code in `gen/`.
+  same one. Proto sources in `proto/fsm/v1/`; generated code in `gen/`. **A client is told the library's
+  own words, or what is about its own input, and never the text of another error**, which may be storage's:
+  send the sentinel and not what wraps it, and log the rest (`internalError`). A run's `UnrecordableError`
+  has storage's answer in it too (`outcomeText`). An embedding caller gets every error whole. A test
+  fails each handler with storage's words behind each known error: a new handler goes in its table.
 - `metrics.go` — the OTel `instruments`, built once in `New` from the Meter and threaded like
   the tracer (`Manager`, `retry`, `objectStore`); attribute keys and bucket advice live there.
 - `fsmtest/fake` — the in-memory S3 (`fake.S3`, with fault hooks and counters; paginated
