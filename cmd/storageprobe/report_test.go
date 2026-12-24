@@ -69,6 +69,7 @@ func knownSides() [2]identity {
 func approvable(t *testing.T) *driver {
 	t.Helper()
 	return &driver{
+		peer:        &peer{},
 		cfg:         settings{mode: "verify", region: "one", peerRegion: "two", reportPath: filepath.Join(t.TempDir(), "report.json")},
 		id:          "run",
 		eligibility: outcome{check: "bucket location type", routed: true, verdict: passes},
@@ -647,9 +648,16 @@ func TestEveryReportFieldIsDocumented(t *testing.T) {
 	if !found {
 		t.Fatal("the reference has no section on the probe report")
 	}
+	// The table and not the prose, which may name a field without saying what it holds.
+	var table string
+	for line := range strings.Lines(section) {
+		if strings.HasPrefix(line, "|") {
+			table += line
+		}
+	}
 	for _, field := range jsonFields(reflect.TypeFor[runReport](), map[reflect.Type]bool{}) {
-		if !strings.Contains(section, "`"+field+"`") {
-			t.Errorf("the reference does not describe the report field %q", field)
+		if !strings.Contains(table, "`"+field+"`") {
+			t.Errorf("the reference's table does not describe the report field %q", field)
 		}
 	}
 	for _, said := range []string{reportSchema, resultRefused, resultDeployment, resultFormat2, "approved-format-2", "approved-deployment-only", "not-approved", approvesNothing, approvesDeployment, approvesFormat2} {
@@ -883,7 +891,8 @@ func TestRunThatStopsLeavesAReport(t *testing.T) {
 					}
 				}
 			}(),
-			refusal: "the bucket's location type is INCONCLUSIVE",
+			refusal: "the run stopped before its checks were done: the peer at ",
+			stopped: true,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

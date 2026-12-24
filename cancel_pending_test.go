@@ -231,15 +231,16 @@ func TestCancelLeavesExpiredStartedRunToTakeover(t *testing.T) {
 	nodes := 0
 	b := newObjectBackendWith(t, func(cfg *ObjectStorageConfig) {
 		nodes++
-		cfg.LeaseTimeout = 150 * time.Millisecond
 		if nodes == 3 {
 			// The peer, which takes the run over.
-			cfg.HeartbeatPeriod = 75 * time.Millisecond
+			cfg.LeaseTimeout = 150 * time.Millisecond
+			cfg.HeartbeatPeriod = 50 * time.Millisecond
 			cfg.ClaimInterval = 75 * time.Millisecond
 			return
 		}
-		// The owner, whose lease lapses, and the node the cancel lands on: neither extends nor claims.
-		cfg.HeartbeatPeriod = time.Hour
+		// The owner, whose lease the test ends, and the node the cancel lands on: neither renews nor
+		// claims.
+		cfg.LeaseTimeout, cfg.HeartbeatPeriod = 2*time.Hour, time.Hour
 		cfg.ClaimInterval = time.Hour
 	})
 
@@ -257,9 +258,10 @@ func TestCancelLeavesExpiredStartedRunToTakeover(t *testing.T) {
 	if !ok {
 		t.Fatalf("expected objectStore, got %T", canceller.store)
 	}
-	eventually(t, 5*time.Second, func() bool {
-		return s.mayTake(ctx, version, mustManifest(t, s, version), verdicts{})
-	}, "the owner's lease to expire")
+	expireRecord(t, owner.store.(*objectStore))
+	if !s.mayTake(ctx, version, mustManifest(t, s, version), verdicts{}) {
+		t.Fatal("the run is not claimable once its owner's lease has expired")
+	}
 
 	if err := canceller.Cancel(ctx, version, "stop it"); err != nil {
 		t.Fatalf("cancel: %v", err)
