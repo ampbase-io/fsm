@@ -4,10 +4,14 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"runtime"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	fsmv1 "github.com/ampbase-io/fsm/gen/fsm/v1"
+
+	"github.com/oklog/ulid/v2"
 	"go.opentelemetry.io/otel/trace"
 )
 
@@ -143,10 +147,10 @@ func testReplacedContextEndsWithTheRun(t *testing.T, b *backend) {
 	}
 }
 
-// TestCancelTheReplacedContextHasYetToHearOf: a run's context ends before one that an initializer returned
-// does. One canceled already gives no step a context still live, and one canceled as a step succeeds is
-// canceled, whatever that step's context says.
-func TestCancelTheReplacedContextHasYetToHearOf(t *testing.T) {
+// TestCancelIsTheRunsOwn: a run canceled already gives no step a context still live, and one canceled as a step
+// succeeds is canceled, whatever that step's context says: an initializer's may have ended before, for a reason
+// of its own.
+func TestCancelIsTheRunsOwn(t *testing.T) {
 	own, cancel := context.WithCancelCause(context.Background())
 	cancel(&CancelError{Reason: "operator"})
 	mustCancelError(t, context.Cause(rejoin(own, context.Background())), "operator", "the replaced context")
@@ -252,4 +256,218 @@ func TestStopWaitsForNoContextOfAnInitializer(t *testing.T) {
 	}()
 	within(t, stopped, 5*time.Second, "the stop")
 	within(t, step.Done(), 5*time.Second, "the handler's context")
+}
+
+// oneP has the test run on one processor, so a goroutine that something starts does not run before the test
+// waits: what a call left to one has not happened when it returns.
+func oneP(t *testing.T) {
+	before := runtime.GOMAXPROCS(1)
+	t.Cleanup(func() { runtime.GOMAXPROCS(before) })
+}
+
+// canceledRun is a run's own context and the one it goes on with after an initializer that returned returned.
+func canceledRun(returned context.Context) (ctx context.Context, cancel func()) {
+	own, end := context.WithCancelCause(context.Background())
+	return rejoin(own, returned), func() { end(&CancelError{Reason: "operator"}) }
+}
+
+// TestReplacedContextEndsInTheCancel: when a cancel returns, the context a step runs under has ended, whatever
+// asks it and however, and so have those derived from it.
+func TestReplacedContextEndsInTheCancel(t *testing.T) {
+	oneP(t)
+	other, stop := context.WithTimeout(context.Background(), time.Hour)
+	defer stop()
+	for name, returned := range map[string]context.Context{
+		"a context that never ends":      context.Background(),
+		"one with an end of its own":     other,
+		"one of another type altogether": stuckContext{Context: other, stuck: &atomic.Bool{}},
+	} {
+		ctx, cancel := canceledRun(returned)
+		child, stopChild := context.WithCancel(ctx)
+		defer stopChild()
+		timed, stopTimed := context.WithTimeout(context.WithValue(ctx, initializerKey{}, 1), time.Minute)
+		defer stopTimed()
+		cancel()
+		for what, ctx := range map[string]context.Context{"it": ctx, "a child": child, "a child with a deadline": timed} {
+			select {
+			case <-ctx.Done():
+			default:
+				t.Errorf("%s: Done of %s is open once the cancel returned", name, what)
+			}
+			if ctx.Err() != context.Canceled {
+				t.Errorf("%s: Err of %s = %v", name, what, ctx.Err())
+			}
+			mustCancelError(t, context.Cause(ctx), "operator", name+": the cause of "+what)
+		}
+	}
+}
+
+// TestStepsHearOfACancelAtOnce has each reader of the step's context decide right after a cancel returned.
+func TestStepsHearOfACancelAtOnce(t *testing.T) {
+	oneP(t)
+	newRequest := func() *Request[orderReq, orderResp] {
+		req := NewRequest(&orderReq{}, &orderResp{})
+		req.withLogger(slog.New(slog.DiscardHandler))
+		return req
+	}
+	t.Run("a repeat predicate is not asked", func(t *testing.T) {
+		ctx, cancel := canceledRun(context.Background())
+		repeats := repeater(func(context.Context, *Request[orderReq, orderResp]) (Repeat, error) {
+			t.Error("the predicate was asked")
+			return RepeatDone(), nil
+		})(nil)
+		cancel()
+		if _, err := repeats(ctx, newRequest()); !errors.Is(err, context.Canceled) {
+			t.Errorf("err = %v", err)
+		}
+	})
+	t.Run("a failed attempt is the last, and no error of the run's", func(t *testing.T) {
+		m, _ := newBoltBackend(t).newManager(nil)
+		ctx, cancel := canceledRun(context.Background())
+		var appended noAppends
+		_, err := retry(m.tracer, m.instruments, &appended)(func(context.Context, AnyRequest) (AnyResponse, error) {
+			cancel()
+			return nil, errors.New("cut short")
+		})(ctx, newRequest())
+		mustCancelError(t, err, "operator", "the retries' end")
+		if appended != 0 {
+			t.Errorf("%d errors were recorded", appended)
+		}
+	})
+	t.Run("a refused record leaves the cancel the outcome", func(t *testing.T) {
+		ctx, cancel := canceledRun(context.Background())
+		cancel()
+		mustCancelError(t, haltOnRefusal(ctx, Run{}, errors.New("refused")), "operator", "the halt")
+	})
+	t.Run("a finalizer has a context that has ended with its run", func(t *testing.T) {
+		runCtx, stop := context.WithCancelCause(context.Background())
+		ctx, cancel := context.WithCancel(runCtx)
+		finalizers, release := finalizerContext(rejoin(ctx, context.WithValue(context.Background(), initializerKey{}, "its own")), runCtx)
+		defer release()
+		cancel()
+		if finalizers.Err() != nil || finalizers.Value(initializerKey{}) != "its own" {
+			t.Errorf("after an operator's cancel: err %v, value %v", finalizers.Err(), finalizers.Value(initializerKey{}))
+		}
+		stop(ErrLeaseLost)
+		if finalizers.Err() == nil || context.Cause(finalizers) != ErrLeaseLost {
+			t.Errorf("after the stop: err %v, cause %v", finalizers.Err(), context.Cause(finalizers))
+		}
+	})
+}
+
+// noAppends counts the events it is given.
+type noAppends int
+
+func (n *noAppends) Append(context.Context, Run, *fsmv1.StateEvent) (ulid.ULID, error) {
+	*n++
+	return ulid.ULID{}, nil
+}
+
+// TestReturnedContextKeepsItsOwn: a run goes on with what the initializer returned: its values and none that it
+// dropped, its deadline, and an end of its own, which a step hears of as it asks.
+func TestReturnedContextKeepsItsOwn(t *testing.T) {
+	oneP(t)
+	type callers struct{}
+	own := context.WithValue(context.Background(), callers{}, "the caller's")
+
+	if got := rejoin(own, context.Background()).Value(callers{}); got != nil {
+		t.Errorf("it finds %v, which the initializer dropped", got)
+	}
+	if got := rejoin(own, context.WithValue(own, callers{}, nil)).Value(callers{}); got != nil {
+		t.Errorf("it finds %v, which the initializer cleared", got)
+	}
+
+	reason := errors.New("its own reason")
+	returned, end := context.WithCancelCause(own)
+	ctx := rejoin(own, returned)
+	end(reason)
+	if ctx.Err() == nil || context.Cause(ctx) != reason {
+		t.Errorf("after its own end: err %v, cause %v", ctx.Err(), context.Cause(ctx))
+	}
+	within(t, ctx.Done(), time.Second, "Done after its own end")
+
+	returned, end = context.WithCancelCause(own)
+	ctx = rejoin(own, returned)
+	end(reason)
+	within(t, ctx.Done(), time.Second, "Done with nobody asking Err")
+
+	timed, stop := context.WithTimeout(own, 20*time.Millisecond)
+	defer stop()
+	ctx = rejoin(own, timed)
+	if want, _ := timed.Deadline(); !func() bool { got, ok := ctx.Deadline(); return ok && got.Equal(want) }() {
+		t.Error("the deadline is gone")
+	}
+	within(t, ctx.Done(), time.Second, "the deadline")
+
+	// Which of two timers for one instant fires first is not said, so many times over.
+	wrong := 0
+	for range 300 {
+		timed, stop := context.WithTimeout(own, 100*time.Microsecond)
+		ctx := rejoin(own, timed)
+		for ctx.Err() == nil {
+			runtime.Gosched()
+		}
+		if ctx.Err() != context.DeadlineExceeded {
+			wrong++
+		}
+		stop()
+	}
+	if wrong != 0 {
+		t.Errorf("%d of 300 contexts past their deadline say they were canceled", wrong)
+	}
+}
+
+// earlyContext ends as if its deadline had passed, when it has not.
+type earlyContext struct{ context.Context }
+
+func (earlyContext) Deadline() (time.Time, bool) { return time.Now().Add(time.Hour), true }
+func (c earlyContext) Err() error {
+	if c.Context.Err() != nil {
+		return context.DeadlineExceeded
+	}
+	return nil
+}
+
+// TestReturnedContextEndsForItsOwnReason: one that had ended when the initializer returned it gives no step a
+// context that is live, one that ends before its deadline ends the step's, and one that ended with its run
+// does not say otherwise.
+func TestReturnedContextEndsForItsOwnReason(t *testing.T) {
+	oneP(t)
+	reason := errors.New("its own reason")
+	returned, end := context.WithCancelCause(context.Background())
+	end(reason)
+	ctx := rejoin(context.Background(), returned)
+	child, stop := context.WithCancel(ctx)
+	defer stop()
+	if child.Err() == nil || context.Cause(child) != reason {
+		t.Errorf("ended before: err %v, cause %v", child.Err(), context.Cause(child))
+	}
+
+	early, expire := context.WithCancelCause(context.Background())
+	ctx = rejoin(context.Background(), earlyContext{early})
+	expire(reason)
+	within(t, ctx.Done(), time.Second, "the end before the deadline")
+
+	own, cancel := context.WithCancelCause(context.Background())
+	cancel(&CancelError{Reason: "operator"})
+	mustCancelError(t, endedWith(own, returned), "operator", "the cause of both")
+	if got := endedWith(context.Background(), returned); got != reason {
+		t.Errorf("the cause of one = %v", got)
+	}
+}
+
+// TestEndedRunHoldsNoReturnedContext: an initializer may return a context that outlives every run.
+func TestEndedRunHoldsNoReturnedContext(t *testing.T) {
+	released := make(chan string, 1)
+	ctx, cancel := canceledRun(hookedContext{&foreignContext{
+		Context: context.Background(), done: make(chan struct{}),
+		called: func(what string) {
+			if what != "Done" {
+				released <- what
+			}
+		},
+	}})
+	cancel()
+	within(t, ctx.Done(), time.Second, "the run's end")
+	within(t, released, time.Second, "the returned context to be let go")
 }

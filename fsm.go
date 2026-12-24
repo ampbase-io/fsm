@@ -1111,7 +1111,8 @@ func iterate(runCtx, own, ctx context.Context, req AnyRequest, t *transition, fi
 
 // execute runs one iteration of a transition (the only one unless it repeats) under ctx and
 // reports what the run does next; a halt it records on req. runCtx ends when the run is stopped
-// short of an outcome, and own on an operator's cancel too: ctx may be told of either a moment later (rejoin).
+// short of an outcome, and own on an operator's cancel too, where ctx may have ended for a reason of an
+// initializer's.
 func execute(runCtx, own, ctx context.Context, req AnyRequest, t *transition, iteration int, last bool) step {
 	req.withTransition(t, ulid.Make(), iteration)
 	logger := req.Log()
@@ -1204,12 +1205,8 @@ func stopped(runCtx context.Context, logger *slog.Logger) bool {
 // finalizerContext returns a context carrying ctx's values that ends only when the run is
 // stopped, so finalizers outlive the operator's cancel that halted the transitions.
 func finalizerContext(ctx, runCtx context.Context) (context.Context, func()) {
-	finalizerCtx, cancel := context.WithCancelCause(context.WithoutCancel(ctx))
-	unlink := context.AfterFunc(runCtx, func() { cancel(context.Cause(runCtx)) })
-	return finalizerCtx, func() {
-		unlink()
-		cancel(nil)
-	}
+	ends, cancel := context.WithCancel(runCtx)
+	return joined{ends, ctx}, cancel
 }
 
 func noOp[R, W any](ctx context.Context, req *Request[R, W]) (*Response[W], error) {

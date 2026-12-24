@@ -167,6 +167,8 @@ func (o initializerOption[R, W]) applyStart(cfg *TransitionConfig[R, W]) *Transi
 // cancellation of its own. It cannot take the run's away: whatever it returns also ends, with its cause,
 // when the run is canceled or stopped, and has the run's retry count, restart and span, unless it carries
 // a span of its own. Values a caller put in the context it was given are kept only if it derives from that.
+// Its deadline ends it with the cause context.DeadlineExceeded, also if it was given another. If it ends in
+// another way, Err is context.Canceled in a transition, whatever it was, and context.Cause says why.
 // A finalizer's context has the returned one's values and neither its deadline nor its cancellation.
 type Initializer[R, W any] func(context.Context, *Request[R, W]) context.Context
 
