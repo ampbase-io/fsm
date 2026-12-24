@@ -518,6 +518,11 @@ func (m *Manager) resume(ctx context.Context, f *fsm) error {
 func (m *Manager) resumeOne[R, W any](f *fsm) func(ctx context.Context, resource *activeResource) error {
 	return func(ctx context.Context, resource *activeResource) error {
 		clearRun := func(run Run) {
+			// A run that is executing here is known to its waiters and to Cancel by its row, whatever a
+			// second Resume made of it.
+			if _, executing := m.executing(run.StartVersion); executing {
+				return
+			}
 			if err := m.store.ForgetRun(run); err != nil {
 				m.logger.ErrorContext(ctx, "failed to update fsm state store", "error", err)
 			}

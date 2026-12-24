@@ -974,9 +974,14 @@ func runRow(txn *memdb.Txn, version ulid.ULID) (runSnapshot, error) {
 	return rs, nil
 }
 
-// requestCancel records the cancel on the run's ACTIVE entry, which goes when the run finishes. A run no
-// Resume has found since a restart is unknown here, as it is to every query of this store.
-func (s *boltStore) requestCancel(_ context.Context, version ulid.ULID, cause error) error {
+// requestCancel settles a run that never started, whose FINISH is then the record, and otherwise records
+// the cancel on the run's ACTIVE entry, which goes when the run finishes. A never-started run carries no
+// such record: after a crash it would wait out its delay, and then run finalizers it is not to have. A run
+// no Resume has found since a restart is unknown here, as it is to every query of this store.
+func (s *boltStore) requestCancel(ctx context.Context, version ulid.ULID, cause error) error {
+	if err := s.cancelPending(ctx, version, cause); !errors.Is(err, ErrFsmNotFound) {
+		return err
+	}
 	rs, err := runRow(s.memDB.Txn(false), version)
 	if err != nil {
 		return err

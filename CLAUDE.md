@@ -77,7 +77,8 @@ backend's distributed-execution design is the active work.
   and the loop's only store *write*. It must stay between the `m.running` registration (so a cancel
   arriving in that window reaches the run's context instead of being lost) and the first
   transition. A run that had an owner before (lease epoch above 1) is then asked for a recorded cancel
-  (`applyRecordedCancel`; on BoltDB, any run, from the `requested_halt` of its ACTIVE entry), once per dispatch and only with a transition left: a read that fails is no
+  (`applyRecordedCancel`; on BoltDB, from the `requested_halt` of its ACTIVE entry, which only a run that
+  has started is given: `requestCancel` settles any other), once per dispatch and only with a transition left: a read that fails is no
   answer. One with none left is past canceling, and the finisher never asks. That registration is `Manager.register`, which refuses a run whose earlier dispatch
   has not returned — one goroutine per run per process, on both backends — so the entry a goroutine
   removes as it returns (`deregister`) is always its own. It is BoltDB's only guard. On the object

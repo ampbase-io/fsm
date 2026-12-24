@@ -10,6 +10,7 @@ import (
 	fsmv1 "github.com/ampbase-io/fsm/gen/fsm/v1"
 
 	"go.etcd.io/bbolt"
+	"google.golang.org/protobuf/proto"
 )
 
 // TestRestartAppliesTheCancel verifies BoltDB keeps a cancel of a running run across a crash: the resume
@@ -136,4 +137,79 @@ func TestCancelThatIsNotRecordedIsRefused(t *testing.T) {
 	if _, executing := m.executing(version); !executing {
 		t.Error("the run was canceled")
 	}
+}
+
+// TestUnstartedCancelIsSettledOrRefused verifies the cancel of a BoltDB run that never started leaves
+// nothing half done when its FINISH is not recorded: Cancel answers the error, and a restart finds a run
+// that was not canceled, since one that was would wait out its delay and then run finalizers.
+func TestUnstartedCancelIsSettledOrRefused(t *testing.T) {
+	m, _ := newBoltBackend(t).newManager(nil)
+	start, _ := startedFSM(t, m, "delayed", make(chan struct{}, 1), make(chan struct{}, 1), make(chan RunErr, 1))
+	version, err := start(context.Background(), "delayed-1", NewRequest(&orderReq{}, &orderResp{}), WithDelayedStart(time.Now().Add(time.Hour)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := m.store.(*boltStore)
+	run := Run{ID: "delayed-1", Action: "delayed", TypeName: "orderReq", StartVersion: version}
+	if err := s.db.Update(func(tx *bbolt.Tx) error {
+		_, err := tx.Bucket(archiveBucket).CreateBucket([]byte(version.String())) // so its FINISH is refused
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Cancel(context.Background(), version, "operator"); err == nil {
+		t.Error("Cancel = nil for a run that was not settled")
+	}
+	if canceled, err := s.recordedCancel(context.Background(), run); err != nil || canceled != nil {
+		t.Errorf("recorded cancel %v, %v, want none", canceled, err)
+	}
+}
+
+// TestFailedResumeLeavesTheExecutingRun verifies a second Resume that cannot decode a run which is
+// executing leaves its row, by which Cancel and Wait know it.
+func TestFailedResumeLeavesTheExecutingRun(t *testing.T) {
+	m, _ := newBoltBackend(t).newManager(nil)
+	running := make(chan context.Context, 1)
+	start, resume, err := m.Register[orderReq, orderResp]("undecodable").
+		Start("work", func(ctx context.Context, _ *Request[orderReq, orderResp]) (*Response[orderResp], error) {
+			running <- ctx
+			<-ctx.Done()
+			return nil, ctx.Err()
+		}).
+		End("done").
+		Build(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	version, err := start(context.Background(), "undecodable-1", NewRequest(&orderReq{}, &orderResp{}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	within(t, running, 5*time.Second, "the run")
+	run := Run{ID: "undecodable-1", Action: "undecodable", TypeName: "orderReq", StartVersion: version}
+	if err := m.store.(*boltStore).db.Update(func(tx *bbolt.Tx) error {
+		ae, err := activeEntry(tx, run)
+		if err != nil {
+			return err
+		}
+		ae.Resource = []byte("{")
+		value, err := proto.Marshal(ae)
+		if err != nil {
+			return err
+		}
+		key, err := activeKey(run)
+		if err != nil {
+			return err
+		}
+		return tx.Bucket(activeBucket).Put(key, value)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := resume(context.Background()); err == nil {
+		t.Fatal("Resume = nil for a run it cannot decode")
+	}
+	if err := m.Cancel(context.Background(), version, "operator"); err != nil {
+		t.Errorf("Cancel = %v", err)
+	}
+	mustCancelError(t, waitFor(m, version), "operator", "Wait")
 }
