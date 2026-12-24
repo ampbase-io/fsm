@@ -609,15 +609,16 @@ func TestStuckReturnedContext(t *testing.T) {
 	}
 }
 
-// countedContext counts how often it is asked whether it has ended.
+// countedContext counts how often it is asked whether it has ended: by a test, and once it has by the goroutine
+// that tells who waits.
 type countedContext struct {
 	context.Context
-	asked *int
+	asked *atomic.Int32
 }
 
 func (c countedContext) Value(key any) any {
 	if key == (followKey{}) {
-		*c.asked++
+		c.asked.Add(1)
 	}
 	return c.Context.Value(key)
 }
@@ -626,7 +627,7 @@ func (c countedContext) Value(key any) any {
 // are, and an end of the first one's is found through all.
 func TestEachInitializerIsAskedOnce(t *testing.T) {
 	first, end := context.WithCancel(context.Background())
-	asked := 0
+	var asked atomic.Int32
 	ctx := rejoin(context.Background(), countedContext{first, &asked})
 	for range 11 {
 		ctx = rejoin(context.Background(), context.WithValue(ctx, initializerKey{}, 1))
@@ -635,9 +636,9 @@ func TestEachInitializerIsAskedOnce(t *testing.T) {
 		"Err":   func() error { return ctx.Err() },
 		"endOf": func() error { return endOf(ctx) },
 	} {
-		asked = 0
-		if err := ask(); err != nil || asked != 1 {
-			t.Errorf("%s = %v, and asked the first of 12 %d times, want once", what, err, asked)
+		asked.Store(0)
+		if err := ask(); err != nil || asked.Load() != 1 {
+			t.Errorf("%s = %v, and asked the first of 12 %d times, want once", what, err, asked.Load())
 		}
 	}
 	end()
