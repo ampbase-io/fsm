@@ -362,6 +362,18 @@ func haltOnCancel(ctx context.Context, err error) error {
 	return halt(cerr)
 }
 
+// cancelReason does for a transition without retry what retry does at its end: a cancel that ended it is
+// recorded with the operator's reason.
+func cancelReason(next TransitionFunc) TransitionFunc {
+	return func(ctx context.Context, req AnyRequest) (AnyResponse, error) {
+		resp, err := next(ctx, req)
+		if endedByContext(ctx, err) {
+			err = haltOnCancel(ctx, err)
+		}
+		return resp, err
+	}
+}
+
 func newTransitionSpan(ctx context.Context, tracer trace.Tracer, run Run) (context.Context, trace.Span) {
 	attrs := []attribute.KeyValue{
 		attribute.String("fsm.action", run.Action),

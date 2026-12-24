@@ -618,10 +618,10 @@ func (m *Manager) remaining[R, W any](ctx context.Context, f *fsm, resource *act
 }
 
 // missing stands in for a recorded transition this definition no longer has: it runs nothing
-// and records the transition complete.
+// and records the transition complete, or the operator's cancel if one has reached the run.
 func (m *Manager) missing[R, W any](f *fsm, name string) *transition {
 	return newTransition(name, noOp, TransitionConfig[R, W]{
-		interceptors: []TransitionInterceptorFunc{canceller(m.store, m.instruments, f.wCodec)},
+		interceptors: []TransitionInterceptorFunc{canceller(m.store, m.instruments, f.wCodec), cancelReason},
 	})
 }
 
