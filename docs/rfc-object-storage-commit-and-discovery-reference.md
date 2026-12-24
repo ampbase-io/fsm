@@ -1507,7 +1507,7 @@ Each row is one or more pull requests, reviewable alone, updating the documents 
 
 | Row | State |
 |---|---|
-| 1 | Merged: #73; #84, the probe's report; #87, on how a missing answer is reported; #100, follow-ups to it. The two-region run against a real bucket was made on 2026-12-21 (*Storage verification*). Open: #119 and #136, on which buckets the probe refuses |
+| 1 | Merged: #73; #84, the probe's report; #87, on how a missing answer is reported; #100, follow-ups to it; #119, no approval for a location the probe does not know; #136, none for a versioned bucket. The two-region run against a real bucket was made on 2026-12-21 (*Storage verification*). |
 | 2 | Merged: #71, the acquisition model, and #75, execution registration |
 | 3 | Merged: #72, the design note; #80, #81, #83, #85, #86, #88 and #89 |
 | 4 | Merged: #92, and #91, the design note |
@@ -1685,11 +1685,11 @@ decision is written down, or built.
 
 - **A listing from Tigris carries `KeyCount` and `IsTruncated` on every page**, an empty prefix's
   included, and names a continuation token exactly when there is more. Measured on 2026-12-22 over 120
-  listing pages a run, on one Single-region bucket (`docs/notes/bucket-answers.md`, in #118, in review).
+  listing pages a run, on one Single-region bucket (`docs/notes/bucket-answers.md`).
 
 - **Tigris steps over delete markers in a listing.** 1,200 deleted keys in a row cost no page, and no
   page was short or empty while saying there was more. A create-if-absent over a deleted key succeeds.
-  Measured on 2026-12-23 on one versioned Single-region bucket (the same note, in #118).
+  Measured on 2026-12-23 on one versioned Single-region bucket (the same note).
 - **A snapshot-enabled bucket is not one to run fsm on.** On Tigris that is a versioned bucket: every
   overwrite and delete keeps the old bytes, and Tigris documents object expiration as not supported
   there. An idle node alone adds about 10,000 versions a day.

@@ -21,6 +21,7 @@ import (
 	awsconfig "github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	s3types "github.com/aws/aws-sdk-go-v2/service/s3/types"
+	"github.com/aws/smithy-go"
 	smithyhttp "github.com/aws/smithy-go/transport/http"
 	"github.com/cenkalti/backoff/v4"
 	"github.com/oklog/ulid/v2"
@@ -421,10 +422,10 @@ func isPreconditionFailed(err error) bool {
 }
 
 // isUpdateRefused reports a write under an ETag that storage refused because the object is no longer
-// the one the ETag was read from. When there is no object any more Tigris and S3 say 404 and others 412;
-// either way the object has to be read again.
+// the one the ETag was read from. When there is no object any more Tigris and S3 say NoSuchKey and
+// others 412; either way the object has to be read again.
 func isUpdateRefused(err error) bool {
-	return isPreconditionFailed(err) || isNotFound(err)
+	return isPreconditionFailed(err) || isNoSuchKey(err)
 }
 
 // isConditionalConflict checks if an S3 error is a 409 Conflict response. S3 returns 409
@@ -434,7 +435,16 @@ func isConditionalConflict(err error) bool {
 	return hasHTTPStatus(err, http.StatusConflict)
 }
 
-// isNotFound checks if an S3 error is a 404 Not Found response.
+// isNoSuchKey reports an answer that says there is no object at the key, which is the only 404 that
+// does. A missing bucket is one too, to a read, a write and a delete alike, and like a 404 that names
+// no code it proves nothing about the object: it is a failure like any other.
+func isNoSuchKey(err error) bool {
+	api, ok := errors.AsType[smithy.APIError](err)
+	return ok && api.ErrorCode() == "NoSuchKey"
+}
+
+// isNotFound checks if an S3 error is a 404 Not Found response, whatever it is that was not found: see
+// isNoSuchKey.
 func isNotFound(err error) bool {
 	return hasHTTPStatus(err, http.StatusNotFound)
 }
@@ -566,7 +576,8 @@ func (s *objectStore) deleteObject(ctx context.Context, key string) error {
 // deleteUnchanged removes an object only while it is still the one etag was read from (If-Match).
 // An object replaced or removed since is someone else's, and leaving it is not an error. A 409 is
 // a concurrent conditional write on the key, which leaves the object equally unclaimed by this
-// caller; a caller that must act on the key re-reads and decides again.
+// caller; a caller that must act on the key re-reads and decides again. A 404 that does not name the
+// key (isNoSuchKey) is an error: the object may be there still.
 //
 // An empty etag is refused rather than sent: an If-Match the storage may read as "any" would turn
 // this into the unconditional delete it exists to avoid.
@@ -590,7 +601,7 @@ func (s *objectStore) deleteUnchanged(ctx context.Context, key, etag string) err
 	}, leaderRouted)
 	s.instruments.observeStorage(ctx, "delete", start, err)
 	switch {
-	case err == nil, isPreconditionFailed(err), isConditionalConflict(err), isNotFound(err):
+	case err == nil, isPreconditionFailed(err), isConditionalConflict(err), isNoSuchKey(err):
 		return nil
 	default:
 		return fmt.Errorf("delete object %s: %w", key, err)
@@ -613,8 +624,7 @@ func (s *objectStore) deletePrefix(ctx context.Context, prefix string) error {
 }
 
 // getObject reads an object and returns its body and ETag. The error is ErrFsmNotFound only when
-// storage says that there is no such key. Any other 404 is of something else, such as a missing bucket,
-// and proves nothing about the object: it is a failure like any other.
+// storage says that there is no such key (isNoSuchKey).
 func (s *objectStore) getObject(ctx context.Context, key string) ([]byte, string, error) {
 	start := time.Now()
 	resp, err := s.client.GetObject(ctx, &s3.GetObjectInput{
@@ -624,7 +634,7 @@ func (s *objectStore) getObject(ctx context.Context, key string) ([]byte, string
 	// Observe the raw error before it is mapped so not_found classifies correctly.
 	s.instruments.observeStorage(ctx, "get", start, err)
 	if err != nil {
-		if _, absent := errors.AsType[*s3types.NoSuchKey](err); absent {
+		if isNoSuchKey(err) {
 			return nil, "", ErrFsmNotFound
 		}
 		return nil, "", fmt.Errorf("get object %s: %w", key, err)
