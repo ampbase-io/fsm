@@ -4,10 +4,14 @@ import (
 	"bytes"
 	"context"
 	"log/slog"
+	"net/http"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/ampbase-io/fsm/fsmtest/fake"
+	fsmv1 "github.com/ampbase-io/fsm/gen/fsm/v1"
 
 	"github.com/oklog/ulid/v2"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
@@ -226,6 +230,51 @@ func TestFinishedRunIsNoOverrun(t *testing.T) {
 	}
 	if overruns, out, lines := h.reports(); overruns != 0 || out != 0 || len(lines) != 0 {
 		t.Errorf("counted %d overruns, %d out, lines %q, want none", overruns, out, lines)
+	}
+}
+
+// TestStalledRecordIsNoOverrun: a stopped run whose handler has returned, and whose COMPLETE storage does
+// not answer, gives the write up in recordGrace at most, and is not taken for one that ignores its stop.
+// A DrainTimeout shorter than that does count it.
+func TestStalledRecordIsNoOverrun(t *testing.T) {
+	for name, tc := range map[string]struct {
+		drain time.Duration
+		stop  func(*drainHarness)
+		want  int64
+	}{
+		"lost lease":                       {recordGrace / 2, func(h *drainHarness) { loseRegistration(h.store.(*faultyObject).objectStore) }, 0},
+		"shutdown":                         {3 * recordGrace, func(h *drainHarness) { h.stop() }, 0},
+		"shutdown, a shorter DrainTimeout": {recordGrace / 4, func(h *drainHarness) { h.stop() }, 1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			bucket := fake.NewS3(t)
+			h := newDrainHarness(t, &backend{name: "object", t: t, config: func(queues map[string]int) Config {
+				return Config{NodeID: "node-1", Queues: queues, ObjectStorage: &ObjectStorageConfig{
+					Bucket: bucket.Bucket(), Client: bucket.Client(), LeaseTimeout: time.Minute, ClaimInterval: 50 * time.Millisecond,
+				}}
+			}})
+			h.drainTimeout = tc.drain
+			held := make(chan *fake.Held, 1)
+			faultAppends(h.Manager).set(func(event *fsmv1.StateEvent) error {
+				if event.GetType() == fsmv1.EventType_EVENT_TYPE_COMPLETE {
+					held <- bucket.Hold(func(r *http.Request) bool {
+						return r.Method == http.MethodPut && strings.Contains(r.URL.Path, "/events/")
+					})
+				}
+				return nil
+			}, nil)
+			version := h.begin(func(context.Context) error { return nil }, noFinalizer, WithQueue("jobs"))
+			parked := within(t, held, 5*time.Second, "the COMPLETE")
+			t.Cleanup(parked.Release)
+			within(t, parked.Arrived(), 5*time.Second, "the request")
+
+			tc.stop(h)
+			eventually(t, 5*time.Second, func() bool { _, busy := h.executing(version); return !busy }, "the run did not return")
+			if overruns, _, lines := h.reports(); overruns != tc.want || int64(len(lines)) != tc.want {
+				t.Errorf("counted %d overruns in %d lines, want %d", overruns, len(lines), tc.want)
+			}
+		})
 	}
 }
 

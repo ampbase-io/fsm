@@ -83,6 +83,7 @@ func TestOutcomeError(t *testing.T) {
 		{fsmv1.HaltKind_HALT_KIND_ABORT, fsmv1.HaltKind_HALT_KIND_ABORT},
 		{fsmv1.HaltKind_HALT_KIND_UNRECOVERABLE_SYSTEM, fsmv1.HaltKind_HALT_KIND_UNRECOVERABLE_SYSTEM},
 		{fsmv1.HaltKind_HALT_KIND_UNRECOVERABLE_USER, fsmv1.HaltKind_HALT_KIND_UNRECOVERABLE_USER},
+		{fsmv1.HaltKind_HALT_KIND_UNRECORDABLE, fsmv1.HaltKind_HALT_KIND_UNRECORDABLE},
 		{fsmv1.HaltKind_HALT_KIND_HANDOFF, fsmv1.HaltKind_HALT_KIND_ERROR},
 		{fsmv1.HaltKind_HALT_KIND_ERROR, fsmv1.HaltKind_HALT_KIND_ERROR},
 		{fsmv1.HaltKind_HALT_KIND_UNSPECIFIED, fsmv1.HaltKind_HALT_KIND_ERROR},

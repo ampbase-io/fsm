@@ -67,6 +67,7 @@ type instruments struct {
 	transitionDuration metric.Float64Histogram
 	overruns           metric.Int64Counter
 	overrunning        metric.Int64UpDownCounter
+	recordRetries      metric.Int64Counter
 
 	storageDuration metric.Float64Histogram
 	casRetries      metric.Int64Counter
@@ -108,6 +109,7 @@ func newInstruments(meter metric.Meter) (*instruments, error) {
 		transitionDuration: histogram("fsm.transition.duration", "Time from a transition's first attempt to its outcome.", runBuckets),
 		overruns:           counter("fsm.run.overruns", "{run}", "Queued runs that had not returned DrainTimeout after they were stopped."),
 		overrunning:        overrunning,
+		recordRetries:      counter("fsm.transition.record.retries", "{retry}", "Attempts to record how a transition ended that storage did not take. The run waits for it."),
 		storageDuration:    histogram("fsm.object_storage.operation.duration", "Latency of object storage operations, by op and outcome.", storageBuckets),
 		casRetries:         counter("fsm.object_storage.cas.retries", "{retry}", "Object storage compare-and-swap retries, by kind."),
 		leaseRenewals:      counter("fsm.lease.renewals", "{renewal}", "Lease renewal outcomes, by result."),
@@ -160,6 +162,8 @@ func runStatus(kind fsmv1.HaltKind) (status, errorKind string) {
 		return "fsm_handoff_error", ""
 	case fsmv1.HaltKind_HALT_KIND_ERROR:
 		return "error", ""
+	case fsmv1.HaltKind_HALT_KIND_UNRECORDABLE:
+		return "unrecordable", ""
 	default:
 		return kind.String(), ""
 	}
@@ -189,6 +193,11 @@ func (i *instruments) overrunReturned(ctx context.Context, run Run) {
 
 func overrunAttrs(run Run) metric.MeasurementOption {
 	return metric.WithAttributes(attrAction.String(run.Action), attrQueue.String(run.Queue))
+}
+
+// recordRetry counts an append of a transition's end that failed and is sent again.
+func (i *instruments) recordRetry(ctx context.Context, run Run) {
+	i.recordRetries.Add(ctx, 1, metric.WithAttributes(attrAction.String(run.Action), attrState.String(run.CurrentState), attrResource.String(run.ResourceName)))
 }
 
 // observeStorage records one object operation's latency under its classified outcome. Called at
