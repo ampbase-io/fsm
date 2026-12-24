@@ -3,6 +3,7 @@ package fsm
 import (
 	"context"
 	"errors"
+	"fmt"
 	"time"
 
 	fsmv1 "github.com/ampbase-io/fsm/gen/fsm/v1"
@@ -10,6 +11,7 @@ import (
 
 	"connectrpc.com/connect"
 	"github.com/oklog/ulid/v2"
+	"google.golang.org/protobuf/proto"
 )
 
 var _ fsmv1connect.FSMServiceHandler = (*adminServer)(nil)
@@ -41,7 +43,7 @@ func (s *adminServer) ListRegistered(context.Context, *connect.Request[fsmv1.Lis
 func (s *adminServer) ListActive(ctx context.Context, _ *connect.Request[fsmv1.ListActiveRequest]) (*connect.Response[fsmv1.ListActiveResponse], error) {
 	states, err := s.m.store.ListActive(ctx)
 	if err != nil {
-		return nil, connect.NewError(connect.CodeInternal, err)
+		return nil, s.internalError(ctx, "list the active runs", err)
 	}
 
 	active := make([]*fsmv1.ActiveFSM, 0, len(states))
@@ -56,7 +58,7 @@ func (s *adminServer) ListActive(ctx context.Context, _ *connect.Request[fsmv1.L
 		}
 		// TODO - What should we do about Error.State here?
 		if rs.Error.Err != nil {
-			af.Error = errorText(rs.Error.Err)
+			af.Error = outcomeText(outcomeKind(rs.Error.Err), errorText(rs.Error.Err))
 		}
 		active = append(active, af)
 	}
@@ -77,7 +79,12 @@ func (s *adminServer) Start(ctx context.Context, req *connect.Request[fsmv1.Star
 
 	version, err := s.m.startOpaque(ctx, msg.GetTypeName(), msg.GetAction(), msg.GetId(), msg.GetResource(), opts...)
 	if err != nil {
-		return nil, startError(err)
+		answer := startError(err)
+		switch connect.CodeOf(answer) {
+		case connect.CodeUnknown, connect.CodeAborted, connect.CodeInternal:
+			s.m.logger.ErrorContext(ctx, "failed to start a run over the RPC", "error", err, "type", msg.GetTypeName(), "action", msg.GetAction(), "id", msg.GetId())
+		}
+		return nil, answer
 	}
 	return connect.NewResponse(&fsmv1.StartResponse{Version: version.String()}), nil
 }
@@ -122,7 +129,7 @@ func (s *adminServer) Wait(ctx context.Context, req *connect.Request[fsmv1.WaitR
 	if err != nil && !errors.Is(err, ErrFsmNotFound) {
 		return nil, s.waitError(ctx, version, err)
 	}
-	resp.Error = errorText(waitErr)
+	resp.Error = outcomeText(resp.HaltKind, errorText(waitErr))
 	resp.ErrorState = outcome.State
 	return connect.NewResponse(resp), nil
 }
@@ -140,7 +147,11 @@ func isRunOutcome(err error) bool {
 func (s *adminServer) waitError(ctx context.Context, version ulid.ULID, err error) error {
 	switch {
 	case errors.Is(err, ErrFsmNotFound):
-		return connect.NewError(connect.CodeNotFound, err)
+		return connect.NewError(connect.CodeNotFound, ErrFsmNotFound)
+	case errors.Is(err, ErrStartAborted):
+		// The record's reason may be what storage said, which is not for the caller.
+		s.m.logger.InfoContext(ctx, "waited on an aborted start", "error", err, versionAttr(version))
+		return connect.NewError(connect.CodeAborted, fmt.Errorf("run %s: %w", version, ErrStartAborted))
 	case errors.Is(err, errRecordMismatch):
 		return s.recordError(ctx, version, err)
 	}
@@ -153,7 +164,7 @@ func (s *adminServer) waitError(ctx context.Context, version ulid.ULID, err erro
 // leave out the result, which would say that the run recorded none.
 func (s *adminServer) recordError(ctx context.Context, version ulid.ULID, err error) error {
 	if !errors.Is(err, errRecordMismatch) {
-		return connect.NewError(connect.CodeInternal, err)
+		return s.internalError(ctx, "read the run's record", err)
 	}
 	s.m.logger.ErrorContext(ctx, "the run's stored record is not its own", "error", err, versionAttr(version))
 	return connect.NewError(connect.CodeDataLoss, errors.New("the run's stored record is not its own"))
@@ -169,12 +180,12 @@ func (s *adminServer) Cancel(ctx context.Context, req *connect.Request[fsmv1.Can
 
 	switch err := s.m.Cancel(ctx, version, req.Msg.GetCause()); {
 	case errors.Is(err, ErrFsmNotFound):
-		return nil, connect.NewError(connect.CodeNotFound, err)
-	case errors.Is(err, ErrNodeSuperseded), errors.Is(err, ErrShutdown):
+		return nil, connect.NewError(connect.CodeNotFound, ErrFsmNotFound)
+	case refusedByNode(err) != nil:
 		// Nothing was written: another worker can take the same request.
-		return nil, connect.NewError(connect.CodeUnavailable, err)
+		return nil, connect.NewError(connect.CodeUnavailable, refusedByNode(err))
 	case err != nil:
-		return nil, connect.NewError(connect.CodeInternal, err)
+		return nil, s.internalError(ctx, "cancel the run", err)
 	}
 	return connect.NewResponse(&fsmv1.CancelResponse{}), nil
 }
@@ -190,15 +201,17 @@ func (s *adminServer) Signal(ctx context.Context, req *connect.Request[fsmv1.Sig
 
 	id, err := s.m.SendSignal(ctx, version, req.Msg.GetName(), req.Msg.GetPayload())
 	switch {
-	case errors.Is(err, ErrFsmNotFound), errors.Is(err, errFSMNotRegistered):
+	case errors.Is(err, ErrFsmNotFound):
+		return nil, connect.NewError(connect.CodeNotFound, ErrFsmNotFound)
+	case errors.Is(err, errFSMNotRegistered):
 		return nil, connect.NewError(connect.CodeNotFound, err)
 	case errors.Is(err, errSignalNotDeclared), errors.Is(err, errInvalidSignal):
 		return nil, connect.NewError(connect.CodeInvalidArgument, err)
-	case errors.Is(err, ErrNodeSuperseded), errors.Is(err, ErrShutdown):
+	case refusedByNode(err) != nil:
 		// Nothing was written: another worker can take the same request.
-		return nil, connect.NewError(connect.CodeUnavailable, err)
+		return nil, connect.NewError(connect.CodeUnavailable, refusedByNode(err))
 	case err != nil:
-		return nil, connect.NewError(connect.CodeInternal, err)
+		return nil, s.internalError(ctx, "signal the run", err)
 	}
 	return connect.NewResponse(&fsmv1.SignalResponse{Id: id.String()}), nil
 }
@@ -212,7 +225,7 @@ func (s *adminServer) Runs(ctx context.Context, req *connect.Request[fsmv1.RunsR
 	}
 	runs, err := s.m.Runs(ctx, req.Msg.GetId(), opts...)
 	if err != nil {
-		return nil, connect.NewError(connect.CodeInternal, err)
+		return nil, s.internalError(ctx, "list the runs", err)
 	}
 
 	versions := make([]string, len(runs))
@@ -232,37 +245,88 @@ func (s *adminServer) History(ctx context.Context, req *connect.Request[fsmv1.Hi
 	he, err := s.m.History(ctx, version)
 	switch {
 	case errors.Is(err, ErrFsmNotFound):
-		return nil, connect.NewError(connect.CodeNotFound, err)
+		return nil, connect.NewError(connect.CodeNotFound, ErrFsmNotFound)
 	case errors.Is(err, ErrHistoryUnavailable):
 		// Not CodeUnavailable, which clients retry at once: it can be days before the record is there.
-		return nil, connect.NewError(connect.CodeFailedPrecondition, err)
+		return nil, connect.NewError(connect.CodeFailedPrecondition, ErrHistoryUnavailable)
 	case err != nil:
 		return nil, s.recordError(ctx, version, err)
 	}
+	last := he.GetLastEvent()
+	if text := outcomeText(last.GetHaltKind(), last.GetError()); text != last.GetError() {
+		he = proto.Clone(he).(*fsmv1.HistoryEvent)
+		he.LastEvent.Error = text
+	}
 	return connect.NewResponse(he), nil
+}
+
+// What a handler answers a client is the library's own words, or is about what the client sent. The
+// text of any other error may be storage's, which names buckets, keys and requests: it is logged here
+// and not sent. An embedding caller, who has the store's credentials, gets it from the Manager. An error a
+// handler halted its run with is the run's outcome and is sent as it is: what it says is the handler's.
+
+// internalError answers for a failure of storage's or the library's own.
+func (s *adminServer) internalError(ctx context.Context, doing string, err error) error {
+	s.m.logger.ErrorContext(ctx, "failed to "+doing+" over the RPC", "error", err)
+	return connect.NewError(connect.CodeInternal, errors.New("failed to "+doing))
+}
+
+// outcomeText is a run's recorded error as a client is told it. That of a transition that storage would
+// not record has storage's answer in it.
+func outcomeText(kind fsmv1.HaltKind, text string) string {
+	if kind == fsmv1.HaltKind_HALT_KIND_UNRECORDABLE {
+		return "how a transition ended cannot be recorded"
+	}
+	return text
+}
+
+// refusedByNode is the reason this node takes no request, or nil if err is not that.
+func refusedByNode(err error) error {
+	for _, refusal := range []error{ErrNodeUnregistered, ErrNodeSuperseded, ErrShutdown} {
+		if errors.Is(err, refusal) {
+			return refusal
+		}
+	}
+	return nil
 }
 
 // startError maps an opaque Start failure to a Connect code. An already-running id is not a
 // failure the client must fix — it carries the existing version so the caller can wait on it.
 func startError(err error) error {
 	if are, ok := errors.AsType[*AlreadyRunningError](err); ok {
-		connErr := connect.NewError(connect.CodeAlreadyExists, err)
-		if detail, derr := connect.NewErrorDetail(&fsmv1.StartResponse{Version: are.Version.String()}); derr == nil {
-			connErr.AddDetail(detail)
-		}
-		return connErr
+		return withVersion(connect.NewError(connect.CodeAlreadyExists, are), are.Version)
+	}
+	// Both of these wrap the storage error behind them, so they are asked first.
+	if unknown, ok := errors.AsType[*StartUnknownError](err); ok {
+		msg := fmt.Errorf("run %s may have started: wait on it before starting again", unknown.Version)
+		return withVersion(connect.NewError(connect.CodeUnknown, msg), unknown.Version)
+	}
+	if aborted, ok := errors.AsType[*startAborted](err); ok {
+		return connect.NewError(connect.CodeAborted, fmt.Errorf("run %s: %w", aborted.record.GetRunVersion(), ErrStartAborted))
 	}
 	switch {
 	case errors.Is(err, errFSMNotRegistered):
 		return connect.NewError(connect.CodeNotFound, err)
 	case errors.Is(err, errAmbiguousAction), errors.Is(err, errInvalidResource), errors.Is(err, errQueueConflict), errors.Is(err, ErrIDTooLong):
 		return connect.NewError(connect.CodeInvalidArgument, err)
-	case errors.Is(err, ErrNodeUnregistered), errors.Is(err, ErrNodeSuperseded), errors.Is(err, ErrShutdown):
+	case refusedByNode(err) != nil:
 		// Refused before anything was written, so the client can send it again, to any worker.
-		return connect.NewError(connect.CodeUnavailable, err)
+		return connect.NewError(connect.CodeUnavailable, refusedByNode(err))
+	case errors.Is(err, errResourceHeld):
+		return connect.NewError(connect.CodeInternal, errResourceHeld)
+	case eventRefused(err):
+		return connect.NewError(connect.CodeInvalidArgument, errors.New("the run cannot be recorded: its id or request is too large, or its text is not UTF-8"))
 	default:
-		return connect.NewError(connect.CodeInternal, err)
+		return connect.NewError(connect.CodeInternal, errors.New("start failed"))
 	}
+}
+
+// withVersion puts the run a failed Start is about on its error.
+func withVersion(err *connect.Error, version ulid.ULID) error {
+	if detail, derr := connect.NewErrorDetail(&fsmv1.StartResponse{Version: version.String()}); derr == nil {
+		err.AddDetail(detail)
+	}
+	return err
 }
 
 // startOptionsFromProto translates the wire start options into StartOptionsFn. An unset field is

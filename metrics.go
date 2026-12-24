@@ -118,7 +118,7 @@ func newInstruments(meter metric.Meter) (*instruments, error) {
 		admissionsLost:     counter("fsm.queue.admissions.lost", "{admission}", "Admissions of executing runs found gone from their queue's roster, by queue."),
 		readmitRefused:     counter("fsm.queue.readmissions.refused", "{admission}", "Attempts to admit an executing run again that found its queue full, by queue."),
 		cleanupFailures:    counter("fsm.run.cleanup.failures", "{failure}", "Cleanup steps that failed after a run finished, by step."),
-		archiveMarkers:     counter("fsm.archive.markers", "{marker}", "Due markers of finished runs the archive pass visited, by result."),
+		archiveMarkers:     counter("fsm.archive.markers", "{marker}", "Due markers of finished runs and aborted starts the archive pass visited, by result."),
 		archiveOldest:      oldest,
 		archiveRebuilt:     counter("fsm.archive.reconstructed", "{run}", "History records rebuilt from a run's manifest alone, its FINISH event being gone."),
 		violations:         counter("fsm.object_storage.violations", "{violation}", "Objects found that break the storage protocol, by what they are about. Each needs an operator."),
