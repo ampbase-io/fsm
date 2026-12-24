@@ -145,9 +145,10 @@ type RunManifest struct {
 	// error, generation, and completion_stamp, by the clock of whoever aborted it. It is created once
 	// and never written again.
 	AbortCause StartAbortCause `protobuf:"varint,35,opt,name=abort_cause,json=abortCause,proto3,enum=fsm.v1.StartAbortCause" json:"abort_cause,omitempty"`
-	// final_state is the state the run's FINISH recorded, for a history record rebuilt without that
-	// event. It cannot be worked out: a run canceled before it began ends in a state of the library's
-	// naming, which an FSM may also have given a transition.
+	// final_state is the name of the state the run's FINISH recorded, a transition's own as in
+	// StateEvent.state, for a history record rebuilt without that event. It cannot be worked out: a run
+	// canceled before it began ends in a state of the library's naming, which an FSM may also have given
+	// a transition.
 	FinalState    string `protobuf:"bytes,36,opt,name=final_state,json=finalState,proto3" json:"final_state,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
