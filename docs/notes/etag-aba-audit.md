@@ -6,17 +6,14 @@ object is changed and then changed back, a write or delete under the old ETag go
 goes through every request of the object backend that carries `If-Match` and asks whether that can
 happen, and what it would do.
 
-**Read at** `main` 60e3564, on 2026-12-24, site by site. Line numbers are of that commit. It was first read on
-2026-12-22 at 02f6fc1 (#126), which has every change to the backend that was open then. What #111, #116, #121 and
-#143 changed since adds no request with `If-Match`, and neither does #153, merged after that: it changes which
-404 a conditional delete takes for done. #124 to #126 are not on `main`, and what they change here is
-said where it does.
+**Read at** `main` 9a14d29, on 2026-12-24, site by site. Line numbers are of that commit, which has #124 and #125.
+It was first read on 2026-12-22 at 02f6fc1 (#126). What has been merged since adds no request with `If-Match` that is
+not in the table.
 
 **Result.** One object was exposed to a returning ETag, and is no longer: the **queue roster**. A finished run could be put back on
 it, and held a slot for up to one lease timeout. The roster never went over capacity by this. Since #110 every
 write of a roster raises its `revision`, so it never holds the same bytes twice. Neither do manifests, node
-records and the epoch counter. A lock can, and that does no harm. One delete of a lock
-is unsafe on `main` for another reason, which #124 removes.
+records and the epoch counter. A lock can, and deleting it is right each time.
 
 ## What makes a site safe
 
@@ -38,12 +35,11 @@ is a **late write**: a request whose caller gave up, and which storage applies a
 | Site | Body | Can the bytes return? | Verdict |
 |---|---|---|---|
 | **Queue roster**, PUT, `casQueue` (`objstore_queue.go:134`) | Capacity, and one entry per admitted run: version, node, heartbeat, admission id. Since #110 a `revision` | **Not since #110**: every write raises the revision. Before, a drained queue was the same two bytes every time, and any roster returned when an entry was added and removed before the others were renewed | Was **exposed**, for an admission. See below |
-| **Manifest**, PUT, `casManifest` (`objstore_store.go:149`) | The run | No. See the next table | Safe |
-| **Compact record**, PUT over a finished manifest, `compactRun` (`objstore_archive.go:345`) | Identity, outcome, end event | No. A finished manifest is written once more, by this, and an archived one never. Two passes write the same record, and the second is refused | Safe |
+| **Manifest**, PUT, `casManifest` (`objstore_store.go:155`) | The run | No. See the next table | Safe |
+| **Compact record**, PUT over a finished manifest, `compactRun` (`objstore_archive.go:350`) | Identity, outcome, end event | No. A finished manifest is written once more, by this, and an archived one never. Two passes write the same record, and the second is refused | Safe |
 | **Node record**, PUT, `writeNode` (`objstore_node.go:120`): register, renew, fence | Epoch, expiry, fenced, registrant | Not across an epoch or a fencing: an epoch only grows, and `fenced` is never cleared within one. Between renewals only if the node's clock is set back and gives the same millisecond | Safe. A peer fences on the expiry it read. If those bytes are back, so is that expiry |
 | **Epoch counter**, PUT, `issueEpoch` (the same) | The highest epoch issued | No. Every write is higher than what it read | Safe |
-| **Resource lock**, DELETE, `deleteUnchanged` from `releaseLock` and `reapTerminalLock` (`objstore_store.go:511`, `:1425`) | The holder's run version, and its parent | **Yes, for the same run.** A START's create that is sent again lands after its lock was deleted | Safe. Both delete only for a run that has finished, which is never undone. The bytes name that run, so no other run's lock can match |
-| **Lock with no manifest**, DELETE, `deleteUnchanged` from `resolveLock` (`objstore_store.go:1396`) | The same | The same | **Not safe on `main`**, under any kind of ETag. See below |
+| **Resource lock**, DELETE, `deleteUnchanged` from `releaseLock`, `reapTerminalLock` (`objstore_store.go:511`, `:1323`) and `finishAbort` (`objstore_abort.go:168`) | The holder's run version, and its parent | **Yes, for the same run.** A START's create that is sent again lands after its lock was deleted | Safe. Each deletes only for a run that has finished or whose version is aborted, and neither is ever undone. The bytes name that run, so no other run's lock can match |
 
 ### The manifest's writers
 
@@ -64,14 +60,11 @@ The release's last case is the one that has to beat a late write, and it does so
 
 ## A lock with no manifest
 
-A claim pass deletes a lock that is older than two lease timeouts and has no manifest. The bytes need not come back
-for this one to be wrong: the lock never changes, and what it is deleted for, that there is no manifest, can end. A
-START whose create of the manifest is slow or lands late then has a run without a lock, and another START of the
-resource may run beside it. This is R2 of the regression corpus (#130), and it is not about ETags.
-
-**#124 closes it**: the pass first creates an abort record at the manifest's key, which refuses the late create, and
-only then deletes the lock (`finishAbort`). So with #124 every delete of a lock is for a run that has finished or can
-never exist.
+Until #124 a claim pass deleted a lock that was older than two lease timeouts and had no manifest. That was wrong
+under any kind of ETag: the lock never changes, and what it was deleted for, that there is no manifest, can end. A
+START whose create landed late then had a run without a lock, and another START of the resource could run beside it.
+Now the pass first creates an abort record at the manifest's key, which refuses the late create, and only then deletes
+the lock (`finishAbort`). It is R2 of the regression corpus (#130).
 
 ## The site that was exposed
 
@@ -113,10 +106,10 @@ No late write takes the roster over capacity: it lands only on the roster its au
 | Object | How it is written and deleted |
 |---|---|
 | Format record | Created once with `If-None-Match`. Nothing here updates or deletes it |
-| Abort record (#124, not on `main`) | Created once with `If-None-Match`, at the manifest's key. Never written again |
+| Abort record | Created once with `If-None-Match`, at the manifest's key. Never written again |
 | Cancel sentinel | Created with `If-None-Match`, deleted without a condition once the run has finished |
 | Signal marker | The same, once the manifest records it consumed, or the run finished before the send was done |
-| Archive marker | The same, once the run is archived or finished under another marker. With #124 also once it is aborted |
+| Archive marker | The same, once the run is archived or finished under another marker, or its version aborted |
 | Events, history, links, resource entries | Created with `If-None-Match`. Deletes have no condition |
 
 The form of the ETag changes nothing for these. A late create over a key deleted since succeeds on any
@@ -126,7 +119,7 @@ server, because absence always looks the same. Whether each of those is harmless
 
 - **By reading** each site above, its callers, and every writer of its object.
 - **By running** the root test suite against a fake that logs each body a key had held before, with MD5 ETags.
-  On 2026-12-24, over `main` at 60e3564 with #129's fake: 32,054 accepted writes, 8,300 of them with `If-Match`.
+  On 2026-12-24, over `main` at 60e3564, before #124 and #125, with #129's fake: 32,054 accepted writes, 8,300 of them with `If-Match`.
   **No roster came back.** Tests themselves brought back five manifests. The backend did so once: a renewal
   within the millisecond of the last one wrote a node record over itself, with the same expiry. Locks came
   back through creates, 19 times, as the table says.
