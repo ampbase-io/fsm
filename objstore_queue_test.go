@@ -23,7 +23,7 @@ func (h *leaseHarness) queueStore(nodeID string, leaseTimeout time.Duration, que
 		Bucket:       h.s3.Bucket(),
 		Client:       h.s3.Client(),
 		LeaseTimeout: leaseTimeout,
-	}, nodeID, nil, queues)
+	}, nodeID, nil, queues, defaultDrainTimeout)
 	if err != nil {
 		h.t.Fatalf("failed to create object store: %v", err)
 	}
@@ -45,7 +45,7 @@ func tryAdmit(ctx context.Context, s *objectStore, queue string, v ulid.ULID) (b
 	if token == nil {
 		token = s.reserveClaim(v)
 	}
-	verdict, err := s.admitQueued(ctx, queue, token)
+	verdict, err := s.admitQueued(ctx, queue, token, verdicts{})
 	if verdict != admissionGranted {
 		s.advance(token, claimAbandoned)
 	}
@@ -91,7 +91,7 @@ func TestAdmitQueuedCapacity(t *testing.T) {
 }
 
 // TestAdmissionIsItsIdentity verifies a roster entry is used and removed by the admission that made
-// it alone: not by a peer's, and not by a later one of the same node, as a restarted process's is.
+// it alone, and not by a peer's for the same run.
 func TestAdmissionIsItsIdentity(t *testing.T) {
 	h := newLeaseHarness(t)
 	a := h.queueStore("node-a", 30*time.Second, map[string]int{"q": 2})
@@ -101,19 +101,17 @@ func TestAdmissionIsItsIdentity(t *testing.T) {
 	mustAdmit(t, a, "q", v, true)
 	id := a.admissionOf(tokenOf(a, v))
 
-	for _, node := range []string{"node-b", "node-a"} {
-		other := h.queueStore(node, 30*time.Second, map[string]int{"q": 2})
-		token := other.reserveClaim(v)
-		if verdict, err := other.admitQueued(ctx, "q", token); verdict != admissionOccupied || err != nil {
-			t.Errorf("%s was admitted over the entry: %v (err=%v)", node, verdict, err)
-		}
-		if err := other.releaseQueued(ctx, "q", token); err != nil {
-			t.Fatalf("releaseQueued: %v", err)
-		}
-		q, _, err := a.getQueue(ctx, "q")
-		if err != nil || len(q.GetJobs()) != 1 || findAdmission(q, id) == nil {
-			t.Fatalf("after another %s released its own, the roster is %v (err=%v)", node, q.GetJobs(), err)
-		}
+	other := h.queueStore("node-b", 30*time.Second, map[string]int{"q": 2})
+	token := other.reserveClaim(v)
+	if verdict, err := other.admitQueued(ctx, "q", token, verdicts{}); verdict != admissionOccupied || err != nil {
+		t.Errorf("a peer was admitted over the entry: %v (err=%v)", verdict, err)
+	}
+	if err := other.releaseQueued(ctx, "q", token); err != nil {
+		t.Fatalf("releaseQueued: %v", err)
+	}
+	q, _, err := a.getQueue(ctx, "q")
+	if err != nil || len(q.GetJobs()) != 1 || findAdmission(q, id) == nil {
+		t.Fatalf("after the peer released its own, the roster is %v (err=%v)", q.GetJobs(), err)
 	}
 }
 
@@ -161,31 +159,6 @@ func TestAdmitQueuedCASRetryLosesLastSlot(t *testing.T) {
 	}
 	if job := findJob(q, v); job != nil {
 		t.Fatalf("expected no roster slot for the refused run, got %+v", job)
-	}
-}
-
-// TestReclaimStaleJobs checks the roster staleness filter: a job whose heartbeat predates the
-// lease timeout is dropped, a fresh one is kept.
-func TestReclaimStaleJobs(t *testing.T) {
-	h := newLeaseHarness(t)
-	s := h.queueStore("node-a", 100*time.Millisecond, nil)
-
-	now := time.Now().UnixMilli()
-	q := &fsmv1.QueueFile{
-		Capacity: 3,
-		Jobs: []*fsmv1.QueueJob{
-			{RunVersion: versionBytes(ulid.Make()), OwnerNode: "fresh", Heartbeat: now},
-			{RunVersion: versionBytes(ulid.Make()), OwnerNode: "stale", Heartbeat: now - 500}, // > 100ms old
-		},
-	}
-	if !s.reclaimStaleJobs(q) {
-		t.Fatal("expected the stale entry to be reclaimed")
-	}
-	if len(q.Jobs) != 1 || q.Jobs[0].GetOwnerNode() != "fresh" {
-		t.Fatalf("expected only the fresh job to remain, got %+v", q.Jobs)
-	}
-	if s.reclaimStaleJobs(q) {
-		t.Fatal("expected no further reclamation")
 	}
 }
 
@@ -294,9 +267,9 @@ func TestQueueCapacityClusterWide(t *testing.T) {
 	}
 }
 
-// TestQueueSlotReclaimedAfterNodeDeath covers heartbeat reclamation end to end: a node claims a
-// queued slot and then "dies" (its heartbeat and lease lapse); a peer must reclaim the abandoned
-// slot within the timeout and drive the run to completion, even though the queue's capacity is one.
+// TestQueueSlotReclaimedAfterNodeDeath covers a dead node's slot end to end: a node claims a queued slot
+// and then "dies" (its record has expired, and its drain time is over); a peer must fence it, take the
+// slot and drive the run to completion, even though the queue's capacity is one.
 func TestQueueSlotReclaimedAfterNodeDeath(t *testing.T) {
 	bus := fake.NewBus()
 	b := newObjectBackendWithBus(t, bus, func(cfg *ObjectStorageConfig) {
@@ -318,18 +291,12 @@ func TestQueueSlotReclaimedAfterNodeDeath(t *testing.T) {
 	<-entered // node-1 admitted, claimed, and is running the sole slot
 
 	dead := m1.store.(*objectStore)
-	expireRecord(t, dead)
-	if _, err := dead.casQueue(ctx, "deploys", func(q *fsmv1.QueueFile) error {
-		q.Jobs[0].Heartbeat = 1
-		return nil
-	}); err != nil {
-		t.Fatalf("failed to age the queue slot: %v", err)
-	}
+	ageRecord(t, dead, time.Hour)
 
 	m2, _ := b.newManager(map[string]int{"deploys": 1})
 	completingFSM(t, m2, "reclaimq")
 
-	// Wake node-2 once its claim loop is subscribed; it must reclaim node-1's stale slot to admit
+	// Wake node-2 once its claim loop is subscribed; it must take node-1's slot to admit
 	// and complete the run despite the capacity of one.
 	eventually(t, 2*time.Second, func() bool {
 		return bus.SubscriberCount(subjectPending) >= 2

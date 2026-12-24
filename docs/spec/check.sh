@@ -27,22 +27,28 @@ one-restart   2     2        1        3      1
 wide          2     2        2        3      1
 '
 
-# late, cancels and regenerated are the model's Late, Cancels and Regenerated. superseded and exclusive are how
-# many of the nodes and versions are such.
+# without is what is not assumed, of queue_assumed. A row that leaves nothing out is checked for the number of handlers
+# too. cancels and regenerated are the model's Cancels and Regenerated. superseded and exclusive are how many of the
+# nodes and versions are such.
 #
-# name         nodes versions restarts leases unanswered capacity late  cancels superseded regenerated exclusive
+# name         nodes versions restarts leases unanswered capacity without cancels superseded regenerated exclusive
 queue_holds='
-queue-node      2 1 1 2 1 1 true  true  1 true  0
-queue-pair      2 2 0 1 0 1 true  true  0 false 0
-queue-shared    2 2 0 1 1 1 true  true  0 false 0
-queue-exclusive 2 2 0 1 1 1 true  true  0 false 2
-queue-takeover  2 2 0 2 0 1 true  false 0 false 0
-queue-wide      2 2 1 2 1 1 true  true  0 false 0'
+queue-node      2 1 1 2 0 1 clocks,no-pause,prompt,one-process true  1 true  0
+queue-pair      2 2 0 1 0 1 clocks,no-pause,prompt             true  0 true  0
+queue-exclusive 2 2 0 1 1 1 clocks,no-pause,prompt             true  0 false 2
+queue-limit     2 1 1 2 1 1 -                                  true  0 true  0
+queue-handlers  2 2 1 1 0 1 -                                  false 0 true  0
+queue-loose     2 1 1 2 1 1 clocks,no-pause,prompt,one-process true  1 true  0
+queue-shared    2 2 0 1 1 1 clocks,no-pause,prompt             true  0 true  0
+queue-takeover  2 2 0 2 0 1 -                                  false 0 true  0
+queue-places    2 2 1 1 1 1 -                                  false 0 true  0
+queue-wide      2 2 1 2 1 1 -                                  true  0 true  0'
+queue_assumed='clocks no-pause prompt one-process no-edits'
 
 # The same columns. These are checked for what has to happen in the end, which takes no symmetry.
 queue_live='
-queue-progress-node 2 1 1 2 0 1 false false 0 false 0
-queue-progress-runs 1 2 1 2 0 1 false false 0 false 0'
+queue-progress-node 2 1 1 2 1 1 - false 0 false 0
+queue-progress-runs 1 2 1 2 0 1 - false 0 false 0'
 
 # repeats is the transition that is repeated, or - for none.
 #
@@ -53,7 +59,7 @@ resume-long   3           2       2          3      2          true
 '
 
 pull_request='ownership resource
-  queue-node queue-pair queue-exclusive queue-progress-node queue-progress-runs
+  queue-node queue-pair queue-exclusive queue-limit queue-handlers queue-progress-node queue-progress-runs
   resume-run resume-long'
 
 # Each has to be found by the steps that controls.md gives, and no others.
@@ -82,35 +88,38 @@ drop-live-marker       1     1        0        1      0           FinishedRunHas
 events-before-history  1     1        0        1      0           OutcomeIsKept
 '
 
+# Those that begin with without have no rule broken, and show that what is left out is needed.
+#
 # rule                     the columns of queue_holds          property
 queue_broken='
-over-capacity            1 2 0 1 0 1 false false 0 false 0 RosterWithinLimit
-second-entry             2 1 0 1 0 2 false false 0 false 0 OneEntryPerRun
-unadmitted-claim         1 1 0 1 0 1 false false 0 false 0 ExecutingIsAdmitted
-unadmitted-claim         1 2 0 1 0 1 false false 0 false 0 ExecutingWithinLimit
-exclusive-stacks         1 2 0 1 0 1 false false 0 false 2 ExclusiveRunsAlone
-claim-keeps-entry        2 1 0 1 0 1 false true  0 false 0 NoStrandedEntry
-lost-lease-keeps-entry   1 1 0 1 0 1 false false 0 false 0 NoStrandedEntry
-no-revision              1 1 0 1 1 1 false false 0 false 0 NoStrandedEntry
-leave-writes-nothing     1 1 0 1 1 1 false false 0 false 0 NoStrandedEntry
-heartbeat-writes-nothing 2 1 0 1 1 1 true  false 0 false 0 NoStrandedEntry
-leave-by-run             1 1 1 2 1 1 false false 0 false 0 ExecutingIsAdmitted
-own-entry-reclaimed      1 1 0 1 0 1 true  false 0 false 0 ExecutingIsAdmitted
-left-while-executing     2 2 0 1 0 1 true  false 0 false 0 ExecutingWithinLimit
-readmit-on-belief        2 1 0 2 0 1 true  false 0 false 0 KeptEntryIsOurs
-readmit-on-belief        2 1 0 2 0 1 true  false 0 false 0 FinishedRunHasNoEntry
-readmit-without-record   2 1 0 2 0 1 true  true  0 false 0 KeptEntryIsOurs
-readmit-without-record   2 1 0 2 0 1 true  false 0 false 0 FinishedRunHasNoEntry
-one-lease-ended          2 1 0 1 0 1 true  false 0 false 0 NothingAfterLoss
-one-lease-ended          2 1 0 1 0 1 true  false 1 false 0 NothingAfterSupersession
-registers-early          1 1 1 1 0 1 false false 0 false 0 RunsReturnFirst
-late-news                2 1 1 1 0 1 true  false 0 false 0 SuccessorIsSpared
-superseded-returns       1 1 0 1 0 1 false false 1 false 0 SupersededStaysDown
-heed-is-proof            2 1 0 2 1 2 false false 0 false 0 LiveRegistrationIsKept
-unfenced-dispatch        2 1 0 2 0 1 false true  0 false 0 DispatchedByItsOwner
-cancel-takes-started     2 1 0 2 0 1 false true  0 false 0 StartedRunIsNotSettled
-generation-ignored       1 1 0 1 0 1 false false 0 true  0 OtherGenerationIsLeft
-no-reclaim               1 1 1 1 0 1 false false 0 false 0 NoneIsStarved
+over-capacity            1 2 0 1 0 1 - false 0 false 0 RosterWithinLimit
+second-entry             2 1 0 1 0 2 - false 0 false 0 OneEntryPerRun
+unadmitted-claim         1 1 0 1 0 1 - false 0 false 0 ExecutingIsAdmitted
+unadmitted-claim         1 2 0 1 0 1 - false 0 false 0 HandlersWithinLimit
+exclusive-stacks         1 2 0 1 0 1 - false 0 false 2 ExclusiveRunsAlone
+claim-keeps-entry        2 1 0 1 0 1 - true  0 false 0 NoStrandedEntry
+lost-lease-keeps-entry   1 1 0 1 0 1 - false 0 false 0 NoStrandedEntry
+no-revision              1 1 0 1 1 1 - false 0 false 0 NoStrandedEntry
+leave-writes-nothing     1 1 0 1 1 1 - false 0 false 0 NoStrandedEntry
+left-once                1 1 0 1 1 1 - false 0 false 0 NoStrandedEntry
+left-once                1 2 0 1 1 1 - false 0 false 0 NoneIsStarved
+leave-by-run             1 1 1 2 1 1 - false 0 false 0 ExecutingIsAdmitted
+left-while-executing     1 2 0 1 0 1 - false 0 true  0 HandlersWithinLimit
+drops-live               2 2 0 1 0 1 - false 0 false 0 LiveEntryIsKept
+never-vacated            1 1 1 1 0 1 - false 0 false 0 NoneIsStarved
+no-drain                 2 2 0 1 0 1 - false 0 false 0 HandlersWithinLimit
+registers-early          2 2 1 1 0 1 - false 0 false 0 HandlersWithinLimit
+closes-early             2 2 0 1 0 1 - false 0 false 0 HandlersWithinLimit
+without-clocks           2 2 0 1 0 1 clocks      false 0 false 0 HandlersWithinLimit
+without-no-pause         2 2 0 1 0 1 no-pause    false 0 false 0 HandlersWithinLimit
+without-prompt           2 2 0 1 0 1 prompt      false 0 false 0 HandlersWithinLimit
+without-one-process      2 2 0 1 0 1 one-process false 1 false 0 HandlersWithinLimit
+without-no-edits         2 2 0 1 0 1 no-edits    false 0 false 0 HandlersWithinLimit
+superseded-returns       1 1 0 1 0 1 one-process false 1 false 0 SupersededStaysDown
+heed-is-proof            2 1 0 2 1 2 - false 0 false 0 LiveRegistrationIsKept
+unfenced-dispatch        2 1 0 2 0 1 clocks true 0 false 0 DispatchedByItsOwner
+cancel-takes-started     2 1 0 2 0 1 - true  0 false 0 StartedRunIsNotSettled
+generation-ignored       1 1 0 1 0 1 - false 0 true  0 OtherGenerationIsLeft
 '
 
 # rule                    the columns of resume_holds  property
@@ -143,9 +152,9 @@ invariants='TypeOK LiveRunHoldsLock OneRunAtATime FinishedRunHasEntry FinishedRu
 properties='VersionsAreFinal EpochsAreFinal EpochsAdvance'
 
 # The last line is of fsm.tla: what its claims and registrations have to keep with the queue around them.
-queue_invariants='QTypeOK RosterWithinLimit OneEntryPerRun ExecutingWithinLimit ExecutingIsAdmitted FewAreOwed
-  NoStrandedEntry ExclusiveRunsAlone NothingAfterLoss SuccessorIsSpared SupersededStaysDown LiveRegistrationIsKept
-  RunsReturnFirst KeptEntryIsOurs DispatchedByItsOwner StartedRunIsNotSettled OtherGenerationIsLeft
+queue_invariants='QTypeOK RosterWithinLimit OneEntryPerRun ExecutingIsAdmitted LiveEntryIsKept NoStrandedEntry
+  ExclusiveRunsAlone SupersededStaysDown LiveRegistrationIsKept DispatchedByItsOwner StartedRunIsNotSettled
+  OtherGenerationIsLeft
   FinishedByItsOwner OwnerHoldsItsRun OneLiveHolder NoLateWrite'
 queue_properties='EpochsAreFinal EpochsAdvance'
 queue_liveness='NoneIsStarved'
@@ -181,10 +190,14 @@ constants() {
   echo "  Broken = {${1:+\"$1\"}}"
 }
 
-# queue_constants capacity late cancels superseded regenerated exclusive
+# queue_constants capacity without cancels superseded regenerated exclusive
 queue_constants() {
+  local assumed="" a
+  for a in $queue_assumed; do
+    [[ ",$2," == *",$a,"* ]] || assumed+="${assumed:+, }\"$a\""
+  done
   echo "  Capacity = $1"
-  echo "  Late = ${2^^}"
+  echo "  Assumed = {$assumed}"
   echo "  Cancels = ${3^^}"
   echo "  Superseded = {$(names n "$4")}"
   echo "  Regenerated = ${5^^}"
@@ -249,9 +262,11 @@ resume_config() {
 # tlc name workers runs what the last config said, and leaves TLC's own words in the log of that name and its exit
 # status in $ended.
 tlc() {
+  local hash=()
+  [[ $2 != 1 ]] || hash=(-fp 0)
   log=$logs/$1.log
   ended=0
-  (cd "$here" && java -XX:+UseParallelGC -cp "$jar" tlc2.TLC -workers "$2" -metadir "$work/states" \
+  (cd "$here" && java -XX:+UseParallelGC -cp "$jar" tlc2.TLC "${hash[@]}" -workers "$2" -metadir "$work/states" \
     -config "$work/tlc.cfg" "$model.tla") >"$log" 2>&1 || ended=$?
 }
 
@@ -337,8 +352,10 @@ done <<<"$holds"
 while read -r name columns; do
   asked "$name" queue || continue
   found=yes
+  limit=
+  [[ $columns != *" - "* ]] || limit=HandlersWithinLimit
   # shellcheck disable=SC2086
-  queue_config "" $columns "$queue_invariants" "$queue_properties"
+  queue_config "" $columns "$queue_invariants $limit" "$queue_properties"
   check_holds "$name" || status=1
 done <<<"$queue_holds"
 

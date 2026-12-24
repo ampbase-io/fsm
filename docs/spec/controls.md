@@ -302,8 +302,8 @@ The archive pass deletes a run's events before its history exists.
 
 # Queue admission
 
-Of `queue.tla`, which `queue.md` describes. The queue has one place, and two in
-`second-entry` and `heed-is-proof`.
+Of `queue.tla`, which `queue.md` describes. The queue has one place, and two in `second-entry` and `heed-is-proof`.
+Those that begin with `without` break no rule: they are what can happen when one of the assumptions is not so.
 
 ## over-capacity: RosterWithinLimit
 
@@ -341,9 +341,9 @@ A claim pass claims a queued run it was not admitted for.
 | `ClaimQueued n1 v1` | `claimReserved` | n1 holds v1 |
 | `Dispatch n1 v1` | `beginExecution`, `SetRunning` | n1 executes v1, which has no entry |
 
-## unadmitted-claim: ExecutingWithinLimit
+## unadmitted-claim: HandlersWithinLimit
 
-The same, until it shows: two runs execute on a queue of one.
+The same, until it shows: two handlers run on a queue of one.
 
 | Step | In the code | |
 |---|---|---|
@@ -354,7 +354,7 @@ The same, until it shows: two runs execute on a queue of one.
 | `Dispatch n1 v1` | `beginExecution`, `SetRunning` | n1 executes v1 |
 | `Reserve n1 v2` | `claimQueued`, `reserveClaim` | n1 has the slot of v2 |
 | `ClaimQueued n1 v2` | `claimReserved` | n1 holds v2 |
-| `Dispatch n1 v2` | `beginExecution`, `SetRunning` | a second run executes |
+| `Dispatch n1 v2` | `beginExecution`, `SetRunning` | a second handler, on a queue of one |
 
 ## exclusive-stacks: ExclusiveRunsAlone
 
@@ -380,16 +380,17 @@ The same, until it shows: two runs execute on a queue of one.
 
 ## lost-lease-keeps-entry: NoStrandedEntry
 
-**#110, found while it was written.** What ends a lease or a claim forgets its entry (`leaveLost` left out).
-The same omission keeps the place of a run whose manifest became one of another generation, which no next
-owner frees.
+**#110, found while it was written.** What ends a lease forgets its entry (`leaveLost` and `cleanUpFinished`'s
+`releaseQueued` left out). The registration stands, so nobody else may remove it.
 
 | Step | In the code | |
 |---|---|---|
 | `Submit v1` | `START`, whole | the run is durable, and nobody owns it |
 | `Reserve n1 v1` | `claimQueued`, `reserveClaim` | n1 has the slot of v1 |
 | `Admit n1 v1` | `admit` | the entry is on the roster |
-| `Lose n1` | `loseRegistration` | the registration of n1 lapses, and the claim with it. Nobody gives its entry back |
+| `ClaimQueued n1 v1` | `claimReserved` | n1 holds v1 |
+| `Dispatch n1 v1` | `beginExecution`, `SetRunning` | n1 executes v1 |
+| `Finish n1 v1` | `commitFinish` | the run is finished, and nobody gives its entry back |
 
 ## no-revision: NoStrandedEntry
 
@@ -401,7 +402,7 @@ it was, byte for byte, so the write that adds the entry still finds the ETag it 
 | `Submit v1` | `START`, whole | the run is durable, and nobody owns it |
 | `Reserve n1 v1` | `claimQueued`, `reserveClaim` | n1 has the slot of v1 |
 | `AdmitUnanswered n1 v1` | `admit` | the roster write is sent, and its answer is lost |
-| `Leave n1 v1` | `leaveQueue` | the entry is not there, and the roster is written as it was |
+| `Leave n1 v1` | `releaseQueued`, `leaveQueue` | the entry is not there, and the roster is written as it was |
 | `LandRoster` | storage | the admission arrives. Its claim is over, and nobody gives the entry back |
 
 ## leave-writes-nothing: NoStrandedEntry
@@ -414,13 +415,12 @@ roster.
 | `Submit v1` | `START`, whole | the run is durable, and nobody owns it |
 | `Reserve n1 v1` | `claimQueued`, `reserveClaim` | n1 has the slot of v1 |
 | `AdmitUnanswered n1 v1` | `admit` | the roster write is sent, and its answer is lost |
-| `Leave n1 v1` | `leaveQueue` | the entry is not there, and nothing is written |
+| `Leave n1 v1` | `releaseQueued`, `leaveQueue` | the entry is not there, and nothing is written |
 | `LandRoster` | storage | the admission arrives. Its claim is over, and nobody gives the entry back |
 
-## heartbeat-writes-nothing: NoStrandedEntry
+## left-once: NoStrandedEntry
 
-A heartbeat that finds the entry of a run gone forgets its identity and does not write the roster
-(`renewAdmissions` marks it `changed`). The re-admission it was of may still be on its way.
+A removal that storage did not answer is not sent again (`leaveLater` left out).
 
 | Step | In the code | |
 |---|---|---|
@@ -428,51 +428,101 @@ A heartbeat that finds the entry of a run gone forgets its identity and does not
 | `Reserve n1 v1` | `claimQueued`, `reserveClaim` | n1 has the slot of v1 |
 | `Admit n1 v1` | `admit` | the entry is on the roster |
 | `ClaimQueued n1 v1` | `claimReserved` | n1 holds v1 |
-| `Reclaim n2 n1 v1` | `reclaimStaleJobs` | the entry of n1 is late, and is dropped |
-| `NoticeGone n1 v1` | `renewAdmissions` | n1 finds its entry gone |
-| `Ask n1 v1` | `readmit`, `stillOurs` | n1 reads the roster, and then a manifest that names it |
-| `Readmit n1 v1` | `admit` | the write that adds its entry is sent |
-| `ReadmitUnanswered n1 v1` | `admit` | its answer is lost |
-| `CheckRecord n1 v1` | `checkRegistration` | n1 reads its own record |
-| `NoticeGone n1 v1` | `renewAdmissions` | the entry of the re-admission is not there, and nothing is written |
-| `LandRoster` | storage | it arrives, and nobody has its identity |
+| `Dispatch n1 v1` | `beginExecution`, `SetRunning` | n1 executes v1 |
+| `Finish n1 v1` | `commitFinish` | the run is finished, and its handler has returned |
+| `LeaveLostUnanswered n1 v1` | `releaseQueued` | the removal is sent, and never arrives. The entry stays |
+
+## left-once: NoneIsStarved
+
+The same, until it shows: a run waits for ever for the place of one that is finished.
+The steps go round: what follows state 11 is repeated for ever.
+
+| Step | In the code | |
+|---|---|---|
+| `Submit v2` | `START`, whole | the run is durable, and nobody owns it |
+| `Submit v1` | `START`, whole | the run is durable, and nobody owns it |
+| `Reserve n1 v1` | `claimQueued`, `reserveClaim` | n1 has the slot of v1 |
+| `Reserve n1 v2` | `claimQueued`, `reserveClaim` | n1 has the slot of v2 |
+| `Admit n1 v2` | `admit` | the entry is on the roster |
+| `ClaimQueued n1 v2` | `claimReserved` | n1 holds v2 |
+| `Dispatch n1 v2` | `beginExecution`, `SetRunning` | n1 executes v2 |
+| `Finish n1 v2` | `commitFinish` | the run is finished, and its handler has returned |
+| `LeaveLostUnanswered n1 v2` | `releaseQueued` | the removal is sent, and never arrives |
+| `Refused n1 v1` | `admit` | n1 is refused: the place is taken |
+| `Reserve n1 v1` | `claimQueued`, `reserveClaim` | n1 has the slot of v1 |
+| `back to state 11` |  | State 1 is the empty bucket |
 
 ## leave-by-run: ExecutingIsAdmitted
 
-**What #110 is for.** An entry is given back by its run and not by its admission, as before that pull request.
-News of an earlier admission frees the place of a later one.
-
-| Step | In the code | |
-|---|---|---|
-| `Submit v1` | `START`, whole | the run is durable, and nobody owns it |
-| `Reserve n1 v1` | `claimQueued`, `reserveClaim` | n1 has the slot of v1 |
-| `AdmitUnanswered n1 v1` | `admit` | the roster write is sent, and its answer is lost |
-| `Lose n1` | `loseRegistration` | its registration lapses, and the entry is still to give back |
-| `RegisterAgain n1` | `attemptRegistration` | n1 registers again |
-| `Reserve n1 v1` | `claimQueued`, `reserveClaim` | n1 has the slot of v1 |
-| `Admit n1 v1` | `admit` | a new admission |
-| `ClaimQueued n1 v1` | `claimReserved` | n1 holds v1 |
-| `Dispatch n1 v1` | `beginExecution`, `SetRunning` | n1 executes v1 |
-| `LeaveLost n1 v1` | `leaveQueue` | the earlier admission is given back, and the later one's entry goes |
-
-## own-entry-reclaimed: ExecutingIsAdmitted
-
-**#110, found while it was written.** `reclaimStaleJobs` takes the entry of a lease this very node holds,
-because its heartbeat is late (`holdsEntry` left out).
+`leaveQueue` removes the entries of a run, and not the one of an admission.
 
 | Step | In the code | |
 |---|---|---|
 | `Submit v1` | `START`, whole | the run is durable, and nobody owns it |
 | `Reserve n1 v1` | `claimQueued`, `reserveClaim` | n1 has the slot of v1 |
 | `Admit n1 v1` | `admit` | the entry is on the roster |
+| `Lose n1` | `loseRegistration` | the registration of n1 lapses, and the contexts of its runs end |
+| `RegisterAgain n1` | `attemptRegistration` | n1 registers again |
+| `Reserve n1 v1` | `claimQueued`, `reserveClaim` | n1 has the slot of v1 |
+| `Admit n1 v1` | `admit` | the entry is on the roster |
 | `ClaimQueued n1 v1` | `claimReserved` | n1 holds v1 |
 | `Dispatch n1 v1` | `beginExecution`, `SetRunning` | n1 executes v1 |
-| `Reclaim n1 n1 v1` | `reclaimStaleJobs` | n1 drops the entry of the run it executes |
+| `LeaveLost n1 v1` | `releaseQueued`, `leaveQueue` | the entry of the earlier registration is given back late, and takes the new one with it |
 
-## left-while-executing: ExecutingWithinLimit
+## left-while-executing: HandlersWithinLimit
 
-**#110, in review.** A re-admission under way when the lease is lost gives its entry back at once, though the
-goroutine is still at work, and another run is let in beside it.
+**#110, in review.** A lease that is lost gives its entry back at once, and not when the handler returns
+(`endExecution`).
+
+| Step | In the code | |
+|---|---|---|
+| `Submit v1` | `START`, whole | the run is durable, and nobody owns it |
+| `Submit v2` | `START`, whole | the run is durable, and nobody owns it |
+| `Reserve n1 v1` | `claimQueued`, `reserveClaim` | n1 has the slot of v1 |
+| `Admit n1 v1` | `admit` | the entry is on the roster |
+| `ClaimQueued n1 v1` | `claimReserved` | n1 holds v1 |
+| `Dispatch n1 v1` | `beginExecution`, `SetRunning` | n1 executes v1 |
+| `Regenerate v1` | an operator, or another build | the manifest is of another storage generation |
+| `WriteRefused n1 v1` | `checkFence`, `endFenced` | a write of n1 is refused, and its lease ends. Its handler has yet to return |
+| `Reserve n1 v2` | `claimQueued`, `reserveClaim` | n1 has the slot of v2 |
+| `LeaveLost n1 v1` | `releaseQueued`, `leaveQueue` | its entry is given back all the same |
+| `Admit n1 v2` | `admit` | the entry is on the roster |
+| `ClaimQueued n1 v2` | `claimReserved` | n1 holds v2 |
+| `Dispatch n1 v2` | `beginExecution`, `SetRunning` | a second handler, on a queue of one |
+
+## drops-live: LiveEntryIsKept
+
+An admission drops the entries of other nodes without asking whether those are dead (`vacated`).
+
+| Step | In the code | |
+|---|---|---|
+| `Submit v1` | `START`, whole | the run is durable, and nobody owns it |
+| `Reserve n1 v1` | `claimQueued`, `reserveClaim` | n1 has the slot of v1 |
+| `Admit n1 v1` | `admit` | the entry is on the roster |
+| `Reserve n2 v1` | `claimQueued`, `reserveClaim` | n2 has the slot of v1 |
+| `Admit n2 v1` | `admit` | n2 drops the entry of n1, whose claim is next |
+
+## never-vacated: NoneIsStarved
+
+Nobody drops the entry of a registration that is over (`dropVacated` left out). That of a node that is
+gone keeps its place for ever.
+The steps go round: what follows state 8 is repeated for ever.
+
+| Step | In the code | |
+|---|---|---|
+| `Submit v1` | `START`, whole | the run is durable, and nobody owns it |
+| `Reserve n1 v1` | `claimQueued`, `reserveClaim` | n1 has the slot of v1 |
+| `Admit n1 v1` | `admit` | the entry is on the roster |
+| `Lose n1` | `loseRegistration` | the registration of n1 lapses, and the contexts of its runs end |
+| `CloseNode n1` | `handOver`, `fenceSelf` | n1 writes that its registration is over and has nothing to wait for |
+| `RegisterAgain n1` | `attemptRegistration` | n1 registers again |
+| `Reserve n1 v1` | `claimQueued`, `reserveClaim` | n1 has the slot of v1 |
+| `Refused n1 v1` | `admit` | n1 is refused: the place is taken |
+| `back to state 8` |  | State 1 is the empty bucket |
+
+## no-drain: HandlersWithinLimit
+
+A fenced node's entry is dropped at once, without the drain time (`vacated`). Its handler is still returning.
 
 | Step | In the code | |
 |---|---|---|
@@ -483,188 +533,150 @@ goroutine is still at work, and another run is let in beside it.
 | `ClaimQueued n1 v1` | `claimReserved` | n1 holds v1 |
 | `Dispatch n1 v1` | `beginExecution`, `SetRunning` | n1 executes v1 |
 | `Reserve n2 v2` | `claimQueued`, `reserveClaim` | n2 has the slot of v2 |
-| `Reclaim n2 n1 v1` | `reclaimStaleJobs` | the entry of n1 is late, and is dropped |
-| `NoticeGone n1 v1` | `renewAdmissions` | n1 finds its entry gone |
-| `Ask n1 v1` | `readmit`, `stillOurs` | n1 reads the roster, and then a manifest that names it |
-| `Readmit n1 v1` | `admit` | the write that adds its entry is sent |
-| `LandRoster` | storage | v1 has an entry again |
-| `Lose n1` | `loseRegistration` | the registration of n1 lapses while the re-admission is under way. The goroutine has yet to return |
-| `LeaveLost n1 v1` | `leaveQueue` | the re-admission gives the entry back, not the goroutine |
-| `Admit n2 v2` | `admit` | the entry is on the roster |
+| `Lose n1` | `loseRegistration` | the registration of n1 lapses, and the contexts of its runs end |
+| `Expire n1 1` | time | the record of n1 expires |
+| `FenceNode n1` | `judge`, `fence` | a peer fences n1 |
+| `Admit n2 v2` | `admit` | n2 drops the entry of n1, and has the place |
 | `ClaimQueued n2 v2` | `claimReserved` | n2 holds v2 |
-| `Dispatch n2 v2` | `beginExecution`, `SetRunning` | n2 executes v2 beside v1, whose registration nobody has fenced |
+| `Dispatch n2 v2` | `beginExecution`, `SetRunning` | a second handler, on a queue of one |
 
-## readmit-on-belief: KeptEntryIsOurs
+## registers-early: HandlersWithinLimit
 
-**#110, in review.** A re-admission reads the manifest once, before the roster, and goes on by it whatever
-happens to the roster since. It puts back a run that another node has taken.
-
-| Step | In the code | |
-|---|---|---|
-| `Submit v1` | `START`, whole | the run is durable, and nobody owns it |
-| `Reserve n1 v1` | `claimQueued`, `reserveClaim` | n1 has the slot of v1 |
-| `Admit n1 v1` | `admit` | the entry is on the roster |
-| `ClaimQueued n1 v1` | `claimReserved` | n1 holds v1 |
-| `FenceNode n1` | `fence` | the registration of n1 is fenced |
-| `Reserve n2 v1` | `claimQueued`, `reserveClaim` | n2 begins to take the run |
-| `Reclaim n2 n1 v1` | `reclaimStaleJobs` | the entry of n1 is stale |
-| `NoticeGone n1 v1` | `renewAdmissions` | n1 finds its entry gone |
-| `Ask n1 v1` | `readmit`, `stillOurs` | n1 reads the roster, and then a manifest that names it |
-| `Admit n2 v1` | `admit` | n2 is admitted. The write of n1 would be refused, and it would begin again |
-| `ClaimQueued n2 v1` | `claimReserved` | n2 takes the run |
-| `Reclaim n1 n2 v1` | `reclaimStaleJobs` | the entry of n2 is late, and is dropped |
-| `Readmit n1 v1` | `admit` | n1 tries again without reading the manifest again |
-| `LandRoster` | storage | the roster write arrives |
-| `CheckRecord n1 v1` | `checkRegistration` | n1 does not ask its record either, and keeps an entry for the run of n2 |
-
-## readmit-on-belief: FinishedRunHasNoEntry
-
-**#110, in review, the first round.** The same, where the other node has finished the run by then. Nobody
-comes back for the entry.
+**#148.** A node registers again while a queued run of its last registration is still returning, because its record
+has expired or is fenced (`draining` left out). To its peers the later epoch is a death with nothing to wait for. The
+corpus has it as R14.
 
 | Step | In the code | |
 |---|---|---|
 | `Submit v1` | `START`, whole | the run is durable, and nobody owns it |
-| `Reserve n1 v1` | `claimQueued`, `reserveClaim` | n1 has the slot of v1 |
-| `Admit n1 v1` | `admit` | the entry is on the roster |
-| `ClaimQueued n1 v1` | `claimReserved` | n1 holds v1 |
-| `FenceNode n1` | `fence` | the registration of n1 is fenced |
-| `Reserve n2 v1` | `claimQueued`, `reserveClaim` | n2 begins to take the run |
-| `Reclaim n2 n1 v1` | `reclaimStaleJobs` | the entry of n1 is stale |
-| `NoticeGone n1 v1` | `renewAdmissions` | n1 finds its entry gone |
-| `Ask n1 v1` | `readmit`, `stillOurs` | n1 reads the roster, and then a manifest that names it |
-| `Admit n2 v1` | `admit` | n2 is admitted. The write of n1 would be refused, and it would begin again |
-| `ClaimQueued n2 v1` | `claimReserved` | n2 takes the run |
-| `Dispatch n2 v1` | `beginExecution`, `SetRunning` | n2 executes v1 |
-| `Finish n2 v1` | `commitFinish` | n2 finishes v1 |
-| `Reclaim n1 n2 v1` | `reclaimStaleJobs` | the roster is empty again |
-| `Readmit n1 v1` | `admit` | n1 tries again without reading the manifest again |
-| `LandRoster` | storage | the roster write arrives |
-| `CheckRecord n1 v1` | `checkRegistration` | n1 does not ask its record either, and keeps an entry for a run that is over |
-
-## readmit-without-record: KeptEntryIsOurs
-
-**#110, in review.** A re-admission reads the manifest after the roster, and not its own record once it is
-admitted (`checkRegistration` left out). A takeover that writes no roster, as a cancel's is, goes unseen.
-
-| Step | In the code | |
-|---|---|---|
-| `Submit v1` | `START`, whole | the run is durable, and nobody owns it |
-| `Reserve n1 v1` | `claimQueued`, `reserveClaim` | n1 has the slot of v1 |
-| `Admit n1 v1` | `admit` | the entry is on the roster |
-| `ClaimQueued n1 v1` | `claimReserved` | n1 holds v1 |
-| `FenceNode n1` | `fence` | the registration of n1 is fenced |
-| `Reclaim n2 n1 v1` | `reclaimStaleJobs` | the entry of n1 is stale |
-| `NoticeGone n1 v1` | `renewAdmissions` | n1 finds its entry gone |
-| `Ask n1 v1` | `readmit`, `stillOurs` | n1 reads the roster, and then a manifest that names it |
-| `Readmit n1 v1` | `admit` | the write that adds its entry is sent |
-| `CancelClaim n2 v1` | `claimPending` | n2 claims it to cancel it, and writes no roster |
-| `LandRoster` | storage | the roster write arrives |
-| `CheckRecord n1 v1` | `checkRegistration` | n1 does not ask its record, and keeps an entry for the run of n2 |
-
-## readmit-without-record: FinishedRunHasNoEntry
-
-**#110, in review, the second round.** The same with no cancel. Another node is admitted, loses its entry
-before its claim, and claims and finishes the run while the re-admission is under way.
-
-| Step | In the code | |
-|---|---|---|
-| `Submit v1` | `START`, whole | the run is durable, and nobody owns it |
-| `Reserve n1 v1` | `claimQueued`, `reserveClaim` | n1 has the slot of v1 |
-| `Admit n1 v1` | `admit` | the entry is on the roster |
-| `ClaimQueued n1 v1` | `claimReserved` | n1 holds v1 |
-| `FenceNode n1` | `fence` | the registration of n1 is fenced |
-| `Reserve n2 v1` | `claimQueued`, `reserveClaim` | n2 has the slot of v1 |
-| `Reclaim n2 n1 v1` | `reclaimStaleJobs` | the entry of n1 is stale |
-| `NoticeGone n1 v1` | `renewAdmissions` | n1 finds its entry gone |
-| `Admit n2 v1` | `admit` | n2 is admitted, and pauses before its claim |
-| `Reclaim n1 n2 v1` | `reclaimStaleJobs` | n1 takes the entry of n2 for stale |
-| `Ask n1 v1` | `readmit`, `stillOurs` | n1 reads the roster, and then a manifest that still names it |
-| `Readmit n1 v1` | `admit` | the write that adds its entry is sent |
-| `ClaimQueued n2 v1` | `claimReserved` | n2 takes the run, which writes no roster |
-| `Dispatch n2 v1` | `beginExecution`, `SetRunning` | n2 executes v1 |
-| `Finish n2 v1` | `commitFinish` | n2 finishes v1 |
-| `LandRoster` | storage | the roster is as n1 read it, so the write arrives |
-| `CheckRecord n1 v1` | `checkRegistration` | n1 does not ask its record, and keeps an entry for a run that is over |
-
-## one-lease-ended: NothingAfterLoss
-
-**#110, in review.** A re-admission that finds its node fenced gives back its own entry, and leaves the
-registration and every other lease standing. The node goes on.
-
-| Step | In the code | |
-|---|---|---|
-| `Submit v1` | `START`, whole | the run is durable, and nobody owns it |
-| `Reserve n1 v1` | `claimQueued`, `reserveClaim` | n1 has the slot of v1 |
-| `Admit n1 v1` | `admit` | the entry is on the roster |
-| `ClaimQueued n1 v1` | `claimReserved` | n1 holds v1 |
-| `FenceNode n1` | `fence` | the registration of n1 is fenced |
-| `Reclaim n2 n1 v1` | `reclaimStaleJobs` | the entry of n1 is stale |
-| `NoticeGone n1 v1` | `renewAdmissions` | n1 finds its entry gone |
-| `Ask n1 v1` | `readmit`, `stillOurs` | n1 reads the roster, and then a manifest that names it |
-| `Readmit n1 v1` | `admit` | the write that adds its entry is sent |
-| `LandRoster` | storage | the roster write arrives |
-| `CheckRecord n1 v1` | `checkRegistration` | n1 reads that it is fenced |
-| `EndRegistration n1` | `endRegistration` | it gives up the entry, and not the registration |
-| `Dispatch n1 v1` | `beginExecution`, `SetRunning` | it dispatches, knowing that it is fenced |
-
-## one-lease-ended: NothingAfterSupersession
-
-**#110, in review, the third round.** The same of a node whose id another process has registered.
-
-| Step | In the code | |
-|---|---|---|
-| `Submit v1` | `START`, whole | the run is durable, and nobody owns it |
-| `Reserve n1 v1` | `claimQueued`, `reserveClaim` | n1 has the slot of v1 |
-| `Admit n1 v1` | `admit` | the entry is on the roster |
-| `ClaimQueued n1 v1` | `claimReserved` | n1 holds v1 |
-| `Supersede n1` | `attemptRegistration`, another process | another process registers the node id of n1 |
-| `Reclaim n2 n1 v1` | `reclaimStaleJobs` | the entry of n1 is stale |
-| `NoticeGone n1 v1` | `renewAdmissions` | n1 finds its entry gone |
-| `Ask n1 v1` | `readmit`, `stillOurs` | n1 reads the roster, and then a manifest that names it |
-| `Readmit n1 v1` | `admit` | the write that adds its entry is sent |
-| `LandRoster` | storage | the roster write arrives |
-| `CheckRecord n1 v1` | `checkRegistration` | n1 reads that the record is another's |
-| `EndRegistration n1` | `endRegistration` | it gives up the entry, and not the registration |
-| `Dispatch n1 v1` | `beginExecution`, `SetRunning` | it dispatches, knowing that it is superseded |
-
-## registers-early: RunsReturnFirst
-
-A node whose registration lapsed registers again before its runs have returned, while its record is good (`errRunsReturning` left out).
-The new epoch lets a peer take a run whose handler is still at work, which a peer could otherwise do only by
-fencing it.
-
-| Step | In the code | |
-|---|---|---|
-| `Submit v1` | `START`, whole | the run is durable, and nobody owns it |
+| `Submit v2` | `START`, whole | the run is durable, and nobody owns it |
 | `Reserve n1 v1` | `claimQueued`, `reserveClaim` | n1 has the slot of v1 |
 | `Admit n1 v1` | `admit` | the entry is on the roster |
 | `ClaimQueued n1 v1` | `claimReserved` | n1 holds v1 |
 | `Dispatch n1 v1` | `beginExecution`, `SetRunning` | n1 executes v1 |
-| `Lose n1` | `loseRegistration` | the registration of n1 lapses |
-| `RegisterAgain n1` | `attemptRegistration` | n1 registers again, with v1 at work under the old epoch |
+| `Reserve n2 v2` | `claimQueued`, `reserveClaim` | n2 has the slot of v2 |
+| `Lose n1` | `loseRegistration` | the registration of n1 lapses, and the contexts of its runs end |
+| `Expire n1 1` | time | the record of n1 expires |
+| `RegisterAgain n1` | `attemptRegistration` | n1 registers again, with the handler of v1 at work |
+| `Admit n2 v2` | `admit` | n2 drops the entry of n1, and has the place |
+| `ClaimQueued n2 v2` | `claimReserved` | n2 holds v2 |
+| `Dispatch n2 v2` | `beginExecution`, `SetRunning` | a second handler, on a queue of one |
 
-## late-news: SuccessorIsSpared
+## closes-early: HandlersWithinLimit
 
-**#110, in review.** What was read of one registration ends the next one (`invalidate` without comparing
-registrations).
+A node that closes writes an expiry of 0 while a goroutine is still at work (`quiet` left out).
 
 | Step | In the code | |
 |---|---|---|
 | `Submit v1` | `START`, whole | the run is durable, and nobody owns it |
+| `Submit v2` | `START`, whole | the run is durable, and nobody owns it |
 | `Reserve n1 v1` | `claimQueued`, `reserveClaim` | n1 has the slot of v1 |
 | `Admit n1 v1` | `admit` | the entry is on the roster |
 | `ClaimQueued n1 v1` | `claimReserved` | n1 holds v1 |
-| `FenceNode n1` | `fence` | the registration of n1 is fenced |
-| `Reclaim n2 n1 v1` | `reclaimStaleJobs` | the entry of n1 is stale |
-| `NoticeGone n1 v1` | `renewAdmissions` | n1 finds its entry gone |
-| `Ask n1 v1` | `readmit`, `stillOurs` | n1 reads the roster, and then a manifest that names it |
-| `Readmit n1 v1` | `admit` | the write that adds its entry is sent |
-| `LandRoster` | storage | the roster write arrives |
-| `CheckRecord n1 v1` | `checkRegistration` | n1 reads that it is fenced, and pauses |
-| `Lose n1` | `loseRegistration` | the renewal finds the same, and ends the registration |
-| `RegisterAgain n1` | `attemptRegistration` | n1 registers again |
-| `EndRegistration n1` | `endRegistration` | the first news is acted on, and ends the new registration |
+| `Dispatch n1 v1` | `beginExecution`, `SetRunning` | n1 executes v1 |
+| `Reserve n2 v2` | `claimQueued`, `reserveClaim` | n2 has the slot of v2 |
+| `Lose n1` | `loseRegistration` | the registration of n1 lapses, and the contexts of its runs end |
+| `CloseNode n1` | `handOver`, `fenceSelf` | n1 writes that its registration is over and has nothing to wait for |
+| `Admit n2 v2` | `admit` | n2 drops the entry of n1, and has the place |
+| `ClaimQueued n2 v2` | `claimReserved` | n2 holds v2 |
+| `Dispatch n2 v2` | `beginExecution`, `SetRunning` | a second handler, on a queue of one |
+
+## without-clocks: HandlersWithinLimit
+
+No rule is broken. **The clock of a peer is further ahead than the margins allow**, and it takes a record for expired
+that its node still renews.
+
+| Step | In the code | |
+|---|---|---|
+| `Submit v1` | `START`, whole | the run is durable, and nobody owns it |
+| `Submit v2` | `START`, whole | the run is durable, and nobody owns it |
+| `Reserve n1 v1` | `claimQueued`, `reserveClaim` | n1 has the slot of v1 |
+| `Admit n1 v1` | `admit` | the entry is on the roster |
+| `ClaimQueued n1 v1` | `claimReserved` | n1 holds v1 |
+| `Dispatch n1 v1` | `beginExecution`, `SetRunning` | n1 executes v1 |
+| `Reserve n2 v2` | `claimQueued`, `reserveClaim` | n2 has the slot of v2 |
+| `FenceNode n1` | `judge`, `fence` | a peer fences n1, whose record is good |
+| `Admit n2 v2` | `admit` | n2 drops the entry of n1, and has the place |
+| `ClaimQueued n2 v2` | `claimReserved` | n2 holds v2 |
+| `Dispatch n2 v2` | `beginExecution`, `SetRunning` | a second handler, on a queue of one |
+
+## without-no-pause: HandlersWithinLimit
+
+No rule is broken. **The process of a node is paused** past its expiry and the drain time, and goes on.
+
+| Step | In the code | |
+|---|---|---|
+| `Submit v1` | `START`, whole | the run is durable, and nobody owns it |
+| `Submit v2` | `START`, whole | the run is durable, and nobody owns it |
+| `Reserve n1 v1` | `claimQueued`, `reserveClaim` | n1 has the slot of v1 |
+| `Admit n1 v1` | `admit` | the entry is on the roster |
+| `ClaimQueued n1 v1` | `claimReserved` | n1 holds v1 |
+| `Dispatch n1 v1` | `beginExecution`, `SetRunning` | n1 executes v1 |
+| `Reserve n2 v2` | `claimQueued`, `reserveClaim` | n2 has the slot of v2 |
+| `Expire n1 1` | time | the record of n1 expires, and n1 has not ended its registration |
+| `Drain n1 1` | time | and the drain time after it is over |
+| `FenceNode n1` | `judge`, `fence` | a peer fences n1 |
+| `Admit n2 v2` | `admit` | n2 drops the entry of n1, and has the place |
+| `ClaimQueued n2 v2` | `claimReserved` | n2 holds v2 |
+| `Dispatch n2 v2` | `beginExecution`, `SetRunning` | a second handler, on a queue of one |
+
+## without-prompt: HandlersWithinLimit
+
+No rule is broken. **A handler takes longer to return than the drain time** (`Config.DrainTimeout`).
+
+| Step | In the code | |
+|---|---|---|
+| `Submit v1` | `START`, whole | the run is durable, and nobody owns it |
+| `Submit v2` | `START`, whole | the run is durable, and nobody owns it |
+| `Reserve n1 v1` | `claimQueued`, `reserveClaim` | n1 has the slot of v1 |
+| `Admit n1 v1` | `admit` | the entry is on the roster |
+| `ClaimQueued n1 v1` | `claimReserved` | n1 holds v1 |
+| `Dispatch n1 v1` | `beginExecution`, `SetRunning` | n1 executes v1 |
+| `Reserve n2 v2` | `claimQueued`, `reserveClaim` | n2 has the slot of v2 |
+| `Lose n1` | `loseRegistration` | the registration of n1 lapses, and the contexts of its runs end |
+| `Expire n1 1` | time | the record of n1 expires |
+| `Drain n1 1` | time | and the drain time after it is over, with the handler still at work |
+| `FenceNode n1` | `judge`, `fence` | a peer fences n1 |
+| `Admit n2 v2` | `admit` | n2 drops the entry of n1, and has the place |
+| `ClaimQueued n2 v2` | `claimReserved` | n2 holds v2 |
+| `Dispatch n2 v2` | `beginExecution`, `SetRunning` | a second handler, on a queue of one |
+
+## without-one-process: HandlersWithinLimit
+
+No rule is broken. **Two live processes have one node id.** The registration of the second is a death of the first
+with nothing to wait for.
+
+| Step | In the code | |
+|---|---|---|
+| `Submit v1` | `START`, whole | the run is durable, and nobody owns it |
+| `Submit v2` | `START`, whole | the run is durable, and nobody owns it |
+| `Reserve n1 v1` | `claimQueued`, `reserveClaim` | n1 has the slot of v1 |
+| `Admit n1 v1` | `admit` | the entry is on the roster |
+| `ClaimQueued n1 v1` | `claimReserved` | n1 holds v1 |
+| `Dispatch n1 v1` | `beginExecution`, `SetRunning` | n1 executes v1 |
+| `Reserve n2 v2` | `claimQueued`, `reserveClaim` | n2 has the slot of v2 |
+| `Supersede n1` | `attemptRegistration`, another process | another process registers the node id of n1 |
+| `Admit n2 v2` | `admit` | n2 drops the entry of n1, and has the place |
+| `ClaimQueued n2 v2` | `claimReserved` | n2 holds v2 |
+| `Dispatch n2 v2` | `beginExecution`, `SetRunning` | a second handler, on a queue of one |
+
+## without-no-edits: HandlersWithinLimit
+
+No rule is broken. **Somebody edits the roster**, and removes the entry of a run that executes. Nothing puts it back.
+
+| Step | In the code | |
+|---|---|---|
+| `Submit v1` | `START`, whole | the run is durable, and nobody owns it |
+| `Submit v2` | `START`, whole | the run is durable, and nobody owns it |
+| `Reserve n1 v1` | `claimQueued`, `reserveClaim` | n1 has the slot of v1 |
+| `Admit n1 v1` | `admit` | the entry is on the roster |
+| `ClaimQueued n1 v1` | `claimReserved` | n1 holds v1 |
+| `Dispatch n1 v1` | `beginExecution`, `SetRunning` | n1 executes v1 |
+| `Reserve n1 v2` | `claimQueued`, `reserveClaim` | n1 has the slot of v2 |
+| `Edit n1 v1` | an operator | the entry is taken off the roster by hand |
+| `Admit n1 v2` | `admit` | the entry is on the roster |
+| `ClaimQueued n1 v2` | `claimReserved` | n1 holds v2 |
+| `Dispatch n1 v2` | `beginExecution`, `SetRunning` | a second handler, on a queue of one |
 
 ## superseded-returns: SupersededStaysDown
 
@@ -673,7 +685,7 @@ registers again (`ErrNodeSuperseded`, `retireLocked`). The two would take the id
 
 | Step | In the code | |
 |---|---|---|
-| `Lose n1` | `loseRegistration` | the registration of n1 lapses |
+| `Lose n1` | `loseRegistration` | the registration of n1 lapses, and the contexts of its runs end |
 | `Supersede n1` | `attemptRegistration`, another process | another process registers the node id of n1 |
 | `RegisterOverOther n1` | `attemptRegistration` | n1 registers over it |
 
@@ -690,15 +702,16 @@ renewal ask the record). A claim that never landed is given back with its node a
 | `ClaimQueuedUnanswered n1 v1` | `claimReserved` | the claim is sent, and its answer is lost |
 | `ResolveQueued n1 v1` | `resolveClaim` | the claim is not there, so it is given back |
 | `ClearFails n1 v1` | `clearOwner` | the manifest cannot be read, and is asked again later |
-| `Leave n1 v1` | `leaveQueue` | its entry is given back, and the release goes on |
+| `Leave n1 v1` | `releaseQueued`, `leaveQueue` | its entry is given back, and the release goes on |
 | `Reserve n2 v1` | `claimQueued`, `reserveClaim` | n2 has the slot of v1 |
 | `Admit n2 v1` | `admit` | the entry is on the roster |
 | `ClaimQueued n2 v1` | `claimReserved` | n2 takes the run, which had no owner |
-| `HeedOwner n1 v1` | `heedOwner` | the release of n1 finds n2, and ends a registration that nobody has fenced |
+| `HeedOwner n1 v1` | `heedOwner` | the release of n1 finds another owner, and ends a registration that nobody has fenced |
 
 ## unfenced-dispatch: DispatchedByItsOwner
 
-`SetRunning` does not ask whether the manifest still names the lease (`checkFence` left out).
+`SetRunning` does not ask whether the manifest still names the lease (`checkFence` left out). Clocks are not taken to
+be right, or no peer could fence a node that goes on.
 
 | Step | In the code | |
 |---|---|---|
@@ -706,7 +719,7 @@ renewal ask the record). A claim that never landed is given back with its node a
 | `Reserve n1 v1` | `claimQueued`, `reserveClaim` | n1 has the slot of v1 |
 | `Admit n1 v1` | `admit` | the entry is on the roster |
 | `ClaimQueued n1 v1` | `claimReserved` | n1 holds v1 |
-| `FenceNode n1` | `fence` | the registration of n1 is fenced |
+| `FenceNode n1` | `judge`, `fence` | a peer fences n1 |
 | `CancelClaim n2 v1` | `claimPending` | n2 claims it to cancel it, with no admission |
 | `Dispatch n1 v1` | `beginExecution`, `SetRunning` | n1 executes the run of n2 |
 
@@ -721,7 +734,9 @@ A cancel's claim takes a run that has started (`unstarted` left out), and settle
 | `Admit n1 v1` | `admit` | the entry is on the roster |
 | `ClaimQueued n1 v1` | `claimReserved` | n1 holds v1 |
 | `Dispatch n1 v1` | `beginExecution`, `SetRunning` | n1 executes v1 |
-| `FenceNode n1` | `fence` | the registration of n1 is fenced |
+| `Lose n1` | `loseRegistration` | the registration of n1 lapses, and the contexts of its runs end |
+| `ExecutionReturns n1 v1` | `endExecution` | the handler returns |
+| `CloseNode n1` | `handOver`, `fenceSelf` | n1 writes that its registration is over and has nothing to wait for |
 | `CancelClaim n2 v1` | `claimPending` | n2 claims it to cancel it, with no admission |
 | `SettleCancel n2 v1` | `cancelOwnedRun` | n2 settles it |
 
@@ -739,22 +754,6 @@ A cancel's claim takes a run that has started (`unstarted` left out), and settle
 | `Dispatch n1 v1` | `beginExecution`, `SetRunning` | n1 executes v1 |
 | `Regenerate v1` | an operator, or another build | the manifest is of another storage generation |
 | `Finish n1 v1` | `commitFinish` | n1 writes its FINISH over it |
-
-## no-reclaim: NoneIsStarved
-
-No node drops a stale entry (`reclaimStaleJobs` left out). The entry of a node that crashed keeps its place
-for ever, and refuses its own run too. The steps go round: from state 7, the last two are repeated for ever.
-
-| Step | In the code | |
-|---|---|---|
-| `Submit v1` | `START`, whole | the run is durable, and nobody owns it |
-| `Reserve n1 v1` | `claimQueued`, `reserveClaim` | n1 has the slot of v1 |
-| `Admit n1 v1` | `admit` | the entry is on the roster |
-| `CrashNode n1` |  | n1 stops, and its process starts again |
-| `RegisterAgain n1` | `attemptRegistration` | n1 registers again |
-| `Reserve n1 v1` | `claimQueued`, `reserveClaim` | n1 asks again |
-| `Refused n1 v1` | `admit` | n1 is refused: another entry of the run is there |
-| `back to state 7` |  | the one after that `Reserve`. State 1 is the empty bucket |
 
 # Resume after a crash
 

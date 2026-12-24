@@ -162,6 +162,19 @@ func (o initializerOption[R, W]) applyStart(cfg *TransitionConfig[R, W]) *Transi
 
 // Initializer can be used to modify the context.Context provided to transitions as well as modify
 // the Request before the transition is executed.
+//
+// The context it returns is what the transitions run under. It may add values, a deadline or a
+// cancellation of its own. It cannot take the run's away: whatever it returns also ends, with its cause,
+// when the run is canceled or stopped, and has the run's retry count, restart and span, unless it carries
+// a span of its own. Values a caller put in the context it was given are kept only if it derives from that.
+// Its deadline ends it with the cause context.DeadlineExceeded, also if it was given another. If it ends in
+// another way, Err is context.Canceled in a transition, whatever it was, and context.Cause says why.
+//
+// Once it has ended by itself no transition or repeat predicate begins, and Err of a transition's context says
+// so. Its Done, its cause and the contexts a handler derives from it follow a moment later. A cancel or a stop of
+// the run is known to all of them when it returns.
+//
+// A finalizer's context has the returned one's values and neither its deadline nor its cancellation.
 type Initializer[R, W any] func(context.Context, *Request[R, W]) context.Context
 
 // WithInitializers adds the provided initializers to the list of initializers to be executed before
@@ -326,15 +339,15 @@ func repeatGate[R, W any](predicate func(context.Context, *Request[R, W]) (Repea
 }
 
 // End sets the final state of the FSM and applies any options as a global option for the FSM.
-// The registry lock covers the whole registration so concurrent End calls cannot both pass the
-// duplicate check; the claim loop reads the registry concurrently.
+// One registration at a time, so concurrent End calls cannot both pass the duplicate check; the claim loop
+// reads the registry concurrently.
 func (s *fsmTransition[R, W]) End(name string, opts ...EndOption[R, W]) *fsmEnd[R, W] {
 	fk := s.f.key()
 
-	s.m.mu.Lock()
-	defer s.m.mu.Unlock()
+	s.m.registering.Lock()
+	defer s.m.registering.Unlock()
 
-	if _, ok := s.m.fsms[fk]; ok {
+	if _, ok := s.m.registeredFSM(fk); ok {
 		s.m.logger.Error("fsm already registered", "fsm", s.f.typeName)
 		s.buildError = errors.Join(s.buildError, fmt.Errorf("fsm %s:%s already registered", s.f.typeName, s.f.action))
 		return &fsmEnd[R, W]{s.transitionStep}
@@ -387,7 +400,9 @@ func (s *fsmTransition[R, W]) End(name string, opts ...EndOption[R, W]) *fsmEnd[
 	s.f.decodeResource = decodeResourceFn[R](s.f)
 	s.f.startFromBytes = s.m.startFromBytes[R, W](s.f)
 
+	s.m.mu.Lock()
 	s.m.fsms[fk] = s.f
+	s.m.mu.Unlock()
 
 	return &fsmEnd[R, W]{s.transitionStep}
 }
