@@ -71,12 +71,22 @@ A pull request runs the first seven, and the 28 broken rules, in about 12 min. T
 | `queue-exclusive` | 2,378,172 | 33 | 2 min 10 s |
 | `queue-limit` | 3,732,419 | 35 | 1 min 58 s |
 | `queue-handlers` | 2,218,896 | 38 | 1 min 38 s |
-| `queue-progress-node` | 1,327,674 | 35 | 2 min 30 s |
+| `queue-progress-node` | 1,327,674 | 35 | 2 min 36 s |
 | `queue-progress-runs` | 110,069 | 35 | 11 s |
 
 `queue-progress-runs` was also run with one unanswered write, once: 1,897,617 distinct states, and nothing found.
 
-The other five are for a nightly run. LONG
+The next four are for a nightly run. They were run to their end once, on the same day and machine, and none found a
+violation:
+
+| Configuration | Distinct states | Depth | Time |
+|---|---|---|---|
+| `queue-loose` | 32,673,876 | 35 | 18 min 34 s |
+| `queue-shared` | 34,164,000 | 35 | 28 min 28 s |
+| `queue-takeover` | 343,401 | 41 | 15 s |
+| `queue-places` | 45,161,541 | 45 | 37 min 28 s |
+
+`queue-wide` has not been run to its end, so nothing is claimed from it.
 
 ## What is checked
 
