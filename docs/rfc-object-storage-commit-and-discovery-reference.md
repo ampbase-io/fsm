@@ -11,7 +11,7 @@ table, case, test and cost figure. Read the RFC first; come here for the detail 
 |**Owner**      |JP                                                                                 |
 |**Parent**     |[Object Storage Backend](rfc-object-storage-backend.md), [Distributed Execution](rfc-object-storage-addendum-distributed-execution.md), [Node Liveness](rfc-addendum-node-liveness.md)|
 |**Target**     |ampbase-io/fsm v2                                                                  |
-|**Baseline**   |`main` at `9f5b99e`. Open pull requests are not baseline|
+|**Baseline**   |`main` at `3c1197d`. Open pull requests are not baseline|
 
 This document follows the HashiCorp RFC template: Overview, Background, Proposal, Abandoned
 Ideas, then the implementation sections, grouped under **correctness**, **scalability** and
@@ -39,13 +39,12 @@ model, the layouts or the migration's conversion changes.
 | What JP decided on 2026-12-22 and 23 | *Decisions* |
 | Cross-region LIST is no longer listed as unmeasured, which contradicted *What storage must provide* | *Open* |
 
-**Not covered by this revision.** Four passages are behind what has been decided. Each is updated by the
+**Not covered by this revision.** Three passages are behind what has been decided. Each is updated by the
 pull request that changes the code:
 
 | Passage | Updated by |
 |---|---|
 | *START outcomes*: what a START that fails before its commit leaves | #125 |
-| *Invariants*, E.5, and the RFC's risks: how long a node cut off from storage keeps executing | #121 |
 | *Lifecycle* and the cost tables: FINISH writes the history record | the pull request that trims a run's requests, not started |
 | The RFC's risks: queue capacity limits admissions, not running work | #148 |
 
@@ -1522,7 +1521,7 @@ Each row is one or more pull requests, reviewable alone, updating the documents 
 | 2 | Merged: #71, the acquisition model, and #75, execution registration |
 | 3 | Merged: #72, the design note; #80, #81, #83, #85, #86, #88 and #89 |
 | 4 | Merged: #92, and #91, the design note |
-| 5 | Merged: #104, without the legacy-lock rule (*Ownership*). In review: #121, which stops a node's runs before its registration expires unrenewed. The design note, #95, was closed unmerged: the code replaces it |
+| 5 | Merged: #104, without the legacy-lock rule (*Ownership*), and #121, which stops a node's runs before its registration expires unrenewed. The design note, #95, was closed unmerged: the code replaces it |
 | 5b | Merged: #110 |
 | 6 | In review: #124, the abort, and #125, the START outcomes. Design note: #122, open. The shared schema's review, #115, was closed unmerged: this RFC and the code record what it settled |
 | 7 | Merged: #96. In review: #126, the order a claim pass scans types in. The design note, #93, was closed unmerged: the code replaces it |
@@ -1681,7 +1680,7 @@ decision is written down, or built.
 | `Cancel` and `SendSignal` for an aborted version | `ErrFsmNotFound`. Only `Start` and `Wait` answer `ErrStartAborted` | #122; built in #124, in review |
 | A halted run's `RunResult` | The last response it recorded, on both backends, before and after archival | Built in #117, merged |
 | `RunResult` of a run nothing is recorded of | `ErrFsmNotFound` | Built in #120, merged |
-| A node that cannot renew its registration | Stops its own runs once the registration goes unrenewed, a tenth of the lease timeout before it expires. A renewal that succeeds after that deadline extends nothing: the node registers again, at a new epoch. The stop was decided on 2026-12-22; the late renewal is from review of #121 | #121, in review |
+| A node that cannot renew its registration | Stops its own runs once the registration goes unrenewed, a tenth of the lease timeout before it expires. A renewal that succeeds after that deadline extends nothing: the node registers again, at a new epoch. The stop was decided on 2026-12-22; the late renewal is from review of #121 | Built in #121, merged |
 | A transition's COMPLETE | Retried until it is recorded, and nothing starts after the transition until then. A transition that fails for good without a halt is recorded as a CANCEL. Decided on 2026-12-23 | #143, in review |
 | A cancel after the last transition | Too late, and the finisher reads no sentinel. "cancel on a fsm that's completed all transitions to me means 'too late'". Decided on 2026-12-23 | #143, in review |
 | A cancel accepted while transitions are left | Survives a takeover: the next owner reads the sentinel once, when it dispatches the run. Decided on 2026-12-23 | #151, a draft |

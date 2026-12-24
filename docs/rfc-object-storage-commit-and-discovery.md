@@ -6,7 +6,7 @@
 |**Revision**   |8, condensed                                                              |
 |**Status**     |Draft, for review. Rows 1 to 5b and 7 to 9 of the plan are merged           |
 |**Owner**      |JP                                                                        |
-|**Baseline**   |`main` at `9f5b99e`. Open pull requests are not baseline                    |
+|**Baseline**   |`main` at `3c1197d`. Open pull requests are not baseline                    |
 |**Detail**     |[Reference](rfc-object-storage-commit-and-discovery-reference.md): every table, case, test and cost figure|
 
 This is the whole proposal at reading length. Each section ends with the name of the reference
@@ -200,9 +200,9 @@ Risks that remain and are accepted or need a decision:
 - **Queue capacity limits admissions, not running work.** A paused worker can lose its queue
   slot to another run and keep executing its own. Format 2 stops a stale worker from damaging
   the roster; it does not stop the overlap. Accepted, as today, and counted in a metric.
-- **One run can execute in two processes** between a node being fenced and noticing, which a
-  storage partition can stretch without limit.
-  Every write to the run's record is refused for the stale one; what a transition does outside
+- **One run can execute in two processes.** A node cut off from storage stops its runs before its
+  registration expires. What is left is a clock too far ahead, a handler that does not return when it
+  is stopped, which has no bound, and a suspended machine. Every write to the run's record is refused for the stale one; what a transition does outside
   the bucket needs to be idempotent or to check the fencing token.
 
 *Reference: Correctness (storage properties, Cases), Regression tests.*
@@ -218,7 +218,7 @@ and 7 to 9 are merged, and row 6 is in review.
 | 2 | Local execution identity (with the liveness workstream) | Merged: #71, #75 |
 | 3 | FINISH outcome and recovery | Merged: #72 (design note), #80, #81, #83, #85, #86, #88, #89 |
 | 4 | The format record | Merged: #91 (design note), #92 |
-| 5 | Node-epoch ownership (liveness workstream) | Merged: #104, without the rule for format 1 locks. A follow-up, #121, is in review |
+| 5 | Node-epoch ownership (liveness workstream) | Merged: #104, without the rule for format 1 locks, and #121 |
 | 5b | Durable queue admission identity (liveness workstream) | Merged: #110 |
 | 6 | Permanent occupation and START arbitration | In review: #122 (design note), #124, #125 |
 | 7 | Committed discovery | Merged: #96. A follow-up, #126, is in review |
