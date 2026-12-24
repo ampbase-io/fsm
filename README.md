@@ -152,14 +152,19 @@ return nil, ctx.Err()
 ```
 
 A handler that returned success before the cancel reached it has finished: its result is recorded
-first, however long storage takes to answer, and then the run halts and its finalizers run. If it was
-the run's last transition, the cancel came too late, and the run finishes with its own outcome.
+first, however long storage takes to answer, and then the run halts and its finalizers run. A handler that
+returns success although the cancel reached it is treated the same.
+
+**The last transition is different: if its handler returns success, any cancel is too late**, and the run
+finishes with its own outcome, also when the cancel arrived while the handler was executing. A handler
+that is to be stopped by a cancel must return an error when its context ends. A repeated last transition
+is over when its predicate returns `RepeatDone`; until then a cancel still ends the run between iterations.
 
 **`Cancel` returning nil means the request is taken, not that the run will end canceled.** A cancel
 takes effect when it reaches the run. On BoltDB that is at once. On the object backend it is at once in
 the process that runs it, and from any other node at the owner's next heartbeat, or sooner with an
 `EventBus`. A run that finishes before then finishes with its own outcome, and one that has completed its
-last transition is past canceling, also when it is resumed after a crash. BoltDB keeps the cancel of a
+last transition is past canceling, whether it goes on or is resumed after a crash. BoltDB keeps the cancel of a
 running run in memory only, so a crash loses it. Read the outcome from `Wait`.
 
 Those three are every cause the library sets. A later version may add one — always an exported

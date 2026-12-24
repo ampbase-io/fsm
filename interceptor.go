@@ -130,10 +130,6 @@ func canceller(store endRecorder, instruments *instruments, codec Codec) Transit
 				}
 			}
 
-			// A cancel that is here by now came in time, though the handler paid it no heed. One that comes
-			// while the end is being recorded may find it recorded: the run loop decides on that.
-			cancel, inTime := errors.AsType[*CancelError](context.Cause(ctx))
-
 			// The transition is over once this is recorded, and not before: the run loop starts
 			// whatever comes next as soon as this returns.
 			pending := &pendingAppend{}
@@ -165,9 +161,6 @@ func canceller(store endRecorder, instruments *instruments, codec Codec) Transit
 			}
 			req.mailbox().consume(event.GetConsumedSignals())
 
-			if inTime && succeeded(err) {
-				err = halt(cancel)
-			}
 			return resp, err
 		})
 	})
@@ -352,7 +345,7 @@ func retry(tracer trace.Tracer, instruments *instruments, store appender) Transi
 // node's to cancel, and one that has finished has an outcome no cancel can replace. Taken for a
 // cancel, either would have this node run finalizers for a run that is not its own.
 func endedByContext(ctx context.Context, err error) bool {
-	if err == nil || ctx.Err() == nil {
+	if succeeded(err) || ctx.Err() == nil {
 		return false
 	}
 	return !isHalt(err) && !errors.Is(err, ErrLeaseLost) && !errors.Is(err, errRunSettled)

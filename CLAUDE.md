@@ -318,8 +318,9 @@ backend's distributed-execution design is the active work.
   not unwrap. The writes end with the run's context too (`writeContext`), a shutdown leaving them
   `recordGrace`, so an event with a `pendingAppend` brings its own context to the store. A read that
   failed refuses nothing, whatever its error looks like (`confirmRefusal`, `eventRefused`). **A cancel is
-  too late once the last transition's COMPLETE is recorded**, here as after a resume (`execute`'s `last`);
-  one that came before that COMPLETE was sent is the outcome (`canceller`). Only a
+  too late once the last transition succeeded**, even one its handler saw and ignored: the record holds the
+  COMPLETE and no cancel, so this execution ends as a resume from it would (`execute`'s `last`). Decide it
+  on nothing that is only in memory. Only a
   store that takes no write, or that refuses the halt too, has the run given up (`giveUp`,
   `errGivenUp`), which `execute` takes for a stop, not a halt: its lease goes back, and on BoltDB its row
   stays, since `ForgetRun` would tell its waiters there is no run.
