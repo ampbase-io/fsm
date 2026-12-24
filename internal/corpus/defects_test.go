@@ -55,9 +55,9 @@ var defects = []defect{
 		edits: []edit{{
 			file: "objstore_store.go",
 			old: `	case errors.Is(err, ErrFsmNotFound):
-		return &AlreadyRunningError{Version: ownerVersion}`,
+		return &AlreadyRunningError{Version: held.version}`,
 			new: `	case err != nil && !unusableRecord(err):
-		return &AlreadyRunningError{Version: ownerVersion}`,
+		return &AlreadyRunningError{Version: held.version}`,
 		}},
 		caught: []witness{{"TestTakeLockPropagatesAnUnreadableManifest", "an unreadable manifest was reported as a live run"}},
 	},
@@ -88,8 +88,8 @@ var defects = []defect{
 		edits: []edit{
 			{
 				file: "objstore_store.go",
-				old:  `want := s.lockKey(lockedRun(owner, manifest)); want != lockKey {`,
-				new:  `want := s.lockKey(lockedRun(owner, manifest)); want == "" {`,
+				old:  `want := s.lockKey(lockedRun(held.version, m)); want != lockKey {`,
+				new:  `want := s.lockKey(lockedRun(held.version, m)); want == "" {`,
 			},
 			{
 				file: "objstore_store.go",
@@ -98,8 +98,8 @@ var defects = []defect{
 			},
 			{
 				file: "objstore_store.go",
-				old:  `return &lockEntry{action: manifest.GetAction(),`,
-				new:  `return &lockEntry{action: lockKey[strings.LastIndex(lockKey, "/")+1:],`,
+				old:  `return &lockEntry{key: lockKey, held: held, action: manifest.GetAction(),`,
+				new:  `return &lockEntry{key: lockKey, held: held, action: lockKey[strings.LastIndex(lockKey, "/")+1:],`,
 			},
 		},
 		caught: []witness{
@@ -311,10 +311,17 @@ var defects = []defect{
 	},
 	{
 		id: "R24", from: "#121", what: "a node registers again while its stopped runs return, and a peer takes them",
-		waits: "#121",
+		edits: []edit{{
+			file: "objstore_node.go",
+			old:  ` && s.returning(epoch):`,
+			new:  ` && false && s.returning(epoch):`,
+		}},
+		caught: []witness{
+			{"TestRegistrationWaitsForTheRunsItStopped/still_returning", "registered again=true, want false"},
+		},
 	},
 	{
-		id: "R25", from: "#104", what: "a run whose manifest is gone goes on executing",
+		id: "R25", from: "#104", what: "a run whose manifest is gone is not stopped",
 		edits: []edit{{
 			file: "objstore_store.go",
 			old: `	if errors.Is(err, ErrFsmNotFound) {
@@ -322,7 +329,7 @@ var defects = []defect{
 			new: `	if errors.Is(err, ErrFsmNotFound) && token == nil {
 		// As for a FINISH:`,
 		}},
-		caught: []witness{{"TestMissingManifestStopsTheRun", "transitions executed, want the first, once"}},
+		caught: []witness{{"TestMissingManifestStopsTheRun", "the run never stopped"}},
 	},
 	{
 		id: "R26", from: "#104", what: "a claim adopts an earlier lease epoch of a lease its node lost track of, and its own write then lands",
@@ -330,6 +337,239 @@ var defects = []defect{
 		caught: []witness{
 			{"TestOutstandingClaimSpoilsNoAdoption/a_lease_lost_track_of/claim_pass/queue=", "SetRunning: run lease lost"},
 			{"TestOutstandingClaimSpoilsNoAdoption/a_lease_lost_track_of/cancel", "who is not running it"},
+		},
+	},
+	{
+		id: "R27", from: "#111", what: "an archive marker spelled another way counts as the library's, and archives a run early",
+		edits: []edit{{
+			file: "objstore_archive.go",
+			old:  `parsed); key != want {`,
+			new:  `parsed); want == "" {`,
+		}},
+		caught: []witness{
+			{"TestReview111MarkerAlias", "fresh run compacted before retention"},
+		},
+	},
+	{
+		id: "R28", from: "#111", what: "a claim resumes a run from a manifest that its lock contradicts, if that changed after the scan",
+		edits: []edit{{
+			file: "objstore_lease.go",
+			old: `			s.reportUnusableLock(ctx, e.key, err)
+		}
+		return err == nil`,
+			new: `			s.reportUnusableLock(ctx, e.key, err)
+		}
+		return true`,
+		}},
+		caught: []witness{
+			{"TestReview111ClaimParentAfterLostAnswer", "resumed despite lock disagreement"},
+		},
+	},
+	{
+		id: "R29", from: "#111", what: "a cancel settles a run from a manifest that its lock contradicts",
+		edits: []edit{{
+			file: "objstore_cancel.go",
+			old:  `switch err := s.checkOwnLock(ctx, version, manifest); {`,
+			new:  `switch err := error(nil); {`,
+		}},
+		caught: []witness{
+			{"TestReview111CancelParent", "unrelated parent now has children"},
+		},
+	},
+	{
+		id: "R30", from: "#111", what: "a history record that contradicts the manifest passes for the run's, and the rest is deleted",
+		edits: []edit{{
+			file: "objstore_archive.go",
+			old:  `checkHistoryOf(manifest, history); err != nil {`,
+			new:  `checkHistoryOf(manifest, history); err != nil && history == nil {`,
+		}},
+		caught: []witness{
+			{"TestReview111ContradictoryHistory", "result=compacted"},
+			{"TestReview111WrongParent", "wrote permanent completion under unrelated parent"},
+		},
+	},
+	{
+		id: "R31", from: "#111", what: "the age of the oldest due marker is lost when a pass wraps round",
+		edits: []edit{{
+			file: "objstore_archive.go",
+			old: `			pass.oldest = later
+`,
+			new: `			pass.oldest = min(later, 0)
+`,
+		}},
+		caught: []witness{
+			{"TestReview111OldestDueAfterWrap", "oldest_due=0"},
+		},
+	},
+	{
+		id: "R32", from: "#116", what: "any 404 is taken for an object that is not there",
+		edits: []edit{{
+			file: "objstore.go",
+			old:  `if _, absent := errors.AsType[*s3types.NoSuchKey](err); absent {`,
+			new:  `if isNotFound(err) {`,
+		}},
+		caught: []witness{
+			{"TestReview116UnknownLock", "result compacted"},
+			{"TestReview116HistoryOnStorage404", "expected storage error for a known terminal run"},
+		},
+	},
+	{
+		id: "R33", from: "#121", what: "a renewal answered past the deadline extends a registration whose runs had to stop",
+		edits: []edit{{
+			file: "objstore_node.go",
+			old:  `s.registration == nil || !time.Now().Before(s.registration.until) {`,
+			new:  `s.registration == nil {`,
+		}},
+		caught: []witness{
+			{"TestReview121DeadlineBeforeCallback/late", "original acquisition still held=true"},
+			{"TestRenewalPastTheDeadlineEndsTheRegistration", "want a later one"},
+		},
+	},
+	{
+		id: "R34", from: "#121", what: "a lease of a few nanoseconds makes the heartbeat period zero, which panics",
+		edits: []edit{{
+			file: "objstore.go",
+			old:  `max(time.Millisecond, min(10*time.Second, c.leaseTimeout()/3))`,
+			new:  `min(10*time.Second, c.leaseTimeout()/3)`,
+		}},
+		caught: []witness{
+			{"TestReview121ShortLease", "would panic in time.NewTicker"},
+		},
+	},
+	{
+		id: "R35", from: "#143", what: "a run goes on after a COMPLETE that storage did not confirm",
+		edits: []edit{{
+			file: "record_end.go",
+			old: `		return appendRefused
+	}
+	return appendUnanswered
+`,
+			new: `		return appendRefused
+	}
+	return appendRecorded
+`,
+		}},
+		caught: []witness{
+			{"TestNothingFollowsAnUnrecordedComplete", "unrecorded ["},
+		},
+	},
+	{
+		id: "R36", from: "#143", what: "a refusal is final though an earlier attempt, never answered, recorded the event",
+		edits: []edit{{
+			file: "record_end.go",
+			old: `	case recorded:
+		return nil
+`,
+			new: `	case recorded && false:
+		return nil
+`,
+		}},
+		caught: []witness{
+			{"TestReview143LostThenRefused/object", "committed COMPLETE should allow progress"},
+			{"TestRefusalAfterALostAnswer/bolt", "cannot be recorded"},
+		},
+	},
+	{
+		id: "R37", from: "#143", what: "a CANCEL is recorded after the COMPLETE it replaces, whose write landed late",
+		edits: []edit{{
+			file: "objstore_store.go",
+			old:  `		case replaced != "" && string(m.LatestEventKey) == replaced:`,
+			new:  `		case replaced == "none" && string(m.LatestEventKey) == replaced:`,
+		}},
+		caught: []witness{
+			{"TestReplacementMeetsAnOutstandingComplete", "want it told that the COMPLETE is recorded"},
+		},
+	},
+	{
+		id: "R38", from: "#143", what: "a response that does not encode ends the run with nothing recorded before its finalizers",
+		edits: []edit{{
+			file: "interceptor.go",
+			old: `						event = cancelEvent(run, err)
+						break
+`,
+			new: `						return resp, err
+`,
+		}},
+		caught: []witness{
+			{"TestReview143EncodingFailure", "finalizer saw [\"START first\"]"},
+		},
+	},
+	{
+		id: "R39", from: "#143", what: "BoltDB: a dispatch made from an earlier record runs what another has recorded since",
+		edits: []edit{{
+			file: "store.go",
+			old:  `	case ends != run.ends:`,
+			new:  `	case ends < run.ends:`,
+		}},
+		caught: []witness{
+			{"TestStaleDispatchRunsNothing", "ran [\"first\" \"stage 1\" \"first\"]"},
+		},
+	},
+	{
+		id: "R40", from: "#143", what: "a cancel that the last transition ignored is the outcome here, and not after a resume",
+		edits: []edit{{
+			file: "fsm.go",
+			old:  `	over := last && succeeded(err)`,
+			new:  `	over := false && last && succeeded(err)`,
+		}},
+		caught: []witness{
+			{"TestLateCancel", "want the run's own outcome"},
+			{"TestCancelTheLastStepIgnores", "want the run's own outcome"},
+		},
+	},
+	{
+		id: "R41", from: "#143", what: "a read that failed counts as a refusal of the event",
+		// Two guards, for the confirming read and for the one an append makes: both go.
+		edits: []edit{{
+			file: "record_end.go",
+			old:  `fmt.Errorf("%w: read whether an event refused with %q is recorded: %v", errAppendUnanswered, refusal, err)`,
+			new:  `fmt.Errorf("read whether an event refused with %q is recorded: %w", refusal, err)`,
+		}, {
+			file: "record_end.go",
+			old:  `ok && op.OperationName == "GetObject" {`,
+			new:  `ok && op.OperationName == "" {`,
+		}},
+		caught: []witness{
+			{"TestReadThatFailsRefusesNothing", "1 CANCELs were appended"},
+			{"TestRefusalWaitsForTheRecord", "want the event left unanswered"},
+		},
+	},
+	{
+		id: "R42", from: "#143", what: "a stalled request holds a run whose lease is gone",
+		edits: []edit{{
+			file: "record_end.go",
+			old:  `	writes, endWrites := writeContext(untilStopped)`,
+			new:  `	writes, endWrites := writeContext(context.WithoutCancel(ctx))`,
+		}},
+		caught: []witness{
+			{"TestStalledRecordEndsWithTheRun", "the run waits for the stalled request"},
+		},
+	},
+	{
+		id: "R43", from: "#143", what: "a predicate is asked once the run is canceled",
+		edits: []edit{{
+			file: "repeat.go",
+			old: `	if ctx.Err() != nil {
+		return nil, ctx.Err() // as for a body (newTransition)
+	}
+`,
+			new: ``,
+		}},
+		caught: []witness{
+			{"TestPredicateIsNotAskedOnceCanceled", "asked: true"},
+		},
+	},
+	{
+		id: "R44", from: "#143", what: "what a codec answers ends the run without an outcome, because its error unwraps",
+		edits: []edit{{
+			file: "error.go",
+			old:  `func (e *UnrecordableError) Error() string {`,
+			new: `func (e *UnrecordableError) Unwrap() error { return e.err }
+
+func (e *UnrecordableError) Error() string {`,
+		}},
+		caught: []witness{
+			{"TestEveryEndIsRecordedBeforeTheFinalizers", "timed out waiting for the finalizer"},
 		},
 	},
 }

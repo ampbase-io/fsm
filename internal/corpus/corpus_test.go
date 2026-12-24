@@ -25,7 +25,7 @@ func TestCorpusApplies(t *testing.T) {
 	tests := declaredTests(t)
 	for i, d := range defects {
 		if want := fmt.Sprintf("R%d", i+1); d.id != want {
-			t.Errorf("row %d is %s, want %s: rows are numbered as in the design note, and none is dropped", i+1, d.id, want)
+			t.Errorf("row %d is %s, want %s: a row keeps its number, and none is dropped", i+1, d.id, want)
 		}
 		if d.waits != "" {
 			if len(d.edits) != 0 || len(d.caught) != 0 {
@@ -68,6 +68,7 @@ func TestCorpus(t *testing.T) {
 
 	for _, d := range defects {
 		t.Run(d.id, func(t *testing.T) {
+			t.Parallel()
 			if d.waits != "" {
 				t.Skipf("the fix is in %s", d.waits)
 			}
@@ -152,10 +153,21 @@ func run(t *testing.T, files map[string]string, tests []witness) map[string]outc
 	if err := lines.Err(); err != nil {
 		t.Fatal(err)
 	}
-	if build.Len() > 0 || stderr.Len() > 0 {
-		t.Fatalf("the source does not build:\n%s%s", build.String(), stderr.String())
+	if said := complaints(stderr.String()); build.Len() > 0 || said != "" {
+		t.Fatalf("the source does not build:\n%s%s", build.String(), said)
 	}
 	return results
+}
+
+// complaints is what the go command said on stderr, but for the modules it had to download first.
+func complaints(stderr string) string {
+	var said strings.Builder
+	for line := range strings.Lines(stderr) {
+		if !strings.HasPrefix(line, "go: downloading ") {
+			said.WriteString(line)
+		}
+	}
+	return said.String()
 }
 
 // overlay writes files and the go command's description of what they replace, and returns its path.
