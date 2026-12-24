@@ -131,15 +131,11 @@ func TestWaitWakesOnBusDone(t *testing.T) {
 // idle worker to take over and complete a claimable run.
 func TestClaimWakesOnPending(t *testing.T) {
 	bus := fake.NewBus()
-	nodes := 0
 	b := newObjectBackendWithBus(t, bus, func(cfg *ObjectStorageConfig) {
-		nodes++
-		cfg.LeaseTimeout = 150 * time.Millisecond
 		cfg.ClaimInterval = time.Hour // the periodic scan is disabled; only the wakeup claims
-		cfg.HeartbeatPeriod = 75 * time.Millisecond
-		if nodes == 1 {
-			cfg.HeartbeatPeriod = time.Hour // node-1's lease lapses, leaving the run claimable
-		}
+		// Neither node renews: node-1's record is to stay expired, and node-2 has the one claim,
+		// which it must not lose for being late on a slow machine.
+		cfg.LeaseTimeout, cfg.HeartbeatPeriod = 2*time.Hour, time.Hour
 	})
 	ctx := context.Background()
 
@@ -155,7 +151,7 @@ func TestClaimWakesOnPending(t *testing.T) {
 	}
 	<-entered
 
-	time.Sleep(300 * time.Millisecond) // let node-1's undefended lease lapse
+	expireRecord(t, m1.store.(*objectStore)) // leaving the run claimable
 
 	m2, _ := b.newManager(nil)
 	completingFSM(t, m2, "claimwake")

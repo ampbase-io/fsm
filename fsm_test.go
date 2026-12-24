@@ -620,7 +620,7 @@ func testFencingToken(t *testing.T, b *backend) {
 // peer takes over a run whose owner's lease lapsed, its handler observes a higher epoch than the
 // original owner did — the property a Chubby-style token exists to provide.
 func TestFencingTokenIncrementsOnTakeover(t *testing.T) {
-	b := newObjectBackendWith(t, asymmetricTimings(400*time.Millisecond))
+	b := newObjectBackendWith(t, asymmetricTimings(2*time.Second))
 	ctx := context.Background()
 
 	m1, _ := b.newManager(nil)

@@ -373,7 +373,7 @@ func TestStartChecksEveryKeyOfTheRun(t *testing.T) {
 			}
 			ageRun(t, s, run.StartVersion, pastRetention)
 			s.runArchive(context.Background())
-			if !objectGone(t, s, s.manifestKey(run.StartVersion)) {
+			if !isArchived(t, s, run.StartVersion) {
 				t.Error("the finished run was not archived")
 			}
 		})
@@ -383,6 +383,7 @@ func TestStartChecksEveryKeyOfTheRun(t *testing.T) {
 var (
 	versionInKey = regexp.MustCompile(`[0-9A-HJKMNP-TV-Z]{26}`)
 	dateInKey    = regexp.MustCompile(`\d{4}-\d{2}-\d{2}`)
+	stampInKey   = regexp.MustCompile(`/\d{10}/`)
 )
 
 // TestRunKeysAreEveryKeyWritten holds the list START checks to what a run writes over its life: a
@@ -392,6 +393,7 @@ func TestRunKeysAreEveryKeyWritten(t *testing.T) {
 	s, wire, _ := newLeaseHarness(t).countedStore("node-a")
 	ctx := context.Background()
 	shape := func(key string) string {
+		key = stampInKey.ReplaceAllString(key, "/<stamp>/")
 		return dateInKey.ReplaceAllString(versionInKey.ReplaceAllString(key, "<version>"), "<date>")
 	}
 

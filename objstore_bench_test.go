@@ -26,6 +26,9 @@ const benchBucketEnv = "FSM_BENCH_BUCKET"
 // benchIdleEnv overrides how long TestObjectStoreIdleVolume holds its runs, as a Go duration.
 const benchIdleEnv = "FSM_BENCH_IDLE"
 
+// benchArchivedRuns is how many runs of each kind TestObjectStoreArchiveVolume archives.
+const benchArchivedRuns = 5
+
 // benchIdleRuns is how many runs TestObjectStoreIdleVolume holds in a transition at once.
 const benchIdleRuns = 4
 
@@ -330,4 +333,54 @@ func TestObjectStoreIdleVolume(t *testing.T) {
 		float64(sent.writes())/(hold.Minutes()*benchIdleRuns),
 		float64(sent.gets)/hold.Minutes(),
 		float64(sent.lists)/hold.Minutes())
+}
+
+// TestObjectStoreArchiveVolume logs what an archive pass sends: one with nothing due, over runs that
+// are retained, and one with a single run due, of one transition, with a parent and without. Each is
+// the mean of benchArchivedRuns passes.
+func TestObjectStoreArchiveVolume(t *testing.T) {
+	cfg, counter := openBenchBucket(t)
+	cfg.LeaseTimeout = time.Hour // no renewal of the node's registration among the requests counted
+	store := newBenchStore(t, cfg, nil)
+
+	finished := func(parent ulid.ULID) Run {
+		t.Helper()
+		run := benchRun()
+		run.Parent = parent
+		if err := appendStarted(store, &run); err != nil {
+			t.Fatalf("start: %v", err)
+		}
+		finishRun(t, store, run)
+		return run
+	}
+	for range benchArchivedRuns {
+		finished(ulid.ULID{}) // retained, so no pass should read it
+	}
+
+	for _, tc := range []struct {
+		name string
+		due  func() Run
+	}{
+		{"nothing due", nil},
+		{"a run", func() Run { return finished(ulid.ULID{}) }},
+		{"a child", func() Run { return finished(ulid.Make()) }},
+	} {
+		var sent requests
+		for range benchArchivedRuns {
+			var run Run
+			if tc.due != nil {
+				run = tc.due()
+				ageRun(t, store, run.StartVersion, pastRetention)
+			}
+			before := counter.total()
+			store.runArchive(context.Background())
+			sent = sent.plus(counter.total().minus(before))
+			if tc.due != nil && !isArchived(t, store, run.StartVersion) {
+				t.Fatalf("%s: the pass did not archive %s", tc.name, run.StartVersion)
+			}
+		}
+		mean := func(n int64) float64 { return float64(n) / benchArchivedRuns }
+		t.Logf("archive pass, %s: %.1f puts, %.1f gets, %.1f lists, %.1f deletes",
+			tc.name, mean(sent.puts), mean(sent.gets), mean(sent.lists), mean(sent.deletes))
+	}
 }
