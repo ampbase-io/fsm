@@ -6,7 +6,7 @@
 |**Revision**   |8, condensed                                                              |
 |**Status**     |Draft, for review. Rows 1 to 5b and 7 to 9 of the plan are merged           |
 |**Owner**      |JP                                                                        |
-|**Baseline**   |`main` at `3c1197d`. Open pull requests are not baseline                    |
+|**Baseline**   |`main` at `8f12b51`. Open pull requests are not baseline                    |
 |**Detail**     |[Reference](rfc-object-storage-commit-and-discovery-reference.md): every table, case, test and cost figure|
 
 This is the whole proposal at reading length. Each section ends with the name of the reference
@@ -214,7 +214,7 @@ and 7 to 9 are merged, and row 6 is in review.
 
 | # | Row | State |
 |---|---|---|
-| 1 | Storage probe checks for LIST, delete denial, revocation | Merged: #73, #84, #87, #100. Follow-ups, #119 and #136, are open |
+| 1 | Storage probe checks for LIST, delete denial, revocation | Merged: #73, #84, #87, #100, #119. A follow-up, #136, is in review |
 | 2 | Local execution identity (with the liveness workstream) | Merged: #71, #75 |
 | 3 | FINISH outcome and recovery | Merged: #72 (design note), #80, #81, #83, #85, #86, #88, #89 |
 | 4 | The format record | Merged: #91 (design note), #92 |
