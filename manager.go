@@ -312,11 +312,12 @@ func New(cfg Config) (*Manager, error) {
 			q := &queuedRunner{
 				name:   name,
 				size:   size,
+				quit:   done,
 				queue:  make(chan queueItem),
-				queued: make([]func(), 0, size),
+				queued: make([]queueItem, 0, size),
 			}
 			man.runners[name] = q
-			go q.run(done, cfg.Logger.With("queue", name, "size", size))
+			go q.run(cfg.Logger.With("queue", name, "size", size))
 		}
 	}
 
@@ -404,14 +405,16 @@ func (m *Manager) serveAdmin(socket string) error {
 func (m *Manager) Shutdown(timeout time.Duration) {
 	m.logger.Info("shutting down", "shutdown_timeout", timeout)
 
+	// Before any run is stopped: a slot that one gives back must not go to the next in its queue, and a run
+	// that registers too late to be found below stops itself (run).
+	close(m.done)
+
 	m.mu.RLock()
 	for id, run := range m.running {
 		m.logger.Info("shutting down fsm", versionAttr(id))
 		run.stop(ErrShutdown)
 	}
 	m.mu.RUnlock()
-
-	close(m.done)
 
 	wait := make(chan struct{})
 	go func() {
