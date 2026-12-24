@@ -3,10 +3,13 @@ package fsm
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
+	"time"
 
 	fsmv1 "github.com/ampbase-io/fsm/gen/fsm/v1"
 
+	"github.com/cenkalti/backoff/v4"
 	"github.com/oklog/ulid/v2"
 )
 
@@ -27,33 +30,80 @@ func (s *objectStore) cancelPrefix() string {
 	return s.key("cancel") + "/"
 }
 
-// requestCancel records a cancel durably, then broadcasts it. The sentinel is write-once, so
-// concurrent cancels of the same run collapse to the first cause — a 412 is success, the run is
-// already being canceled. A terminal or missing run has nothing to cancel and reports
+// cancelReadTimeout bounds one read of a recorded cancel, for a caller that reads it again.
+const cancelReadTimeout = time.Second
+
+// requestCancel records a cancel durably, broadcasts it, and returns the one that stands. The sentinel is
+// write-once, so of several cancels of a run the first one's reason stands, and every use of a reason, here
+// and on every node, is of that one: a later cancel gets a 412 and reads it. A read that fails is tried
+// again until ctx ends, for the reason would not be known without it. The cancel is recorded all the same,
+// and whoever executes the run applies it. It returns no cancel if the run finished during that. A terminal or missing run has nothing to cancel and reports
 // ErrFsmNotFound. The owner reacts via its sweep or the broadcast; requestCancel never drives
 // the run itself, so a cancel accepted on any node reaches whichever node owns the run. The node
 // needs no registration to ask, but a store that has closed or been superseded refuses.
-func (s *objectStore) requestCancel(ctx context.Context, version ulid.ULID, cause error) error {
-	if err := s.begin(); err != nil {
-		return err
-	}
-	defer s.end()
+func (s *objectStore) requestCancel(ctx context.Context, version ulid.ULID, cause error) (*CancelError, error) {
+	var (
+		standing *CancelError
+		recorded bool  // by an earlier cancel, or by a write of this one whose answer was lost
+		unread   error // why that one could not be read
+	)
+	err := backoff.Retry(func() error {
+		if err := s.begin(); err != nil {
+			return backoff.Permanent(err)
+		}
+		defer s.end()
 
+		if !recorded {
+			err := s.recordCancel(ctx, version, cause.Error())
+			recorded = errors.Is(err, errPreconditionFailed)
+			switch {
+			case recorded:
+			case errors.Is(err, ErrFsmNotFound) && unread != nil:
+				return nil // the earlier cancel stood until the run finished, and there is nothing left to end
+			case err != nil:
+				return backoff.Permanent(err)
+			default:
+				standing = &CancelError{Reason: cause.Error()}
+				return nil
+			}
+		}
+		readCtx, cancel := context.WithTimeout(ctx, cancelReadTimeout)
+		defer cancel()
+		if standing, unread = s.readCancel(readCtx, version); unread != nil {
+			// Gone, it went with a run that finished meanwhile, which recording it again finds out.
+			recorded = !errors.Is(unread, ErrFsmNotFound)
+			return errCancelUnread
+		}
+		return nil
+	}, backoff.WithContext(expBackoff(20*time.Millisecond, 100*time.Millisecond), ctx))
+	switch {
+	case err != nil && unread != nil && ctx.Err() != nil:
+		return nil, fmt.Errorf("%w: the run was canceled before, and with what reason could not be read: %w", ctx.Err(), unread)
+	case err != nil:
+		return nil, err
+	}
+
+	if standing != nil && busIsLive(s.bus) {
+		s.publishControl(subjectCancel, fsmv1.RunEventKind_RUN_EVENT_KIND_CANCEL, version, standing.Reason)
+	}
+	return standing, nil
+}
+
+// recordCancel writes the run's cancel sentinel, errPreconditionFailed if it has one.
+func (s *objectStore) recordCancel(ctx context.Context, version ulid.ULID, reason string) error {
 	if _, err := s.liveRun(ctx, version); err != nil {
 		return err
 	}
+	return s.putIfAbsent(ctx, s.cancelKey(version), []byte(reason))
+}
 
-	switch err := s.putIfAbsent(ctx, s.cancelKey(version), []byte(cause.Error())); {
-	case err == nil, errors.Is(err, errPreconditionFailed):
-		// Written, or already recorded by a prior cancel — either way the intent is durable.
-	default:
-		return err
+// readCancel reads the run's cancel sentinel, ErrFsmNotFound if it has none.
+func (s *objectStore) readCancel(ctx context.Context, version ulid.ULID) (*CancelError, error) {
+	body, _, err := s.getObject(ctx, s.cancelKey(version))
+	if err != nil {
+		return nil, err
 	}
-
-	if busIsLive(s.bus) {
-		s.publishControl(subjectCancel, fsmv1.RunEventKind_RUN_EVENT_KIND_CANCEL, version, cause.Error())
-	}
-	return nil
+	return &CancelError{Reason: string(body)}, nil
 }
 
 // pendingCancellations returns the cancel sentinels covering runs this node owns — keyed by
@@ -93,20 +143,14 @@ func (s *objectStore) pendingCancellations(ctx context.Context) (map[fenceable]e
 	return cancels, nil
 }
 
-// recordedCancel reads the run's own sentinel. A run no other execution had, its first lease being the
-// one it holds, is left to the sweep.
+// recordedCancel reads the run's own sentinel, whichever lease the run is on: a run on its first one can have
+// waited unowned, or for its delay, while it was canceled.
 func (s *objectStore) recordedCancel(ctx context.Context, run Run) (*CancelError, error) {
-	if run.token == nil || run.token.fence().LeaseEpoch <= 1 {
+	recorded, err := s.readCancel(ctx, run.StartVersion)
+	if errors.Is(err, ErrFsmNotFound) {
 		return nil, nil
 	}
-	body, _, err := s.getObject(ctx, s.cancelKey(run.StartVersion))
-	switch {
-	case errors.Is(err, ErrFsmNotFound):
-		return nil, nil
-	case err != nil:
-		return nil, err
-	}
-	return &CancelError{Reason: string(body)}, nil
+	return recorded, err
 }
 
 // cancelOwnedRun drives a run this node owns but is not executing — pending, delayed, or queued

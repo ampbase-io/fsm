@@ -164,10 +164,14 @@ is over when its predicate returns `RepeatDone`; until then a cancel still ends 
 takes effect when it reaches the run. On BoltDB that is at once. On the object backend it is at once in
 the process that runs it, and from any other node at the owner's next heartbeat, or sooner with an
 `EventBus`. A run that finishes before then finishes with its own outcome, and one that has completed its
-last transition is past canceling, whether it goes on or is resumed after a crash. If the owner stops
-before the cancel reaches the run, the node that takes the run over applies it before another transition
-runs. BoltDB keeps the cancel of a running run in memory only, so a crash loses it. Read the outcome from
-`Wait`.
+last transition is past canceling, whether it goes on or is resumed after a crash. A cancel recorded
+before a node begins the run, or takes it over, is applied there before another transition runs. BoltDB
+keeps the cancel of a running run in memory only, so a crash loses it. Read the outcome from `Wait`.
+
+**A run has one cancel, the first.** The outcome carries its cause on every node, whatever later calls give.
+On the object backend a later `Cancel` has to read that cause. While storage does not answer the read, it is
+tried again until the call's context ends, so give it a deadline. The error then says that the run was
+canceled before; that cancel stands.
 
 Those three are every cause the library sets. A later version may add one — always an exported
 value, never an anonymous error — so treat a cause you do not recognize as a reason to stop, not

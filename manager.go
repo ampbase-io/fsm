@@ -110,8 +110,9 @@ type Store interface {
 // is single-process, so Cancel stops the local run instead.
 type cancelRecorder interface {
 	// requestCancel records a cancel durably and broadcasts it; the owner reacts, not the
-	// caller. Reports ErrFsmNotFound for a terminal or unknown run.
-	requestCancel(ctx context.Context, version ulid.ULID, cause error) error
+	// caller. It returns the cancel that stands, the run's first, which is the only one to act
+	// on, or none if the run finished before that one could be read. Reports ErrFsmNotFound for a terminal or unknown run.
+	requestCancel(ctx context.Context, version ulid.ULID, cause error) (*CancelError, error)
 }
 
 type Manager struct {
@@ -642,20 +643,26 @@ func (m *Manager) ActiveChildren(ctx context.Context, parent ulid.ULID) ([]Run, 
 // it reaches the run: at once in the process that runs it, else at the owner's next heartbeat or the bus
 // event. A run that finishes before then keeps its own outcome. So does one whose last transition returns
 // success, even if the cancel reached it while it executed: its work is done and the cancel is too late,
-// whether the run goes on or is resumed after a crash. On a lease-coordinated backend a cancel its owner
-// stopped before reading is applied by the next one, if a transition is left. Read the outcome from Wait.
+// whether the run goes on or is resumed after a crash. On a lease-coordinated backend a cancel recorded
+// before a node begins or resumes the run is applied there, if a transition is left. Read the outcome from Wait.
+//
+// A run has one cancel, the first: a later call returns nil too, and the outcome carries the first one's
+// cause. On a lease-coordinated backend that call reads the cause, and if storage does not answer the
+// read it is tried again until ctx ends: give ctx a deadline. The error then says that the run was canceled
+// before; that cancel stands.
 func (m *Manager) Cancel(ctx context.Context, version ulid.ULID, cause string) error {
 	cerr := &CancelError{Reason: cause}
 	if rec, ok := m.store.(cancelRecorder); ok {
 		// Record durably first — while the run is still active — so the owner reacts even if it
 		// is another node; then cancel locally for immediacy if we hold it.
-		if err := rec.requestCancel(ctx, version, cerr); err != nil {
+		standing, err := rec.requestCancel(ctx, version, cerr)
+		if err != nil || standing == nil {
 			return err
 		}
-		if !m.cancelRunning(version, cerr) {
+		if !m.cancelRunning(version, standing) {
 			// The cancel is already durable and the owner's sweep applies it, so settling a run
 			// nobody has started is an accelerator here, not the caller's to retry.
-			m.settlePending(ctx, version, cerr)
+			m.settlePending(ctx, version, standing)
 		}
 		return nil
 	}

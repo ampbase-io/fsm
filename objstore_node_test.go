@@ -1493,7 +1493,8 @@ func TestClosedStoreWritesNothing(t *testing.T) {
 			return s.cancelOwnedRun(ctx, run.token, errors.New("stop"))
 		}},
 		{name: "cancel", first: "PUT fsm/cancel/", refused: ErrShutdown, send: func(s *objectStore, run Run) error {
-			return s.requestCancel(ctx, run.StartVersion, errors.New("stop"))
+			_, err := s.requestCancel(ctx, run.StartVersion, errors.New("stop"))
+			return err
 		}},
 		{name: "signal", first: "PUT fsm/signals/", refused: ErrShutdown, send: func(s *objectStore, run Run) error {
 			return s.recordSignal(ctx, run, &fsmv1.Signal{Id: "one", Name: "go"})

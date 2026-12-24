@@ -126,7 +126,7 @@ func TestCompactRecord_Readers(t *testing.T) {
 				t.Errorf("RPC Wait: %v, want result %q and %v in %q", got, tc.result, tc.outcome.Err, tc.outcome.State)
 			}
 
-			if err := peer.requestCancel(ctx, version, errors.New("late")); !errors.Is(err, ErrFsmNotFound) {
+			if _, err := peer.requestCancel(ctx, version, errors.New("late")); !errors.Is(err, ErrFsmNotFound) {
 				t.Errorf("cancel: %v, want not found", err)
 			}
 			if _, err := peer.liveRun(ctx, version); !errors.Is(err, ErrFsmNotFound) {

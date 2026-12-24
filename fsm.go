@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"log/slog"
 	"strings"
+	"sync"
 	"time"
 
 	fsmv1 "github.com/ampbase-io/fsm/gen/fsm/v1"
@@ -806,6 +807,7 @@ func (m *Manager) start[R, W any](f *fsm) func(ctx context.Context, id string, r
 			transitions:  transitions,
 			signals:      f.signals,
 			admitted:     m.takesSlot(&startOpt),
+			immediate:    startsAtOnce(&startOpt) && !m.takesSlot(&startOpt),
 		})
 
 		return runVersion, nil
@@ -890,6 +892,10 @@ type runInstance struct {
 
 	// admitted is whether the run executes in a slot of its queue (admissionControlled).
 	admitted bool
+
+	// immediate is whether the Start that made the run dispatches it with nothing to wait for, and returns
+	// its version only once it is registered. No other dispatch can say that nobody canceled the run before.
+	immediate bool
 }
 
 func run(ctx context.Context, request AnyRequest, m *Manager, r runner, ri *runInstance) {
@@ -947,7 +953,10 @@ func run(ctx context.Context, request AnyRequest, m *Manager, r runner, ri *runI
 	logger := m.logger.With(runAttr(run))
 
 	began := false // set by runFn, which has returned by the time Run has
+	reachable := make(chan struct{})
+	cancelable := sync.OnceFunc(func() { close(reachable) })
 	runFn := func() {
+		defer cancelable()
 		if !m.beginExecution(run) {
 			logger.WarnContext(ctx, "run lease lost before dispatch")
 			return
@@ -979,6 +988,7 @@ func run(ctx context.Context, request AnyRequest, m *Manager, r runner, ri *runI
 			cleanup()
 			return
 		}
+		cancelable()
 		defer m.deregister(runVersion)
 		defer cleanup()
 		if closed(m.done) {
@@ -1001,7 +1011,9 @@ func run(ctx context.Context, request AnyRequest, m *Manager, r runner, ri *runI
 			stop(err)
 			return
 		}
-		m.applyRecordedCancel(ctx, request, ri.transitions)
+		if !ri.immediate {
+			m.applyRecordedCancel(ctx, request, ri.transitions)
+		}
 
 		logger.InfoContext(ctx, "starting fsm")
 
@@ -1064,7 +1076,10 @@ func run(ctx context.Context, request AnyRequest, m *Manager, r runner, ri *runI
 	}()
 
 	<-ack
-	return
+	if ri.immediate {
+		// Start's caller is told the version next, and a cancel it sends has to find the run here.
+		<-reachable
+	}
 }
 
 // beginRun settles whether the run may execute on this node and records that it has. A
@@ -1099,8 +1114,7 @@ func (m *Manager) beginRun(ctx context.Context, request AnyRequest) error {
 
 // cancelReader is a backend that keeps a cancel until the run finishes.
 type cancelReader interface {
-	// recordedCancel returns the cancel accepted for the run, nil if there is none that an earlier
-	// execution can have left unread.
+	// recordedCancel returns the cancel recorded for the run, nil if there is none.
 	recordedCancel(ctx context.Context, run Run) (*CancelError, error)
 }
 
