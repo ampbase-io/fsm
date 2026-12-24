@@ -1,0 +1,23 @@
+name: Spec
+on:
+  pull_request:
+    paths:
+      - "docs/spec/**"
+      - "objstore*.go"
+      - ".github/workflows/spec.yml"
+  push:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  spec:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "21"
+      - name: Check the model, and that each broken rule is found
+        run: docs/spec/check.sh

@@ -658,8 +658,8 @@ var defects = []defect{
 		id: "R43", from: "#143", what: "a predicate is asked once the run is canceled",
 		edits: []edit{{
 			file: "repeat.go",
-			old: `	if ctx.Err() != nil {
-		return nil, ctx.Err() // as for a body (newTransition)
+			old: `	if err := endOf(ctx); err != nil {
+		return nil, err // as for a body (newTransition)
 	}
 `,
 			new: ``,
