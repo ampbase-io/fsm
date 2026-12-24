@@ -149,8 +149,8 @@ func testCancelTheLastStepIgnores(t *testing.T, b *backend) {
 		"a repeated last, the predicate heeds":           {at: done, heeds: true, canceled: true},
 	} {
 		for _, peer := range []bool{false, true} {
-			if b.name != "object" && (peer || tc.crash && tc.canceled) {
-				continue // BoltDB has no peers, and forgets a cancel in a crash
+			if peer && b.name != "object" {
+				continue
 			}
 			t.Run(fmt.Sprintf("%s, by a peer: %v", name, peer), func(t *testing.T) {
 				entered, leave := make(chan context.Context, 1), make(chan struct{})

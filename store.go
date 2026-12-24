@@ -979,18 +979,19 @@ func runRow(txn *memdb.Txn, version ulid.ULID) (runSnapshot, error) {
 // the cancel on the run's ACTIVE entry, which goes when the run finishes. A never-started run carries no
 // such record: after a crash it would wait out its delay, and then run finalizers it is not to have. A run
 // no Resume has found since a restart is unknown here, as it is to every query of this store.
-func (s *boltStore) requestCancel(ctx context.Context, version ulid.ULID, cause error) error {
+func (s *boltStore) requestCancel(ctx context.Context, version ulid.ULID, cause error) (*CancelError, error) {
+	standing := &CancelError{Reason: errorText(cause)}
 	if err := s.cancelPending(ctx, version, cause); !errors.Is(err, ErrFsmNotFound) {
-		return err
+		return standing, err
 	}
 	rs, err := runRow(s.memDB.Txn(false), version)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if rs.State == fsmv1.RunState_RUN_STATE_COMPLETE {
-		return ErrFsmNotFound
+		return nil, ErrFsmNotFound
 	}
-	return s.db.Update(func(tx *bbolt.Tx) error {
+	return standing, s.db.Update(func(tx *bbolt.Tx) error {
 		ae, err := activeEntry(tx, rs.Run)
 		switch {
 		case err != nil:
@@ -998,9 +999,10 @@ func (s *boltStore) requestCancel(ctx context.Context, version ulid.ULID, cause 
 		case ae == nil:
 			return ErrFsmNotFound
 		case ae.GetRequestedHalt() != fsmv1.HaltKind_HALT_KIND_UNSPECIFIED:
+			standing.Reason = ae.GetRequestedHaltReason()
 			return nil
 		}
-		ae.RequestedHalt, ae.RequestedHaltReason = fsmv1.HaltKind_HALT_KIND_CANCELED, errorText(cause)
+		ae.RequestedHalt, ae.RequestedHaltReason = fsmv1.HaltKind_HALT_KIND_CANCELED, standing.Reason
 		value, err := proto.Marshal(ae)
 		if err != nil {
 			return err

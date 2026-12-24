@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ampbase-io/fsm/fsmtest/fake"
 	fsmv1 "github.com/ampbase-io/fsm/gen/fsm/v1"
 
 	"go.etcd.io/bbolt"
@@ -39,7 +40,7 @@ func TestRestartAppliesTheCancel(t *testing.T) {
 			version := startStaged(t, start)
 			within(t, reached, 5*time.Second, unrecorded)
 			for _, reason := range []string{"operator", "another"} { // the first stands
-				if err := before.store.requestCancel(context.Background(), version, &CancelError{Reason: reason}); err != nil {
+				if _, err := before.store.requestCancel(context.Background(), version, &CancelError{Reason: reason}); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -94,7 +95,7 @@ func TestCancelMeetsAWaitingDispatch(t *testing.T) {
 				within(t, second, 5*time.Second, "the second transition")
 			}
 			for _, reason := range tc.cancels {
-				if err := before.store.requestCancel(context.Background(), version, &CancelError{Reason: reason}); err != nil {
+				if _, err := before.store.requestCancel(context.Background(), version, &CancelError{Reason: reason}); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -125,6 +126,53 @@ func TestCancelMeetsAWaitingDispatch(t *testing.T) {
 			if !noSignal(first) || !noSignal(second) {
 				t.Error("a transition ran after the cancel")
 			}
+		})
+	}
+}
+
+// TestFirstCancelStands verifies a second cancel ends the run's context with the first one's cause. The first
+// is recorded and its caller has yet to end the context, as between two concurrent calls. A resume would
+// report the recorded cause, so the live run does too. On the object backend that costs the second one a GET.
+func TestFirstCancelStands(t *testing.T) {
+	bucket := fake.NewS3(t)
+	wire := newFormatWire(bucket)
+	object := &ObjectStorageConfig{Bucket: bucket.Bucket(), Client: wire.client()}
+	quietLeases(object)
+	for name, cfg := range map[string]Config{
+		"bolt":   {DBPath: t.TempDir()},
+		"object": {ObjectStorage: object, NodeID: "node-1"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			m, err := New(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { m.Shutdown(5 * time.Second) })
+			second, finalized := make(chan struct{}, 1), make(chan RunErr, 1)
+			start, _ := startedFSM(t, m, "twice", make(chan struct{}, 1), second, finalized)
+			version, err := start(context.Background(), "twice-1", NewRequest(&orderReq{}, &orderResp{}))
+			if err != nil {
+				t.Fatal(err)
+			}
+			within(t, second, 5*time.Second, "the second transition")
+			if _, err := m.store.requestCancel(context.Background(), version, &CancelError{Reason: "operator"}); err != nil {
+				t.Fatal(err)
+			}
+			read := func() int { return 0 }
+			if s, ok := m.store.(*objectStore); ok {
+				read = func() int { return count(wire.requests(), "GET "+s.cancelKey(version)) }
+			}
+			if n := read(); n != 0 {
+				t.Errorf("the first cancel read the sentinel %d times", n)
+			}
+			if err := m.Cancel(context.Background(), version, "another"); err != nil {
+				t.Fatalf("Cancel = %v", err)
+			}
+			if n := read(); name == "object" && n != 1 {
+				t.Errorf("the second cancel read the sentinel %d times, want 1", n)
+			}
+			mustCancelError(t, within(t, finalized, 5*time.Second, "the finalizers").Err, "operator", "the finalizers")
+			mustCancelError(t, waitFor(m, version), "operator", "Wait")
 		})
 	}
 }

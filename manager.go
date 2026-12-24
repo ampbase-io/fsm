@@ -94,10 +94,10 @@ type Store interface {
 	// recorded reports whether an attempt to append the event is in the run's record, whatever that
 	// attempt was answered.
 	recorded(ctx context.Context, run Run, event *fsmv1.StateEvent) (bool, error)
-	// requestCancel records a cancel durably, the first one of a run standing, and on a backend with
-	// several nodes broadcasts it. BoltDB settles a run that never started instead. It never drives a
+	// requestCancel records a cancel durably, the first one of a run standing, and returns the one that
+	// stands. On a backend with several nodes it broadcasts it. BoltDB settles a run that never started instead. It never drives a
 	// started run. Reports ErrFsmNotFound for a terminal or unknown run.
-	requestCancel(ctx context.Context, version ulid.ULID, cause error) error
+	requestCancel(ctx context.Context, version ulid.ULID, cause error) (*CancelError, error)
 	// recordedCancel returns the cancel recorded for the run, nil if there is none that an earlier
 	// execution can have left unread.
 	recordedCancel(ctx context.Context, run Run) (*CancelError, error)
@@ -604,16 +604,16 @@ func (m *Manager) ActiveChildren(ctx context.Context, parent ulid.ULID) ([]Run, 
 // whether the run goes on or is resumed after a crash. A cancel its owner stopped before applying is
 // applied when the run is next executed, if a transition is left. Read the outcome from Wait.
 func (m *Manager) Cancel(ctx context.Context, version ulid.ULID, cause string) error {
-	cerr := &CancelError{Reason: cause}
 	// Record durably first — while the run is still active — so that whoever executes the run applies it,
 	// another node or this one after a restart; then cancel locally for immediacy if we hold it.
-	if err := m.store.requestCancel(ctx, version, cerr); err != nil {
+	standing, err := m.store.requestCancel(ctx, version, &CancelError{Reason: cause})
+	if err != nil {
 		return err
 	}
-	if !m.cancelRunning(version, cerr) {
+	if !m.cancelRunning(version, standing) {
 		// The cancel is already durable, and applied when the run is next dispatched or swept, so
 		// settling a run nobody has started is an accelerator here, not the caller's to retry.
-		m.settlePending(ctx, version, cerr)
+		m.settlePending(ctx, version, standing)
 	}
 	return nil
 }
