@@ -284,6 +284,7 @@ func (d *driver) drive() error {
 	}
 	d.checkLocation(here, there)
 	d.far.settle("the reading of the location type")
+	d.checkVersioning(here, there)
 	d.measureSkew(there)
 	d.far.settle("the measuring of the clock skew")
 
