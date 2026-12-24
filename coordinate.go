@@ -89,11 +89,12 @@ func (m *Manager) resumable(ctx context.Context, f *fsm) ([]*activeResource, err
 }
 
 // stopUnleased stops this node's runs as soon as it loses its registration, apart from the
-// coordination loop: a claim pass there would hold the stop up while a peer runs them too.
+// coordination loop: a claim pass there would hold the stop up while a peer runs them too. It returns only
+// once a shutdown has stopped every run, and not as one begins.
 func (m *Manager) stopUnleased(lc leaseCoordinator) {
 	for {
 		select {
-		case <-m.done:
+		case <-m.runsStopped:
 			return
 		case <-lc.leasesLost():
 			m.cancelUnleased(lc)

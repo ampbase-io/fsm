@@ -147,7 +147,9 @@ type Manager struct {
 
 	drainTimeout time.Duration
 
-	done chan struct{}
+	// done is closed when a shutdown begins, and runsStopped once it has stopped every run.
+	done        chan struct{}
+	runsStopped chan struct{}
 
 	// claimNudge pulls a claim pass forward after an opaque Start persists an unowned run, so the
 	// accepting node participates in claiming it promptly even with no bus injected — the
@@ -158,7 +160,7 @@ type Manager struct {
 	// registering is held for the whole of an FSM's registration, which runs the caller's code; mu is not.
 	registering sync.Mutex
 
-	// mu guards what follows, and fsms. A run is stopped under it, so nothing that can wait holds it.
+	// mu guards what follows, and fsms. A lost lease and a shutdown need it, so nothing that can wait holds it.
 	mu      sync.RWMutex
 	running map[ulid.ULID]runHandle
 }
@@ -300,6 +302,7 @@ func New(cfg Config) (*Manager, error) {
 		queues:       cfg.Queues,
 		drainTimeout: cfg.DrainTimeout,
 		done:         done,
+		runsStopped:  make(chan struct{}),
 		claimNudge:   make(chan struct{}, 1),
 		running:      map[ulid.ULID]runHandle{},
 	}
@@ -405,17 +408,24 @@ func (m *Manager) serveAdmin(socket string) error {
 	return nil
 }
 
-// stopRuns ends what looks after this Manager's runs and stops every registered one, in one step with
-// nothing in it that can wait: stopUnleased ends with done, so a run not stopped by then would not hear that
-// it has lost its lease. No run is stopped before done: a slot it gives back must not go to the next in its
-// queue. One that registers later finds done closed, and stops itself (run).
+// stopRuns stops every registered run and returns them. Until the last is stopped stopUnleased goes on, so
+// one whose lease is lost meanwhile is stopped for that as at any other time. No lock is held over the stops.
 func (m *Manager) stopRuns() map[ulid.ULID]runHandle {
+	running := m.endStarts()
+	for _, run := range running {
+		run.stop(ErrShutdown)
+	}
+	close(m.runsStopped)
+	return running
+}
+
+// endStarts closes done and returns the runs registered by then, in one step: a run that registers later finds
+// done closed, and stops itself (run). It comes before any run is stopped, since a slot that one gives back
+// must not go to the next in its queue.
+func (m *Manager) endStarts() map[ulid.ULID]runHandle {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	close(m.done)
-	for _, run := range m.running {
-		run.stop(ErrShutdown)
-	}
 	return maps.Clone(m.running)
 }
 
