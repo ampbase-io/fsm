@@ -6,6 +6,7 @@
 package fake
 
 import (
+	"crypto/md5"
 	"encoding/xml"
 	"fmt"
 	"io"
@@ -24,10 +25,11 @@ const bucket = "test-bucket"
 
 // S3 is a minimal path-style S3 server covering the operations the object storage backend uses:
 // conditional PUT (If-None-Match: * and If-Match compare-and-swap), GET, DELETE, DeleteObjects,
-// paginated ListObjectsV2, and a read of the lifecycle configuration. It answers instantly and
-// holds everything in memory. The fault hooks let a test land a write at an exact point inside a
-// CAS loop, or fail one operation, instead of racing on timing; Hold parks any request, and
-// DenyDeletes, Confine and Revoke make what an access key may do part of what the bucket answers.
+// paginated ListObjectsV2, and a read of the lifecycle and versioning configurations. It answers
+// instantly and holds everything in memory. The fault hooks let a test land a write at an exact
+// point inside a CAS loop, or fail one operation, instead of racing on timing; Hold parks any
+// request, and DenyDeletes, Confine and Revoke make what an access key may do part of what the
+// bucket answers.
 type S3 struct {
 	t       testing.TB
 	mu      sync.Mutex
@@ -55,15 +57,29 @@ type S3 struct {
 	// removal that succeeds server-side while its response is lost.
 	LostDeletes int
 
+	// MissingFailsPrecondition answers an If-Match PUT of a key that does not exist with 412, as some
+	// S3-compatible stores do, instead of the 404 NoSuchKey of Tigris and AWS S3. Either way nothing
+	// is written.
+	MissingFailsPrecondition bool
+
 	// PageSize caps how many keys one listing page returns, whatever max-keys asks for, so a test
 	// can make a handful of objects span several pages. Zero leaves S3's own cap of 1000.
 	PageSize int
+
+	// ContentETags makes an ETag the MD5 of the object's body, as Tigris's and S3's are for a
+	// single PUT: writing the same bytes again brings the old ETag back, and a write or delete
+	// conditional on it goes through. By default every accepted write gets an ETag of its own, which
+	// hides that. Set it before the first request.
+	ContentETags bool
 
 	denied    map[string][]string
 	confined  map[string]string
 	revoked   map[string]bool
 	holds     []*Held
 	lifecycle []LifecycleRule
+
+	// versioning is the status a read of the versioning configuration gives.
+	versioning string
 
 	failDelete string
 	failPut    string
@@ -203,8 +219,6 @@ func (f *S3) firePrePut(key string) {
 	}
 }
 
-// etag returns the current ETag for a key; it changes on every accepted write so If-Match
-// detects concurrent modification. Callers hold f.mu.
 func (f *S3) firePreDelete(key string) {
 	f.mu.Lock()
 	fn := f.preDelete
@@ -214,7 +228,12 @@ func (f *S3) firePreDelete(key string) {
 	}
 }
 
+// etag returns the current ETag for a key. It changes on every accepted write, so If-Match detects
+// concurrent modification, unless ContentETags has it follow the body. Callers hold f.mu.
 func (f *S3) etag(key string) string {
+	if f.ContentETags {
+		return fmt.Sprintf("%q", fmt.Sprintf("%x", md5.Sum(f.objects[key])))
+	}
 	return fmt.Sprintf("%q", fmt.Sprintf("%s#%d", key, f.revs[key]))
 }
 
@@ -319,6 +338,10 @@ func (f *S3) put(w http.ResponseWriter, r *http.Request, key string) {
 		w.WriteHeader(http.StatusPreconditionFailed)
 		return
 	}
+	if ifMatch != "" && !exists && !f.MissingFailsPrecondition {
+		noSuchKey(w)
+		return
+	}
 	if ifMatch != "" && (!exists || ifMatch != f.etag(key)) {
 		w.WriteHeader(http.StatusPreconditionFailed)
 		return
@@ -377,7 +400,7 @@ func (f *S3) del(w http.ResponseWriter, r *http.Request, key string) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
-// get answers a lifecycle read, a ListObjectsV2 or a single object read. Callers hold f.mu.
+// get answers a lifecycle or versioning read, a ListObjectsV2 or a single object read. Callers hold f.mu.
 func (f *S3) get(w http.ResponseWriter, r *http.Request, bucket, key string) {
 	f.countRead(r)
 	if f.failGet != "" && key == f.failGet {
@@ -389,13 +412,16 @@ func (f *S3) get(w http.ResponseWriter, r *http.Request, bucket, key string) {
 	case query.Has("lifecycle"):
 		f.readLifecycle(w)
 		return
+	case query.Has("versioning"):
+		f.readVersioning(w)
+		return
 	case query.Get("list-type") == "2":
 		f.list(w, bucket, query)
 		return
 	}
 	body, ok := f.objects[key]
 	if !ok {
-		w.WriteHeader(http.StatusNotFound)
+		noSuchKey(w)
 		return
 	}
 	w.Header().Set("ETag", f.etag(key))
@@ -508,4 +534,11 @@ func (f *S3) countRead(r *http.Request) {
 		return
 	}
 	f.nonConsistentReads++
+}
+
+// noSuchKey answers a request for an object that is not there.
+func noSuchKey(w http.ResponseWriter) {
+	w.Header().Set("Content-Type", "application/xml")
+	w.WriteHeader(http.StatusNotFound)
+	io.WriteString(w, "<Error><Code>NoSuchKey</Code><Message>The specified key does not exist.</Message></Error>")
 }

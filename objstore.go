@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"net/http"
 	"net/url"
 	"os"
@@ -39,8 +40,12 @@ type ObjectStorageConfig struct {
 	// default credential chain and retryer.
 	Client *s3.Client
 
+	// LeaseTimeout is how long a node's registration stands without a renewal, after which a peer
+	// may take its runs. The node stops them itself a tenth earlier. HeartbeatPeriod is how often it
+	// renews: at most a third of LeaseTimeout, so that one renewal may fail. From nine tenths up, no
+	// renewal is in time and the node stops its runs again and again; New warns of that.
 	LeaseTimeout    time.Duration // Default 30s
-	HeartbeatPeriod time.Duration // Default 10s
+	HeartbeatPeriod time.Duration // Default 10s, or a third of LeaseTimeout if that is less
 
 	// ClaimInterval is how often the claim loop scans for runs this node can take over.
 	ClaimInterval time.Duration // Default LeaseTimeout / 2
@@ -50,15 +55,19 @@ type ObjectStorageConfig struct {
 	WaitPollInterval    time.Duration // Default 100ms
 	WaitPollMaxInterval time.Duration // Default 2s
 
-	// ArchiveRetention is how long a completed run's transient objects (manifest, events,
-	// link under its parent, cancel sentinel) are kept before the archive loop reclaims them; its
-	// durable record in history/, runs-by-resource/ and runs-by-parent/ is untouched. Default-on
+	// ArchiveRetention is how long a completed run's transient objects (events, link under its
+	// parent, signals, cancel sentinel) are kept before the archive loop reclaims them and reduces
+	// its manifest to a compact record, kept for good; its durable record in history/,
+	// runs-by-resource/ and runs-by-parent/ is untouched. A lifecycle rule on history/ must keep
+	// objects for longer than this, or the loop writes the expired record again. Default-on
 	// at one week — leaving it unset enables deletion, it does not disable it.
 	ArchiveRetention time.Duration // Default 7 days
 
-	// ArchiveDisabled opts out of the archive loop entirely: no goroutine is started and nothing
-	// is reclaimed, for operators who bound growth with S3 lifecycle rules alone. No rule may
-	// expire the format record, at format under Prefix: New refuses a prefix that has lost it.
+	// ArchiveDisabled opts this node out of the archive loop: no goroutine is started. At least one
+	// node of a fleet must run the loop: it alone reclaims a finished run and repairs what a
+	// crashed finish left out, and no S3 lifecycle rule may take its place on events/, archive-due/,
+	// runs/ or the permanent prefixes. Nor may a rule expire the format record, at format under
+	// Prefix: New refuses a prefix that has lost it.
 	ArchiveDisabled bool
 
 	// ArchiveInterval is how often the archive pass runs, jittered per node. Default 10m.
@@ -103,8 +112,15 @@ func (c *ObjectStorageConfig) leaseTimeout() time.Duration {
 	return orDefault(c.LeaseTimeout, 30*time.Second)
 }
 
+// skewAllowance is how much of its lease a node leaves unused: how far a peer's clock may run ahead
+// of its own, and the stopping of its runs lag, before a peer has a run it is still executing.
+func (c *ObjectStorageConfig) skewAllowance() time.Duration {
+	return c.leaseTimeout() / 10
+}
+
+// heartbeatPeriod is never zero, which no ticker takes, however short the lease.
 func (c *ObjectStorageConfig) heartbeatPeriod() time.Duration {
-	return orDefault(c.HeartbeatPeriod, 10*time.Second)
+	return orDefault(c.HeartbeatPeriod, max(time.Millisecond, min(10*time.Second, c.leaseTimeout()/3)))
 }
 
 func (c *ObjectStorageConfig) claimInterval() time.Duration {
@@ -144,8 +160,8 @@ type objectStore struct {
 	cfg         *ObjectStorageConfig
 
 	// node identifies this node in run manifests for lease ownership and on run spans as
-	// fsm.owner_node. It must be unique per process: a zombie sharing a NodeID is still fenced
-	// by the lease epoch. Read through the nodeID() accessor, which the leaseCoordinator
+	// fsm.owner_node. It must be unique per process: of two that share one, the later to register
+	// supersedes the other. Read through the nodeID() accessor, which the leaseCoordinator
 	// interface exposes.
 	node string
 
@@ -162,11 +178,36 @@ type objectStore struct {
 
 	// leases tracks this node's claim on each run: mid-claim (reserved, so concurrent
 	// same-store claimers cannot both win) or held at the epoch that every run-mutating
-	// manifest CAS re-verifies. Any loss — a fence tripped in Append, a steal discovered at
-	// heartbeat, a release — just drops the entry; the coordinate loop cancels local runs by
-	// sweeping for executing runs that no longer hold a lease.
-	leaseMu sync.Mutex
-	leases  map[ulid.ULID]lease
+	// manifest CAS re-verifies. Any loss — a fence tripped in Append, the node's registration
+	// lost, a release — just drops the entry; the Manager cancels local runs by sweeping for
+	// executing runs that no longer hold a lease.
+	//
+	// The node's registration is one piece of state with them, under one lock, so a slot never
+	// outlives the registration it was taken under. registration is nil while the node has none,
+	// and retired is why it will never have another. lost wakes the Manager's sweep.
+	leaseMu      sync.Mutex
+	leases       map[ulid.ULID]lease
+	registration *registration
+	retired      error
+	lost         chan struct{}
+	renewSoon    chan struct{} // asks for a renewal now, not at the next tick
+
+	// unadmitted is the queues this node last reported runs without an admission in, under leaseMu.
+	unadmitted map[string]struct{}
+
+	// operations counts the storage operations in flight that can write a run's state, under
+	// leaseMu; settled is signaled as each ends. Only Close reads them.
+	operations int
+	settled    *sync.Cond
+
+	// liveness is this node's liveness object as last written or read here, whether or not its
+	// registration still stands. registrant is what it names this process by. The renewal goroutine
+	// alone uses liveness, and Close once stopRenewing has ended that.
+	liveness     nodeRecord
+	registrant   []byte
+	stopRenewing func(context.Context)
+
+	closing sync.Once
 
 	// finishes records this process's knowledge of run finishes, preserving typed run errors
 	// for same-process waiters. An entry is created when appendFinish begins, overwritten with
@@ -183,6 +224,10 @@ type objectStore struct {
 	archiveCancel context.CancelFunc
 	archiveDone   chan struct{}
 	archiveCh     chan struct{}
+
+	// archivedThrough is the last marker the archive pass handled when it stopped early, where the
+	// next one goes on; empty starts at the oldest. In memory only, and only the pass touches it.
+	archivedThrough string
 }
 
 func newObjectStore(ctx context.Context, logger *slog.Logger, instruments *instruments, cfg *ObjectStorageConfig, nodeID string, bus EventBus, queues map[string]int) (*objectStore, error) {
@@ -211,9 +256,18 @@ func newObjectStore(ctx context.Context, logger *slog.Logger, instruments *instr
 		cfg:         cfg,
 		node:        nodeID,
 		bus:         busOrNoop(bus),
-		queues:      queues,
+		queues:      maps.Clone(queues),
 		leases:      map[ulid.ULID]lease{},
+		lost:        make(chan struct{}, 1),
+		renewSoon:   make(chan struct{}, 1),
+		registrant:  versionBytes(ulid.Make()),
 		finishes:    map[ulid.ULID]*runFinish{},
+	}
+	s.settled = sync.NewCond(&s.leaseMu)
+
+	// A START's own check does not cover it: a node writes this key before it has any run.
+	if key := s.nodeKey(nodeID); len(key) > maxKeyBytes {
+		return nil, fmt.Errorf("node id is too long: its %d-byte key exceeds storage's limit of %d", len(key), maxKeyBytes)
 	}
 
 	// Before the first goroutine and the first write: a refused store leaves nothing behind.
@@ -221,6 +275,15 @@ func newObjectStore(ctx context.Context, logger *slog.Logger, instruments *instr
 		return nil, err
 	}
 	s.warnUnreleasedFormat(ctx)
+	s.warnLateHeartbeat(ctx)
+
+	// Before any run is started or claimed: each names the registration it was taken under.
+	registering, cancel := context.WithTimeout(ctx, s.nodeTimeout())
+	defer cancel()
+	if err := s.register(registering); err != nil {
+		return nil, err
+	}
+	s.startRenewing()
 
 	// The archive loop reclaims completed runs past retention. It is store-scoped (it only
 	// touches store objects) with its own context so Close can stop it independently of any run.
@@ -266,6 +329,36 @@ func escapeSegment(s string) string {
 // unescapeSegment reverses escapeSegment when parsing values back out of listed keys.
 func unescapeSegment(s string) (string, error) {
 	return url.PathUnescape(s)
+}
+
+// A key read from a listing is one of the library's only if parsing it and building it again gives
+// the same key. Another spelling of the same value (a version in lower case, a "/" not escaped the way
+// escapeSegment does) is an object nothing here wrote, and acting on it would be acting on a run by
+// way of an object that is not the run's. So every parser of a listed key reads its segments through
+// these two.
+
+// canonicalVersion parses a key segment that is a version, spelled as the library spells it.
+func canonicalVersion(segment string) (ulid.ULID, error) {
+	version, err := ulid.ParseStrict(segment)
+	if err != nil {
+		return ulid.ULID{}, err
+	}
+	if version.String() != segment {
+		return ulid.ULID{}, fmt.Errorf("%q is not how version %s is written", segment, version)
+	}
+	return version, nil
+}
+
+// canonicalSegment reverses escapeSegment for a segment that escapeSegment wrote.
+func canonicalSegment(segment string) (string, error) {
+	value, err := unescapeSegment(segment)
+	if err != nil {
+		return "", err
+	}
+	if escapeSegment(value) != segment {
+		return "", fmt.Errorf("%q is not how %q is written", segment, value)
+	}
+	return value, nil
 }
 
 // key joins the configured prefix and the given segments verbatim. Caller-supplied segments
@@ -326,6 +419,13 @@ func isPreconditionFailed(err error) bool {
 	return hasHTTPStatus(err, http.StatusPreconditionFailed)
 }
 
+// isUpdateRefused reports a write under an ETag that storage refused because the object is no longer
+// the one the ETag was read from. When there is no object any more Tigris and S3 say 404 and others 412;
+// either way the object has to be read again.
+func isUpdateRefused(err error) bool {
+	return isPreconditionFailed(err) || isNotFound(err)
+}
+
 // isConditionalConflict checks if an S3 error is a 409 Conflict response. S3 returns 409
 // (ConditionalRequestConflict) when concurrent conditional writes race on the same key; the
 // request should be retried, after which the winner's object exists and the retry observes 412.
@@ -382,16 +482,18 @@ func (s *objectStore) waitBackoff(ctx context.Context) backoff.BackOff {
 
 // putConditional issues a conditional PutObject — set applies the condition header — and retries
 // on 409 Conflict, which S3 returns when concurrent conditional writes race on a key. It returns
-// the raw PutObject error otherwise; callers map a 412 to their own sentinel.
-func (s *objectStore) putConditional(ctx context.Context, key string, body []byte, set func(*s3.PutObjectInput)) error {
+// the object's new ETag, or the raw PutObject error; callers map a 412 to their own sentinel.
+func (s *objectStore) putConditional(ctx context.Context, key string, body []byte, set func(*s3.PutObjectInput)) (string, error) {
+	var etag string
 	op := func() error {
 		in := &s3.PutObjectInput{Bucket: &s.cfg.Bucket, Key: &key, Body: bytes.NewReader(body)}
 		set(in)
 		start := time.Now()
-		_, err := s.client.PutObject(ctx, in, leaderRouted)
+		out, err := s.client.PutObject(ctx, in, leaderRouted)
 		s.instruments.observeStorage(ctx, "put", start, err)
 		switch {
 		case err == nil:
+			etag = aws.ToString(out.ETag)
 			return nil
 		case isConditionalConflict(err):
 			s.instruments.casRetry(ctx, "conflict")
@@ -401,15 +503,20 @@ func (s *objectStore) putConditional(ctx context.Context, key string, body []byt
 			return backoff.Permanent(err)
 		}
 	}
-	return backoff.Retry(op, retryBackoff(ctx, maxConditionalRetries))
+	err := backoff.Retry(op, retryBackoff(ctx, maxConditionalRetries))
+	return etag, err
+}
+
+func ifAbsent(in *s3.PutObjectInput) { in.IfNoneMatch = aws.String("*") }
+
+func ifMatch(etag string) func(*s3.PutObjectInput) {
+	return func(in *s3.PutObjectInput) { in.IfMatch = aws.String(etag) }
 }
 
 // putIfAbsent writes an object only if it does not already exist (If-None-Match: *), returning
 // errPreconditionFailed if it does.
 func (s *objectStore) putIfAbsent(ctx context.Context, key string, body []byte) error {
-	switch err := s.putConditional(ctx, key, body, func(in *s3.PutObjectInput) {
-		in.IfNoneMatch = aws.String("*")
-	}); {
+	switch _, err := s.putConditional(ctx, key, body, ifAbsent); {
 	case err == nil:
 		return nil
 	case isPreconditionFailed(err):
@@ -422,12 +529,10 @@ func (s *objectStore) putIfAbsent(ctx context.Context, key string, body []byte) 
 // putIfMatch writes an object only if its current ETag matches (If-Match), giving compare-and-
 // swap semantics. Returns errEtagMismatch if the object changed since etag was read.
 func (s *objectStore) putIfMatch(ctx context.Context, key string, body []byte, etag string) error {
-	switch err := s.putConditional(ctx, key, body, func(in *s3.PutObjectInput) {
-		in.IfMatch = aws.String(etag)
-	}); {
+	switch _, err := s.putConditional(ctx, key, body, ifMatch(etag)); {
 	case err == nil:
 		return nil
-	case isPreconditionFailed(err):
+	case isUpdateRefused(err):
 		return errEtagMismatch
 	default:
 		return fmt.Errorf("put object %s: %w", key, err)
@@ -506,17 +611,19 @@ func (s *objectStore) deletePrefix(ctx context.Context, prefix string) error {
 	return nil
 }
 
-// getObject reads an object and returns its body and ETag.
+// getObject reads an object and returns its body and ETag. The error is ErrFsmNotFound only when
+// storage says that there is no such key. Any other 404 is of something else, such as a missing bucket,
+// and proves nothing about the object: it is a failure like any other.
 func (s *objectStore) getObject(ctx context.Context, key string) ([]byte, string, error) {
 	start := time.Now()
 	resp, err := s.client.GetObject(ctx, &s3.GetObjectInput{
 		Bucket: &s.cfg.Bucket,
 		Key:    &key,
 	}, leaderRouted)
-	// Observe the raw error before the 404 wrap so not_found classifies correctly.
+	// Observe the raw error before it is mapped so not_found classifies correctly.
 	s.instruments.observeStorage(ctx, "get", start, err)
 	if err != nil {
-		if isNotFound(err) {
+		if _, absent := errors.AsType[*s3types.NoSuchKey](err); absent {
 			return nil, "", ErrFsmNotFound
 		}
 		return nil, "", fmt.Errorf("get object %s: %w", key, err)
@@ -535,7 +642,7 @@ func (s *objectStore) getObject(ctx context.Context, key string) ([]byte, string
 // listKeys returns all object keys under the given prefix in lexicographic order.
 func (s *objectStore) listKeys(ctx context.Context, prefix string) ([]string, error) {
 	var keys []string
-	err := s.listPages(ctx, prefix, nil, func(page []s3types.Object) bool {
+	err := s.listPages(ctx, prefix, "", nil, func(page []s3types.Object) bool {
 		for _, obj := range page {
 			keys = append(keys, aws.ToString(obj.Key))
 		}
@@ -550,12 +657,11 @@ func (s *objectStore) listKeys(ctx context.Context, prefix string) ([]string, er
 // firstKey is the first key under prefix, or empty when there is none.
 //
 // A page with no key is not the end while it says there are more: a versioned prefix that was
-// emptied can answer with pages of nothing but delete markers. For the same reason pageSize is
-// best left nil, storage's own, where keys are ever deleted: a page of one could cost a round trip
-// for each marker.
-func (s *objectStore) firstKey(ctx context.Context, prefix string, pageSize *int32) (string, error) {
+// emptied can answer with pages of nothing but delete markers. For the same reason the page size is
+// storage's own: a page of one could cost a round trip for each marker.
+func (s *objectStore) firstKey(ctx context.Context, prefix string) (string, error) {
 	var first string
-	err := s.listPages(ctx, prefix, pageSize, func(page []s3types.Object) bool {
+	err := s.listPages(ctx, prefix, "", nil, func(page []s3types.Object) bool {
 		if len(page) == 0 {
 			return true
 		}
@@ -570,8 +676,11 @@ func (s *objectStore) firstKey(ctx context.Context, prefix string, pageSize *int
 // the listing back to where that page started. The SDK's paginator checks neither: it ends the
 // listing without an error at a page that does not say where the rest is, which passes a partial
 // listing off as a whole one, and asks for a repeated page for ever.
-func (s *objectStore) listPages(ctx context.Context, prefix string, pageSize *int32, visit func([]s3types.Object) bool) error {
+func (s *objectStore) listPages(ctx context.Context, prefix, after string, pageSize *int32, visit func([]s3types.Object) bool) error {
 	in := &s3.ListObjectsV2Input{Bucket: &s.cfg.Bucket, Prefix: &prefix, MaxKeys: pageSize}
+	if after != "" {
+		in.StartAfter = &after
+	}
 	for {
 		start := time.Now()
 		page, err := s.client.ListObjectsV2(ctx, in, leaderRouted)
@@ -674,16 +783,25 @@ func (s *objectStore) listRunEvents(ctx context.Context, resourceID, action stri
 // writeHistory writes a history record for a completed run.
 // Idempotent — duplicate writes are silently ignored.
 func (s *objectStore) writeHistory(ctx context.Context, runVersion ulid.ULID, history *fsmv1.HistoryEvent) error {
+	if err := s.createHistory(ctx, runVersion, history); err != nil && !errors.Is(err, errPreconditionFailed) {
+		return err
+	}
+	return nil
+}
+
+// createHistory writes the run's history record, or returns errPreconditionFailed when it has one.
+func (s *objectStore) createHistory(ctx context.Context, runVersion ulid.ULID, history *fsmv1.HistoryEvent) error {
 	body, err := proto.Marshal(history)
 	if err != nil {
 		return fmt.Errorf("marshal history: %w", err)
 	}
 
 	date := historyDate(runVersion)
-	return s.putIdempotent(ctx, s.historyKey(date, runVersion), body)
+	return s.putIfAbsent(ctx, s.historyKey(date, runVersion), body)
 }
 
-// readHistory reads the history record for a completed run.
+// readHistory reads the history record for a completed run. A record of any other run is an error,
+// never an answer.
 func (s *objectStore) readHistory(ctx context.Context, runVersion ulid.ULID) (*fsmv1.HistoryEvent, error) {
 	date := historyDate(runVersion)
 	key := s.historyKey(date, runVersion)
@@ -696,6 +814,9 @@ func (s *objectStore) readHistory(ctx context.Context, runVersion ulid.ULID) (*f
 	var history fsmv1.HistoryEvent
 	if err := proto.Unmarshal(body, &history); err != nil {
 		return nil, fmt.Errorf("unmarshal history: %w", err)
+	}
+	if err := checkHistory(runVersion, &history); err != nil {
+		return nil, err
 	}
 	return &history, nil
 }
@@ -715,7 +836,7 @@ func (s *objectStore) listChildren(ctx context.Context, parent ulid.ULID) ([]uli
 }
 
 // listVersions lists a prefix whose keys are each a run version and nothing more. Any other key
-// fails the listing.
+// fails the listing, and is reported.
 func (s *objectStore) listVersions(ctx context.Context, prefix string) ([]ulid.ULID, error) {
 	keys, err := s.listKeys(ctx, prefix)
 	if err != nil {
@@ -724,8 +845,9 @@ func (s *objectStore) listVersions(ctx context.Context, prefix string) ([]ulid.U
 
 	versions := make([]ulid.ULID, 0, len(keys))
 	for _, key := range keys {
-		version, err := ulid.ParseStrict(strings.TrimPrefix(key, prefix))
+		version, err := canonicalVersion(strings.TrimPrefix(key, prefix))
 		if err != nil {
+			s.reportMalformedKey(ctx, key, err)
 			return nil, fmt.Errorf("malformed key %s: %w", key, err)
 		}
 		versions = append(versions, version)
@@ -733,8 +855,8 @@ func (s *objectStore) listVersions(ctx context.Context, prefix string) ([]ulid.U
 	return versions, nil
 }
 
-// versionFromKey parses a run version (ULID) from the last slash-delimited segment of an object
-// key — the shape of the runs/ and cancel/ prefixes, whose final segment is always a run version.
-func versionFromKey(key string) (ulid.ULID, error) {
-	return ulid.ParseStrict(key[strings.LastIndex(key, "/")+1:])
+// reportMalformedKey logs and counts a listed key that is not one the library writes, which is left
+// as it is.
+func (s *objectStore) reportMalformedKey(ctx context.Context, key string, err error) {
+	s.violation(ctx, violationKey, "a listed key is not one the library writes, leaving it", "error", err, "key", key)
 }

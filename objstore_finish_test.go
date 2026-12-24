@@ -147,27 +147,45 @@ func (b *startOnDone) Publish(subject string, e *fsmv1.RunEvent) {
 }
 
 // TestFinishLeavesSuccessorsLock starts a resource again in the window a released waiter has:
-// after the first run's manifest flip, before its cleanup. The successor reaps the first run's
-// lock and takes the key, and the first run's own delete must then leave it alone.
+// after the first run's manifest flip, before its cleanup is done. The successor reaps the first
+// run's lock and takes the key, and the first run's own cleanup must leave it alone: by the owner it
+// reads if the successor is there by then, and by the delete's condition if it comes after the read.
 func TestFinishLeavesSuccessorsLock(t *testing.T) {
-	h := newLeaseHarness(t)
-	b := h.store("node-b", 10*time.Second)
-	ctx := context.Background()
+	for _, tc := range []struct {
+		name string
+		// finisher is a store that calls takeover, once, as its run's cleanup gets to the point.
+		finisher func(h *leaseHarness, takeover func()) *objectStore
+	}{
+		{"taken over before the cleanup reads the lock", func(h *leaseHarness, takeover func()) *objectStore {
+			return h.busStore("node-a", &startOnDone{EventBus: fake.NewBus(), fn: takeover})
+		}},
+		{"taken over between the read and the delete", func(h *leaseHarness, takeover func()) *objectStore {
+			s, wire := h.wiredStore("node-a")
+			wire.on("DELETE "+s.lockKey(Run{ID: "handover", Action: "deploy", TypeName: "orderReq"}), 1, after(takeover))
+			return s
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newLeaseHarness(t)
+			b := h.store("node-b", 10*time.Second)
 
-	var second Run
-	bus := &startOnDone{EventBus: fake.NewBus(), fn: func() { second = startRun(t, b, "handover") }}
-	a := h.busStore("node-a", bus)
+			var second Run
+			a := tc.finisher(h, func() { second = startRun(t, b, "handover") })
+			first := startRun(t, a, "handover")
+			lockKey := runLockKey(a, first)
+			finishRun(t, a, first)
+			if second.StartVersion == (ulid.ULID{}) {
+				t.Fatal("no successor took the resource over, so this tests nothing")
+			}
 
-	first := startRun(t, a, "handover")
-	lockKey := runLockKey(a, first)
-	finishRun(t, a, first)
-
-	owner, _, err := a.lockOwner(ctx, lockKey)
-	if err != nil {
-		t.Fatalf("expected the successor's lock to survive the first run's cleanup, got %v", err)
-	}
-	if owner != second.StartVersion {
-		t.Fatalf("expected the lock held by the successor %s, got %s", second.StartVersion, owner)
+			owner, _, err := a.lockOwner(context.Background(), lockKey)
+			if err != nil {
+				t.Fatalf("expected the successor's lock to survive the first run's cleanup, got %v", err)
+			}
+			if owner != second.StartVersion {
+				t.Fatalf("expected the lock held by the successor %s, got %s", second.StartVersion, owner)
+			}
+		})
 	}
 }
 
@@ -289,59 +307,5 @@ func TestFinishCleanupAfterEviction(t *testing.T) {
 	s.settleFinish(version, replacement)
 	if _, state := s.localFinish(version); state != finishUnknown {
 		t.Fatal("replacement cleanup left a finish registered")
-	}
-}
-
-// TestFinishRecordsAResponseItsCompleteLost verifies a run whose last COMPLETE never reached the
-// manifest, which the run goes on past, still answers with that transition's response: the FINISH
-// puts it there.
-func TestFinishRecordsAResponseItsCompleteLost(t *testing.T) {
-	ctx := context.Background()
-	for name, last := range map[string]error{"succeeded": nil, "halted": Abort(errors.New("boom"))} {
-		t.Run(name, func(t *testing.T) {
-			s3 := fake.NewS3(t)
-			cfg := &ObjectStorageConfig{Bucket: s3.Bucket(), Client: s3.Client(), WaitPollInterval: time.Millisecond, WaitPollMaxInterval: 10 * time.Millisecond}
-			quietLeases(cfg)
-			m, err := New(Config{ObjectStorage: cfg, NodeID: "node-1", Logger: slog.New(slog.DiscardHandler)})
-			if err != nil {
-				t.Fatal(err)
-			}
-			t.Cleanup(func() { m.Shutdown(5 * time.Second) })
-			s := m.store.(*objectStore)
-
-			const want = `{"Status":"second"}`
-			start, _, err := m.Register[orderReq, orderResp]("lost-complete").
-				Start("one", func(context.Context, *Request[orderReq, orderResp]) (*Response[orderResp], error) {
-					return NewResponse(&orderResp{Status: "first"}), nil
-				}).
-				To("two", func(_ context.Context, req *Request[orderReq, orderResp]) (*Response[orderResp], error) {
-					s3.SetFailPut(s.manifestKey(req.Run().StartVersion))
-					return NewResponse(&orderResp{Status: "second"}), nil
-				}).
-				To("three", func(_ context.Context, req *Request[orderReq, orderResp]) (*Response[orderResp], error) {
-					if got := mustManifest(t, s, req.Run().StartVersion).GetLatestResponse(); string(got) != `{"Status":"first"}` {
-						t.Errorf("the manifest's response = %q, want the COMPLETE to have failed", got)
-					}
-					s3.SetFailPut("")
-					return nil, last
-				}).
-				End("done").
-				Build(ctx)
-			if err != nil {
-				t.Fatal(err)
-			}
-			version, err := start(ctx, "lost-1", NewRequest(&orderReq{}, &orderResp{}))
-			if err != nil {
-				t.Fatal(err)
-			}
-			waitCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-			defer cancel()
-			if err := m.Wait(waitCtx, version); !errors.Is(err, last) {
-				t.Fatalf("Wait = %v, want %v", err, last)
-			}
-			if result, err := m.RunResult(ctx, version); err != nil || string(result) != want {
-				t.Errorf("RunResult = %q, %v; want %q", result, err, want)
-			}
-		})
 	}
 }

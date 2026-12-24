@@ -37,6 +37,10 @@ type Request[R, W any] struct {
 
 	// signals delivers the run's signals; nil for a run whose FSM accepts none.
 	signals *mailbox
+
+	// stops ends when the run is stopped short of an outcome, by a shutdown or a lost lease, and not
+	// on an operator's cancel, which is all a transition's own context can say once it has come.
+	stops context.Context
 }
 
 func (r *Request[_, _]) Any() any {
@@ -126,6 +130,16 @@ func (r *Request[_, _]) mailbox() *mailbox { return r.signals }
 
 func (r *Request[_, _]) withMailbox(mb *mailbox) { r.signals = mb }
 
+// runContext ends when the run is stopped. A request that no run loop drives has none that does.
+func (r *Request[_, _]) runContext() context.Context {
+	if r.stops == nil {
+		return context.Background()
+	}
+	return r.stops
+}
+
+func (r *Request[_, _]) withRunContext(runCtx context.Context) { r.stops = runCtx }
+
 // NewRequest creates a new request to be used for starting a FSM.
 func NewRequest[R, W any](msg *R, w *W) *Request[R, W] {
 	return &Request[R, W]{
@@ -152,6 +166,10 @@ type AnyRequest interface {
 	mailbox() *mailbox
 
 	withMailbox(*mailbox)
+
+	runContext() context.Context
+
+	withRunContext(context.Context)
 }
 
 // MockRequest takes an fsm request and customizes it with logger and run
@@ -287,6 +305,14 @@ type Run struct {
 	// unstarted is set on a run a settle finishes without executing it, so its FINISH is refused
 	// once the run has started.
 	unstarted bool
+
+	// pending is set on a run whose event may take several Appends to record, and is shared by them.
+	// Its caller reports what fails, so the backend does not.
+	pending *pendingAppend
+
+	// ends is how many ends of transitions, iterations included, were recorded when this dispatch was
+	// made. It goes on from there, so it is stale once there are more (boltStore.SetRunning).
+	ends int
 }
 
 // stacks reports whether the run's key carries its version, so it shares its resource with the
@@ -477,7 +503,7 @@ func (f *fsm) key() fsmKey {
 // resume drives every resumable run of f through resumeOne. Which runs are resumable is
 // backend-defined: a lease-coordinated backend hands out only runs this node claimed. Every
 // run is dispatched even when another fails — the claims are already this node's, and an
-// undispatched claimed run would stay heartbeat-extended but never execute.
+// undispatched claimed run would stay this live node's but never execute.
 func (m *Manager) resume(ctx context.Context, f *fsm) error {
 	resources, errs := m.resumable(ctx, f)
 	for _, resource := range resources {
@@ -529,6 +555,7 @@ func (m *Manager) resumeOne[R, W any](f *fsm) func(ctx context.Context, resource
 			Exclusive:    startOpt.exclusive,
 			Parent:       startOpt.parent,
 			fsmErr:       resource.fsmError,
+			ends:         len(resource.completedTransitions),
 		}
 
 		var req R
@@ -594,7 +621,7 @@ func (m *Manager) remaining[R, W any](ctx context.Context, f *fsm, resource *act
 // and records the transition complete.
 func (m *Manager) missing[R, W any](f *fsm, name string) *transition {
 	return newTransition(name, noOp, TransitionConfig[R, W]{
-		interceptors: []TransitionInterceptorFunc{canceller(m.store, f.wCodec)},
+		interceptors: []TransitionInterceptorFunc{canceller(m.store, m.instruments, f.wCodec)},
 	})
 }
 
@@ -637,7 +664,8 @@ func WithRunAfter(version ulid.ULID) StartOptionsFn {
 }
 
 // WithQueue will attempt to run the FSM if there is capacity in the queue, otherwise it will queue
-// the FSM to be run until capacity is available.
+// the FSM to be run until capacity is available. A run that also has WithDelayedStart or WithRunAfter
+// neither waits for the queue's capacity nor counts against it.
 func WithQueue(queue string) StartOptionsFn {
 	return func(opts *startOptions) {
 		opts.queue = queue
@@ -908,6 +936,7 @@ func run(ctx context.Context, request AnyRequest, m *Manager, r runner, ri *runI
 		// What stops the run and what halts its transitions are different events: runCtx ends on
 		// a shutdown or a lost lease, ctx additionally on an operator's cancel.
 		runCtx, stop := context.WithCancelCause(ctx)
+		request.withRunContext(runCtx)
 		ctx, cancel := context.WithCancelCause(runCtx)
 
 		mb := newMailbox(ri.signals, ri.consumedSignals, logger)
@@ -947,9 +976,8 @@ func run(ctx context.Context, request AnyRequest, m *Manager, r runner, ri *runI
 		finalizerCtx, release := finalizerContext(ctx, runCtx)
 		defer release()
 
-		iter := ri.transitions.Iterator()
-		for !iter.Done() {
-			_, t := iter.Next()
+		for i := range ri.transitions.Len() {
+			t := ri.transitions.Get(i)
 			if !t.finishes && request.Run().fsmErr.Err != nil {
 				// A halted run goes straight to its finisher.
 				continue
@@ -958,7 +986,8 @@ func run(ctx context.Context, request AnyRequest, m *Manager, r runner, ri *runI
 			if t.finishes {
 				transitionCtx = finalizerCtx
 			}
-			if !iterate(runCtx, transitionCtx, request, t, int(ri.iterations[t.name])) {
+			last := i+1 < ri.transitions.Len() && ri.transitions.Get(i+1).finishes
+			if !iterate(runCtx, transitionCtx, request, t, int(ri.iterations[t.name]), last) {
 				return
 			}
 		}
@@ -1007,6 +1036,9 @@ func (m *Manager) beginRun(ctx context.Context, request AnyRequest) error {
 	switch err := m.store.SetRunning(ctx, run); {
 	case errors.Is(err, ErrLeaseLost), errors.Is(err, errRunSettled):
 		return err
+	case errors.Is(err, errDispatchStale):
+		m.logger.WarnContext(ctx, "run went on since this dispatch was made, leaving it to a later resume", runAttr(run))
+		return err
 	case errors.Is(err, errRunUnverified):
 		m.logger.ErrorContext(ctx, "refusing a run that could not be verified as active", "error", err, runAttr(run))
 		return err
@@ -1017,10 +1049,10 @@ func (m *Manager) beginRun(ctx context.Context, request AnyRequest) error {
 }
 
 // iterate runs a transition's iterations from first until the run moves on, and reports whether
-// it does: false when the run stopped.
-func iterate(runCtx, ctx context.Context, req AnyRequest, t *transition, first int) bool {
+// it does: false when the run stopped. last says that only the finisher comes after t.
+func iterate(runCtx, ctx context.Context, req AnyRequest, t *transition, first int, last bool) bool {
 	for iteration := first; ; iteration++ {
-		switch execute(runCtx, ctx, req, t, iteration) {
+		switch execute(runCtx, ctx, req, t, iteration, last) {
 		case stepStop:
 			return false
 		case stepNext:
@@ -1032,7 +1064,7 @@ func iterate(runCtx, ctx context.Context, req AnyRequest, t *transition, first i
 // execute runs one iteration of a transition (the only one unless it repeats) under ctx and
 // reports what the run does next; a halt it records on req. runCtx ends when the run is stopped
 // short of an outcome.
-func execute(runCtx, ctx context.Context, req AnyRequest, t *transition, iteration int) step {
+func execute(runCtx, ctx context.Context, req AnyRequest, t *transition, iteration int, last bool) step {
 	req.withTransition(t, ulid.Make(), iteration)
 	logger := req.Log()
 
@@ -1055,7 +1087,11 @@ func execute(runCtx, ctx context.Context, req AnyRequest, t *transition, iterati
 		return stepStop
 	}
 
-	if cancel, canceled := errors.AsType[*CancelError](context.Cause(ctx)); canceled && succeeded(err) {
+	// Once its last transition is recorded, a run leaves nothing to cancel. A resume would find that in the
+	// record and finish the run, and so does this execution, though the cancel reached the transition's
+	// handler: one that did not stop it is too late. One that did is in err.
+	over := last && succeeded(err) && !(err == nil && t.repeats)
+	if cancel, canceled := errors.AsType[*CancelError](context.Cause(ctx)); canceled && succeeded(err) && !over {
 		// The handler finished its work after the cancel landed. The cancel is still the run's
 		// outcome: Cancel has already answered its caller.
 		err = halt(cancel)
@@ -1070,6 +1106,9 @@ func execute(runCtx, ctx context.Context, req AnyRequest, t *transition, iterati
 	case errors.Is(err, errRunSettled):
 		// Another FINISH is the run's outcome, and its writer observed it and cleaned up.
 		logger.InfoContext(ctx, "run already finished, halting")
+		return stepStop
+	case errors.Is(err, errGivenUp):
+		// Whoever resumes the run executes this transition again.
 		return stepStop
 	case errors.Is(err, errRepeatDone):
 		return stepNext
@@ -1100,7 +1139,7 @@ type step int
 const (
 	stepNext  step = iota // on to the next transition
 	stepAgain             // the transition's next iteration
-	stepStop              // stop without an outcome: a shutdown or a lost lease
+	stepStop              // stop without an outcome: a shutdown, a lost lease or a run given up
 )
 
 // stopped reports whether the run was ended short of an outcome by a shutdown or a lost lease.

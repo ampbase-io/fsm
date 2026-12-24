@@ -215,7 +215,7 @@ func testFailedCleanupSteps(t *testing.T, childStep string) {
 	t.Cleanup(func() { s.Close() })
 
 	run := startQueuedChild(t, s, "cleanup-all", "q", ulid.Make())
-	claimed, won := s.claimEntry(ctx, deployKey, scanOne(t, s))
+	claimed, won := s.claimEntry(ctx, deployKey, scanOne(t, s), verdicts{})
 	if !won {
 		t.Fatal("the queued run was not claimed")
 	}

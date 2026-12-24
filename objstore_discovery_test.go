@@ -108,7 +108,10 @@ func queries(s *objectStore, live Run) []query {
 			return versions, err
 		}},
 		{name: "Runs", lists: []string{locksOf, entries}, gets: both, call: func(ctx context.Context) ([]ulid.ULID, error) {
-			return s.Runs(ctx, live.TypeName, live.ID)
+			return s.Runs(ctx, live.TypeName, live.ID, 0)
+		}},
+		{name: "Runs newest", lists: []string{locksOf, entries + " max-keys=2"}, gets: both, call: func(ctx context.Context) ([]ulid.ULID, error) {
+			return s.Runs(ctx, live.TypeName, live.ID, 2)
 		}},
 		{name: "LatestRun", lists: []string{entries + " max-keys=1"}, call: func(ctx context.Context) ([]ulid.ULID, error) {
 			version, err := s.LatestRun(ctx, live.TypeName, live.ID)
@@ -127,8 +130,8 @@ func queries(s *objectStore, live Run) []query {
 	}
 }
 
-// TestFinishedRunHasItsEntry: the entry and the event are both stored before the write that makes
-// the run finished, and when either is refused that write is not sent and the run stays live.
+// TestFinishedRunHasItsEntry: the event, the entry and the archive marker are all stored before the
+// write that makes the run finished, and when one is refused that write is not sent and the run stays live.
 func TestFinishedRunHasItsEntry(t *testing.T) {
 	t.Parallel()
 
@@ -152,7 +155,7 @@ func TestFinishedRunHasItsEntry(t *testing.T) {
 		}
 	})
 
-	for _, refused := range []string{"entry", "event"} {
+	for _, refused := range []string{"entry", "event", "marker"} {
 		t.Run(refused+" refused", func(t *testing.T) {
 			t.Parallel()
 			h := newLeaseHarness(t)
@@ -161,8 +164,11 @@ func TestFinishedRunHasItsEntry(t *testing.T) {
 			sent := len(wire.requests())
 
 			match := "PUT " + s.runEntryPrefix(run.TypeName, run.ID)
-			if refused == "event" {
+			switch refused {
+			case "event":
 				match = "PUT " + s.eventPrefix(run.ID, run.Action, run.StartVersion)
+			case "marker":
+				match = "PUT " + s.archiveDuePrefix()
 			}
 			wire.refuse(match)
 			if err := appendFinished(s, run); !errors.Is(err, ErrLeaseLost) {
@@ -243,7 +249,7 @@ func TestEntriesListNewestFirst(t *testing.T) {
 	if got, want := wire.since(sent), []string{"LIST " + prefix + " max-keys=1"}; !slices.Equal(got, want) {
 		t.Errorf("LatestRun sent %q, want %q", got, want)
 	}
-	if runs, err := s.Runs(ctx, "orderReq", "id/with slash"); err != nil || !slices.Equal(runs, versions) {
+	if runs, err := s.Runs(ctx, "orderReq", "id/with slash", 0); err != nil || !slices.Equal(runs, versions) {
 		t.Errorf("Runs = %v, %v; want %v", runs, err, versions)
 	}
 	if latest, err := s.LatestRun(ctx, "orderReq", "id"); err != nil || latest != (ulid.ULID{}) {
@@ -315,7 +321,7 @@ func TestFailedStartIsNotARun(t *testing.T) {
 // second is in the answer, whichever records the query meets.
 func TestRunFinishingBetweenListings(t *testing.T) {
 	t.Parallel()
-	for _, name := range []string{"Runs", "Children"} {
+	for _, name := range []string{"Runs", "Runs newest", "Children"} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			h := newLeaseHarness(t)
@@ -421,15 +427,17 @@ func TestFinishedChildMovesToItsEntry(t *testing.T) {
 
 		ageRun(t, s, run.StartVersion, pastRetention)
 		s.runArchive(ctx)
-		mustManifest(t, s, run.StartVersion) // the pass left the run, which alone names its parent
+		if isArchived(t, s, run.StartVersion) {
+			t.Fatal("the run was archived without a completion entry")
+		}
 		if objectGone(t, s, link) {
 			t.Fatal("the pass deleted the link without an entry to replace it")
 		}
 
 		wire.allow()
 		s.runArchive(ctx)
-		if !objectGone(t, s, s.manifestKey(run.StartVersion)) || !objectGone(t, s, link) {
-			t.Error("the pass did not reap the run and its link")
+		if !isArchived(t, s, run.StartVersion) || !objectGone(t, s, link) {
+			t.Error("the pass did not archive the run and delete its link")
 		}
 		isChild(t, s, run)
 	})
@@ -449,8 +457,8 @@ func TestArchivedParentKeepsItsChildren(t *testing.T) {
 	finishRun(t, s, parent)
 	ageRun(t, s, parent.StartVersion, pastRetention)
 	s.runArchive(ctx)
-	if !objectGone(t, s, s.manifestKey(parent.StartVersion)) {
-		t.Fatal("the parent was not reaped, so this tests nothing")
+	if !isArchived(t, s, parent.StartVersion) {
+		t.Fatal("the parent was not archived, so this tests nothing")
 	}
 
 	want := []ulid.ULID{finished.StartVersion, running.StartVersion}
@@ -537,7 +545,8 @@ func TestQueriesReturnEveryStorageError(t *testing.T) {
 		if q.name == "LatestRun" {
 			return faults
 		}
-		key := validKeyIn(t, names, runs, strings.TrimPrefix(list, "LIST "))
+		prefix, _, _ := strings.Cut(strings.TrimPrefix(list, "LIST "), " ")
+		key := validKeyIn(t, names, runs, prefix)
 		return append(faults,
 			answer("more and not where", http.StatusOK, truncated(key, "")),
 			repeated("more where it was read", truncated(key, "again")),
@@ -701,7 +710,7 @@ var oddNames = []string{"", ".", "..", "/", "a/", "%2F", "#", "é"}
 func TestEveryNameRoundTrips(t *testing.T) {
 	t.Parallel()
 	h := newLeaseHarness(t)
-	s := h.store("node-a", 10*time.Second)
+	s := h.store("node-a", time.Minute)
 
 	// All of them are in one bucket and finished before any is asked for, so a resource that took
 	// another's run would show.
@@ -778,7 +787,7 @@ func TestQueriesRefuseRecordsThatContradict(t *testing.T) {
 	names := newLeaseHarness(t).store("names", 10*time.Second)
 	live := runs.live
 	badVersion := strings.Repeat("!", 26)
-	lockReaders := []string{"ActiveRuns", "Active", "ListActive", "Runs"}
+	lockReaders := []string{"ActiveRuns", "Active", "ListActive", "Runs", "Runs newest"}
 
 	for _, tc := range []struct {
 		name  string
@@ -790,9 +799,9 @@ func TestQueriesRefuseRecordsThatContradict(t *testing.T) {
 		{"a lock on another action", names.lockResourcePrefix(live.TypeName, live.ID) + "other", live.StartVersion.String(), lockReaders},
 		{"a link that is no version", names.childPrefix(live.Parent) + badVersion, "", []string{"Children", "ActiveChildren"}},
 		{"a completion entry that is no version", names.completionPrefix(live.Parent) + badVersion, "", []string{"Children"}},
-		{"a resource entry that is no version", names.runEntryPrefix(live.TypeName, live.ID) + badVersion + "/deploy", "", []string{"Runs", "LatestRun"}},
-		{"a resource entry with a segment too many", names.runEntryKey(live.TypeName, live.ID, "deploy", ulid.Make()) + "/x", "", []string{"Runs", "LatestRun"}},
-		{"a resource entry with no action segment", names.runEntryPrefix(live.TypeName, live.ID) + strings.Repeat("0", 26), "", []string{"Runs", "LatestRun"}},
+		{"a resource entry that is no version", names.runEntryPrefix(live.TypeName, live.ID) + badVersion + "/deploy", "", []string{"Runs", "Runs newest", "LatestRun"}},
+		{"a resource entry with a segment too many", names.runEntryKey(live.TypeName, live.ID, "deploy", ulid.Make()) + "/x", "", []string{"Runs", "Runs newest", "LatestRun"}},
+		{"a resource entry with no action segment", names.runEntryPrefix(live.TypeName, live.ID) + strings.Repeat("0", 26), "", []string{"Runs", "Runs newest", "LatestRun"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -1042,8 +1051,8 @@ func TestStartAndFinishRequests(t *testing.T) {
 		parent        ulid.ULID
 		start, finish requests
 	}{
-		{name: "a run", start: requests{puts: 3}, finish: requests{puts: 4, gets: 2, deletes: 1}},
-		{name: "a child", parent: ulid.Make(), start: requests{puts: 4}, finish: requests{puts: 5, gets: 2, deletes: 2}},
+		{name: "a run", start: requests{puts: 3}, finish: requests{puts: 5, gets: 2, deletes: 1}},
+		{name: "a child", parent: ulid.Make(), start: requests{puts: 4}, finish: requests{puts: 6, gets: 2, deletes: 2}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()

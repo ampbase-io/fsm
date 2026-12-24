@@ -115,7 +115,11 @@ func TestStaleOwnerFreesNoOtherLock(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := s.putIfMatch(ctx, s.lockKey(run), []byte(old.String()), etag); err != nil {
+	body, err := lockBody(Run{StartVersion: old})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.putIfMatch(ctx, s.lockKey(run), body, etag); err != nil {
 		t.Fatal(err)
 	}
 
@@ -187,33 +191,41 @@ func TestStartAdoptsNoOtherRun(t *testing.T) {
 	}
 }
 
-// TestContradictoryLockRunsNoOtherFSM: the same through a Manager. The FSM a contradictory lock is
-// filed under never executes the run it names.
+// TestContradictoryLockRunsNoOtherFSM: the same through a Manager, to the execution. The FSM of the
+// type a contradictory lock is filed under never runs the run it names. That type's locks are scanned
+// first, so its FSM would have the run before the run's own could.
 func TestContradictoryLockRunsNoOtherFSM(t *testing.T) {
 	h := newLeaseHarness(t)
 	s := h.store("submitter", 10*time.Second)
 	run := startQueuedRun(t, s, "good-1", "")
 	wrong := run
-	wrong.Action = "aaa-delete"
+	wrong.TypeName = "gadgetReq"
+	if wrong.TypeName >= run.TypeName {
+		t.Fatalf("type %s is not scanned before %s", wrong.TypeName, run.TypeName)
+	}
 	putLock(t, s, s.lockKey(wrong), run.StartVersion)
 
 	m := h.manager("worker", claimsFast)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	ran := make(chan string, 8)
-	for _, action := range []string{wrong.Action, run.Action} {
-		if _, _, err := m.Register[orderReq, orderResp](action).Start("created", func(context.Context, *Request[orderReq, orderResp]) (*Response[orderResp], error) {
-			ran <- action
-			return nil, nil
-		}).End("done").Build(ctx); err != nil {
-			t.Fatal(err)
-		}
+	if _, _, err := m.Register[gadgetReq, gadgetResp](run.Action).Start("created", func(context.Context, *Request[gadgetReq, gadgetResp]) (*Response[gadgetResp], error) {
+		ran <- wrong.TypeName
+		return nil, nil
+	}).End("done").Build(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := m.Register[orderReq, orderResp](run.Action).Start("created", func(context.Context, *Request[orderReq, orderResp]) (*Response[orderResp], error) {
+		ran <- run.TypeName
+		return nil, nil
+	}).End("done").Build(ctx); err != nil {
+		t.Fatal(err)
 	}
 	if err := m.Wait(ctx, run.StartVersion); err != nil {
 		t.Fatalf("Wait: %v", err)
 	}
-	if got := <-ran; got != run.Action || len(ran) != 0 {
-		t.Errorf("the FSM of action %q ran the run, and %d more; want only that of %q", got, len(ran), run.Action)
+	if got := <-ran; got != run.TypeName || len(ran) != 0 {
+		t.Errorf("the FSM of type %q ran the run, and %d more; want only that of %q", got, len(ran), run.TypeName)
 	}
 }
 
@@ -222,7 +234,10 @@ func TestContradictoryLockRunsNoOtherFSM(t *testing.T) {
 func TestClaimScanPassesAnUnusableLock(t *testing.T) {
 	t.Parallel()
 	bad := Run{ID: "bad-1", Action: "deploy", TypeName: "orderReq", StartVersion: ulid.Make()}
-	version := []byte(bad.StartVersion.String())
+	version, err := lockBody(bad)
+	if err != nil {
+		t.Fatal(err)
+	}
 	for _, tc := range []struct {
 		name           string
 		lock, manifest []byte
@@ -358,7 +373,7 @@ func TestStartChecksEveryKeyOfTheRun(t *testing.T) {
 			}
 			ageRun(t, s, run.StartVersion, pastRetention)
 			s.runArchive(context.Background())
-			if !objectGone(t, s, s.manifestKey(run.StartVersion)) {
+			if !isArchived(t, s, run.StartVersion) {
 				t.Error("the finished run was not archived")
 			}
 		})
@@ -368,6 +383,7 @@ func TestStartChecksEveryKeyOfTheRun(t *testing.T) {
 var (
 	versionInKey = regexp.MustCompile(`[0-9A-HJKMNP-TV-Z]{26}`)
 	dateInKey    = regexp.MustCompile(`\d{4}-\d{2}-\d{2}`)
+	stampInKey   = regexp.MustCompile(`/\d{10}/`)
 )
 
 // TestRunKeysAreEveryKeyWritten holds the list START checks to what a run writes over its life: a
@@ -377,12 +393,13 @@ func TestRunKeysAreEveryKeyWritten(t *testing.T) {
 	s, wire, _ := newLeaseHarness(t).countedStore("node-a")
 	ctx := context.Background()
 	shape := func(key string) string {
+		key = stampInKey.ReplaceAllString(key, "/<stamp>/")
 		return dateInKey.ReplaceAllString(versionInKey.ReplaceAllString(key, "<version>"), "<date>")
 	}
 
 	sent := len(wire.requests())
 	run := startQueuedChild(t, s, "all-1", "jobs", ulid.Make())
-	claimed, won := s.claimEntry(ctx, deployKey, scanOne(t, s))
+	claimed, won := s.claimEntry(ctx, deployKey, scanOne(t, s), verdicts{})
 	if !won {
 		t.Fatal("the run was not claimed")
 	}

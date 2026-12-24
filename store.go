@@ -905,6 +905,9 @@ var errRunSettled = errors.New("run settled before it started")
 // finished one; it is a different one because the run has not been found settled.
 var errRunUnverified = errors.New("run not verified as active")
 
+// errDispatchStale refuses a dispatch made before the run got to where it is.
+var errDispatchStale = errors.New("run went on since it was dispatched")
+
 // SetRunning claims the run for execution, refusing one already settled. It and takePending are
 // the two sides of the arbiter for a cancel racing a dispatch: memdb serializes writers, so the
 // check and the write cannot straddle the settle, and exactly one of them finds the run still to
@@ -933,6 +936,14 @@ func (s *boltStore) SetRunning(ctx context.Context, run Run) error {
 		return fmt.Errorf("%w: %w", errRunUnverified, err)
 	case !active:
 		return errRunSettled
+	}
+	// Another dispatch may have executed part of the run while this one waited, and given it up. No other
+	// does from here on: this one is registered.
+	switch ends, err := s.endsRecorded(ctx, run); {
+	case err != nil:
+		return fmt.Errorf("%w: %w", errRunUnverified, err)
+	case ends != run.ends:
+		return errDispatchStale
 	}
 
 	if err := txn.Insert(fsmTable, runSnapshot{Run: run, State: fsmv1.RunState_RUN_STATE_RUNNING}); err != nil {
@@ -1046,7 +1057,7 @@ type startRecord struct {
 	Unowned bool
 }
 
-// delayMillis is the persisted form of DelayUntil: Unix milliseconds, matching lease_expiry, so a
+// delayMillis is the persisted form of DelayUntil: Unix milliseconds, so a
 // delayed run's dispatch is deterministic within the second it was scheduled for. Zero stays zero.
 func delayMillis(until time.Time) int64 {
 	if until.IsZero() {
@@ -1119,13 +1130,28 @@ func (s *boltStore) record(ctx context.Context, run Run, event *fsmv1.StateEvent
 		activeB := tx.Bucket(activeBucket)
 		eventB := tx.Bucket(eventsBucket)
 
+		// EVENT Bucket
+		// <resource_id>#<action>#<run_version>#<event_version>
+		keyOf := func(version ulid.ULID) []byte {
+			return bytes.Join([][]byte{eventIdentifier, event.GetRunVersion(), []byte(version.String())}, keySeparator)
+		}
+
+		// A commit that failed may stand all the same: bbolt writes the page that makes it current
+		// before it syncs it. An event appended again is recorded if the version of the last attempt
+		// is there, and with it all that attempt wrote.
+		if p := run.pending; p != nil && p.version != (ulid.ULID{}) && eventB.Get(keyOf(p.version)) != nil {
+			eventVersion = p.version
+			return nil
+		}
+
 		// Minted inside the transaction, so a run's event keys sort in the order
 		// bolt commits them: a version minted before another writer's commit would
 		// sort before an event committed ahead of it.
 		eventVersion = s.versions.mint()
-		// EVENT Bucket
-		// <resource_id>#<action>#<run_version>#<event_version>
-		eventKey := bytes.Join([][]byte{eventIdentifier, event.GetRunVersion(), []byte(eventVersion.String())}, keySeparator)
+		if p := run.pending; p != nil {
+			p.version = eventVersion
+		}
+		eventKey := keyOf(eventVersion)
 
 		switch event.GetType() {
 		case fsmv1.EventType_EVENT_TYPE_START:
@@ -1271,7 +1297,7 @@ func (s *boltStore) record(ctx context.Context, run Run, event *fsmv1.StateEvent
 		}
 	})
 	if err != nil {
-		s.logger.ErrorContext(ctx, "failed to append event", "error", err)
+		s.logger.Log(ctx, appendFailureLevel(run), "failed to append event", "error", err)
 		return ulid.ULID{}, err
 	}
 	if stale {
@@ -1284,6 +1310,23 @@ func (s *boltStore) record(ctx context.Context, run Run, event *fsmv1.StateEvent
 	txn.Commit()
 
 	return eventVersion, nil
+}
+
+// recorded looks for the event of the last attempt. What a mid-run event writes is all in its own
+// transaction, so an event that is there needs nothing more done.
+func (s *boltStore) recorded(_ context.Context, run Run, event *fsmv1.StateEvent) (bool, error) {
+	if run.pending.version == (ulid.ULID{}) {
+		return false, nil
+	}
+	key := bytes.Join([][]byte{
+		[]byte(event.GetId()), []byte(event.GetAction()), []byte(run.StartVersion.String()), []byte(run.pending.version.String()),
+	}, keySeparator)
+	found := false
+	err := s.db.View(func(tx *bbolt.Tx) error {
+		found = tx.Bucket(eventsBucket).Get(key) != nil
+		return nil
+	})
+	return found, err
 }
 
 // dropIncompleteRow removes the row a stale dispatch left for a run that is no longer the active
@@ -1303,6 +1346,22 @@ func dropIncompleteRow(txn *memdb.Txn, run Run) error {
 	}
 	txn.Commit()
 	return nil
+}
+
+// endsRecorded counts the ends of transitions in the run's record, as Active folds them.
+func (s *boltStore) endsRecorded(ctx context.Context, run Run) (ends int, err error) {
+	version := []byte(run.StartVersion.String())
+	err = s.db.View(func(tx *bbolt.Tx) error {
+		folded := s.foldEvents(ctx, tx.Bucket(eventsBucket), &fsmv1.ActiveEvent{
+			ResourceId:   run.ID,
+			Action:       run.Action,
+			StartVersion: version,
+			StartEvent:   eventPrefix(run.ID, run.Action, version),
+		})
+		ends = len(folded.completedTransitions)
+		return nil
+	})
+	return ends, err
 }
 
 // History answers from the run's ARCHIVE entry until the archive loop has moved the run, and from
@@ -1417,30 +1476,24 @@ func responseFromHistory(he *fsmv1.HistoryEvent, err error) ([]byte, error) {
 
 // Runs returns the versions of runs recorded for the resource by scanning the events bucket,
 // oldest first. Events for archived runs have been deleted, so only unarchived runs appear;
-// resourceType is unused because BoltDB event keys are already scoped by resource id.
-func (s *boltStore) Runs(ctx context.Context, resourceType, resourceID string) ([]ulid.ULID, error) {
+// resourceType is unused because BoltDB event keys do not carry it. Keys sort by action before
+// version, so newest limits the answer and not the scan.
+func (s *boltStore) Runs(ctx context.Context, resourceType, resourceID string, newest int) ([]ulid.ULID, error) {
 	// EVENT bucket keys: <resource_id>#<action>#<run_version>#<event_version>
 	prefix := bytes.Join([][]byte{[]byte(resourceID), emptyPrefix}, keySeparator)
 
-	seen := map[ulid.ULID]struct{}{}
 	runs := []ulid.ULID{}
 	err := s.db.View(func(tx *bbolt.Tx) error {
 		cursor := tx.Bucket(eventsBucket).Cursor()
-		for k, _ := cursor.Seek(prefix); k != nil && bytes.HasPrefix(k, prefix); k, _ = cursor.Next() {
-			parts := bytes.Split(k, keySeparator)
-			if len(parts) < 4 {
+		for k, v := cursor.Seek(prefix); k != nil && bytes.HasPrefix(k, prefix); k, v = cursor.Next() {
+			version, id, err := eventRun(k, v)
+			if err != nil {
+				return err
+			}
+			// A run's events are together, so this drops all but a few repeats.
+			if id != resourceID || (len(runs) > 0 && runs[len(runs)-1] == version) {
 				continue
 			}
-
-			var version ulid.ULID
-			if err := version.UnmarshalText(parts[len(parts)-2]); err != nil {
-				s.logger.ErrorContext(ctx, "failed to parse run version from event key", "error", err, "key", string(k))
-				continue
-			}
-			if _, ok := seen[version]; ok {
-				continue
-			}
-			seen[version] = struct{}{}
 			runs = append(runs, version)
 		}
 		return nil
@@ -1448,18 +1501,45 @@ func (s *boltStore) Runs(ctx context.Context, resourceType, resourceID string) (
 	if err != nil {
 		return nil, err
 	}
+	return newestVersions(runs, newest), nil
+}
 
-	slices.SortFunc(runs, func(a, b ulid.ULID) int { return a.Compare(b) })
-	return runs, nil
+// eventRun is the run an EVENT entry belongs to and the resource id it is of, by the rule runEvents
+// goes by: the key is the run's prefix and one event version (isEventUnder). An id or an action may
+// hold the separator, so a key with more of them than its form has does not say where the id ends.
+// The event does, and only as long as its own id and action make that prefix.
+func eventRun(k, v []byte) (ulid.ULID, string, error) {
+	parts := bytes.Split(k, keySeparator)
+	if len(parts) < 4 {
+		return ulid.ULID{}, "", fmt.Errorf("malformed event key %q", k)
+	}
+	recorded := parts[len(parts)-2]
+	version, err := ulid.ParseStrict(string(recorded))
+	if err != nil {
+		return ulid.ULID{}, "", fmt.Errorf("malformed event key %q: %w", k, err)
+	}
+
+	id, action := string(parts[0]), string(parts[1])
+	if len(parts) > 4 {
+		var event fsmv1.StateEvent
+		if err := proto.Unmarshal(v, &event); err != nil {
+			return ulid.ULID{}, "", fmt.Errorf("unmarshal event %q: %w", k, err)
+		}
+		id, action = event.GetId(), event.GetAction()
+	}
+	if !isEventUnder(eventPrefix(id, action, recorded), k) {
+		return ulid.ULID{}, "", fmt.Errorf("event key %q is not one of id %q and action %q", k, id, action)
+	}
+	return version, id, nil
 }
 
 // LatestRun is the last of Runs, so of the runs whose events are not yet archived.
 func (s *boltStore) LatestRun(ctx context.Context, resourceType, resourceID string) (ulid.ULID, error) {
-	runs, err := s.Runs(ctx, resourceType, resourceID)
+	runs, err := s.Runs(ctx, resourceType, resourceID, 1)
 	if err != nil || len(runs) == 0 {
 		return ulid.ULID{}, err
 	}
-	return runs[len(runs)-1], nil
+	return runs[0], nil
 }
 
 func (s *boltStore) Children(ctx context.Context, parent ulid.ULID) ([]ulid.ULID, error) {

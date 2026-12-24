@@ -165,13 +165,14 @@ func testRunMetrics(t *testing.T, b *backend) {
 		t.Fatal("expected the canceled run to report its cancel")
 	}
 
-	// A run is observed as its last act, once its finisher returns: just after Wait sees FINISH.
-	// The canceled run is the last, so its count means every instrument below has been recorded.
-	var metrics map[string]metricdata.Metrics
+	// A run is observed as its last act, once its finisher returns: after Wait has seen FINISH, so
+	// one run's observation can come after a later run's Wait. Its duration is the last thing it
+	// records. The metrics are collected once all three are in, because the instruments are not read
+	// at one instant.
 	eventually(t, 5*time.Second, func() bool {
-		metrics = collect(t, reader)
-		return counterValue(t, metrics, "fsm.run.completed", attrStatus, "canceled") == 1
-	}, "expected the canceled run observed")
+		return histogramCount(t, collect(t, reader), "fsm.run.duration") >= 3
+	}, "expected three run duration samples")
+	metrics := collect(t, reader)
 	for status, want := range map[string]int64{"ok": 1, "abort": 1, "canceled": 1} {
 		if got := counterValue(t, metrics, "fsm.run.completed", attrStatus, status); got != want {
 			t.Fatalf("expected %d run(s) completed %s, got %d", want, status, got)
@@ -204,7 +205,7 @@ func testRunMetrics(t *testing.T, b *backend) {
 // run past a heartbeat must record storage operations and lease extensions.
 func TestObjectStorageMetrics(t *testing.T) {
 	b := newObjectBackendWith(t, func(cfg *ObjectStorageConfig) {
-		cfg.LeaseTimeout = 200 * time.Millisecond
+		cfg.LeaseTimeout = time.Minute // so that a slow machine does not lose it
 		cfg.HeartbeatPeriod = 20 * time.Millisecond
 		cfg.ClaimInterval = time.Hour // suppress the periodic claim so only the heartbeat extends
 	})

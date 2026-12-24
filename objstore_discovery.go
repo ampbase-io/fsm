@@ -12,6 +12,7 @@ import (
 	fsmv1 "github.com/ampbase-io/fsm/gen/fsm/v1"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
+	s3types "github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/oklog/ulid/v2"
 )
 
@@ -67,6 +68,7 @@ func (s *objectStore) runKeys(run Run) []string {
 		s.manifestKey(version),
 		s.runEntryKey(run.TypeName, run.ID, run.Action, version),
 		s.historyKey(historyDate(version), version),
+		s.archiveDueKey(ulid.Time(version.Time()).Unix(), version),
 		s.cancelKey(version),
 		s.signalKey(version, version.String()),
 	}
@@ -90,17 +92,24 @@ func (s *objectStore) checkKeysFit(run Run) error {
 	return fmt.Errorf("%w: the run needs a %d-byte key and storage's limit is %d", ErrIDTooLong, len(longest), maxKeyBytes)
 }
 
+// errEntryUnusable reports a resource entry whose key names no run, or a run another entry already
+// names. The library writes neither, and reading it again finds the same.
+var errEntryUnusable = errors.New("unusable resource entry")
+
 // entryVersion is the run a resource entry's key names. The action after it may be empty, because
 // an FSM may be registered under an empty one: whatever runEntryKey writes has to be readable, or
 // one such run fails every query of its resource for good.
 func entryVersion(key, prefix string) (ulid.ULID, error) {
 	segment, action, ok := strings.Cut(strings.TrimPrefix(key, prefix), "/")
 	if !ok || strings.Contains(action, "/") {
-		return ulid.ULID{}, fmt.Errorf("malformed resource entry %s", key)
+		return ulid.ULID{}, fmt.Errorf("%w: malformed key %s", errEntryUnusable, key)
 	}
-	inverted, err := ulid.ParseStrict(segment)
+	inverted, err := canonicalVersion(segment)
+	if err == nil {
+		_, err = canonicalSegment(action)
+	}
 	if err != nil {
-		return ulid.ULID{}, fmt.Errorf("malformed resource entry %s: %w", key, err)
+		return ulid.ULID{}, fmt.Errorf("%w: malformed key %s: %w", errEntryUnusable, key, err)
 	}
 	return invertVersion(inverted), nil
 }
@@ -165,7 +174,7 @@ func (s *objectStore) readLock(ctx context.Context, lockKey string) (*heldLock, 
 	if err != nil {
 		return nil, err
 	}
-	version, _, err := s.lockOwner(ctx, lockKey)
+	held, _, err := s.readLockRecord(ctx, lockKey)
 	switch {
 	case errors.Is(err, ErrFsmNotFound):
 		return nil, nil
@@ -173,7 +182,8 @@ func (s *objectStore) readLock(ctx context.Context, lockKey string) (*heldLock, 
 		return nil, err
 	}
 
-	manifest, err := s.lockHolder(ctx, lockKey, version)
+	version := held.version
+	manifest, err := s.lockHolder(ctx, lockKey, held)
 	switch {
 	case errors.Is(err, ErrFsmNotFound):
 		return &heldLock{action: action, version: version}, nil
@@ -191,14 +201,16 @@ func (s *objectStore) parseLockKey(lockKey string) (action, version string, err 
 	case 3:
 	case 4:
 		version = segments[3]
-		if _, err := ulid.ParseStrict(version); err != nil {
+		if _, err := canonicalVersion(version); err != nil {
 			return "", "", fmt.Errorf("%w: key %s: %w", errLockMalformed, lockKey, err)
 		}
 	default:
 		return "", "", fmt.Errorf("%w: key %s", errLockMalformed, lockKey)
 	}
-	if action, err = unescapeSegment(segments[2]); err != nil {
-		return "", "", fmt.Errorf("%w: key %s: %w", errLockMalformed, lockKey, err)
+	for _, segment := range segments[:3] {
+		if action, err = canonicalSegment(segment); err != nil {
+			return "", "", fmt.Errorf("%w: key %s: %w", errLockMalformed, lockKey, err)
+		}
 	}
 	return action, version, nil
 }
@@ -283,52 +295,90 @@ func (s *objectStore) Children(ctx context.Context, parent ulid.ULID) ([]ulid.UL
 	return distinctVersions(children), nil
 }
 
-// Runs returns every run of the resource, oldest first: those not finished from their locks, then
-// the finished from their entries, which outlive the manifest and the events.
-func (s *objectStore) Runs(ctx context.Context, resourceType, resourceID string) ([]ulid.ULID, error) {
+// Runs returns the runs of the resource, oldest first: those not finished from their locks, then
+// the finished from their entries, which outlive the manifest and the events. A newest above zero
+// limits both the answer and the entries read for it. The locks are read whatever it is.
+func (s *objectStore) Runs(ctx context.Context, resourceType, resourceID string, newest int) ([]ulid.ULID, error) {
 	locks, err := s.readLocks(ctx, s.lockResourcePrefix(resourceType, resourceID))
 	if err != nil {
 		return nil, err
 	}
-
-	prefix := s.runEntryPrefix(resourceType, resourceID)
-	keys, err := s.listKeys(ctx, prefix)
+	runs, err := s.newestEntries(ctx, resourceType, resourceID, newest)
 	if err != nil {
 		return nil, err
-	}
-
-	runs := make([]ulid.ULID, 0, len(keys)+len(locks))
-	for _, key := range keys {
-		version, err := entryVersion(key, prefix)
-		if err != nil {
-			return nil, err
-		}
-		runs = append(runs, version)
 	}
 	for _, lock := range locks {
 		if lock.manifest != nil {
 			runs = append(runs, lock.version)
 		}
 	}
-	return distinctVersions(runs), nil
+	// A finished run that still has its lock is in both.
+	return newestVersions(runs, newest), nil
 }
 
 // LatestRun is the first resource entry, which is the newest.
 func (s *objectStore) LatestRun(ctx context.Context, resourceType, resourceID string) (ulid.ULID, error) {
-	prefix := s.runEntryPrefix(resourceType, resourceID)
-	// Entries are never deleted, so a page of one has no delete markers to step over.
-	key, err := s.firstKey(ctx, prefix, aws.Int32(1))
-	if err != nil || key == "" {
+	entries, err := s.newestEntries(ctx, resourceType, resourceID, 1)
+	if err != nil || len(entries) == 0 {
 		return ulid.ULID{}, err
 	}
-	return entryVersion(key, prefix)
+	return entries[0], nil
 }
 
-// distinctVersions sorts versions oldest first and drops repeats: a finished run that still has its
-// lock, or a finished child its link, is found twice.
-func distinctVersions(versions []ulid.ULID) []ulid.ULID {
-	slices.SortFunc(versions, ulid.ULID.Compare)
-	return slices.Compact(versions)
+// maxPageKeys is the most keys S3 puts on one page of a listing.
+const maxPageKeys = 1000
+
+// newestEntries is the resource's finished runs, newest first: at least the first so many when newest
+// is above zero, for no more pages than those take, or all of them. Entries are never deleted, so a
+// small page has no delete markers to step over.
+//
+// Which runs are the newest is read off the listing's order, so keys out of order are an error, and so
+// are two entries of one run, which would each take a place in the limit: a wrong answer would look
+// like a right one. Every page read is checked to its end, whatever the limit takes of it.
+func (s *objectStore) newestEntries(ctx context.Context, resourceType, resourceID string, newest int) ([]ulid.ULID, error) {
+	var pageSize *int32
+	if newest > 0 {
+		pageSize = aws.Int32(int32(min(newest, maxPageKeys)))
+	}
+
+	var (
+		prefix = s.runEntryPrefix(resourceType, resourceID)
+
+		entries []ulid.ULID
+
+		last string
+
+		unusable error
+	)
+	err := s.listPages(ctx, prefix, "", pageSize, func(page []s3types.Object) bool {
+		for _, object := range page {
+			key := aws.ToString(object.Key)
+			if key <= last {
+				unusable = fmt.Errorf("list objects with prefix %s: unusable answer: key %q does not sort after %q, the one before it", prefix, key, last)
+				return false
+			}
+			version, err := entryVersion(key, prefix)
+			if err != nil {
+				unusable = err
+				return false
+			}
+			if n := len(entries); n > 0 && version.Compare(entries[n-1]) >= 0 {
+				unusable = fmt.Errorf("%w: %s does not name an older run than %s, the one before it", errEntryUnusable, key, last)
+				return false
+			}
+			last = key
+			entries = append(entries, version)
+		}
+		return newest == 0 || len(entries) < newest
+	})
+	if errors.Is(unusable, errEntryUnusable) {
+		s.instruments.violation(ctx, violationEntry)
+		s.logger.ErrorContext(ctx, "resource entry is unusable, leaving it", "error", unusable)
+	}
+	if err := cmp.Or(err, unusable); err != nil {
+		return nil, err
+	}
+	return entries, nil
 }
 
 // fanOut resolves every item, scanFanout at a time, keeping their order. If any failed it returns

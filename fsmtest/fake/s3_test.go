@@ -117,6 +117,47 @@ func TestDeleteHonoursIfMatch(t *testing.T) {
 	}
 }
 
+// TestContentETagsRepeatWithTheBody covers what ContentETags is for: the bytes an object began with
+// bring its first ETag back, after an overwrite and after a delete, and a condition on it holds again.
+func TestContentETagsRepeatWithTheBody(t *testing.T) {
+	f := NewS3(t)
+	f.ContentETags = true
+	ctx := context.Background()
+	bucket, key := f.Bucket(), "roster"
+	put := func(body string, ifMatch *string) (*s3.PutObjectOutput, error) {
+		return f.Client().PutObject(ctx, &s3.PutObjectInput{Bucket: &bucket, Key: &key, Body: strings.NewReader(body), IfMatch: ifMatch})
+	}
+	mustPut := func(body string) string {
+		t.Helper()
+		out, err := put(body, nil)
+		if err != nil {
+			t.Fatalf("writing %q: %v", body, err)
+		}
+		return *out.ETag
+	}
+
+	first := mustPut("empty")
+	if want := `"a2e4822a98337283e39f7b60acf85ec9"`; first != want {
+		t.Errorf("the etag is %s, want the MD5 of the body, %s", first, want)
+	}
+	if mustPut("one run") == first {
+		t.Error("another body has the same etag")
+	}
+	if _, err := put("late", &first); err == nil {
+		t.Error("a write under the first etag went through over another body")
+	}
+	if again := mustPut("empty"); again != first {
+		t.Errorf("the first body again has etag %s, want %s", again, first)
+	}
+	if _, err := f.Client().DeleteObject(ctx, &s3.DeleteObjectInput{Bucket: &bucket, Key: &key}); err != nil {
+		t.Fatalf("deleting: %v", err)
+	}
+	mustPut("empty")
+	if _, err := put("late", &first); err != nil {
+		t.Errorf("a write under the first etag was refused though its body is back: %v", err)
+	}
+}
+
 // TestDeleteFaultsApplyInOrder pins the difference the two delete faults model: a conflict refuses
 // before the object is removed, a lost answer refuses after. A test that relies on one getting the
 // other would draw the opposite conclusion about what storage did.
@@ -651,5 +692,38 @@ func TestHoldIsReleasedAtCleanup(t *testing.T) {
 	case <-held.gate:
 	default:
 		t.Fatal("the hold outlived the test that made it")
+	}
+}
+
+// TestMissingKey pins the fake to what Tigris and AWS S3 answer about an object that is not there: 404
+// NoSuchKey, to a read and to an update under an ETag alike, and 412 only on request. Nothing is
+// written either way.
+func TestMissingKey(t *testing.T) {
+	ctx := context.Background()
+	f := NewS3(t)
+	bucket, key, etag := f.Bucket(), "gone", `"etag"`
+	code := func(err error) string {
+		apiErr, ok := errors.AsType[smithy.APIError](err)
+		if !ok {
+			t.Fatalf("got %v, want an answer from storage", err)
+		}
+		return apiErr.ErrorCode()
+	}
+	update := func() error {
+		_, err := f.Client().PutObject(ctx, &s3.PutObjectInput{Bucket: &bucket, Key: &key, Body: strings.NewReader("x"), IfMatch: &etag})
+		return err
+	}
+	if _, err := f.Client().GetObject(ctx, &s3.GetObjectInput{Bucket: &bucket, Key: &key}); code(err) != "NoSuchKey" {
+		t.Errorf("a read answered %v, want NoSuchKey", err)
+	}
+	if err := update(); code(err) != "NoSuchKey" || status(err) != http.StatusNotFound {
+		t.Errorf("an update answered %v, want 404 NoSuchKey", err)
+	}
+	f.MissingFailsPrecondition = true
+	if err := update(); status(err) != http.StatusPreconditionFailed {
+		t.Errorf("an update answered %v, want 412", err)
+	}
+	if _, err := f.Client().GetObject(ctx, &s3.GetObjectInput{Bucket: &bucket, Key: &key}); err == nil {
+		t.Error("a refused update wrote the object")
 	}
 }

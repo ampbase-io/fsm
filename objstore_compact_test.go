@@ -14,9 +14,8 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-// compactRun replaces a finished run's manifest with the compact record an archive pass will leave
-// in its place: identity, the two options its lock key depends on, outcome, end event key and
-// completion time. No production code writes one yet.
+// compactRun replaces a finished run's manifest with its compact record, as the archive pass does,
+// and does nothing else the pass would.
 func compactRun(t *testing.T, s *objectStore, version ulid.ULID) {
 	t.Helper()
 	m, etag, err := s.getManifest(context.Background(), version)
@@ -26,21 +25,7 @@ func compactRun(t *testing.T, s *objectStore, version ulid.ULID) {
 	if !manifestTerminal(m) {
 		t.Fatalf("run %s is %s, not finished", version, m.GetStatus())
 	}
-	body, err := proto.Marshal(&fsmv1.RunManifest{
-		Status:       fsmv1.RunState_RUN_STATE_ARCHIVED,
-		ResourceType: m.GetResourceType(),
-		ResourceId:   m.GetResourceId(),
-		Action:       m.GetAction(),
-		RunVersion:   m.GetRunVersion(),
-		Parent:       m.GetParent(),
-		Queue:        m.GetQueue(),
-		Exclusive:    m.GetExclusive(),
-		Error:        m.GetError(),
-		HaltKind:     m.GetHaltKind(),
-		ErrorState:   m.GetErrorState(),
-		EndEventKey:  m.GetEndEventKey(),
-		CompletedAt:  m.GetCompletedAt(),
-	})
+	body, err := proto.Marshal(compactRecord(m))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -147,7 +132,7 @@ func TestCompactRecord_Readers(t *testing.T) {
 			if _, err := peer.liveRun(ctx, version); !errors.Is(err, ErrFsmNotFound) {
 				t.Errorf("liveRun: %v, want not found", err)
 			}
-			if _, err := peer.claimManifest(ctx, version); !errors.Is(err, errClaimLost) {
+			if _, err := claimVersion(ctx, peer, version, verdicts{}); !errors.Is(err, errClaimLost) {
 				t.Errorf("claim: %v, want it refused", err)
 			}
 			children, err := peer.ActiveChildren(ctx, parent.StartVersion)
@@ -191,8 +176,7 @@ func TestCompactRecord_FreesALeftoverLock(t *testing.T) {
 	}
 }
 
-// TestCompactRecord_IsNotReaped: the archive pass that deletes manifests leaves a compact record,
-// however old.
+// TestCompactRecord_IsNotReaped: a later archive pass leaves a compact record as it is, however old.
 func TestCompactRecord_IsNotReaped(t *testing.T) {
 	h := newLeaseHarness(t)
 	s := h.store("node-a", 10*time.Second)
@@ -240,7 +224,7 @@ func finishElsewhere(t *testing.T, s *objectStore, version ulid.ULID) {
 	if _, err := s.casManifest(context.Background(), version, func(m *fsmv1.RunManifest) error {
 		m.Status = fsmv1.RunState_RUN_STATE_COMPLETE
 		m.EndEventKey = []byte("another finisher's event")
-		m.CompletedAt = time.Now().Unix()
+		m.CompletionStamp = time.Now().Unix()
 		return nil
 	}); err != nil {
 		t.Fatal(err)
@@ -295,5 +279,62 @@ func TestCompactRecord_IsNoWinToConfirm(t *testing.T) {
 				t.Errorf("WaitRun: %v, want the recorded success", err)
 			}
 		})
+	}
+}
+
+// TestCompactRecord_IsACommittedStart: a START that finds its run archived has succeeded, whichever
+// key the run's lock has. It takes no lease, gives back the lock it took again, and leaves the record.
+func TestCompactRecord_IsACommittedStart(t *testing.T) {
+	t.Parallel()
+	for name, queue := range map[string]string{"unqueued": "", "queued": "jobs"} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			h := newLeaseHarness(t)
+			s := h.store("node-a", 10*time.Second)
+			run := Run{ID: "again", StartVersion: ulid.Make(), Action: "deploy", TypeName: "orderReq", Queue: queue}
+			first := run
+			if err := appendStarted(s, &first); err != nil {
+				t.Fatal(err)
+			}
+			finishElsewhere(t, s, run.StartVersion)
+			if err := s.releaseLock(context.Background(), s.lockKey(run), run.StartVersion); err != nil {
+				t.Fatal(err)
+			}
+			compactRun(t, s, run.StartVersion)
+			record := mustManifest(t, s, run.StartVersion)
+
+			peer, again := h.store("node-b", 10*time.Second), run
+			if err := appendStarted(peer, &again); err != nil {
+				t.Errorf("the run exists, and its START returned %v", err)
+			}
+			if peer.beginExecution(again.token) {
+				t.Error("the START may execute an archived run")
+			}
+			if !objectGone(t, s, s.lockKey(run)) {
+				t.Error("the START left its lock behind")
+			}
+			if m := mustManifest(t, s, run.StartVersion); !proto.Equal(m, record) {
+				t.Errorf("the compact record became %v, want %v", m, record)
+			}
+		})
+	}
+}
+
+// TestCompactRecord_IsNotAdmittedAgain: a node that holds a run in its own eyes only, and finds the
+// run's roster entry gone, does not put it back once the run has been archived elsewhere.
+func TestCompactRecord_IsNotAdmittedAgain(t *testing.T) {
+	t.Parallel()
+	h := newNodeHarness(t)
+	run := h.admitted("stalled")
+	finishElsewhere(t, h.peer, run.StartVersion)
+	compactRun(t, h.peer, run.StartVersion)
+	h.rewriteRoster(evict)
+
+	h.self.heartbeatQueues(context.Background())
+	if jobs := h.roster(); len(jobs) != 0 {
+		t.Errorf("the roster has %v, want no entry of an archived run", jobs)
+	}
+	if m := mustManifest(t, h.peer, run.StartVersion); !manifestArchived(m) {
+		t.Errorf("manifest is %s, want the compact record", m.GetStatus())
 	}
 }

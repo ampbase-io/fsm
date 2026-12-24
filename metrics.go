@@ -25,11 +25,20 @@ const (
 	attrLeaseResult    = attribute.Key("fsm.lease.result")
 	attrQueue          = attribute.Key("fsm.queue")
 	attrCleanupStep    = attribute.Key("fsm.cleanup.step")
+	attrArchiveResult  = attribute.Key("fsm.archive.result")
 	attrViolation      = attribute.Key("fsm.violation")
 )
 
 // What a record that breaks the object storage protocol is about, as fsm.violation reports it.
-const violationLock = "lock"
+const (
+	violationOwnership = "ownership"
+	violationLock      = "lock"
+	violationEntry     = "resource_entry"
+	violationKey       = "key"
+	violationLiveness  = "node_liveness"
+	violationRecord    = "run_record"
+	violationCounter   = "epoch_counter"
+)
 
 // The steps of a finished run's cleanup, as fsm.cleanup.step reports the one that failed.
 const (
@@ -56,13 +65,20 @@ type instruments struct {
 	runDuration        metric.Float64Histogram
 	transitions        metric.Int64Counter
 	transitionDuration metric.Float64Histogram
+	recordRetries      metric.Int64Counter
 
 	storageDuration metric.Float64Histogram
 	casRetries      metric.Int64Counter
 	leaseRenewals   metric.Int64Counter
 	depth           metric.Int64Gauge
 	queueCommits    metric.Int64Counter
+	unadmitted      metric.Int64Gauge
+	admissionsLost  metric.Int64Counter
+	readmitRefused  metric.Int64Counter
 	cleanupFailures metric.Int64Counter
+	archiveMarkers  metric.Int64Counter
+	archiveOldest   metric.Int64Gauge
+	archiveRebuilt  metric.Int64Counter
 	violations      metric.Int64Counter
 }
 
@@ -81,17 +97,30 @@ func newInstruments(meter metric.Meter) (*instruments, error) {
 	depth, err := meter.Int64Gauge("fsm.queue.depth", metric.WithUnit("{run}"), metric.WithDescription("Admitted (in-flight) runs in a queue's roster."))
 	errs = append(errs, err)
 
+	oldest, err := meter.Int64Gauge("fsm.archive.oldest_due", metric.WithUnit("s"), metric.WithDescription("How long the oldest marker of a finished run has been due for archival, 0 when none is."))
+	errs = append(errs, err)
+
+	unadmitted, err := meter.Int64Gauge("fsm.queue.unadmitted", metric.WithUnit("{run}"), metric.WithDescription("Runs this node executes without an entry on their queue's roster, over its capacity."))
+	errs = append(errs, err)
+
 	i := &instruments{
 		runs:               counter("fsm.run.completed", "{run}", "Runs that reached an outcome, by status."),
 		runDuration:        histogram("fsm.run.duration", "Time from a run's start to its outcome.", runBuckets),
 		transitions:        counter("fsm.transition.completed", "{transition}", "Transition attempts that reached an outcome, by status."),
 		transitionDuration: histogram("fsm.transition.duration", "Time from a transition's first attempt to its outcome.", runBuckets),
+		recordRetries:      counter("fsm.transition.record.retries", "{retry}", "Attempts to record how a transition ended that storage did not take. The run waits for it."),
 		storageDuration:    histogram("fsm.object_storage.operation.duration", "Latency of object storage operations, by op and outcome.", storageBuckets),
 		casRetries:         counter("fsm.object_storage.cas.retries", "{retry}", "Object storage compare-and-swap retries, by kind."),
 		leaseRenewals:      counter("fsm.lease.renewals", "{renewal}", "Lease renewal outcomes, by result."),
 		depth:              depth,
-		queueCommits:       counter("fsm.queue.commits", "{commit}", "Successful queue-roster CAS writes, by queue."),
+		queueCommits:       counter("fsm.queue.commits", "{commit}", "Queue-roster writes storage acknowledged, by queue."),
+		unadmitted:         unadmitted,
+		admissionsLost:     counter("fsm.queue.admissions.lost", "{admission}", "Admissions of executing runs found gone from their queue's roster, by queue."),
+		readmitRefused:     counter("fsm.queue.readmissions.refused", "{admission}", "Attempts to admit an executing run again that found its queue full, by queue."),
 		cleanupFailures:    counter("fsm.run.cleanup.failures", "{failure}", "Cleanup steps that failed after a run finished, by step."),
+		archiveMarkers:     counter("fsm.archive.markers", "{marker}", "Due markers of finished runs the archive pass visited, by result."),
+		archiveOldest:      oldest,
+		archiveRebuilt:     counter("fsm.archive.reconstructed", "{run}", "History records rebuilt from a run's manifest alone, its FINISH event being gone."),
 		violations:         counter("fsm.object_storage.violations", "{violation}", "Objects found that break the storage protocol, by what they are about. Each needs an operator."),
 	}
 	return i, errors.Join(errs...)
@@ -135,6 +164,8 @@ func runStatus(kind fsmv1.HaltKind) (status, errorKind string) {
 		return "fsm_handoff_error", ""
 	case fsmv1.HaltKind_HALT_KIND_ERROR:
 		return "error", ""
+	case fsmv1.HaltKind_HALT_KIND_UNRECORDABLE:
+		return "unrecordable", ""
 	default:
 		return kind.String(), ""
 	}
@@ -150,6 +181,11 @@ func (i *instruments) observeTransition(ctx context.Context, run Run, status str
 	))
 	i.transitions.Add(ctx, 1, set)
 	i.transitionDuration.Record(ctx, time.Since(start).Seconds(), set)
+}
+
+// recordRetry counts an append of a transition's end that failed and is sent again.
+func (i *instruments) recordRetry(ctx context.Context, run Run) {
+	i.recordRetries.Add(ctx, 1, metric.WithAttributes(attrAction.String(run.Action), attrState.String(run.CurrentState), attrResource.String(run.ResourceName)))
 }
 
 // observeStorage records one object operation's latency under its classified outcome. Called at
@@ -174,9 +210,36 @@ func (i *instruments) queueCommit(ctx context.Context, queue string) {
 	i.queueCommits.Add(ctx, 1, metric.WithAttributes(attrQueue.String(queue)))
 }
 
+func (i *instruments) queueUnadmitted(ctx context.Context, queue string, n int) {
+	i.unadmitted.Record(ctx, int64(n), metric.WithAttributes(attrQueue.String(queue)))
+}
+
+func (i *instruments) admissionLost(ctx context.Context, queue string) {
+	i.admissionsLost.Add(ctx, 1, metric.WithAttributes(attrQueue.String(queue)))
+}
+
+func (i *instruments) readmissionRefused(ctx context.Context, queue string) {
+	i.readmitRefused.Add(ctx, 1, metric.WithAttributes(attrQueue.String(queue)))
+}
+
 // cleanupFailure counts a step of a finished run's cleanup that failed and was left to repair.
 func (i *instruments) cleanupFailure(ctx context.Context, step string) {
 	i.cleanupFailures.Add(ctx, 1, metric.WithAttributes(attrCleanupStep.String(step)))
+}
+
+// archiveVisit counts what the archive pass made of one due marker.
+func (i *instruments) archiveVisit(ctx context.Context, result archiveResult) {
+	i.archiveMarkers.Add(ctx, 1, metric.WithAttributes(attrArchiveResult.String(string(result))))
+}
+
+// archiveReconstruction counts a history record rebuilt without the run's FINISH event.
+func (i *instruments) archiveReconstruction(ctx context.Context) {
+	i.archiveRebuilt.Add(ctx, 1)
+}
+
+// archiveOldestDue records how long the oldest due marker has been due.
+func (i *instruments) archiveOldestDue(ctx context.Context, seconds int64) {
+	i.archiveOldest.Record(ctx, seconds)
 }
 
 // violation counts an object found to break the storage protocol, each time it is found.

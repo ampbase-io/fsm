@@ -79,6 +79,7 @@ func TestAccessOf(t *testing.T) {
 		{name: "forbidden", got: answer{Status: http.StatusForbidden}, want: accessRefused},
 		{name: "unauthorized, as a key the provider no longer knows", got: answer{Status: http.StatusUnauthorized}, want: accessRefused},
 		{name: "performed", got: answer{OK: true}, want: accessGranted},
+		{name: "a success with nothing usable in it", got: unusable("no ETag"), want: accessGranted},
 		{name: "not found, which only an authorized read is told", got: answer{Status: http.StatusNotFound}, want: accessGranted},
 		{name: "precondition failed", got: answer{Status: http.StatusPreconditionFailed}, want: accessGranted},
 		{name: "conflict", got: answer{Status: http.StatusConflict}, want: accessGranted},
@@ -142,7 +143,9 @@ func TestDeleteDenied(t *testing.T) {
 			bucket: protect,
 			bend: func(req *http.Request, resp *http.Response) *http.Response {
 				if isBatchDelete(req) {
-					return answered(http.StatusOK, "")
+					performed := answered(http.StatusOK, "")
+					performed.Body = io.NopCloser(strings.NewReader("<DeleteResult><Deleted><Key>k</Key></Deleted></DeleteResult>"))
+					return performed
 				}
 				return resp
 			},
@@ -559,6 +562,7 @@ func TestSummaryKeepsTheThreeFailingVerdictsApart(t *testing.T) {
 			t.Parallel()
 
 			d := &driver{
+				peer:        &peer{},
 				cfg:         settings{mode: "verify"},
 				eligibility: outcome{verdict: passes},
 				sides:       knownSides(),
@@ -580,6 +584,7 @@ func TestSummaryKeepsTheThreeFailingVerdictsApart(t *testing.T) {
 			t.Parallel()
 
 			d := &driver{
+				peer:        &peer{},
 				cfg:         settings{mode: "verify"},
 				eligibility: outcome{verdict: v, detail: "bent"},
 				sides:       knownSides(),

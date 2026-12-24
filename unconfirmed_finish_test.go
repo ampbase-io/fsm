@@ -221,8 +221,6 @@ func TestUnconfirmedFinishRetriedHere(t *testing.T) {
 				return
 			}
 			fault.arm(manifestTerminal)
-			// A heartbeat writes the manifest between the arming and the FINISH.
-			m.store.(*objectStore).extendLeases(ctx)
 		})).
 		Build(ctx)
 	if err != nil {
@@ -251,16 +249,16 @@ func TestUnconfirmedFinishRetriedHere(t *testing.T) {
 
 // TestWhatRepeatsAfterRelinquish pins what a consumer's code sees run again when a run is given
 // back at its FINISH and finished by the next claimant: finalizers always; a completed
-// transition never; a halting transition only when its halt was never recorded.
+// transition never; a halting transition no more than that, since the run does not reach its FINISH
+// before the halt is recorded.
 func TestWhatRepeatsAfterRelinquish(t *testing.T) {
 	for _, tc := range []struct {
 		name string
-		// haltRecorded is whether the halting transition's CANCEL reaches the manifest.
-		haltRecorded bool
-		wantHalting  int
+		// haltRefused is whether the first attempt to record the halting transition's CANCEL fails.
+		haltRefused bool
 	}{
-		{name: "halt recorded", haltRecorded: true, wantHalting: 1},
-		{name: "halt not recorded", haltRecorded: false, wantHalting: 2},
+		{name: "halt recorded"},
+		{name: "halt recorded at the second attempt", haltRefused: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h := newLeaseHarness(t)
@@ -281,7 +279,7 @@ func TestWhatRepeatsAfterRelinquish(t *testing.T) {
 					}).
 					To("halting", func(ctx context.Context, req *Request[orderReq, orderResp]) (*Response[orderResp], error) {
 						halting.add(node)
-						if node == "node-1" && !tc.haltRecorded {
+						if node == "node-1" && tc.haltRefused {
 							fault.arm(recordsHalt)
 						}
 						return nil, Abort(errors.New("halted"))
@@ -321,8 +319,8 @@ func TestWhatRepeatsAfterRelinquish(t *testing.T) {
 			if got := completing.of("node-1") + completing.of("node-2"); got != 1 {
 				t.Errorf("the completed transition ran %d times, want once", got)
 			}
-			if got := halting.of("node-1") + halting.of("node-2"); got != tc.wantHalting {
-				t.Errorf("the halting transition ran %d times, want %d", got, tc.wantHalting)
+			if got := halting.of("node-1") + halting.of("node-2"); got != 1 {
+				t.Errorf("the halting transition ran %d times, want once", got)
 			}
 			he, err := m2.store.History(ctx, version)
 			if err != nil {

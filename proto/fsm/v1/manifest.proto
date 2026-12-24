@@ -59,24 +59,29 @@ message RunManifest {
 
   string error_state = 21;
 
-  // Cluster coordination (used from Phase 4 onward). owner_node is a node identity, never a
-  // network address.
+  // Cluster coordination. owner_node and owner_epoch are one value: both set for a run some
+  // registration of a node owns, both zero for one nobody does. Any other pair is a protocol
+  // violation, and no claim takes the run. owner_node is a node identity, never an address.
   string owner_node = 22;
 
-  // lease_expiry is Unix milliseconds: lease timeouts are fractions of a minute, where
-  // second granularity would cost up to a second of takeover latency per comparison.
-  int64 lease_expiry = 23;
+  // lease_expiry leased each run by its own heartbeat, before node liveness.
+  reserved 23;
+  reserved "lease_expiry";
 
+  // lease_epoch is the run's fencing token: raised by every acquisition and by nothing else, and
+  // never reset.
   int64 lease_epoch = 24;
 
   int64 created_at = 25;
 
   int64 updated_at = 26;
 
-  // completed_at is Unix seconds, set once when the run reaches a terminal status. The archive
-  // loop reads it to decide when a completed run has aged past retention. A dedicated field,
-  // rather than reusing updated_at, so a later manifest CAS cannot move the retention clock.
-  int64 completed_at = 27;
+  // 27 was completed_at, storage format 1's retention clock, int64 Unix seconds. Never to be used
+  // again: a format 1 archive loop let loose on this store must find no run it would delete. A
+  // format 1 manifest read with this message keeps its value among the unknown fields, where the
+  // migration can read it.
+  reserved 27;
+  reserved "completed_at";
 
   // halt_kind classifies error, as on the StateEvent that recorded it.
   HaltKind halt_kind = 28;
@@ -96,4 +101,22 @@ message RunManifest {
   // The finish builds the lock key to delete from here; without it the finish would delete a key
   // nothing holds and leave the run's own lock for the next start to reap as a terminal one.
   bool exclusive = 31;
+
+  // owner_epoch is the registration of owner_node (NodeLiveness.epoch) the run was acquired under.
+  int64 owner_epoch = 32;
+
+  // generation is the storage generation (StorageFormat.generation) that created the manifest. A
+  // worker claims only a run of its own.
+  int32 generation = 33;
+
+  // completion_stamp is Unix seconds by the finisher's clock when the FINISH that ended the run
+  // began. It names the run's marker, archive-due/<completion_stamp>/<run_version>, which is what
+  // the archive loop finds the run by. Set once, by the CAS that makes the manifest terminal.
+  int64 completion_stamp = 34;
+
+  // final_state is the name of the state the run's FINISH recorded, a transition's own as in
+  // StateEvent.state, for a history record rebuilt without that event. It cannot be worked out: a run
+  // canceled before it began ends in a state of the library's naming, which an FSM may also have given
+  // a transition.
+  string final_state = 36;
 }
