@@ -242,6 +242,88 @@ func testCancelTheLastStepIgnores(t *testing.T, b *backend) {
 	}
 }
 
+// TestCancelWhileTheStartIsRecorded verifies a cancel that lands while a dispatch records that the run
+// started ends the run there: it must not cut that write off, which hands the run back to whichever node
+// claims next. BoltDB settles one that never started instead, and nothing of it runs.
+func TestCancelWhileTheStartIsRecorded(t *testing.T) {
+	runBackends(t, func(t *testing.T, b *backend) {
+		for _, takenOver := range []bool{false, true} {
+			t.Run(fmt.Sprintf("taken over: %v", takenOver), func(t *testing.T) {
+				first, second, finalized := make(chan struct{}, 2), make(chan struct{}, 1), make(chan RunErr, 1)
+				build := func(m *Manager) (Start[orderReq, orderResp], Resume) {
+					return startedFSM(t, m, "canceled-at-start", first, second, finalized)
+				}
+				m, stop := b.newManager(nil)
+				t.Cleanup(stop)
+				if !takenOver {
+					cancelAtStart(t, m)
+				}
+				start, _ := build(m)
+				version, err := start(context.Background(), fmt.Sprintf("order-%v", takenOver), NewRequest(&orderReq{}, &orderResp{}))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if takenOver {
+					within(t, second, 5*time.Second, "the second transition")
+					stop()
+					m, stop = b.newManager(nil)
+					t.Cleanup(stop)
+					cancelAtStart(t, m)
+					_, resume := build(m)
+					if err := resume(context.Background()); err != nil {
+						t.Fatal(err)
+					}
+				}
+				mustCancelError(t, waitFor(m, version), "operator", "Wait")
+				if b.name == "bolt" && !takenOver {
+					stop() // returns once the dispatch has
+					if len(first) != 0 || len(finalized) != 0 {
+						t.Errorf("a run settled before it started ran %d transitions and %d finalizers", len(first), len(finalized))
+					}
+					return
+				}
+				mustCancelError(t, within(t, finalized, 5*time.Second, "the finalizers").Err, "operator", "the finalizers")
+			})
+		}
+	})
+}
+
+// cancelAtStart cancels each run the manager dispatches as its start is about to be recorded. Call it
+// before an FSM is built.
+func cancelAtStart(t *testing.T, m *Manager) {
+	cancel := func(run Run) {
+		if err := m.Cancel(context.Background(), run.StartVersion, "operator"); err != nil {
+			t.Errorf("Cancel = %v", err)
+		}
+	}
+	switch s := m.store.(type) {
+	case *boltStore:
+		m.store = &hookedBolt{boltStore: s, starting: cancel}
+	case *objectStore:
+		m.store = &hookedObject{objectStore: s, starting: cancel}
+	}
+}
+
+type hookedBolt struct {
+	*boltStore
+	starting func(Run)
+}
+
+func (s *hookedBolt) SetRunning(ctx context.Context, run Run) error {
+	s.starting(run)
+	return s.boltStore.SetRunning(ctx, run)
+}
+
+type hookedObject struct {
+	*objectStore
+	starting func(Run)
+}
+
+func (s *hookedObject) SetRunning(ctx context.Context, run Run) error {
+	s.starting(run)
+	return s.objectStore.SetRunning(ctx, run)
+}
+
 // TestPredicateIsNotAskedOnceCanceled verifies a cancel that lands before a predicate is asked is in time, as
 // one that lands before a body starts is: a RepeatDone given after it would make it too late.
 func TestPredicateIsNotAskedOnceCanceled(t *testing.T) {

@@ -214,7 +214,7 @@ and 7 to 9 are merged, and row 6 is in review.
 
 | # | Row | State |
 |---|---|---|
-| 1 | Storage probe checks for LIST, delete denial, revocation | Merged: #73, #84, #87, #100. Follow-ups, #119 and #136, are open |
+| 1 | Storage probe checks for LIST, delete denial, revocation | Merged: #73, #84, #87, #100, #119, #136 |
 | 2 | Local execution identity (with the liveness workstream) | Merged: #71, #75 |
 | 3 | FINISH outcome and recovery | Merged: #72 (design note), #80, #81, #83, #85, #86, #88, #89 |
 | 4 | The format record | Merged: #91 (design note), #92 |
@@ -283,7 +283,7 @@ Deferred on 2026-12-22: a check in v0.1 for the format record. Work on v0.1.x ha
 v0.1.1 is planned; #102 was closed unmerged, and the design of the migration tool decides.
 
 Answered on 2026-12-22: Tigris answers a listing with every field the start-up check requires, as
-measured on one bucket (#118, in review).
+measured on one bucket (`docs/notes/bucket-answers.md`).
 
 Decided on 2026-12-23: no rule is built for a format 1 lock that lands after activation. Row 11's
 runbook has an operator find and remove it.
