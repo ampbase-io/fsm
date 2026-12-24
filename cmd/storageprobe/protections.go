@@ -67,7 +67,7 @@ func (d *driver) checkProtections(here, there side) {
 	}
 	for _, s := range []side{here, there} {
 		for _, p := range protections() {
-			d.whilePeerAnswers(func() { d.protect(p, s) })
+			d.unlessOver(func() { d.protect(p, s) })
 		}
 	}
 }

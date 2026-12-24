@@ -648,9 +648,16 @@ func TestEveryReportFieldIsDocumented(t *testing.T) {
 	if !found {
 		t.Fatal("the reference has no section on the probe report")
 	}
+	// The table and not the prose, which may name a field without saying what it holds.
+	var table string
+	for line := range strings.Lines(section) {
+		if strings.HasPrefix(line, "|") {
+			table += line
+		}
+	}
 	for _, field := range jsonFields(reflect.TypeFor[runReport](), map[reflect.Type]bool{}) {
-		if !strings.Contains(section, "`"+field+"`") {
-			t.Errorf("the reference does not describe the report field %q", field)
+		if !strings.Contains(table, "`"+field+"`") {
+			t.Errorf("the reference's table does not describe the report field %q", field)
 		}
 	}
 	for _, said := range []string{reportSchema, resultRefused, resultDeployment, resultFormat2, "approved-format-2", "approved-deployment-only", "not-approved", approvesNothing, approvesDeployment, approvesFormat2} {

@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"net/http/httptrace"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -488,6 +489,11 @@ func TestRaceVerdict(t *testing.T) {
 	}
 }
 
+// unseen is a burst that acknowledged these values and sent n writes nobody answered.
+func unseen(n int, values ...int64) answer {
+	return answer{OK: true, Status: http.StatusOK, Silent: n, Unseen: n, Values: values}
+}
+
 func TestCounterVerdict(t *testing.T) {
 	values := func(v ...int64) answer { return answer{OK: true, Values: v} }
 
@@ -502,7 +508,10 @@ func TestCounterVerdict(t *testing.T) {
 		{name: "a value allocated twice", a: values(1, 2, 3), b: values(3, 4, 5), final: "5", want: fails},
 		{name: "an increment never completed", a: values(1, 2), b: values(3, 4, 5), final: "5", want: fails},
 		{name: "not dense without aborts", a: values(1, 2, 3), b: values(4, 5, 7), final: "7", want: fails},
-		{name: "gaps are fine under aborts", a: values(1, 2), b: values(5, 6), aborted: true, final: "7", want: passes},
+		{name: "as many skipped under aborts as writes went unseen", a: unseen(1, 1, 2), b: unseen(2, 5, 6), aborted: true, final: "7", want: passes},
+		{name: "one more skipped than writes went unseen", a: unseen(1, 1, 2), b: unseen(1, 5, 6), aborted: true, final: "7", want: fails},
+		{name: "a gap under aborts with every request answered", a: values(1, 2), b: values(5, 6), aborted: true, final: "6", want: fails},
+		{name: "one more skipped than writes went unseen, without aborts", a: unseen(1, 1, 2, 3), b: values(4, 5, 8), final: "8", want: fails},
 		{name: "one region got nowhere under aborts", a: values(1, 2, 3), b: answer{OK: true}, aborted: true, final: "4", want: fails},
 		{name: "the counter is below the highest acknowledged", a: values(1, 2, 3), b: values(4, 5, 6), final: "4", want: fails},
 		{name: "the counter is not a number", a: values(1, 2, 3), b: values(4, 5, 6), final: "six", want: fails},
@@ -540,7 +549,7 @@ func TestCounterDetailNamesTheSurplus(t *testing.T) {
 	}{
 		{
 			name: "thirteen acknowledged and a counter of fourteen",
-			a:    values(1, 2, 4, 5, 7, 8, 10), b: values(3, 6, 9, 11, 13, 14), aborted: true, final: "14",
+			a:    unseen(1, 1, 2, 4, 5, 7, 8, 10), b: values(3, 6, 9, 11, 13, 14), aborted: true, final: "14",
 			want: passes,
 			says: []string{
 				"13 acknowledged (7 and 6)", `counter "14"`, "the highest acknowledged value is 14",
@@ -550,7 +559,7 @@ func TestCounterDetailNamesTheSurplus(t *testing.T) {
 		},
 		{
 			name: "a surplus of several",
-			a:    values(1, 2), b: values(5, 6), aborted: true, final: "7",
+			a:    unseen(1, 1, 2), b: unseen(2, 5, 6), aborted: true, final: "7",
 			want:  passes,
 			says:  []string{"the highest acknowledged value is 6", "the counter is 3 above the 4 acknowledged", "consistent with"},
 			omits: causes,
@@ -575,6 +584,12 @@ func TestCounterDetailNamesTheSurplus(t *testing.T) {
 			a:    values(1), b: values(9), aborted: true, final: "5",
 			want:  fails,
 			omits: []string{observed, "above the", "equals the", "consistent with"},
+		},
+		{
+			name: "a surplus beyond the writes that went unseen",
+			a:    unseen(1, 1, 2), b: values(5, 6), aborted: true, final: "7",
+			want:  fails,
+			omits: []string{observed, "consistent with"},
 		},
 		{
 			name: "a value allocated twice",
@@ -662,6 +677,55 @@ func TestConditionalDeleteChecksCatchAStaleDelete(t *testing.T) {
 
 			if got := d.last(t); got.verdict != fails {
 				t.Fatalf("verdict %s when a stale etag deleted the successor, want %s (detail: %s)", got.verdict, fails, got.detail)
+			}
+		})
+	}
+}
+
+// TestSuccessorIsDeletedUnderItsOwnETag: the delete a lock's release makes is of a key an earlier
+// run used. One that is acknowledged and not done, and one that is refused, each fail the check,
+// and the object it leaves is still gone once the run has cleaned up.
+func TestSuccessorIsDeletedUnderItsOwnETag(t *testing.T) {
+	t.Parallel()
+
+	for _, status := range []int{0, http.StatusNoContent, http.StatusPreconditionFailed} {
+		t.Run(fmt.Sprintf("answered %d without being done", status), func(t *testing.T) {
+			t.Parallel()
+
+			var deletes atomic.Int64
+			s3 := fake.NewS3(t)
+			s := storeOn(s3, &rewrite{next: network(t), intercept: func(req *http.Request) *http.Response {
+				// The first removes the first object, the second is the stale one, the third is the
+				// successor's own.
+				successors := req.Method == http.MethodDelete && strings.Contains(req.URL.Path, "/recreate-") && deletes.Add(1) == 3
+				if status == 0 || !successors {
+					return nil
+				}
+				return answered(status, "")
+			}})
+			d, here, there := probeOver(t, s)
+			d.cfg.rounds = 1
+			d.deleteThenRecreate(here, there, true)
+
+			// The other key the check uses is left to the cleanup where storage refuses its last delete.
+			got, left := d.last(t), 0
+			for key := range wholeBucket(t, s3) {
+				if strings.Contains(key, "/recreate-") {
+					left++
+				}
+			}
+			if status == 0 {
+				if got.verdict != passes || left != 0 {
+					t.Errorf("%s with %d objects left, want a pass and none: %v", got.verdict, left, got.notes)
+				}
+				return
+			}
+			if got.verdict != fails || left == 0 {
+				t.Errorf("%s with %d objects left, want a failure and the successor: %v", got.verdict, left, got.notes)
+			}
+			d.cleanUp(here)
+			if after := wholeBucket(t, s3); len(after) != 0 {
+				t.Errorf("after cleanup the bucket holds %v", after)
 			}
 		})
 	}

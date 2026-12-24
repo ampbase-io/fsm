@@ -130,6 +130,20 @@ func TestMalformedCounterFailsUnderAborts(t *testing.T) {
 	}
 }
 
+// TestCounterReadsFromOneUp: the counter is created holding 1, so a read of less is no count.
+func TestCounterReadsFromOneUp(t *testing.T) {
+	t.Parallel()
+
+	for _, body := range []string{"0", "-5"} {
+		s := storeWith(t, &wire{next: network(t), real: true, applied: true, status: http.StatusOK, body: body,
+			picked: func(_ int64, req *http.Request) bool { return req.Method == http.MethodGet }})
+		s.do(t.Context(), request{Op: "put-if-absent", Key: "counter", Body: "1"})
+		if got := s.do(t.Context(), request{Op: "burst", Key: "counter", N: 1}); got.Wrong != 1 {
+			t.Errorf("a counter that reads %q: %+v, want one wrong answer", body, got)
+		}
+	}
+}
+
 // TestMalformedCounterFailsBesideSilence: nor does the other side's silence explain it.
 func TestMalformedCounterFailsBesideSilence(t *testing.T) {
 	t.Parallel()
@@ -270,5 +284,28 @@ func TestUninvitedErrorIsNotTakenForAnAbort(t *testing.T) {
 	first := &wire{next: network(t), status: http.StatusInternalServerError, picked: func(n int64, req *http.Request) bool { return n == 0 }}
 	if got := checkOver(t, storeWith(t, first), "counter under aborts", time.Minute); got.verdict != unclear {
 		t.Fatalf("%s, want %s: %s %v", got.verdict, unclear, got.detail, got.notes)
+	}
+}
+
+// TestImpossibleCounterFailsUnderAborts corrupts one read of the counter into another number, so
+// the increments acknowledged are 1, 100, 101 and 102. Every request was answered and no abort
+// fired, so nothing can have consumed the values between.
+func TestImpossibleCounterFailsUnderAborts(t *testing.T) {
+	t.Parallel()
+
+	var changed atomic.Bool
+	s := bentStore(t, func(req *http.Request, resp *http.Response) *http.Response {
+		if req.Method == http.MethodGet && resp.StatusCode == http.StatusOK && changed.CompareAndSwap(false, true) {
+			resp.Body.Close()
+			resp.Body, resp.ContentLength = io.NopCloser(strings.NewReader("99")), 2
+			resp.Header.Set("Content-Length", "2")
+		}
+		return resp
+	})
+	r := request{Op: "burst", Key: "counter", N: 2, Abort: 1000, Routed: true}
+	a, b := s.do(t.Context(), r), s.do(t.Context(), r)
+	f, detail := judgeCounter(a, b, r.N, true, s.do(t.Context(), request{Op: "get", Key: r.Key}))
+	if f.verdict() != fails {
+		t.Fatalf("%s: %s %v %v", f.verdict(), detail, a.Values, b.Values)
 	}
 }
