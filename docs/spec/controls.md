@@ -945,10 +945,22 @@ back (`reconcileFinish` without its release).
 | `Reconcile 1` | `reconcileFinish` | the manifest does not name it, and execution 1 reports that it lost |
 | `Land FINISH 1` | storage | the flip arrives. Its FINISH is the outcome, and nobody cleans up after it |
 
+## goes-on-unrecorded: EveryCompleteIsRecorded
+
+**What the code did before #143.** `canceller` goes on when storage fails to record a COMPLETE. The run succeeds, and
+its manifest has no COMPLETE of T1.
+
+| Step | In the code | |
+|---|---|---|
+| `Claim 1` | `claimReserved`, `resumeOne` | execution 1 begins |
+| `Body 1 1 0` | `execute` | execution 1 runs T1 |
+| `PutEventFails 1 1 0` | `appendMidRun`, its PUT | storage fails |
+| `Finalize 1` | `finisher` | execution 1 runs the finalizers |
+| `Finish 1` | `commitFinish` | its FINISH is the run's |
+
 ## goes-on-unrecorded: FinalizersAwaitTheRecord
 
-**Of the rule of #143, which is not in the code compared.** `canceller` goes on when an append is not
-confirmed, as it does now.
+The same, one step on: the finalizers of an execution that succeeded are next, with nothing recorded of T1.
 
 | Step | In the code | |
 |---|---|---|
@@ -974,7 +986,7 @@ The same: a taker runs two transitions again, and not only the one that was in p
 
 ## records-again: RecordedOnce
 
-**Of the same rule.** An append that is sent again does not ask whether the manifest names its event already.
+An append that is sent again does not ask whether the manifest names its event already.
 
 | Step | In the code | |
 |---|---|---|
@@ -987,7 +999,7 @@ The same: a taker runs two transitions again, and not only the one that was in p
 
 ## refusal-is-final: RecordedOnce
 
-**Of the same rule, as #143 had it at 340abf8,** and as a review of it found. A COMPLETE is taken in and its answer is
+**#143 as it was at 340abf8,** and as a review of it found. A COMPLETE is taken in and its answer is
 lost. Sent again, it is refused before the manifest is read, and a CANCEL is recorded in its place. The run ends there,
 though its transition is recorded as done.
 
@@ -1004,7 +1016,7 @@ though its transition is recorded as done.
 
 ## asks-only-once: RecordedOnce
 
-The same rule, where the manifest is read once, as the refusal arrives, and not by the write of the CANCEL.
+The manifest is read once, as the refusal arrives, and not by the write of the CANCEL.
 
 | Step | In the code | |
 |---|---|---|
@@ -1019,7 +1031,7 @@ The same rule, where the manifest is read once, as the refusal arrives, and not 
 
 ## stale-dispatch: NoneRunAgain
 
-**Of the same rule, on BoltDB, as #143 had it at bdc604e,** and as a review of it found. Two dispatches of a run are
+**On BoltDB, #143 as it was at bdc604e,** and as a review of it found. Two dispatches of a run are
 queued. The first records T1 and gives up at T2, whose COMPLETE and CANCEL are both refused. The second then starts
 from what the record said before T1.
 
@@ -1151,19 +1163,6 @@ record says that the transition succeeded, and an owner after it would finish th
 | `Hear 1` | `sweepCancellations`, `cancelRunning` | the cancel ends the context of execution 1 |
 | `Record 1 1 0` | `appendMidRun`, the CAS | the manifest has it |
 | `Finalize 1` | `finisher` | execution 1 runs the finalizers for a run that was canceled |
-| `Finish 1` | `commitFinish` | its FINISH is the run's |
-
-## unconfirmed-complete: EveryCompleteIsRecorded
-
-**No rule is broken here: this is what the code does.** `canceller` goes on when storage fails to record a
-COMPLETE. The run succeeds, and its manifest has no COMPLETE of T1.
-
-| Step | In the code | |
-|---|---|---|
-| `Claim 1` | `claimReserved`, `resumeOne` | execution 1 begins |
-| `Body 1 1 0` | `execute` | execution 1 runs T1 |
-| `PutEventFails 1 1 0` | `appendMidRun`, its PUT | storage fails |
-| `Finalize 1` | `finisher` | execution 1 runs the finalizers |
 | `Finish 1` | `commitFinish` | its FINISH is the run's |
 
 ## orphan-event: OneEventEach

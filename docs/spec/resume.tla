@@ -19,11 +19,9 @@ CONSTANTS
     MaxLease,           \* the highest lease epoch: how many executions there may be
     MaxUnanswered,      \* writes that storage does not answer
     Halts,              \* whether a body may halt the run: an abort, or a cancel that reached it
-    UntilRecorded,      \* the rule of #143, which is not built here: nothing follows a transition until its end is
-                        \* recorded, and the append is sent again until it is. FALSE is the code as compared
-    TooLarge,           \* with that rule, the transitions whose COMPLETE storage refuses for good
-    RetryRefused,       \* with that rule, whether storage may refuse a COMPLETE that is sent again, for good, after
-                        \* an attempt that it did not answer
+    TooLarge,           \* the transitions whose COMPLETE storage refuses for good
+    RetryRefused,       \* whether storage may refuse a COMPLETE that is sent again, for good, after an attempt that
+                        \* it did not answer
     Cancels,            \* whether an operator may cancel the run, which is accepted before any execution hears of it
     Broken              \* rules that are not kept, for the configurations that must fail
 
@@ -210,7 +208,7 @@ Body(e) ==
 EventOf(e) == Event(IF exec[e].halt # None THEN "CANCEL" ELSE "COMPLETE", e, exec[e].place)
 
 (* appendMidRun puts the event, and then writes the manifest. *)
-Refused(e) == UntilRecorded /\ exec[e].place.t \in TooLarge /\ exec[e].halt = None
+Refused(e) == exec[e].place.t \in TooLarge /\ exec[e].halt = None
 
 PutEvent(e) ==
     /\ exec[e].at = "event"
@@ -231,17 +229,14 @@ GoOn(e, x) ==
     ELSE [x EXCEPT !.at = "body", !.place = p]
 Onward(e) == GoOn(e, exec[e])
 
-(* The canceller goes on when storage failed. The run is executed further, and its record may lack this one. *)
-Drop(e) ==
-    /\ dropped' = dropped \cup {EventOf(e).at}
-    /\ exec' = [exec EXCEPT ![e] = IF "append-tried-again" \in Broken THEN [@ EXCEPT !.at = "body"] ELSE Onward(e)]
-
-(* What becomes of an append that storage did not confirm: it is sent again under the same key (recordEnd,
-   record_end.go of #143), or the execution goes on without it. *)
+(* What becomes of an append that storage did not confirm: it is sent again under the same key, for as long as the run
+   is the execution's (recordEnd). The rules broken: the body is run again with it, or the execution goes on with its
+   record lacking the event, as the code did before #143. *)
 Unconfirmed(e, again) ==
-    IF UntilRecorded /\ "goes-on-unrecorded" \notin Broken
-    THEN At(e, again) /\ UNCHANGED dropped
-    ELSE Drop(e)
+    CASE "append-tried-again" \in Broken -> At(e, "body") /\ UNCHANGED dropped
+      [] "goes-on-unrecorded" \in Broken -> /\ dropped' = dropped \cup {EventOf(e).at}
+                                            /\ exec' = [exec EXCEPT ![e] = Onward(e)]
+      [] OTHER -> At(e, again) /\ UNCHANGED dropped
 
 (* The event was not put, or nobody knows. *)
 PutEventFails(e) ==
@@ -256,11 +251,11 @@ MayRecord(e) ==
     \/ "unfenced-complete" \in Broken /\ manifest.status = "live"
 
 (* The manifest names this event already, by an append that was not answered. *)
-IsLatest(e) == UntilRecorded /\ applied # <<>> /\ applied[Len(applied)] = EventOf(e)
+IsLatest(e) == applied # <<>> /\ applied[Len(applied)] = EventOf(e)
 
 (* The CANCEL's own write finds that the COMPLETE it stands in for was taken in after all (errReplacedRecorded). *)
 CompleteWasRecorded(e) ==
-    /\ UntilRecorded /\ RetryRefused
+    /\ RetryRefused
     /\ applied # <<>> /\ applied[Len(applied)] = Event("COMPLETE", e, exec[e].place)
     /\ {"refusal-is-final", "asks-only-once"} \cap Broken = {}
 
@@ -303,16 +298,16 @@ RecordRefused(e) ==
          ELSE [@ EXCEPT !.at = "stopped"]]
     /\ UNCHANGED <<manifest, events, flying, unanswered, applied, dropped, ran, wrong>>
 
-(* #143: an operator's cancel that arrives while the end of a transition is being recorded waits for that. The
+(* an operator's cancel that arrives while the end of a transition is being recorded waits for that. The
    finalizers are next, and the FINISH carries the cancel. *)
 CancelWaits(e) ==
-    /\ UntilRecorded /\ Halts
+    /\ Halts
     /\ exec[e].at = "body"
     /\ applied # <<>> /\ applied[Len(applied)].lease = e
     /\ exec' = [exec EXCEPT ![e].at = "finalizers", ![e].halt = [t |-> exec[e].place.t, by |-> e]]
     /\ UNCHANGED <<manifest, events, flying, unanswered, applied, dropped, ran, wrong>>
 
-(* #143: storage refuses the COMPLETE for good. The run halts there, and a CANCEL is recorded in place of the
+(* storage refuses the COMPLETE for good. The run halts there, and a CANCEL is recorded in place of the
    COMPLETE (haltOnRefusal). *)
 CancelInstead(e) ==
     /\ exec[e].at = "event"
@@ -329,7 +324,7 @@ Tried(e) ==
 
 (* A refusal stands only once a read of the manifest does not find the event there (confirmRefusal). *)
 RetryIsRefused(e) ==
-    /\ UntilRecorded /\ RetryRefused
+    /\ RetryRefused
     /\ exec[e].at = "record"
     /\ exec[e].halt = None
     /\ Tried(e)
@@ -348,7 +343,6 @@ FoundCompleted(e) ==
 
 (* The CANCEL is refused too. The run is given back with no FINISH (giveUp). *)
 GiveUp(e) ==
-    /\ UntilRecorded
     /\ exec[e].at = "event"
     /\ exec[e].place.t \in TooLarge \/ RetryRefused
     /\ exec[e].halt # None
@@ -511,7 +505,8 @@ FinishedOnce ==
     /\ \A e \in 1..MaxLease : exec[e].at = "finished" => Finished /\ manifest.end = e
 WinnerIsTold == Finished => exec[manifest.end].at # "stopped"
 
-(* A run that succeeded ran every body, and recorded each but those whose recording storage did not confirm. *)
+(* A run that succeeded ran every body, and recorded each. Under goes-on-unrecorded it may lack those whose recording
+   storage did not confirm. *)
 FinishedAfterLast ==
     Finished /\ manifest.outcome = None =>
         /\ \A p \in Bodies : \E x \in ran : x[2] = p
@@ -531,9 +526,10 @@ RecordedSome(e) == \E k \in 1..Len(applied) : IsProgress(k) /\ applied[k].lease 
 KeptByTheNextOwner ==
     Finished /\ manifest.outcome = None /\ asked # 0 /\ asked < manifest.end => ~RecordedSome(manifest.end)
 
------------------------------------------------------------------------------
-(* What the rule of #143 adds, checked with it alone. *)
+(* A run that succeeded has the COMPLETE of every transition in its record. *)
+EveryCompleteIsRecorded == Finished /\ manifest.outcome = None => \A p \in Places : Recorded(p, 1..MaxLease)
 
+-----------------------------------------------------------------------------
 (* No finalizer runs, and nothing is finished, before the end of every body that the execution ran is recorded. *)
 FinalizersAwaitTheRecord ==
     \A e \in 1..MaxLease :
@@ -545,10 +541,8 @@ OneRunAgain ==
     \A e \in 1..MaxLease :
         Cardinality({p \in Bodies : <<e, p>> \in ran /\ \E d \in 1..(e-1) : <<d, p>> \in ran}) <= 1
 
-(* These do not hold without it, and resume.md says what does. check.sh has the steps that show it. The second does
-   not hold with it either. *)
+(* These do not hold, and resume.md says what does. check.sh has the steps that show it. *)
 
-EveryCompleteIsRecorded == Finished /\ manifest.outcome = None => \A p \in Places : Recorded(p, 1..MaxLease)
 NoLoserWins == Finished => exec[manifest.end].at \notin {"releasing", "won unknown", "stopped"}
 OneEventEach == \A a, b \in events : a.kind = "COMPLETE" /\ b.kind = "COMPLETE" /\ a.at = b.at => a = b
 

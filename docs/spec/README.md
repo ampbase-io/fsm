@@ -193,7 +193,7 @@ renewal and a mid-run event make of an answer. No action or property of the mode
   (`StartUnknownError`), as after a read that failed. The model has no such record, and has the outcome.
 - A renewal answered after the registration's deadline ends the registration, which is `LoseRegistration`: that needs
   no reason.
-- What follows a mid-run event that storage did not confirm (#143) is `resume.tla`'s, in a pull request on top of this.
+- What follows a mid-run event that storage did not confirm (#143) is `resume.tla`'s, which has it.
 
 - Each action names the function it is of. A change to one of those is compared with the action, and the commit
   above is moved on.
