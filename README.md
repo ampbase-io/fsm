@@ -462,7 +462,8 @@ with the run, its queue and what stopped it; `fsm.run.overruns`, which counts su
 backend the queue may by then have admitted another run in the place of one that lost its lease, so more
 handlers execute than its capacity. The report changes nothing: the run is not ended, and neither is the
 process. An operator's cancel does not start the clock, since finalizers go on after one. A process that
-exits before `DrainTimeout` is over reports nothing, so give `Shutdown` more than that to see it. A run
+exits before `DrainTimeout` is over reports nothing, so give `Shutdown` more than that to see it. `Shutdown`
+returns once every handler has, or its timeout is over; a run still waiting for its queue is left for the next start. A run
 with no queue, or whose delay or run-after lets it skip its queue, is not reported, and nor is one whose
 finalizers have returned. The write that records a finished transition ends with the run's context, a
 second later on a shutdown, so storage that does not answer makes such a run late only under a shorter

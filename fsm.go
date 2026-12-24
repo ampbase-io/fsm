@@ -976,6 +976,12 @@ func run(ctx context.Context, request AnyRequest, m *Manager, r runner, ri *runI
 		}
 		defer m.deregister(runVersion)
 		defer cleanup()
+		if closed(m.done) {
+			// Shutdown stops the runs it finds registered after it has closed done, and may have looked
+			// before this one was. Nothing of it has begun, and it is left for the next resume or claim.
+			logger.InfoContext(ctx, "shutting down, not starting the run")
+			return
+		}
 		// Always this run's own: the request may have carried another run before.
 		d := &drain{}
 		request.withDrain(d)

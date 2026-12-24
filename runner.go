@@ -103,6 +103,9 @@ type queuedRunner struct {
 
 	inflight, size int
 
+	// quit ends the queue: what executes goes on, and nothing else begins.
+	quit <-chan struct{}
+
 	queue chan queueItem
 
 	queued []queueItem
@@ -133,12 +136,17 @@ func (r *queuedRunner) Run(ctx context.Context, logger *slog.Logger, ack chan st
 		ack:  ack,
 		over: make(chan struct{}),
 	}
-	r.queue <- item
+	select {
+	case r.queue <- item:
+	case <-r.quit:
+		close(ack)
+		return
+	}
 	<-item.over
 }
 
 // run drives the queue. Its logger already carries the queue's name and size.
-func (r *queuedRunner) run(quit <-chan struct{}, logger *slog.Logger) {
+func (r *queuedRunner) run(logger *slog.Logger) {
 	logger.Info("started")
 
 	defer func() {
@@ -159,14 +167,14 @@ func (r *queuedRunner) run(quit <-chan struct{}, logger *slog.Logger) {
 	}
 	for {
 		select {
-		case <-quit:
+		case <-r.quit:
 			logger.Info("exiting")
 			return
 		case <-done:
 			r.inflight--
 			r.occupancy(logger, "done")
 			// A run stopped by the shutdown gives its slot back, and quit may not have been seen yet.
-			if len(r.queued) == 0 || closed(quit) {
+			if len(r.queued) == 0 || closed(r.quit) {
 				continue
 			}
 			next := r.queued[0]
@@ -174,7 +182,7 @@ func (r *queuedRunner) run(quit <-chan struct{}, logger *slog.Logger) {
 			execute(next)
 		case item := <-r.queue:
 			switch {
-			case r.inflight >= r.size:
+			case r.inflight >= r.size, closed(r.quit):
 				r.queued = append(r.queued, item)
 				r.occupancy(logger, "queued")
 			default:

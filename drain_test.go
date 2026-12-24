@@ -321,6 +321,75 @@ func testShutdownWaitsForAQueuedRun(t *testing.T, b *backend) {
 	}
 }
 
+// TestNoHandlerBeginsAfterShutdown: a run whose turn comes once Shutdown has stopped the others is stopped
+// too. Nobody else would tell it, and Shutdown waits for it.
+func TestNoHandlerBeginsAfterShutdown(t *testing.T) { runBackends(t, testNoHandlerBeginsAfterShutdown) }
+
+func testNoHandlerBeginsAfterShutdown(t *testing.T, b *backend) {
+	m, stop := b.newManager(nil)
+	var entered atomic.Int32
+	start, _, err := m.Register[orderReq, orderResp]("late").
+		Start("work", func(ctx context.Context, _ *Request[orderReq, orderResp]) (*Response[orderResp], error) {
+			entered.Add(1)
+			<-ctx.Done()
+			return nil, ctx.Err()
+		}).End("done").Build(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := start(context.Background(), "order-1", NewRequest(&orderReq{}, &orderResp{}), WithDelayedStart(time.Now().Add(300*time.Millisecond))); err != nil {
+		t.Fatal(err)
+	}
+	began := time.Now()
+	stop()
+	if took := time.Since(began); took > 3*time.Second {
+		t.Errorf("Shutdown took %s: the run was not stopped", took)
+	}
+	if n := entered.Load(); n != 0 {
+		t.Errorf("%d handlers began", n)
+	}
+}
+
+// TestQueueStoppedUnderAStart: a run started on a queue that a shutdown has stopped is left for the next
+// resume. The start returns, or the handler that made it would never.
+func TestQueueStoppedUnderAStart(t *testing.T) {
+	m, stop := newBoltBackend(t).newManager(map[string]int{"jobs": 1})
+	entered, started := make(chan struct{}), make(chan error, 1)
+	var childRan atomic.Bool
+	child, _, err := m.Register[orderReq, orderResp]("child").
+		Start("work", func(context.Context, *Request[orderReq, orderResp]) (*Response[orderResp], error) {
+			childRan.Store(true)
+			return nil, nil
+		}).End("done").Build(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	parent, _, err := m.Register[orderReq, orderResp]("parent").
+		Start("work", func(ctx context.Context, _ *Request[orderReq, orderResp]) (*Response[orderResp], error) {
+			close(entered)
+			<-ctx.Done()
+			time.Sleep(50 * time.Millisecond) // the queue has seen the shutdown
+			_, err := child(context.Background(), "child-1", NewRequest(&orderReq{}, &orderResp{}), WithQueue("jobs"))
+			started <- err
+			return nil, ctx.Err()
+		}).End("done").Build(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := parent(context.Background(), "parent-1", NewRequest(&orderReq{}, &orderResp{})); err != nil {
+		t.Fatal(err)
+	}
+	within(t, entered, 5*time.Second, "the parent")
+	began := time.Now()
+	stop()
+	if err := within(t, started, time.Second, "the start"); err != nil {
+		t.Errorf("start = %v", err)
+	}
+	if took := time.Since(began); took > 3*time.Second || childRan.Load() {
+		t.Errorf("Shutdown took %s, the child ran %t", took, childRan.Load())
+	}
+}
+
 // TestStalledRecordIsNoOverrun: a stopped run whose handler has returned, and whose COMPLETE storage does
 // not answer, gives the write up in recordGrace at most, and is not taken for one that ignores its stop.
 // A DrainTimeout shorter than that does count it.
