@@ -162,6 +162,12 @@ func (o initializerOption[R, W]) applyStart(cfg *TransitionConfig[R, W]) *Transi
 
 // Initializer can be used to modify the context.Context provided to transitions as well as modify
 // the Request before the transition is executed.
+//
+// The context it returns is what the transitions run under. It may add values, a deadline or a
+// cancellation of its own. It cannot take the run's away: whatever it returns also ends, with its cause,
+// when the run is canceled or stopped, and has the run's retry count, restart and span, unless it carries
+// a span of its own. Values a caller put in the context it was given are kept only if it derives from that.
+// A finalizer's context has the returned one's values and neither its deadline nor its cancellation.
 type Initializer[R, W any] func(context.Context, *Request[R, W]) context.Context
 
 // WithInitializers adds the provided initializers to the list of initializers to be executed before

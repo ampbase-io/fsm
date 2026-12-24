@@ -319,7 +319,8 @@ backend's distributed-execution design is the active work.
   run lifecycle, the fluent FSM builder, runners (queue/delay/run-after), and transition
   interceptors (retry, cancel, finish). `Start`/`To` only record declarations; `End` builds every
   chain in one place (`build`): canceller, retry, the repeat gate, `InterceptAll`'s interceptors,
-  the transition's own. A run's outcome is persisted as the `error` /
+  the transition's own. An initializer may return a context that does not derive from the run's: `rejoin`
+  (context.go) gives it the run's end and the values the library reads back, so a new one goes there. A run's outcome is persisted as the `error` /
   `halt_kind` / `error_state` triple on the CANCEL and FINISH events and the manifest, through
   one writer and one reader: `RunErr.stamp` puts it on an event (`recordOutcome` projects the
   event onto the manifest), `recordedRunErr` rebuilds the typed halt from either (fsm.go), with

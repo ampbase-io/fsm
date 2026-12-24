@@ -169,7 +169,8 @@ running run in memory only, so a crash loses it. Read the outcome from `Wait`.
 
 Those three are every cause the library sets. A later version may add one — always an exported
 value, never an anonymous error — so treat a cause you do not recognize as a reason to stop, not
-as an operator's intent. A context an initializer derived can also end for reasons of its own.
+as an operator's intent. A context an initializer returned can also end for reasons of its own, and ends for
+these whether or not it derives from the one the initializer was given.
 
 A run's outcome is typed on every node. `Wait` returns the same `*fsm.CancelError`,
 `*fsm.AbortError`, `*fsm.UnrecoverableError` or `*fsm.UnrecordableError` whether the run finished in this process, on
