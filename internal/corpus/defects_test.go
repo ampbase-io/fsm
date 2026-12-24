@@ -23,8 +23,9 @@ type edit struct {
 	file, old, new string
 }
 
-// witness is a test of the root package, or a subtest by its full name, that fails when the defect is
-// there, and says why: a failure that does not say it is another failure.
+// witness is a test of the root package, or a subtest by its full name, that fails when the defect is there, and
+// what it says then with t.Error or t.Fatal itself. It is run alone, so nothing another test does or says can
+// stand for it. A row has one for each way it shows, and for each backend.
 type witness struct {
 	test, says string
 }
@@ -41,7 +42,7 @@ var defects = []defect{
 	s.instruments.observeStorage(ctx, "delete", start, err)`,
 		}},
 		caught: []witness{
-			{"TestDeleteUnchangedLeavesReplacedObject", "expected the replacement to survive"},
+			{"TestDeleteUnchangedLeavesReplacedObject", `expected the replacement to survive, got ""`},
 			{"TestStaleEtagCannotRemoveTheSuccessorsLock", "expected the successor's lock intact"},
 			{"TestStaleReleaseLeavesTheSuccessorsLock", "expected the successor's lock to survive the stale release"},
 		},
@@ -53,7 +54,10 @@ var defects = []defect{
 			old:  `switch err := s.createAbort(ctx, hold.version, record); {`,
 			new:  `switch err := error(nil); {`,
 		}},
-		caught: []witness{{"TestStalledStartCannotCommit", "want ErrStartAborted"}},
+		caught: []witness{
+			{"TestStalledStartCannotCommit/owned", "the stalled START = <nil>, want ErrStartAborted"},
+			{"TestStalledStartCannotCommit/unowned", "the stalled START = <nil>, want ErrStartAborted"},
+		},
 	},
 	{
 		id: "R3", from: "#57", what: "a START that cannot read the holder's manifest says it is running",
@@ -64,7 +68,9 @@ var defects = []defect{
 			new: `	case err != nil && !unusableRecord(err):
 		return &AlreadyRunningError{Version: hold.version}`,
 		}},
-		caught: []witness{{"TestTakeLockPropagatesAnUnreadableManifest", "an unreadable manifest was reported as a live run"}},
+		caught: []witness{
+			{"TestTakeLockPropagatesAnUnreadableManifest", "an unreadable manifest was reported as a live run"},
+		},
 	},
 	{
 		id: "R4", from: "#57", what: "a 409 on the lock's delete fails the START",
@@ -73,7 +79,9 @@ var defects = []defect{
 			old:  `isPreconditionFailed(err), isConditionalConflict(err), isNoSuchKey(err):`,
 			new:  `isPreconditionFailed(err), isNoSuchKey(err):`,
 		}},
-		caught: []witness{{"TestStartRetriesALockDeleteRefusedByAConflict", "expected the start to take the lock after a refused reap"}},
+		caught: []witness{
+			{"TestStartRetriesALockDeleteRefusedByAConflict", "after a refused reap, got failed to delete orphaned lock"},
+		},
 	},
 	{
 		id: "R5", from: "#57", what: "a failed history write keeps the queue slot",
@@ -85,7 +93,9 @@ var defects = []defect{
 		return
 `,
 		}},
-		caught: []witness{{"TestFinishFreesTheQueueSlotWhenHistoryFails", "still holds its queue slot after a failed history write"}},
+		caught: []witness{
+			{"TestFinishFreesTheQueueSlotWhenHistoryFails", "still holds its queue slot after a failed history write"},
+		},
 	},
 	{
 		id: "R6", from: "#96", what: "a lock over another resource's run is acted on",
@@ -95,9 +105,13 @@ var defects = []defect{
 			new:  `want := s.lockKey(lockedRun(hold.version, m)); want == "" {`,
 		}},
 		caught: []witness{
-			{"TestContradictoryLockRunsNoOtherFSM", "ran the run, and"},
-			{"TestContradictoryLockRefusesStart", "want the contradiction"},
-			{"TestContradictoryLockClaimsNothing", "want the run once"},
+			{"TestContradictoryLockClaimsNothing/another_action", "claimed [{{orderReq aaa}"},
+			{"TestContradictoryLockClaimsNothing/another_id", "the contradictory lock was deleted"},
+			{"TestContradictoryLockClaimsNothing/another_type", "claimed [{{aaa deploy}"},
+			{"TestContradictoryLockClaimsNothing/the_form_of_a_queued_run", "the contradictory lock was deleted"},
+			{"TestContradictoryLockRefusesStart/finished_false", "START = FSM already running"},
+			{"TestContradictoryLockRefusesStart/finished_true", "START = <nil>, want the contradiction"},
+			{"TestContradictoryLockRunsNoOtherFSM", `the FSM of type "gadgetReq" ran the run`},
 		},
 	},
 	{
@@ -110,7 +124,9 @@ var defects = []defect{
 	case errors.Is(err, errAbortUnfinished):`,
 			new: `	case errors.Is(err, errAbortUnfinished):`,
 		}},
-		caught: []witness{{"TestClaimScanPassesAnUnusableManifest", "want the good run alone"}},
+		caught: []witness{
+			{"TestClaimScanPassesAnUnusableManifest", "claimRuns = [], unusable manifest"},
+		},
 	},
 	{
 		id: "R8", from: "#96", what: "a run with a key too long for storage starts, and can never finish",
@@ -120,8 +136,12 @@ var defects = []defect{
 			new:  `s.checkKeysFit(Run{}); err != nil {`,
 		}},
 		caught: []witness{
+			{"TestStartChecksEveryKeyOfTheRun/the_completion_entry_of_a_child", "START one byte over = <nil>, want ErrIDTooLong"},
+			{"TestStartChecksEveryKeyOfTheRun/the_event", "start aborted: put object"},
+			{"TestStartChecksEveryKeyOfTheRun/the_event_of_a_child", "start aborted: put object"},
+			{"TestStartChecksEveryKeyOfTheRun/the_queue", "START one byte over = <nil>, want ErrIDTooLong"},
+			{"TestStartChecksEveryKeyOfTheRun/the_resource_entry", "START one byte over = <nil>, want ErrIDTooLong"},
 			{"TestStartRefusesAnIDItCannotFinish", "START = <nil>, want ErrIDTooLong"},
-			{"TestStartChecksEveryKeyOfTheRun", "START one byte over = <nil>, want ErrIDTooLong"},
 		},
 	},
 	{
@@ -134,8 +154,10 @@ var defects = []defect{
 	},
 	{
 		id: "R10", from: "#104", what: "the same through a cancel's claim leaves a live node owning a run it does not hold",
-		edits:  []edit{claimAgain, adoptAnyEpoch},
-		caught: []witness{{"TestOutstandingClaimSpoilsNoAdoption/its_first_write_landed/cancel", "who is not running it"}},
+		edits: []edit{claimAgain, adoptAnyEpoch},
+		caught: []witness{
+			{"TestOutstandingClaimSpoilsNoAdoption/its_first_write_landed/cancel", "who is not running it"},
+		},
 	},
 	{
 		id: "R11", from: "#104", what: "a START that committed reports failure, because another node had taken the run by then",
@@ -151,6 +173,8 @@ var defects = []defect{
 		caught: []witness{
 			{"TestCommittedStartStaysCommitted/not_sent_again/unowned=false/claimed", "the START committed and returned"},
 			{"TestCommittedStartStaysCommitted/not_sent_again/unowned=false/finished", "the START committed and returned"},
+			{"TestCommittedStartStaysCommitted/sent_again/unowned=false/claimed", "the START committed and returned"},
+			{"TestCommittedStartStaysCommitted/sent_again/unowned=false/finished", "the START committed and returned"},
 		},
 	},
 	{
@@ -199,7 +223,9 @@ var defects = []defect{
 			old:  `	if m.GetLeaseEpoch() == maxLeaseEpoch {`,
 			new:  `	if m.GetLeaseEpoch() == math.MaxInt64 {`,
 		}},
-		caught: []witness{{"TestLastLeaseEpochIsNotClaimed", "the run was written over"}},
+		caught: []witness{
+			{"TestLastLeaseEpochIsNotClaimed", "the run was written over"},
+		},
 	},
 	{
 		id: "R14", from: "#110", what: "a run whose lease is lost during a re-admission gives its slot away while it executes",
@@ -210,6 +236,7 @@ var defects = []defect{
 		}},
 		caught: []witness{
 			{"TestReadmissionMeetsLostLease/before_the_write_lands", "while the run may still be executing, want its entry"},
+			{"TestReadmissionMeetsLostLease/its_answer_lost_as_well", "while the run may still be executing, want its entry"},
 			{"TestReadmissionMeetsLostLease/once_it_has_landed", "while the run may still be executing, want its entry"},
 		},
 	},
@@ -221,20 +248,28 @@ var defects = []defect{
 			new:  "",
 		}},
 		caught: []witness{
+			{"TestLateAdmissionCannotLand/a_drained_roster/content=true", "the late admission was answered 200"},
+			{"TestLateAdmissionCannotLand/a_re-admission/content=true", "the late admission was answered 200"},
+			{"TestLateAdmissionCannotLand/run_by_a_peer_meanwhile/content=true", "the late admission was answered 200"},
 			{"TestLateAdmissionMeetsADrainedQueue/the_body's_MD5", "the finished run is on the roster"},
-			{"TestLateAdmissionCannotLand/run_by_a_peer_meanwhile/content=true", "want it refused"},
 			{"TestRosterNeverRepeats", "the drained roster is"},
 		},
 	},
 	{
 		id: "R16", from: "#97", what: "BoltDB: archiving a run deletes the events of one whose id holds the separator",
-		edits:  []edit{passSeparators},
-		caught: []witness{{"TestBoltArchive_LeavesRunsNamedAfterAnother", "the live run has 0 events"}},
+		edits: []edit{passSeparators},
+		caught: []witness{
+			{"TestBoltArchive_LeavesRunsNamedAfterAnother/the_START's_key", "the live run has 0 events"},
+			{"TestBoltArchive_LeavesRunsNamedAfterAnother/the_START's_key_and_a_letter", "the live run has 0 events"},
+			{"TestBoltArchive_LeavesRunsNamedAfterAnother/the_START's_key_and_a_part", "the live run has 0 events"},
+		},
 	},
 	{
 		id: "R17", from: "#97", what: "BoltDB: a resumed run takes over another run's progress",
-		edits:  []edit{passSeparators},
-		caught: []witness{{"TestBoltResume_FoldsItsOwnEventsAlone", "resumes with"}},
+		edits: []edit{passSeparators},
+		caught: []witness{
+			{"TestBoltResume_FoldsItsOwnEventsAlone", `resumes with ["created" "created" "created"]`},
+		},
 	},
 	{
 		id: "R18", from: "#97", what: "BoltDB: a run with no FINISH event takes another run's history record",
@@ -252,7 +287,18 @@ var defects = []defect{
 	})`,
 			},
 		},
-		caught: []witness{{"TestBoltArchive_KeepsARunWhoseRecordIsNotIts", "want record is not of its run"}},
+		caught: []witness{
+			{"TestBoltArchive_KeepsARunWhoseRecordIsNotIts/record:_a_FINISH_of_another_id", "<nil>; want record is not of its run"},
+			{"TestBoltArchive_KeepsARunWhoseRecordIsNotIts/record:_another_action's_FINISH", "<nil>; want record is not of its run"},
+			{"TestBoltArchive_KeepsARunWhoseRecordIsNotIts/record:_another_end_event", "<nil>; want record is not of its run"},
+			{"TestBoltArchive_KeepsARunWhoseRecordIsNotIts/record:_another_event", "<nil>; want record is not of its run"},
+			{"TestBoltArchive_KeepsARunWhoseRecordIsNotIts/record:_another_run's", "<nil>; want record is not of its run"},
+			{"TestBoltArchive_KeepsARunWhoseRecordIsNotIts/record:_another_run's_FINISH", "<nil>; want record is not of its run"},
+			{"TestBoltArchive_KeepsARunWhoseRecordIsNotIts/record:_another_run's_entry", "<nil>; want record is not of its run"},
+			{"TestBoltArchive_KeepsARunWhoseRecordIsNotIts/record:_another_start_event", "<nil>; want record is not of its run"},
+			{"TestBoltArchive_KeepsARunWhoseRecordIsNotIts/record:_another_version's_FINISH", "<nil>; want record is not of its run"},
+			{"TestBoltArchive_KeepsARunWhoseRecordIsNotIts/record:_no_FINISH", "<nil>; want record is not of its run"},
+		},
 	},
 	{
 		id: "R19", from: "#105", what: "the newest runs are read off a page that is out of order past the limit",
@@ -268,7 +314,10 @@ var defects = []defect{
 		}
 		return true`,
 		}},
-		caught: []witness{{"TestRunsNewestUnusableAnswers", "and no error"}},
+		caught: []witness{
+			{"TestRunsNewestUnusableAnswers/malformed_past_the_limit", "] and no error"},
+			{"TestRunsNewestUnusableAnswers/out_of_order_past_the_limit", "] and no error"},
+		},
 	},
 	{
 		id: "R20", from: "#105", what: "two entries of one run each take a place in the limit",
@@ -277,7 +326,11 @@ var defects = []defect{
 			old:  `n > 0 && version.Compare(entries[n-1]) >= 0 {`,
 			new:  `n > 0 && version.Compare(entries[n-1]) > 0 {`,
 		}},
-		caught: []witness{{"TestRunsRefusesAnEntryNoRunWrites", "want the entry refused"}},
+		caught: []witness{
+			{"TestRunsRefusesAnEntryNoRunWrites/one_run_under_two_actions", "<nil>; want the entry refused"},
+			{"TestRunsRefusesAnEntryNoRunWrites/one_run_under_two_actions,_no_limit", "<nil>; want the entry refused"},
+			{"TestRunsRefusesAnEntryNoRunWrites/one_run_under_two_actions_on_two_pages", "<nil>; want the entry refused"},
+		},
 	},
 	{
 		id: "R21", from: "#105", what: "BoltDB: an event key that cannot be read is passed over, and the answer is short",
@@ -292,7 +345,17 @@ var defects = []defect{
 				continue
 			}`,
 		}},
-		caught: []witness{{"TestBoltRunsReturnsAKeyItCannotRead", "and no error"}},
+		caught: []witness{
+			{"TestBoltRunsReturnsAKeyItCannotRead/another_action's_event", "Runs = [] and no error"},
+			{"TestBoltRunsReturnsAKeyItCannotRead/another_id's_event", "Runs = [] and no error"},
+			{"TestBoltRunsReturnsAKeyItCannotRead/empty_event_version", "Runs = [] and no error"},
+			{"TestBoltRunsReturnsAKeyItCannotRead/no_event_version", "Runs = [] and no error"},
+			{"TestBoltRunsReturnsAKeyItCannotRead/no_event_version,_separator_in_id", "Runs = [] and no error"},
+			{"TestBoltRunsReturnsAKeyItCannotRead/no_version", "Runs = [] and no error"},
+			{"TestBoltRunsReturnsAKeyItCannotRead/short_event_version", "Runs = [] and no error"},
+			{"TestBoltRunsReturnsAKeyItCannotRead/too_few_parts", "Runs = [] and no error"},
+			{"TestBoltRunsReturnsAKeyItCannotRead/unreadable_body", "Runs = [] and no error"},
+		},
 	},
 	{
 		id: "R22", from: "#120", what: "the RPC Wait of a halted run fails once its history has expired",
@@ -303,7 +366,10 @@ var defects = []defect{
 			new: `	if err != nil {
 		return nil, s.recordError(ctx, version, err)`,
 		}},
-		caught: []witness{{"TestRPCWaitAfterHistoryExpires", "internal: failed to read the run's record"}},
+		caught: []witness{
+			{"TestRPCWaitAfterHistoryExpires/bolt", "the RPC Wait of the run that halted = <nil>, internal"},
+			{"TestRPCWaitAfterHistoryExpires/object", "the RPC Wait of the run that halted = <nil>, internal"},
+		},
 	},
 	{
 		id: "R23", from: "#124", what: "a stalled START writes again after its abort was collected, and nothing collects what it left",
@@ -317,7 +383,9 @@ var defects = []defect{
 	}
 `,
 		}},
-		caught: []witness{{"TestStartResumedAfterItsArchive", "the START left"}},
+		caught: []witness{
+			{"TestStartResumedAfterItsArchive", `the START left ["fsm/events/`},
+		},
 	},
 	{
 		id: "R24", from: "#121", what: "a node registers again while its stopped runs return, and a peer takes them",
@@ -339,14 +407,18 @@ var defects = []defect{
 			new: `	if errors.Is(err, ErrFsmNotFound) && token == nil {
 		// As for a FINISH:`,
 		}},
-		caught: []witness{{"TestMissingManifestStopsTheRun", "the run never stopped"}},
+		caught: []witness{
+			{"TestMissingManifestStopsTheRun/a_transition_that_completes", "the run never stopped"},
+			{"TestMissingManifestStopsTheRun/a_transition_that_fails", "the run never stopped"},
+		},
 	},
 	{
 		id: "R26", from: "#104", what: "a claim adopts an earlier lease epoch of a lease its node lost track of, and its own write then lands",
 		edits: []edit{adoptAnyEpoch},
 		caught: []witness{
-			{"TestOutstandingClaimSpoilsNoAdoption/a_lease_lost_track_of/claim_pass/queue=", "SetRunning: run lease lost"},
 			{"TestOutstandingClaimSpoilsNoAdoption/a_lease_lost_track_of/cancel", "who is not running it"},
+			{"TestOutstandingClaimSpoilsNoAdoption/a_lease_lost_track_of/claim_pass/queue=", "SetRunning: run lease lost"},
+			{"TestOutstandingClaimSpoilsNoAdoption/a_lease_lost_track_of/claim_pass/queue=deploys", "SetRunning: run lease lost"},
 		},
 	},
 	{
@@ -372,7 +444,8 @@ var defects = []defect{
 		return true`,
 		}},
 		caught: []witness{
-			{"TestReview111ClaimParentAfterLostAnswer", "resumed despite lock disagreement"},
+			{"TestReview111ClaimParentAfterLostAnswer/status=403/change=true", "resumed despite lock disagreement"},
+			{"TestReview111ClaimParentAfterLostAnswer/status=500/change=true", "resumed despite lock disagreement"},
 		},
 	},
 	{
@@ -383,7 +456,8 @@ var defects = []defect{
 			new:  `switch err := error(nil); {`,
 		}},
 		caught: []witness{
-			{"TestReview111CancelParent", "unrelated parent now has children"},
+			{"TestReview111CancelParent/cleared", "archived=true after cleared parent"},
+			{"TestReview111CancelParent/replaced", "unrelated parent now has children"},
 		},
 	},
 	{
@@ -394,7 +468,9 @@ var defects = []defect{
 			new:  `checkHistoryOf(manifest, history); err != nil && history == nil {`,
 		}},
 		caught: []witness{
-			{"TestReview111ContradictoryHistory", "result=compacted"},
+			{"TestReview111ContradictoryHistory/parent", "disagreement on parent: result=compacted"},
+			{"TestReview111ContradictoryHistory/resource", "disagreement on resource: result=compacted"},
+			{"TestReview111ContradictoryHistory/start", "disagreement on start: result=compacted"},
 			{"TestReview111WrongParent", "wrote permanent completion under unrelated parent"},
 		},
 	},
@@ -419,8 +495,10 @@ var defects = []defect{
 			new:  `if isNotFound(err) {`,
 		}},
 		caught: []witness{
-			{"TestReview116UnknownLock", "result compacted"},
-			{"TestReview116HistoryOnStorage404", "expected storage error for a known terminal run"},
+			{"TestReview116HistoryOnStorage404/bare404", "got history unavailable"},
+			{"TestReview116HistoryOnStorage404/bucket", "got history unavailable"},
+			{"TestReview116UnknownLock/bare404", "result compacted err <nil>"},
+			{"TestReview116UnknownLock/bucket", "result compacted err <nil>"},
 		},
 	},
 	{
@@ -431,8 +509,8 @@ var defects = []defect{
 			new:  `s.registration == nil {`,
 		}},
 		caught: []witness{
-			{"TestReview121DeadlineBeforeCallback/late", "original acquisition still held=true"},
 			{"TestRenewalPastTheDeadlineEndsTheRegistration", "want a later one"},
+			{"TestReview121DeadlineBeforeCallback/late", "original acquisition still held=true"},
 		},
 	},
 	{
@@ -460,7 +538,16 @@ var defects = []defect{
 `,
 		}},
 		caught: []witness{
-			{"TestNothingFollowsAnUnrecordedComplete", "unrecorded ["},
+			{"TestNothingFollowsAnUnrecordedComplete/bolt/COMPLETE_first", `with "COMPLETE first" unrecorded [`},
+			{"TestNothingFollowsAnUnrecordedComplete/bolt/COMPLETE_last", `with "COMPLETE last" unrecorded [`},
+			{"TestNothingFollowsAnUnrecordedComplete/bolt/COMPLETE_stage", `with "COMPLETE stage" unrecorded [`},
+			{"TestNothingFollowsAnUnrecordedComplete/bolt/COMPLETE_stage_1", `with "COMPLETE stage 1" unrecorded [`},
+			{"TestNothingFollowsAnUnrecordedComplete/bolt/COMPLETE_stage_2", `with "COMPLETE stage 2" unrecorded [`},
+			{"TestNothingFollowsAnUnrecordedComplete/object/COMPLETE_first", `with "COMPLETE first" unrecorded [`},
+			{"TestNothingFollowsAnUnrecordedComplete/object/COMPLETE_last", `with "COMPLETE last" unrecorded [`},
+			{"TestNothingFollowsAnUnrecordedComplete/object/COMPLETE_stage", `with "COMPLETE stage" unrecorded [`},
+			{"TestNothingFollowsAnUnrecordedComplete/object/COMPLETE_stage_1", `with "COMPLETE stage 1" unrecorded [`},
+			{"TestNothingFollowsAnUnrecordedComplete/object/COMPLETE_stage_2", `with "COMPLETE stage 2" unrecorded [`},
 		},
 	},
 	{
@@ -475,8 +562,9 @@ var defects = []defect{
 `,
 		}},
 		caught: []witness{
+			{"TestRefusalAfterALostAnswer/bolt", "run failed: transition stage cannot be recorded"},
+			{"TestRefusalAfterALostAnswer/object", "run failed: context deadline exceeded"},
 			{"TestReview143LostThenRefused/object", "committed COMPLETE should allow progress"},
-			{"TestRefusalAfterALostAnswer/bolt", "cannot be recorded"},
 		},
 	},
 	{
@@ -487,7 +575,7 @@ var defects = []defect{
 			new:  `		case replaced == "none" && string(m.LatestEventKey) == replaced:`,
 		}},
 		caught: []witness{
-			{"TestReplacementMeetsAnOutstandingComplete", "want it told that the COMPLETE is recorded"},
+			{"TestReplacementMeetsAnOutstandingComplete/the_COMPLETE_lands_before_the_CANCEL_is_written", "want it told that the COMPLETE is recorded"},
 		},
 	},
 	{
@@ -501,7 +589,8 @@ var defects = []defect{
 `,
 		}},
 		caught: []witness{
-			{"TestReview143EncodingFailure", "finalizer saw [\"START first\"]"},
+			{"TestReview143EncodingFailure/bolt", `finalizer saw ["START first"]`},
+			{"TestReview143EncodingFailure/object", `finalizer saw ["START first"]`},
 		},
 	},
 	{
@@ -512,7 +601,8 @@ var defects = []defect{
 			new:  `	case ends < run.ends:`,
 		}},
 		caught: []witness{
-			{"TestStaleDispatchRunsNothing", "ran [\"first\" \"stage 1\" \"first\"]"},
+			{"TestStaleDispatchRunsNothing/COMPLETE_first", `ran ["first" "stage 1" "first"]`},
+			{"TestStaleDispatchRunsNothing/COMPLETE_stage_2", `ran ["first" "stage 1" "stage 2" "stage 2"]`},
 		},
 	},
 	{
@@ -523,8 +613,15 @@ var defects = []defect{
 			new:  `	over := false && last && succeeded(err)`,
 		}},
 		caught: []witness{
-			{"TestLateCancel", "want the run's own outcome"},
-			{"TestCancelTheLastStepIgnores", "want the run's own outcome"},
+			{"TestCancelTheLastStepIgnores/bolt/a_repeated_last,_over,_by_a_peer:_false", "Wait = operator, want the run's own outcome"},
+			{"TestCancelTheLastStepIgnores/bolt/the_last,_ignored,_by_a_peer:_false", "Wait = operator, want the run's own outcome"},
+			{"TestCancelTheLastStepIgnores/object/a_repeated_last,_over,_by_a_peer:_false", "Wait = operator, want the run's own outcome"},
+			{"TestCancelTheLastStepIgnores/object/a_repeated_last,_over,_by_a_peer:_true", "Wait = operator, want the run's own outcome"},
+			{"TestCancelTheLastStepIgnores/object/the_last,_ignored,_by_a_peer:_false", "Wait = operator, want the run's own outcome"},
+			{"TestCancelTheLastStepIgnores/object/the_last,_ignored,_by_a_peer:_true", "Wait = operator, want the run's own outcome"},
+			{"TestLateCancel/bolt/the_last_transition,_the_owner_goes_on", "Wait = operator, want the run's own outcome"},
+			{"TestLateCancel/bolt/the_last_transition,_the_owner_goes_on,_by_a_peer", "Wait = operator, want the run's own outcome"},
+			{"TestLateCancel/object/the_last_transition,_the_owner_goes_on", "Wait = operator, want the run's own outcome"},
 		},
 	},
 	{
@@ -540,19 +637,23 @@ var defects = []defect{
 			new:  `ok && op.OperationName == "" {`,
 		}},
 		caught: []witness{
-			{"TestReadThatFailsRefusesNothing", "1 CANCELs were appended"},
-			{"TestRefusalWaitsForTheRecord", "want the event left unanswered"},
+			{"TestReadThatFailsRefusesNothing/the_confirmation_of_a_refused_event", "1 CANCELs were appended"},
+			{"TestReadThatFailsRefusesNothing/the_read_an_append_makes", "1 CANCELs were appended"},
+			{"TestRefusalWaitsForTheRecord", `a read answered "run lease lost"`},
 		},
 	},
 	{
-		id: "R42", from: "#143", what: "a stalled request holds a run whose lease is gone",
+		id: "R42", from: "#143", what: "a stalled request holds a run whose lease is gone, or that a shutdown stopped",
 		edits: []edit{{
 			file: "record_end.go",
 			old:  `	writes, endWrites := writeContext(untilStopped)`,
 			new:  `	writes, endWrites := writeContext(context.WithoutCancel(ctx))`,
 		}},
 		caught: []witness{
-			{"TestStalledRecordEndsWithTheRun", "the run waits for the stalled request"},
+			{"TestStalledRecordEndsWithTheRun/the_append,_as_the_lease_is_lost", "the run waits for the stalled request"},
+			{"TestStalledRecordEndsWithTheRun/the_append,_at_a_shutdown", "the run waits for the stalled request"},
+			{"TestStalledRecordEndsWithTheRun/the_confirmation,_as_it_is_lost_too", "the run waits for the stalled request"},
+			{"TestStalledRecordEndsWithTheRun/the_confirmation,_at_a_shutdown", "the run waits for the stalled request"},
 		},
 	},
 	{
@@ -570,7 +671,7 @@ var defects = []defect{
 		},
 	},
 	{
-		id: "R44", from: "#143", what: "what a codec answers ends the run without an outcome, because its error unwraps",
+		id: "R44", from: "#143", what: "what a codec answers is taken for a word of the run loop, because the error unwraps",
 		edits: []edit{{
 			file: "error.go",
 			old:  `func (e *UnrecordableError) Error() string {`,
@@ -579,7 +680,12 @@ var defects = []defect{
 func (e *UnrecordableError) Error() string {`,
 		}},
 		caught: []witness{
-			{"TestEveryEndIsRecordedBeforeTheFinalizers", "timed out waiting for the finalizer"},
+			{"TestEveryEndIsRecordedBeforeTheFinalizers/bolt/the_codec_aborts", "Wait = *fsm.haltError"},
+			{"TestEveryEndIsRecordedBeforeTheFinalizers/bolt/the_codec_says_the_lease_is_lost", "timed out waiting for the finalizer"},
+			{"TestEveryEndIsRecordedBeforeTheFinalizers/bolt/the_codec_says_the_run_is_settled", "timed out waiting for the finalizer"},
+			{"TestEveryEndIsRecordedBeforeTheFinalizers/object/the_codec_aborts", "Wait = *fsm.haltError"},
+			{"TestEveryEndIsRecordedBeforeTheFinalizers/object/the_codec_says_the_lease_is_lost", "timed out waiting for the finalizer"},
+			{"TestEveryEndIsRecordedBeforeTheFinalizers/object/the_codec_says_the_run_is_settled", "timed out waiting for the finalizer"},
 		},
 	},
 	{
@@ -590,8 +696,11 @@ func (e *UnrecordableError) Error() string {`,
 			new:  `isConditionalConflict(err), isNotFound(err):`,
 		}},
 		caught: []witness{
-			{"TestConditionalWriteOnMissingKey", "want the storage error"},
-			{"TestLockNotDeletedByOtherNotFound", "failed lock deletes are counted, want 1"},
+			{"TestConditionalWriteOnMissingKey", "<nil>, want the storage error"},
+			{"TestLockNotDeletedByOtherNotFound/a_bare_404/finish", "0 failed lock deletes are counted"},
+			{"TestLockNotDeletedByOtherNotFound/a_bare_404/start_over_a_finished_run's_lock", "START = <nil>, want the failed delete"},
+			{"TestLockNotDeletedByOtherNotFound/no_such_bucket/finish", "0 failed lock deletes are counted"},
+			{"TestLockNotDeletedByOtherNotFound/no_such_bucket/start_over_a_finished_run's_lock", "START = <nil>, want the failed delete"},
 		},
 	},
 }
@@ -626,3 +735,54 @@ var adoptAnyEpoch = edit{
 		return nil, cause
 	case !s.installLease(r, leaseEpoch, queue):`,
 }
+
+// roster is every row there has been, in order, with the pull request it is from. It is written by hand and apart
+// from the rows: a line is added with each new row, with " waits" while its fix is not in this tree, and none is
+// ever taken out or put back to waiting.
+const roster = `
+R1 #57
+R2 #57
+R3 #57
+R4 #57
+R5 #57
+R6 #96
+R7 #96
+R8 #96
+R9 #104
+R10 #104
+R11 #104
+R12 #104
+R13 #104
+R14 #110
+R15 #110
+R16 #97
+R17 #97
+R18 #97
+R19 #105
+R20 #105
+R21 #105
+R22 #120
+R23 #124
+R24 #121
+R25 #104
+R26 #104
+R27 #111
+R28 #111
+R29 #111
+R30 #111
+R31 #111
+R32 #116
+R33 #121
+R34 #121
+R35 #143
+R36 #143
+R37 #143
+R38 #143
+R39 #143
+R40 #143
+R41 #143
+R42 #143
+R43 #143
+R44 #143
+R45 #118
+`
