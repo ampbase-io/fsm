@@ -185,8 +185,8 @@ backend's distributed-execution design is the active work.
 - `objstore_abort.go` — a START that never commits. **A version is used once**: its manifest or an
   abort record (`RUN_STATE_ABORTED`) is created at `runs/<version>`, both conditionally, so one of
   them holds the key for good. `getManifest` is where a record is told from a manifest: it answers
-  one as `*startAborted` (`ErrStartAborted`), and a state or an abort cause it does not know as
-  `errManifestUnusable`, so no caller takes either for a run. `getRun` is `getManifest` for whoever
+  one as `*startAborted` (`ErrStartAborted`), and a state or an abort cause it does not know, a run with an abort cause
+  or an abort with what only a run has as `errManifestUnusable`, so no caller takes either for a run. `getRun` is `getManifest` for whoever
   asks after a run, and answers `ErrFsmNotFound`; only `Start` and `Wait` report the abort itself.
   `settleHolder` resolves the run under a lock for its two readers that write, the claim scan and a
   START the lock is in the way of: past two lease timeouts with nothing under the version it aborts,

@@ -46,14 +46,18 @@ var errAbortUnfinished = errors.New("abort of a start not finished")
 
 // checkStatus sorts what is stored under a run's version by its status: nil for the manifest of a
 // run, a *startAborted for an abort record, and errManifestUnusable for anything this version does
-// not know, which must be neither run nor reported as never run.
+// not know, which must be neither run nor reported as never run. A run with an abort's cause is
+// neither: one of the two is damage, and storage does not say which.
 func checkStatus(m *fsmv1.RunManifest) error {
 	switch status := m.GetStatus(); status {
-	case fsmv1.RunState_RUN_STATE_PENDING, fsmv1.RunState_RUN_STATE_RUNNING,
-		fsmv1.RunState_RUN_STATE_COMPLETE, fsmv1.RunState_RUN_STATE_ARCHIVED:
-		return nil
 	case fsmv1.RunState_RUN_STATE_ABORTED:
 		return checkAbort(m)
+	case fsmv1.RunState_RUN_STATE_PENDING, fsmv1.RunState_RUN_STATE_RUNNING,
+		fsmv1.RunState_RUN_STATE_COMPLETE, fsmv1.RunState_RUN_STATE_ARCHIVED:
+		if cause := m.GetAbortCause(); cause != fsmv1.StartAbortCause_START_ABORT_CAUSE_UNSPECIFIED {
+			return fmt.Errorf("%w: %s is in state %s with abort cause %s", errManifestUnusable, m.GetRunVersion(), status, cause)
+		}
+		return nil
 	default:
 		return fmt.Errorf("%w: %s is in state %s", errManifestUnusable, m.GetRunVersion(), status)
 	}
@@ -70,6 +74,8 @@ func checkAbort(m *fsmv1.RunManifest) error {
 		return fmt.Errorf("%w: %w", errManifestUnusable, badParent)
 	case cause != fsmv1.StartAbortCause_START_ABORT_CAUSE_STARTER && cause != fsmv1.StartAbortCause_START_ABORT_CAUSE_READER:
 		return fmt.Errorf("%w: %s is aborted by cause %s", errManifestUnusable, m.GetRunVersion(), cause)
+	case len(m.GetStartEventKey()) != 0 || ownerOf(m) != (owner{}) || m.GetLeaseEpoch() != 0:
+		return fmt.Errorf("%w: %s is aborted and has what only a run has", errManifestUnusable, m.GetRunVersion())
 	case m.GetCompletionStamp() <= 0:
 		return fmt.Errorf("%w: %s is aborted and names no marker", errManifestUnusable, m.GetRunVersion())
 	}
@@ -166,12 +172,14 @@ func checkAbortOf(hold lockHold, record *fsmv1.RunManifest) error {
 		record.GetResourceType(), record.GetResourceId(), record.GetAction(), record.GetParent())
 }
 
-// getRun is getManifest for a caller asking after a run: an aborted version never was one.
+// getRun is getManifest for a caller asking after a run: an aborted version never was one. Why it was
+// aborted may be storage's own words, and a caller's error can reach an RPC, so it is only logged.
 func (s *objectStore) getRun(ctx context.Context, version ulid.ULID) (*fsmv1.RunManifest, error) {
 	manifest, _, err := s.getManifest(ctx, version)
 	if errors.Is(err, ErrStartAborted) {
 		// Without ErrStartAborted, which only a Start and a Wait report.
-		return nil, fmt.Errorf("%w: %v", ErrFsmNotFound, err)
+		s.logger.DebugContext(ctx, "asked after a run whose start was aborted", "reason", err, versionAttr(version))
+		return nil, ErrFsmNotFound
 	}
 	return manifest, err
 }
