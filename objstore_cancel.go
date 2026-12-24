@@ -38,8 +38,9 @@ const cancelReadTimeout = 2 * time.Second
 // write-once, so of several cancels of a run the first one's reason stands, and every use of a reason, here
 // and on every node, is of that one: a later cancel gets a 412 and reads it. A read that fails is tried
 // again until ctx ends, for the reason would not be known without it. The cancel is recorded all the same,
-// and whoever executes the run applies it. It returns no cancel if the run finished during that. A terminal or missing run has nothing to cancel and reports
-// ErrFsmNotFound. The owner reacts via its sweep or the broadcast; requestCancel never drives
+// and whoever executes the run applies it. It returns no cancel if the run finished during that.
+//
+// A terminal or missing run has nothing to cancel and reports ErrFsmNotFound. The owner reacts via its sweep or the broadcast; requestCancel never drives
 // the run itself, so a cancel accepted on any node reaches whichever node owns the run. The node
 // needs no registration to ask, but a store that has closed or been superseded refuses.
 func (s *objectStore) requestCancel(ctx context.Context, version ulid.ULID, cause error) (*CancelError, error) {
