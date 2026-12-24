@@ -958,7 +958,9 @@ func run(ctx context.Context, request AnyRequest, m *Manager, r runner, ri *runI
 		defer cleanup()
 
 		m.loadSignals(ctx, runVersion, mb)
-		if err := m.beginRun(ctx, request); err != nil {
+		// Under runCtx: a cancel that comes now is for the transitions, and ending this write it would pass
+		// for storage that failed, and have the run handed back.
+		if err := m.beginRun(runCtx, request); err != nil {
 			stop(err)
 			return
 		}
