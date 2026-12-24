@@ -218,8 +218,11 @@ func (s *objectStore) Append(ctx context.Context, run Run, event *fsmv1.StateEve
 func (s *objectStore) record(ctx context.Context, run Run, event *fsmv1.StateEvent, start *startRecord) (ulid.ULID, error) {
 	// Persistence must complete even when the run itself is being canceled — the CANCEL and
 	// FINISH events are appended from an already-canceled run context, and BoltDB's local
-	// writes are likewise not interruptible. Values (e.g. trace context) are preserved.
-	ctx = context.WithoutCancel(ctx)
+	// writes are likewise not interruptible. Values (e.g. trace context) are preserved. An event with a
+	// pendingAppend comes with a context that a cancel does not end (recordEnd).
+	if run.pending == nil {
+		ctx = context.WithoutCancel(ctx)
+	}
 
 	if start == nil && event.GetType() == fsmv1.EventType_EVENT_TYPE_START {
 		return ulid.ULID{}, errors.New("start record must be set")
@@ -235,8 +238,15 @@ func (s *objectStore) record(ctx context.Context, run Run, event *fsmv1.StateEve
 	event.RunVersion = runVersionBytes
 
 	// The event version is derived once, before any write attempt, so retries inside this call
-	// re-put the same key and observe create-if-absent semantics.
+	// re-put the same key and observe create-if-absent semantics. An event appended again keeps the
+	// one it had: the manifest then says whether an earlier attempt recorded it (appendMidRun).
 	eventVersion := ulid.Make()
+	if p := run.pending; p != nil {
+		if p.version == (ulid.ULID{}) {
+			p.version = eventVersion
+		}
+		eventVersion = p.version
+	}
 	eventKey := s.eventKey(event.GetId(), event.GetAction(), run.StartVersion, eventVersion)
 
 	eventBytes, err := proto.Marshal(event)
@@ -264,7 +274,7 @@ func (s *objectStore) record(ctx context.Context, run Run, event *fsmv1.StateEve
 		s.logger.WarnContext(ctx, "append fenced, run no longer owned", "error", err)
 		return ulid.ULID{}, err
 	case err != nil:
-		s.logger.ErrorContext(ctx, "failed to append event", "error", err)
+		s.logger.Log(ctx, appendFailureLevel(run), "failed to append event", "error", err)
 		return ulid.ULID{}, err
 	}
 
@@ -755,12 +765,55 @@ func (s *objectStore) linkParent(ctx context.Context, parent, child ulid.ULID) e
 	return s.writeChild(ctx, parent, child)
 }
 
+// recorded answers from the manifest, which alone says what is recorded. A run that is not this node's
+// any more, or whose manifest says nothing, has no event of this execution to confirm: the append that
+// comes next is told so, and does what that takes.
+func (s *objectStore) recorded(ctx context.Context, run Run, event *fsmv1.StateEvent) (bool, error) {
+	if run.pending.version == (ulid.ULID{}) {
+		return false, nil
+	}
+	if s.begin() != nil {
+		return false, nil
+	}
+	defer s.end()
+
+	token := acquisitionFor(run)
+	m, _, err := s.getManifest(ctx, run.StartVersion)
+	switch {
+	case errors.Is(err, errManifestUnusable), errors.Is(err, ErrFsmNotFound), errors.Is(err, ErrStartAborted):
+		return false, nil
+	case err != nil:
+		return false, err
+	case manifestTerminal(m), !s.holds(token), s.checkFence(m, token) != nil:
+		return false, nil
+	case string(m.GetLatestEventKey()) != s.eventKey(event.GetId(), event.GetAction(), run.StartVersion, run.pending.version):
+		return false, nil
+	}
+	s.deleteConsumedSignals(ctx, token, event.GetConsumedSignals())
+	return true, nil
+}
+
 func (s *objectStore) appendMidRun(ctx context.Context, run Run, event *fsmv1.StateEvent, eventKey string, eventBytes []byte) error {
 	// The local ownership guard keeps a fenced writer from creating orphan event objects in
 	// the common case; the fence check inside the CAS is authoritative for the true race.
 	token := acquisitionFor(run)
 	if !s.holds(token) {
 		return ErrLeaseLost
+	}
+
+	replaced := ""
+	if p := run.pending; p != nil && p.replaces != (ulid.ULID{}) {
+		// Asked before the event is written, so that one with no place in the record leaves no object
+		// behind, and again in the CAS, which decides between the two.
+		replaced = s.eventKey(event.GetId(), event.GetAction(), run.StartVersion, p.replaces)
+		switch m, _, err := s.getManifest(ctx, run.StartVersion); {
+		case errors.Is(err, errManifestUnusable), errors.Is(err, ErrFsmNotFound), errors.Is(err, ErrStartAborted):
+			// The CAS meets it too, and answers it.
+		case err != nil:
+			return err
+		case string(m.GetLatestEventKey()) == replaced:
+			return errReplacedRecorded
+		}
 	}
 
 	if err := s.putIdempotent(ctx, eventKey, eventBytes); err != nil {
@@ -781,6 +834,8 @@ func (s *objectStore) appendMidRun(ctx context.Context, run Run, event *fsmv1.St
 		case string(m.LatestEventKey) == eventKey:
 			// The execution appends serially, so its next event cannot overtake this retry.
 			return errManifestNoChange
+		case replaced != "" && string(m.LatestEventKey) == replaced:
+			return errReplacedRecorded
 		}
 		m.LatestEventKey = []byte(eventKey)
 		m.EventCount++
@@ -804,13 +859,14 @@ func (s *objectStore) appendMidRun(ctx context.Context, run Run, event *fsmv1.St
 		}
 		return nil
 	})
+	// What this node gives back is given back though the run's context has ended by now.
+	endCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), leaseReleaseTimeout)
+	defer cancel()
 	if errors.Is(err, errManifestUnusable) {
 		// Every read of it said so. Tried again in place, the transition would run again each time, for
 		// as long as the manifest is so. The release is sent until it reads one it can give back.
 		s.reportUnusableManifest(ctx, err, "run", run.StartVersion.String())
-		releaseCtx, cancel := context.WithTimeout(ctx, leaseReleaseTimeout)
-		defer cancel()
-		s.releaseLease(releaseCtx, token, 0)
+		s.releaseLease(endCtx, token, 0)
 		return fmt.Errorf("%w: %w", ErrLeaseLost, err)
 	}
 	if errors.Is(err, ErrFsmNotFound) {
@@ -818,11 +874,11 @@ func (s *objectStore) appendMidRun(ctx context.Context, run Run, event *fsmv1.St
 		// Nothing but its own writes finds a run gone, and one that took this for a storage failure
 		// would go on executing.
 		s.logger.WarnContext(ctx, "manifest not found, stopping the run", versionAttr(run.StartVersion))
-		s.endSettled(ctx, token)
+		s.endSettled(endCtx, token)
 		return errRunSettled
 	}
 	if errors.Is(err, ErrLeaseLost) || errors.Is(err, errRunSettled) {
-		s.endFenced(ctx, token, err)
+		s.endFenced(endCtx, token, err)
 	}
 	if err != nil {
 		return err
@@ -949,8 +1005,8 @@ func (s *objectStore) commitFinish(ctx context.Context, run Run, token *acquisit
 		m.EventCount++
 		m.CompletionStamp = stamp
 		m.FinalState = event.GetState()
-		// The last COMPLETE may have failed to record its response here, which a run survives, so
-		// the FINISH has the last word on what RunResult answers.
+		// The one the last COMPLETE recorded here: a run does not reach its FINISH without that
+		// (recordEnd). Taken from the event all the same, so RunResult and History answer alike.
 		if event.GetResponse() != nil {
 			m.LatestResponse = event.GetResponse()
 		}

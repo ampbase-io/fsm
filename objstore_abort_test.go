@@ -698,6 +698,30 @@ func TestOwnerStopsAtAnAbortRecord(t *testing.T) {
 	}
 }
 
+// TestRefusedEndOverAnAbortRecord verifies the two reads that settle a refused end of a transition do not
+// take an abort record for storage that failed: the end would be appended again for as long as the node
+// lives. The event is not recorded, and the append that takes its place is told the run is lost.
+func TestRefusedEndOverAnAbortRecord(t *testing.T) {
+	t.Parallel()
+	h := newNodeHarness(t)
+	ctx := context.Background()
+	run := startRun(t, h.self, "owned")
+	h.replace(h.peer.manifestKey(run.StartVersion), objectOf(t, abortRecordOf(run)))
+	refused := ulid.Make()
+
+	run.pending = &pendingAppend{version: refused}
+	if recorded, err := h.self.recorded(ctx, run, endEvent(run, fsmv1.EventType_EVENT_TYPE_COMPLETE)); recorded || err != nil {
+		t.Errorf("recorded = %t, %v; want that it is not", recorded, err)
+	}
+	run.pending = &pendingAppend{replaces: refused}
+	if _, err := h.self.Append(ctx, run, cancelEvent(run, halt(errors.New("refused")))); classifyAppend(err) != appendFenced {
+		t.Errorf("the append in its place = %v, want the lease lost", err)
+	}
+	if owns(h.self, run.StartVersion) {
+		t.Error("the node still holds the run")
+	}
+}
+
 // TestReleaseOverAnAbortRecord verifies a lease given back over an abort record is given back: nobody
 // owns such a version, so there is nothing to send again.
 func TestReleaseOverAnAbortRecord(t *testing.T) {
