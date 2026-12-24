@@ -441,8 +441,8 @@ type Attributable interface {
 func newTransition[R, W any](name string, transitionFn func(context.Context, *Request[R, W]) (*Response[W], error), cfg TransitionConfig[R, W]) *transition {
 	// Wrap the strongly-typed implementation so we can apply interceptors.
 	untyped := TransitionFunc(func(ctx context.Context, request AnyRequest) (AnyResponse, error) {
-		if ctx.Err() != nil {
-			return nil, ctx.Err()
+		if err := endOf(ctx); err != nil {
+			return nil, err
 		}
 		typed, ok := request.(*Request[R, W])
 		if !ok {
@@ -1020,12 +1020,13 @@ func run(ctx context.Context, request AnyRequest, m *Manager, r runner, ri *runI
 		runStart := ulid.Time(runVersion.Time())
 
 		request.withLogger(m.logger)
+		own := ctx
 		for _, init := range ri.initializers {
 			// As execute asks before each transition: nothing of the run's begins once it has been stopped.
 			if stopped(runCtx, logger) {
 				return
 			}
-			ctx = init(ctx, request)
+			ctx = rejoin(own, init(ctx, request))
 		}
 
 		finalizerCtx, release := finalizerContext(ctx, runCtx)
@@ -1042,7 +1043,7 @@ func run(ctx context.Context, request AnyRequest, m *Manager, r runner, ri *runI
 				transitionCtx = finalizerCtx
 			}
 			last := i+1 < ri.transitions.Len() && ri.transitions.Get(i+1).finishes
-			if !iterate(runCtx, transitionCtx, request, t, int(ri.iterations[t.name]), last) {
+			if !iterate(runCtx, own, transitionCtx, request, t, int(ri.iterations[t.name]), last) {
 				return
 			}
 		}
@@ -1127,7 +1128,8 @@ var errCancelUnread = errors.New("recorded cancel unread")
 // follows the registration, so a cancel sent here is read or finds the run there.
 //
 // Storage that fails has not said there is no cancel: it is asked until it answers, or ctx ends. That is a
-// cancel that reached this execution meanwhile, or a stop, which the first transition then finds.
+// cancel that reached this execution meanwhile, or a stop, which the first transition then finds. ctx is the
+// run's own, and no initializer has run: the end of a context that one returned is not the run's.
 func (m *Manager) applyRecordedCancel(ctx context.Context, request AnyRequest, left *immutable.List[*transition]) {
 	reader, ok := m.store.(cancelReader)
 	if !ok || left.Len() == 0 || left.Get(0).finishes || request.Run().fsmErr.Err != nil {
@@ -1154,9 +1156,9 @@ func (m *Manager) applyRecordedCancel(ctx context.Context, request AnyRequest, l
 
 // iterate runs a transition's iterations from first until the run moves on, and reports whether
 // it does: false when the run stopped. last says that only the finisher comes after t.
-func iterate(runCtx, ctx context.Context, req AnyRequest, t *transition, first int, last bool) bool {
+func iterate(runCtx, own, ctx context.Context, req AnyRequest, t *transition, first int, last bool) bool {
 	for iteration := first; ; iteration++ {
-		switch execute(runCtx, ctx, req, t, iteration, last) {
+		switch execute(runCtx, own, ctx, req, t, iteration, last) {
 		case stepStop:
 			return false
 		case stepNext:
@@ -1167,8 +1169,9 @@ func iterate(runCtx, ctx context.Context, req AnyRequest, t *transition, first i
 
 // execute runs one iteration of a transition (the only one unless it repeats) under ctx and
 // reports what the run does next; a halt it records on req. runCtx ends when the run is stopped
-// short of an outcome.
-func execute(runCtx, ctx context.Context, req AnyRequest, t *transition, iteration int, last bool) step {
+// short of an outcome, and own on an operator's cancel too, where ctx may have ended for a reason of an
+// initializer's.
+func execute(runCtx, own, ctx context.Context, req AnyRequest, t *transition, iteration int, last bool) step {
 	req.withTransition(t, ulid.Make(), iteration)
 	logger := req.Log()
 
@@ -1195,7 +1198,7 @@ func execute(runCtx, ctx context.Context, req AnyRequest, t *transition, iterati
 	// record and finish the run, and so does this execution, though the cancel reached the transition's
 	// handler: one that did not stop it is too late. One that did is in err.
 	over := last && succeeded(err) && !(err == nil && t.repeats)
-	if cancel, canceled := errors.AsType[*CancelError](context.Cause(ctx)); canceled && succeeded(err) && !over {
+	if cancel, canceled := errors.AsType[*CancelError](context.Cause(own)); canceled && succeeded(err) && !over {
 		// The handler finished its work after the cancel landed. The cancel is still the run's
 		// outcome: Cancel has already answered its caller.
 		err = halt(cancel)
@@ -1260,12 +1263,8 @@ func stopped(runCtx context.Context, logger *slog.Logger) bool {
 // finalizerContext returns a context carrying ctx's values that ends only when the run is
 // stopped, so finalizers outlive the operator's cancel that halted the transitions.
 func finalizerContext(ctx, runCtx context.Context) (context.Context, func()) {
-	finalizerCtx, cancel := context.WithCancelCause(context.WithoutCancel(ctx))
-	unlink := context.AfterFunc(runCtx, func() { cancel(context.Cause(runCtx)) })
-	return finalizerCtx, func() {
-		unlink()
-		cancel(nil)
-	}
+	ends, cancel := context.WithCancel(runCtx)
+	return joined{ends, ctx}, cancel
 }
 
 func noOp[R, W any](ctx context.Context, req *Request[R, W]) (*Response[W], error) {
