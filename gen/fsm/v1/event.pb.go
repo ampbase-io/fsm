@@ -485,7 +485,8 @@ type StateEvent struct {
 	ConsumedSignals []string `protobuf:"bytes,14,rep,name=consumed_signals,json=consumedSignals,proto3" json:"consumed_signals,omitempty"`
 	// discarded_signals is, on a FINISH, the IDs of signals the run accepted that no transition
 	// consumed, discarded with the run. Best effort: a signal accepted in the moment the run
-	// finishes may be discarded without being listed.
+	// finishes may be discarded without being listed, and if the unread signals could not be listed
+	// the list is empty, however early they were accepted.
 	DiscardedSignals []string `protobuf:"bytes,15,rep,name=discarded_signals,json=discardedSignals,proto3" json:"discarded_signals,omitempty"`
 	unknownFields    protoimpl.UnknownFields
 	sizeCache        protoimpl.SizeCache

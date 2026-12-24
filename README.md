@@ -228,7 +228,8 @@ case <-ctx.Done():
 - **Only a receive consumes.** A transition that never reads a name consumes none of its signals
   by completing; they wait for a transition that reads them, and are discarded when the run
   finishes. The FINISH event, as `History` returns it, lists their IDs (`discarded_signals`),
-  best effort, so a consumer can record the drop.
+  best effort, so a consumer can record the drop: a signal accepted as the run finishes may be
+  missing, and if storage would not list the signals the list is empty.
 - **Ordered by ID, best effort.** Signals accepted close together on different nodes can arrive
   out of ID order, so dedupe on the set of applied IDs, never on the highest one.
 - **Refused at the door.** A finished or unknown run refuses with `ErrFsmNotFound`. A name the
