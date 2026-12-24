@@ -247,7 +247,11 @@ func (i *interview) ask(question string, r wireReply, want ...string) {
 }
 
 func (i *interview) put(name string, body []byte, conditions ...func(*s3.PutObjectInput)) wireReply {
-	in := &s3.PutObjectInput{Bucket: &i.bucket, Key: i.key(name), Body: bytes.NewReader(body)}
+	return i.putTo(i.bucket, *i.key(name), body, conditions...)
+}
+
+func (i *interview) putTo(bucket, key string, body []byte, conditions ...func(*s3.PutObjectInput)) wireReply {
+	in := &s3.PutObjectInput{Bucket: &bucket, Key: &key, Body: bytes.NewReader(body)}
 	for _, condition := range conditions {
 		condition(in)
 	}
@@ -297,8 +301,12 @@ func onlyIf(etag string) func(*s3.PutObjectInput) {
 func onlyIfAbsent(in *s3.PutObjectInput) { in.IfNoneMatch = aws.String("*") }
 
 func (i *interview) delete(name string, etag *string) wireReply {
+	return i.deleteFrom(i.bucket, *i.key(name), etag)
+}
+
+func (i *interview) deleteFrom(bucket, key string, etag *string) wireReply {
 	return send(i.t.Context(), func(ctx context.Context) (*string, error) {
-		_, err := i.client.DeleteObject(ctx, &s3.DeleteObjectInput{Bucket: &i.bucket, Key: i.key(name), IfMatch: etag}, i.opts...)
+		_, err := i.client.DeleteObject(ctx, &s3.DeleteObjectInput{Bucket: &bucket, Key: &key, IfMatch: etag}, i.opts...)
 		return nil, err
 	})
 }
@@ -319,9 +327,9 @@ func (i *interview) missing(round int) {
 	} {
 		i.ask("GET, "+object.kind, i.get(object.name, i.opts...), "404 NoSuchKey")
 		i.ask("HEAD, "+object.kind, i.head(object.name)) // the backend sends none
-		i.ask("PUT If-Match, "+object.kind, i.put(object.name, []byte("new"), onlyIf(object.etag)), "404", "412")
+		i.ask("PUT If-Match, "+object.kind, i.put(object.name, []byte("new"), onlyIf(object.etag)), "404 NoSuchKey", "412")
 		i.stillAbsent("a refused PUT If-Match, "+object.kind, object.name)
-		i.ask("DELETE If-Match, "+object.kind, i.delete(object.name, &object.etag), "204", "404", "412")
+		i.ask("DELETE If-Match, "+object.kind, i.delete(object.name, &object.etag), "204", "404 NoSuchKey", "412")
 		i.ask("DELETE, "+object.kind, i.delete(object.name, nil), "204")
 	}
 }
@@ -627,15 +635,21 @@ func standing(read wireReply, body []byte, etag string) string {
 	return asWritten
 }
 
-// noBucket reads from a bucket that does not exist, under a name nobody else has. The answers are
-// only noted: what the backend makes of one is not settled here.
+// noBucket asks a bucket that does not exist, under a name nobody else has, for each request that the
+// backend reads a 404 of. None may say that the key is missing: that is the one 404 it takes for an
+// absent object (isNoSuchKey).
 func (i *interview) noBucket() {
-	bucket := "fsm-check-" + strings.ToLower(ulid.Make().String())
-	i.ask("GET, no such bucket", i.getFrom(bucket, "absent", i.opts...))
+	const noBucketAnswer = "404 NoSuchBucket"
+	bucket, never := "fsm-check-"+strings.ToLower(ulid.Make().String()), neverWritten
+	i.ask("GET, no such bucket", i.getFrom(bucket, "absent", i.opts...), noBucketAnswer)
 	i.ask("LIST, no such bucket", send(i.t.Context(), func(ctx context.Context) (*string, error) {
 		_, err := i.client.ListObjectsV2(ctx, &s3.ListObjectsV2Input{Bucket: &bucket}, i.opts...)
 		return nil, err
-	}))
+	}), noBucketAnswer)
+	i.ask("PUT If-Match, no such bucket", i.putTo(bucket, "absent", []byte("new"), onlyIf(never)), noBucketAnswer)
+	i.ask("PUT If-None-Match: *, no such bucket", i.putTo(bucket, "absent", []byte("new"), onlyIfAbsent), noBucketAnswer)
+	i.ask("DELETE If-Match, no such bucket", i.deleteFrom(bucket, "absent", &never), noBucketAnswer)
+	i.ask("DELETE, no such bucket", i.deleteFrom(bucket, "absent", nil), noBucketAnswer)
 }
 
 func (i *interview) readBack(what, name string, want []byte, etag string) {

@@ -1,14 +1,14 @@
 # What a Tigris bucket answers
 
 The object backend rests on how storage answers a request that the in-memory S3 answers
-only by our own choice. These are the answers of a real bucket, measured on 2026-12-22 and 23.
+only by our own choice. These are the answers of a real bucket, measured from 2026-12-22 to 24.
 
 | | |
 |---|---|
 | **Bucket** | Single-region, by the owner's statement. Two APIs agree. S3's `GetBucketLocation` answers the one region `iad`, as measured here. Tigris's management API lists the same one region, as read on 2026-12-22 and not by this test |
 | **Endpoint** | `https://t3.storage.dev`, path-style, from one machine outside the bucket's region and through its HTTPS proxy |
 | **How** | `TestBucketAnswers` (`objstore_answers_test.go`), which records the response before the SDK interprets it. Retries are off |
-| **Runs** | Seven: five on 2026-12-22 and two on 2026-12-23. Questions were added as they went: ETags and a missing bucket from the third, old ETags, races and key order in the fourth, fifth and last, the read after a refused write in the last two, and the read after an accepted one and after a race in the last. That one made the recording. The key could read the lifecycle configuration only in the second, which followed the owner giving it the Admin role on the bucket, and could not again in the last. Every question asked more than once was answered the same each time |
+| **Runs** | Eleven: five on 2026-12-22, two on 2026-12-23 and four on 2026-12-24. Questions were added as they went: ETags, and a GET and a LIST of a missing bucket, from the third run; then the read after a refused write, old ETags, races, key order, the read after an accepted write and after a race; and on 2026-12-24 the writes and deletes to a missing bucket. The last run asked all of them and made the recording. The one before it was answered a 500 `InternalError` to one plain create of an object, with "Request body is not seekable", so it recorded nothing. The key could read the lifecycle configuration only in the second, which followed the owner giving it the Admin role on the bucket. But for these two things, every question asked more than once was answered the same each time |
 | **Volume** | In each run: each question 3 times with the leader-routing header and 3 times without; each read-back 50 times with and 50 without |
 | **Left behind** | Nothing: from 236 to about 330 objects in each run, under a prefix of its own, deleted, and a listing of it is empty. The bucket was empty before, and is not versioned. A versioned one was asked separately (*A versioned bucket*) |
 
@@ -30,7 +30,7 @@ Each was the same every time, with the header and without.
 | PUT `If-None-Match: *`, key never written | 200 |
 | GET, key never written or deleted | 404 `NoSuchKey` |
 | GET after a refused PUT or DELETE `If-Match`, or a refused PUT `If-None-Match` | The object as it was, body and ETag, or still 404. No refused write had changed anything |
-| GET and LIST, a bucket that does not exist | **404 `NoSuchBucket`** |
+| GET, LIST, PUT `If-Match`, PUT `If-None-Match: *`, DELETE `If-Match` and DELETE, a bucket that does not exist | **404 `NoSuchBucket`**, to each |
 | The ETag of a PUT, 600 to 4,097 bytes, 400 writes | **The MD5 of the body** |
 | The same bytes written again: over themselves, after other bytes, and after a delete | **The first ETag again** |
 | PUT `If-Match`, the ETag of bytes that were replaced and have come back | **200** |
@@ -63,16 +63,16 @@ Each row names the pull request that brought the assumption. All are merged.
 | **#111** `StartAfter` resumes a listing, together with continuation tokens. It had only been tried on the fake | **Holds**, whether or not the key it names exists |
 | **#116** A missing event is `NoSuchKey`, not a bare 404 | **Holds.** A missing *bucket* is `NoSuchBucket`, so the code tells the two apart and the status does not |
 
-**How `main` reads a 404** differs by request, and each reading rests on an answer above:
+**How the backend reads a 404.** Only the code `NoSuchKey` says that the object is not there (`isNoSuchKey`).
+Any other 404, a missing bucket's or one that names no code, is a failure of storage:
 
-| Request | `main` takes for "not there" | Rests on |
+| Request | Taken for "gone or changed" | Rests on |
 |---|---|---|
-| GET (`getObject`) | Only the code `NoSuchKey`. Any other 404 is a failure of storage, since #116 | *GET, key never written or deleted* and *GET, a bucket that does not exist* |
-| PUT `If-Match` (`isUpdateRefused`) | Any 404, or a 412: a refusal. The caller then reads the object, by the rule above | *PUT `If-Match`, key never written, or deleted* |
-| DELETE `If-Match` (`deleteUnchanged`) | Any 404, a 412 or a 409: the object is gone or changed, and nothing is reported | *DELETE `If-Match`, key never written or deleted*, and the 412 of a deleted key in a versioned bucket |
+| GET (`getObject`) | `NoSuchKey`, since #116 | *GET, key never written or deleted* |
+| PUT `If-Match` (`isUpdateRefused`) | `NoSuchKey` or a 412. The caller reads the object again | *PUT `If-Match`, key never written, or deleted* |
+| DELETE `If-Match` (`deleteUnchanged`) | `NoSuchKey`, a 412 or a 409. Nothing is reported | *DELETE `If-Match`, key never written or deleted*, and the 412 of a deleted key in a versioned bucket |
 
-What a conditional PUT or DELETE answers for a missing *bucket* was not asked. If it is a 404 like a
-GET's, `deleteUnchanged` would take it for a finished delete.
+Until 2026-12-24 the last two took any 404, so a delete that a missing bucket refused counted as done.
 
 **The mismatch: `putIfMatch` on `release/v0.1`.** It maps only a 412 to `errEtagMismatch`, which makes
 `casManifest` and `casQueue` read the object again. On this bucket the object having gone is a 404, so
@@ -98,7 +98,7 @@ to both kinds of ETag.
 | PUT `If-Match` with an old ETag, the same bytes back after others | 412 | 200 |
 | DELETE `If-Match` with an old ETag, the same bytes back after a delete | 412 | 204 |
 | DELETE `If-Match`, key missing | 412 | 404 `NoSuchKey` |
-| Any request for a bucket that does not exist | As if for a key of the one it has | 404 `NoSuchBucket`. GET and LIST were asked of Tigris, the others not |
+| Any request for a bucket that does not exist | As if for a key of the one it has | 404 `NoSuchBucket`. A HEAD was not asked of Tigris |
 | A condition that fails | 412 with no code | 412 `PreconditionFailed` |
 | HEAD of an object, or of the bucket | 501 | 200, or 404 with no body |
 

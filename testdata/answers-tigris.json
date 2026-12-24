@@ -23,11 +23,17 @@
   "DELETE If-Match, never written": [
     "404 NoSuchKey"
   ],
+  "DELETE If-Match, no such bucket": [
+    "404 NoSuchBucket"
+  ],
   "DELETE, deleted": [
     "204"
   ],
   "DELETE, never written": [
     "204"
+  ],
+  "DELETE, no such bucket": [
+    "404 NoSuchBucket"
   ],
   "ETag of manifest, created": [
     "the MD5 of the body"
@@ -185,10 +191,16 @@
   "PUT If-Match, never written": [
     "404 NoSuchKey"
   ],
+  "PUT If-Match, no such bucket": [
+    "404 NoSuchBucket"
+  ],
   "PUT If-None-Match: *, existing": [
     "412 PreconditionFailed"
   ],
   "PUT If-None-Match: *, never written": [
     "200"
+  ],
+  "PUT If-None-Match: *, no such bucket": [
+    "404 NoSuchBucket"
   ]
 }
