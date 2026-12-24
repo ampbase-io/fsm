@@ -38,7 +38,8 @@ var (
 	// is recorded after all (pendingAppend.replaces).
 	errReplacedRecorded = errors.New("the event to replace is recorded")
 
-	// errAppendUnanswered has recordEnd's backoff try again. It carries nothing of what the store said.
+	// errAppendUnanswered is an append that is to be tried again. What the store said is not wrapped with
+	// it: at most it is in the message.
 	errAppendUnanswered = errors.New("append unanswered")
 
 	// errGivenUp reports a run that stops here with nothing recorded of how its transition ended, and so
@@ -80,6 +81,8 @@ func classifyAppend(err error) appendEnd {
 	switch {
 	case err == nil:
 		return appendRecorded
+	case errors.Is(err, errAppendUnanswered):
+		return appendUnanswered
 	case errors.Is(err, ErrLeaseLost):
 		return appendFenced
 	case errors.Is(err, errRunSettled):
@@ -96,6 +99,9 @@ func classifyAppend(err error) appendEnd {
 
 // eventRefused reports an error that is about the event itself, so another one may be taken.
 func eventRefused(err error) bool {
+	if op, ok := errors.AsType[*smithy.OperationError](err); ok && op.OperationName == "GetObject" {
+		return false // an append reads the manifest too, and what that is answered is not about the event
+	}
 	for _, refusal := range []error{
 		proto.Error, // it does not marshal
 		errInvalidEventType,
@@ -214,11 +220,12 @@ func writeContext(runCtx context.Context) (context.Context, func()) {
 }
 
 // confirmRefusal returns nil if the refused event is recorded all the same, the refusal if it is not, and
-// the error of a store that could not say, which leaves the event unanswered.
+// errAppendUnanswered if the store could not say. Why it could not is no answer about the event, whatever
+// it looks like.
 func confirmRefusal(ctx context.Context, store endRecorder, run Run, event *fsmv1.StateEvent, refusal error) error {
 	switch recorded, err := store.recorded(ctx, run, event); {
 	case err != nil:
-		return fmt.Errorf("read whether a refused event is recorded: %w", err)
+		return fmt.Errorf("%w: read whether an event refused with %q is recorded: %v", errAppendUnanswered, refusal, err)
 	case recorded:
 		return nil
 	}

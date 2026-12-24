@@ -665,6 +665,7 @@ func TestArchiveKeepsARunWhoseRecordIsNotIts(t *testing.T) {
 			he.LastEvent.HaltKind = fsmv1.HaltKind_HALT_KIND_CANCELED
 		}),
 		"another halting state": altered(func(he *fsmv1.HistoryEvent) { he.LastEvent.ErrorState = "other" }),
+		"another final state":   altered(func(he *fsmv1.HistoryEvent) { he.LastEvent.State = "other" }),
 		"another response":      altered(func(he *fsmv1.HistoryEvent) { he.LastEvent.Response = []byte("other") }),
 		"an empty response":     altered(func(he *fsmv1.HistoryEvent) { he.LastEvent.Response = []byte{} }),
 

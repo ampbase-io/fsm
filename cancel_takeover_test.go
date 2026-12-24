@@ -127,12 +127,3 @@ func TestTakeoverAppliesTheCancel(t *testing.T) {
 		})
 	}
 }
-
-func count(sent []string, name string) (n int) {
-	for _, s := range sent {
-		if s == name {
-			n++
-		}
-	}
-	return n
-}
