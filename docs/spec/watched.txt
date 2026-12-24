@@ -1,11 +1,18 @@
 # The Go files that the models describe, one to a line. A pull request that changes one of them has to say
 # what that means for the model: README.md, "Keeping it in step". TestWatchedFilesHoldTheGuards fails when a
 # function that a guard table names, or a file that a model names, is not here.
+fsm.go
+interceptor.go
 objstore.go
 objstore_abort.go
 objstore_archive.go
+objstore_cancel.go
 objstore_format.go
 objstore_lease.go
 objstore_node.go
+objstore_queue.go
 objstore_start.go
 objstore_store.go
+record_end.go
+repeat.go
+store.go
