@@ -71,7 +71,7 @@ case <-ctx.Done():
 
 ## Delivery semantics
 
-- **At least once.** A signal a transition receives is consumed when that transition's COMPLETE is recorded. If the transition's attempt fails and retries, or the run is taken over before COMPLETE, the transition receives it again. Transitions already run at least once; a signal handler that must act once dedupes on the signal ID, which is stable across redeliveries.
+- **At least once.** A signal a transition receives is consumed when that transition's COMPLETE is recorded, and nothing after the transition starts before that. If the transition's attempt fails and retries, or the run is taken over before COMPLETE, the transition receives it again. Transitions already run at least once; a signal handler that must act once dedupes on the signal ID, which is stable across redeliveries.
 - **Consumption is a set of IDs.** COMPLETE records the IDs of the signals the transition received. A per-name cursor would not do: see ordering.
 - **Ordering is best effort.** Signals of one name are offered in ID order among those visible when the owner looks. The ID is a ULID minted by the accepting node, so two signals accepted close together on different nodes can become visible out of ID order. A consumer must never skip a signal because its ID is older than one it has applied; dedupe on the set of applied IDs.
 - **Only a receive consumes.** Delivery uses an unbuffered channel per name, so a signal counts as received only when the handler's receive completes. A transition that never reads a name consumes none of its signals by completing. Each accepted name has its own goroutine for the executing run, which owns that name's pending, consumed and received IDs, so the receive and its record happen on one goroutine and a COMPLETE never misses a receive that already happened.
@@ -85,6 +85,7 @@ case <-ctx.Done():
 - **`RepeatWhile`.** Every iteration records its own COMPLETE, so each consumes what it received. The predicate may receive signals too; they belong to the attempt it decides, so a signal it receives before `RepeatAgain` is not offered again to that iteration's body, and one it receives before `RepeatDone` is consumed by the COMPLETE that finishes the transition.
 - **A name no longer accepted.** A stored signal whose name the running definition does not accept, left by an earlier definition, is logged and never offered.
 - **Cancel.** Cancel ends the run; signals never do. Unread signals are discarded with the run.
+- **A result storage refuses.** The run halts in that transition (`UnrecordableError`). Its COMPLETE was never recorded, so the signals it received are not consumed, and the FINISH lists them as discarded with the unread ones, although the handler acted on them.
 - **Interceptors.** Signal delivery is not a caller-visible interceptor, and a caller's interceptor sees nothing of it. Internally, one step inside the retry puts received signals back on offer at the start of each attempt.
 - **The finisher and finalizers** receive no signals.
 
