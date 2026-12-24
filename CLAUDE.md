@@ -391,7 +391,8 @@ backend's distributed-execution design is the active work.
   fails each handler with storage's words behind each known error: a new handler goes in its table.
 - `metrics.go` — the OTel `instruments`, built once in `New` from the Meter and threaded like
   the tracer (`Manager`, `retry`, `objectStore`); attribute keys and bucket advice live there.
-- `fsmtest/fake` — the in-memory S3 (`fake.S3`, with fault hooks and counters; paginated
+- `fsmtest/fake` — the in-memory S3 (`fake.S3`, which answers as Tigris was recorded to, ETags that
+  repeat with the body included, with fault hooks and counters; paginated
   listings and `PageSize`; `DenyDeletes`/`Confine`/`Revoke`/`ClientAs` for what one access key may do;
   `Hold` to park a request in flight, authorized as it arrived; `SetLifecycle`) and EventBus
   (`fake.Bus`); a leaf package that never imports `fsm`. `fsmtest` — the consumer-facing harness
@@ -416,10 +417,12 @@ backend's distributed-execution design is the active work.
   after from it.
 - **What the provider answers** (listing fields, the status of a conditional write on a missing key,
   `NoSuchKey`) is asked of a real bucket by `TestBucketAnswers` (`objstore_answers_test.go`, skipped
-  unless `FSM_ANSWERS_BUCKET` is set) and recorded in `docs/notes/bucket-answers.md`. Before relying on
-  an answer only the fake has given, add the question there. Of the 404s only `NoSuchKey` says an
-  object is not there (`isNoSuchKey`, objstore.go): any other, a missing bucket's included, is an error to
-  a read, a conditional write and a conditional delete alike.
+  unless `FSM_ANSWERS_BUCKET` is set) and recorded in `docs/notes/bucket-answers.md` and
+  `testdata/answers-tigris.json`. `TestFakeAnswersLikeTigris` holds the fake to that file on every run.
+  Before relying on an answer only the fake has given, add the question to `interview` and record it
+  (`FSM_ANSWERS_RECORD=1`); never edit the file by hand to suit the fake. Of the 404s only
+  `NoSuchKey` says an object is not there (`isNoSuchKey`, objstore.go): any other, a missing bucket's
+  included, is an error to a read, a conditional write and a conditional delete alike.
 - **Proto:** regenerate with `go run github.com/bufbuild/buf/cmd/buf@v1.28.1 generate`.
 - **Storage prerequisite:** the backend assumes conditional writes are exclusive and reads
   linearizable **across every region a node runs in**. That is a property of the bucket's location
