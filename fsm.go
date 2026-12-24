@@ -943,6 +943,9 @@ func run(ctx context.Context, request AnyRequest, m *Manager, r runner, ri *runI
 	}
 
 	ctx, span := m.tracer.Start(ctx, fmt.Sprintf("%s.%s", alias, action), startOpts...)
+	// The tracer may have returned a context of its own type. Ending a context calls its parent's methods, and
+	// what ends a run must not wait for somebody else's code.
+	ctx = context.WithoutCancel(ctx)
 
 	logger := m.logger.With(runAttr(run))
 
