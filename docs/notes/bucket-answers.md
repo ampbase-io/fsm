@@ -7,8 +7,9 @@ only by our own choice. These are the answers of a real bucket, measured from 20
 |---|---|
 | **Bucket** | Single-region, by the owner's statement. Two APIs agree. S3's `GetBucketLocation` answers the one region `iad`, as measured here. Tigris's management API lists the same one region, as read on 2026-12-22 and not by this test |
 | **Endpoint** | `https://t3.storage.dev`, path-style, from one machine outside the bucket's region and through its HTTPS proxy |
-| **How** | `TestBucketAnswers` (`objstore_answers_test.go`), which records the response before the SDK interprets it. Retries are off |
-| **Runs** | Eleven: five on 2026-12-22, two on 2026-12-23 and four on 2026-12-24. Questions were added as they went: ETags, and a GET and a LIST of a missing bucket, from the third run; then the read after a refused write, old ETags, races, key order, the read after an accepted write and after a race; and on 2026-12-24 the writes and deletes to a missing bucket. The last run asked all of them and made the recording. The one before it was answered a 500 `InternalError` to one plain create of an object, with "Request body is not seekable", so it recorded nothing. The key could read the lifecycle configuration only in the second, which followed the owner giving it the Admin role on the bucket. But for these two things, every question asked more than once was answered the same each time |
+| **How** | `TestBucketAnswers` (`objstore_answers_test.go`), which records the response before the SDK interprets it, and compares a body as the SDK delivers it. Retries are off |
+| **Runs** | Thirteen: five on 2026-12-22, two on 2026-12-23 and six on 2026-12-24. Questions were added as they went: ETags, and a GET and a LIST of a missing bucket, from the third run; then the read after a refused write, old ETags, races, key order, the read after an accepted write and after a race; and on 2026-12-24 the writes and deletes to a missing bucket. The last run asked all of them and made the recording, which is the same as the one before it. The tenth was answered a 500 `InternalError` to one conditional create, with "Request body is not seekable", so it failed and recorded nothing. The key could read the lifecycle configuration only in the second, which followed the owner giving it the Admin role on the bucket. But for these two things, every question asked more than once was answered the same each time |
+| **What only the last two runs checked** | That each request left with the routing header, or without it, as was meant: the transport is asked what it wrote. That the 16 requests of a race were under way together: they were, all 16, in each of 36 races. That a body passes the SDK's checksum, if the answer has one. That every listed key is in full |
 | **Volume** | In each run: each question 3 times with the leader-routing header and 3 times without; each read-back 50 times with and 50 without |
 | **Left behind** | Nothing: from 236 to about 330 objects in each run, under a prefix of its own, deleted, and a listing of it is empty. The bucket was empty before, and is not versioned. A versioned one was asked separately (*A versioned bucket*) |
 
@@ -35,7 +36,7 @@ Each was the same every time, with the header and without.
 | The same bytes written again: over themselves, after other bytes, and after a delete | **The first ETag again** |
 | PUT `If-Match`, the ETag of bytes that were replaced and have come back | **200** |
 | DELETE `If-Match`, the ETag of bytes that were deleted and written again | **204** |
-| 16 requests at once on one object: creates, swaps under one ETag, or swaps and deletes under one ETag, 6 rounds of each a run | One accepted, every time. The rest refused, with 412, 409 or 404, which the test does not tell apart. The object was then as the accepted request left it: its body and ETag, or gone after a delete. That read was made in the last run, and is leader-routed |
+| 16 requests at once on one object: creates, swaps under one ETag, or swaps and deletes under one ETag, 6 rounds of each a run | One accepted, every time. The rest refused, with 412, 409 or 404, which the test does not tell apart. The object was then as the accepted request left it: its body and ETag, or gone after a delete. That read was made in the seventh run and each since, and is leader-routed |
 | LIST of 13 keys with spaces, punctuation, `/`, `%`, capitals and characters beyond ASCII | In byte order |
 | HEAD, key never written or deleted | 404 with no body, so no code. The backend sends no HEAD |
 | DELETE `If-Match`, key never written or deleted | 404 `NoSuchKey` |
@@ -225,8 +226,9 @@ None of these is fixed here. The owner decided the fourth on 2026-12-23.
   anything it could not read is `INCONCLUSIVE`. Run on 2026-12-23 from 6835dad, with both sides on one
   machine, it refused the snapshot-enabled bucket for that alone (32 of 34 checks passed) and passed the
   Single-region bucket of the answers above (34 of 34).
-- **`fake.S3` has no versions.** The one answer that would differ is the 412 above, which the fake already
-  gives for a missing key, so a test on it loses little.
+- **`fake.S3` has no versions.** It answers as an unversioned bucket does. The one answer above that differs is
+  that to a DELETE `If-Match` of a deleted key: 412 `PreconditionFailed` when versioned, 404 `NoSuchKey` when not
+  and from the fake. The backend takes either for a lock that is gone, and no test on the fake shows the first.
 
 ### Left behind
 
@@ -297,7 +299,9 @@ one recorded. It writes only under `fsm-check/<ulid>/`, which it empties; a run 
 that prefix. A key from outside it that a listing returns is not deleted, and fails the test. It reads the
 bucket's settings and changes none.
 
-**To record anew**, add `FSM_ANSWERS_RECORD=1`, against a Tigris bucket and no other. A run that failed
-records nothing. Do so after adding a question, and read the diff: an old answer that changed means
+**To record anew**, add `FSM_ANSWERS_RECORD=1`, against a Tigris bucket and no other. A run records only if
+everything in it went well, the emptying of its prefix included, which comes first. A request that got no answer,
+or a 5xx, 429 or 409 where nothing raced, fails the run, and is never taken for how the bucket behaves. The new
+file replaces the old one whole. Do so after adding a question, and read the diff: an old answer that changed means
 Tigris did. Answers about the one bucket or key, which are its lifecycle, its location and
 `HeadBucket`, are logged and not recorded.
