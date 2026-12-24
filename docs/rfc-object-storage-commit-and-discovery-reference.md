@@ -1290,13 +1290,32 @@ key prefix, where a correctly scoped key works: outside it a working key is refu
 would read as revoked. As controls, the worker key must write and delete beside the permanent
 prefixes, list under each of them and read each permanent key before a refused delete counts.
 
+#### What the probe leaves
+
+The probe deletes every object it wrote before it reports, whether the run was approved, refused,
+lost its peer or was told to end by `SIGINT` or `SIGTERM`. A delete that goes unanswered is sent
+again, and an object that could not be deleted is named in the output and in the report's
+`left_behind`. A probe that is killed, by a second signal, `SIGKILL` or the loss of its machine,
+deletes nothing and leaves no report; neither does one stopped by a platform that allows less time
+than the cleanup needs, though the objects under the store's prefix go first. A run told to end sends nothing more and
+gives the requests already out two seconds to finish; a write that takes longer, or one whose
+answer was lost, may land after the cleanup.
+
+What it can leave is under `fsm-probe/<run id>/` at the root of the bucket and, with protections
+required, under `fsm-probe/<run id>/` inside the store's key prefix. No store reads either. But a
+worker creates the format record only in a prefix that holds nothing at all (the start-up table),
+so one left object there makes a new store refuse to start. Once no probe is running, delete what
+is under both, with the probe's own key: the worker key need not be allowed to.
+
 #### The probe report
 
 Every run writes one JSON report, approved or not, to `FSM_PROBE_REPORT` or, with none given, to
 `storageprobe-<run id>.<result>.json` in the working directory, where the result is
 `approved-format-2`, `approved-deployment-only` or `not-approved`. Every run that begins leaves
 one: a run whose peer was never ready stops there, and its report is `NOT APPROVED`, refused as
-`INCONCLUSIVE`, with the peer's side unidentified. Settings the probe refuses, no bucket name, or
+`INCONCLUSIVE`, with the peer's side unidentified. A run whose peer stops answering part-way is
+refused as `INCONCLUSIVE` too: the checks still to come are not run, and the report holds those
+that were. So is a run told to end by `SIGINT` or `SIGTERM`. Settings the probe refuses, no bucket name, or
 an AWS configuration that cannot be loaded end it before there is a run to describe, with no
 report; so does killing the process. A run whose report cannot be written exits non-zero whatever
 it found, and nothing that reads as an approval is printed until the report is stored. The report is the record an activation keeps: it names the bucket, the
@@ -1362,7 +1381,8 @@ Schema `fsm.storageprobe.report/v1`. Verdicts are the printed strings: `PASS`, `
 | `location_type` | The eligibility check, in the shape of a check |
 | `checks` | Every check in the order it ran. `name`; `kind`: `verification`, `protection`, `control` (an unrouted run, which decides nothing) or `eligibility`; `counted`, whether it decides the result; `verdict` and its `meaning`; `detail`; `findings`, each with a `class` of `broken`, `misconfigured` or `unanswered`, what it is `about` and its `text`; `notes`, for a check that does not sort its observations; `controls`; `measures` |
 | `controls` | What a protection check established before trusting a refusal, each with a `name`, whether it `held` and what it `saw`. One that held is recorded too. The revocation check has none |
-| `measures` | The numbers behind a check that injects a failure: for the counter, increments sent and acknowledged per side, the highest acknowledged value, the final counter and the abort in milliseconds; for the ambiguous write, how many were interrupted, landed, were left untouched or finished first |
+| `measures` | The numbers behind a check that injects a failure: for the counter, increments sent and acknowledged per side, the writes nobody answered, the highest acknowledged value, the final counter and the abort in milliseconds; for the ambiguous write, how many were interrupted, landed, were left untouched or finished first |
+| `left_behind` | Each object the run wrote and could not delete. Empty when it left the bucket as it found it |
 | `summary` | `counted` and `uncounted`, the checks by verdict; `unproven`, each protection with no recorded pass from a side, which are also refusals |
 
 ### Benchmark acceptance
