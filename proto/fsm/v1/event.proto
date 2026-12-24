@@ -109,6 +109,8 @@ enum HaltKind {
   HALT_KIND_HANDOFF = 5;
   // HALT_KIND_ERROR is a halt whose error is none of the types above.
   HALT_KIND_ERROR = 6;
+  // HALT_KIND_UNRECORDABLE is a run whose transition ended in a way storage refuses to record.
+  HALT_KIND_UNRECORDABLE = 7;
 }
 
 enum EventType {
@@ -127,10 +129,20 @@ message HistoryEvent {
 
   StateEvent last_event = 2;
 
-  // reconstructed is a record rebuilt from the run's manifest alone, because its FINISH event was
-  // gone before the record was written. It is the record that was lost, but for the signals the run
-  // left unread, which last_event does not have.
-  bool reconstructed = 3;
+  // origin is what the record was written from. A reader that does not know the value must take the
+  // record for one that was not written from the run's FINISH event.
+  HistoryOrigin origin = 3;
+}
+
+// HistoryOrigin is what a run's history record was written from.
+enum HistoryOrigin {
+  // HISTORY_ORIGIN_UNSPECIFIED is the run's FINISH event, as every record is that says nothing else:
+  // last_event is that event, whole.
+  HISTORY_ORIGIN_UNSPECIFIED = 0;
+  // HISTORY_ORIGIN_MANIFEST is the run's manifest alone, the FINISH event having gone before a record
+  // was written. How the run ended, and its response, are what the event recorded. The signals the run
+  // left unread are not in last_event, whose empty discarded_signals does not mean there were none.
+  HISTORY_ORIGIN_MANIFEST = 1;
 }
 
 // RunEventKind is the bus-level category of a RunEvent. It classifies what the event is at the

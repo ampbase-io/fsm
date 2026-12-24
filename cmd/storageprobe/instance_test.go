@@ -116,7 +116,7 @@ func eligible(next http.RoundTripper) http.RoundTripper {
 				return nil
 			}
 			resp := answered(http.StatusOK, "")
-			resp.Body = io.NopCloser(strings.NewReader(`<LocationConstraint xmlns="http://s3.amazonaws.com/doc/2006-03-01/">single</LocationConstraint>`))
+			resp.Body = io.NopCloser(strings.NewReader(`<LocationConstraint xmlns="http://s3.amazonaws.com/doc/2006-03-01/">iad</LocationConstraint>`))
 			return resp
 		},
 	}
@@ -251,6 +251,116 @@ func TestReplacedPeerIsRefused(t *testing.T) {
 	}
 }
 
+// TestPeerThatDiesAndIsReplaced takes a run's far side through both: a process that stops
+// answering, and another that answers in its place. Each is a refusal of its own, and neither is
+// read as the other. A restart costs the requests it dropped and no more, because the new process
+// is there when the driver asks whether anything is.
+func TestPeerThatDiesAndIsReplaced(t *testing.T) {
+	t.Parallel()
+
+	const stopped, replaced = "the run stopped before its checks were done", "the probe on two was replaced during"
+	for _, tc := range []struct {
+		name string
+		// serving is which process has the address after n requests, or none for a dead one.
+		serving func(n int64) string
+
+		says, omits []string
+		done        bool
+	}{
+		{
+			name: "dies",
+			serving: func(n int64) string {
+				if n > 60 {
+					return ""
+				}
+				return "first"
+			},
+			says: []string{stopped}, omits: []string{replaced},
+		},
+		{
+			name: "drops a request and is replaced",
+			serving: func(n int64) string {
+				switch {
+				case n < 60:
+					return "first"
+				case n == 60:
+					return ""
+				default:
+					return "second"
+				}
+			},
+			says: []string{replaced}, omits: []string{stopped}, done: true,
+		},
+		{
+			name: "is replaced and then dies",
+			serving: func(n int64) string {
+				switch {
+				case n < 40:
+					return "first"
+				case n < 60:
+					return "second"
+				default:
+					return ""
+				}
+			},
+			says: []string{replaced, stopped},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			s3 := fake.NewS3(t)
+			near := storeOn(s3, network(t))
+			near.self = builtIn("one")
+			far := map[string]http.Handler{}
+			for _, instance := range []string{"first", "second"} {
+				s := storeOn(s3, network(t))
+				s.self = builtIn("two")
+				s.self.Instance = instance
+				far[instance] = handler(s)
+			}
+			var asked atomic.Int64
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				serving := far[tc.serving(asked.Add(1))]
+				if serving == nil {
+					panic(http.ErrAbortHandler)
+				}
+				serving.ServeHTTP(w, r)
+			}))
+			t.Cleanup(server.Close)
+
+			report := driven(t, near, server)
+			about := func(what string) []string {
+				return slices.DeleteFunc(slices.Clone(report.Refusals), func(why string) bool { return !strings.Contains(why, what) })
+			}
+			for _, what := range tc.says {
+				if got := about(what); len(got) != 1 || !strings.HasPrefix(got[0], string(unclear)+", ") {
+					t.Errorf("want one inconclusive refusal saying %q: %q", what, report.Refusals)
+				}
+			}
+			for _, what := range tc.omits {
+				if got := about(what); len(got) != 0 {
+					t.Errorf("the run is refused for what did not happen: %q", got)
+				}
+			}
+			if want := slices.Contains(tc.says, replaced); (len(report.Replaced) == 1) != want {
+				t.Errorf("the replacements are %+v, want one: %t", report.Replaced, want)
+			}
+			if there := report.Sides[1]; !there.Identified || there.Instance != "first" {
+				t.Errorf("the far side is reported as %+v, want the process that answered first", there)
+			}
+			if done := slices.ContainsFunc(report.Checks, func(c reportCheck) bool { return strings.HasPrefix(c.Name, "counter") }); done != tc.done {
+				t.Errorf("the last checks ran: %t, want %t", done, tc.done)
+			}
+			for _, c := range report.Checks {
+				if c.Verdict == fails || c.Verdict == misconfigured {
+					t.Errorf("%s is %s, which blames the bucket for its peer: %v %v", c.Name, c.Verdict, c.Findings, c.Notes)
+				}
+			}
+		})
+	}
+}
+
 // answering is a far side that gives the answers it is told to, each by the process named.
 func answering(answers ...answer) side {
 	i := -1
@@ -322,7 +432,7 @@ func TestInstanceIsOnEveryAnswer(t *testing.T) {
 	server := httptest.NewServer(handler(stores[0]))
 	t.Cleanup(server.Close)
 	far := &peer{addr: strings.TrimPrefix(server.URL, "http://"), client: server.Client()}
-	for _, op := range []string{"get", "put", "put-if-match", "put-if-absent", "delete", "delete-if-match", "delete-batch", "list", "lifecycle", "burst", "where", "no such op"} {
+	for _, op := range []string{"get", "put", "put-if-match", "put-if-absent", "delete", "delete-if-match", "delete-batch", "list", "lifecycle", "versioning", "burst", "where", "no such op"} {
 		for _, as := range []string{"", workerKey, "nobody"} {
 			if got := far.do(t.Context(), request{Op: op, Key: "k", N: 1, As: as}); !got.received || got.Instance != stores[0].self.Instance {
 				t.Errorf("%s as %q is answered by %q, received %t", op, as, got.Instance, got.received)
