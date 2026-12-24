@@ -123,6 +123,8 @@ func TestArchiveHoldsEveryFieldItKeeps(t *testing.T) {
 	notKept := []protoreflect.Name{
 		"event_count", "completed_states", "retry_count", "owner_node", "owner_epoch", "lease_epoch",
 		"created_at", "updated_at", "iterations", "consumed_signals",
+		// Set on an abort record and on no run.
+		"abort_cause",
 		// What the pass goes by, rather than what it copies: see TestArchiveMarkerDecisions.
 		"status",
 	}
@@ -289,7 +291,7 @@ func TestListedKeysAreTheLibrarysOwn(t *testing.T) {
 
 	// parse reads one key as its reader does, and returns whether it is taken for the library's.
 	marker := func(s *objectStore, key string) bool { return s.parseMarker(key).malformed == nil }
-	lock := func(s *objectStore, key string) bool { _, _, err := s.parseLockKey(key); return err == nil }
+	lock := func(s *objectStore, key string) bool { _, err := s.parseLockKey(key); return err == nil }
 	entry := func(s *objectStore, key string) bool {
 		_, err := entryVersion(key, s.runEntryPrefix("orderReq", "a/b"))
 		return err == nil
