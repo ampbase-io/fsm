@@ -216,3 +216,40 @@ func TestReplacedContextKeepsTheSpan(t *testing.T) {
 		}
 	}
 }
+
+// TestStopWaitsForNoContextOfAnInitializer: ending a run whose initializer returned a context of its own type
+// calls that type only beside the stop. It holds up neither the stop, nor the handler's hearing of it.
+func TestStopWaitsForNoContextOfAnInitializer(t *testing.T) {
+	m, _ := newBoltBackend(t).newManager(nil)
+	var stuck atomic.Bool
+	release := make(chan struct{})
+	entered := make(chan context.Context, 1)
+	other, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	start, _, err := m.Register[orderReq, orderResp]("initialized").
+		Start("work", func(ctx context.Context, _ *Request[orderReq, orderResp]) (*Response[orderResp], error) {
+			entered <- ctx
+			<-ctx.Done()
+			return nil, ctx.Err()
+		}, WithInitializers(func(ctx context.Context, _ *Request[orderReq, orderResp]) context.Context {
+			return stuckContext{Context: other, stuck: &stuck, release: release}
+		})).End("done").Build(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	version, err := start(context.Background(), "order-1", NewRequest(&orderReq{}, &orderResp{}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	step := within(t, entered, 5*time.Second, "the handler")
+	handle, _ := m.executing(version)
+	t.Cleanup(func() { close(release) })
+	stuck.Store(true)
+	stopped := make(chan struct{})
+	go func() {
+		handle.stop(ErrShutdown)
+		close(stopped)
+	}()
+	within(t, stopped, 5*time.Second, "the stop")
+	within(t, step.Done(), 5*time.Second, "the handler's context")
+}

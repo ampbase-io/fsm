@@ -332,15 +332,15 @@ func repeatGate[R, W any](predicate func(context.Context, *Request[R, W]) (Repea
 }
 
 // End sets the final state of the FSM and applies any options as a global option for the FSM.
-// The registry lock covers the whole registration so concurrent End calls cannot both pass the
-// duplicate check; the claim loop reads the registry concurrently.
+// One registration at a time, so concurrent End calls cannot both pass the duplicate check; the claim loop
+// reads the registry concurrently.
 func (s *fsmTransition[R, W]) End(name string, opts ...EndOption[R, W]) *fsmEnd[R, W] {
 	fk := s.f.key()
 
-	s.m.mu.Lock()
-	defer s.m.mu.Unlock()
+	s.m.registering.Lock()
+	defer s.m.registering.Unlock()
 
-	if _, ok := s.m.fsms[fk]; ok {
+	if _, ok := s.m.registeredFSM(fk); ok {
 		s.m.logger.Error("fsm already registered", "fsm", s.f.typeName)
 		s.buildError = errors.Join(s.buildError, fmt.Errorf("fsm %s:%s already registered", s.f.typeName, s.f.action))
 		return &fsmEnd[R, W]{s.transitionStep}
@@ -393,7 +393,9 @@ func (s *fsmTransition[R, W]) End(name string, opts ...EndOption[R, W]) *fsmEnd[
 	s.f.decodeResource = decodeResourceFn[R](s.f)
 	s.f.startFromBytes = s.m.startFromBytes[R, W](s.f)
 
+	s.m.mu.Lock()
 	s.m.fsms[fk] = s.f
+	s.m.mu.Unlock()
 
 	return &fsmEnd[R, W]{s.transitionStep}
 }

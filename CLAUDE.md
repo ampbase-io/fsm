@@ -317,7 +317,10 @@ backend's distributed-execution design is the active work.
   payload, run-addressed subjects, no-op default.
 - `manager.go` / `fsm.go` / `builder.go` / `runner.go` / `interceptor.go` — the `Manager` API,
   run lifecycle, the fluent FSM builder, runners (queue/delay/run-after; each returns only once the run's
-  goroutine has, which is what `Shutdown` waits for, and gives up on a run that has yet to begin when `m.done` closes), and transition
+  goroutine has, which is what `Shutdown` waits for, and gives up on a run that has yet to begin when `m.done` closes;
+  `Shutdown` closes that first, then stops every registered run, holding no lock, and closes `m.runsStopped`, which is
+  what ends the lease-loss watcher (`stopUnleased`): never end it on `m.done`. What ends a run runs no caller's code: a
+  context derived from one that a caller returned starts behind `context.WithoutCancel`), and transition
   interceptors (retry, cancel, finish). `Start`/`To` only record declarations; `End` builds every
   chain in one place (`build`): canceller, retry, the repeat gate, `InterceptAll`'s interceptors,
   the transition's own. An initializer may return a context that does not derive from the run's: `rejoin`
