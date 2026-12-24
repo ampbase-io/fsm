@@ -83,7 +83,7 @@ func TestTakeoverOnLeaseLoss(t *testing.T) {
 	bus := fake.NewBus()
 	b := fsmtest.NewObjectBackend(t,
 		fsmtest.WithBus(bus),
-		fsmtest.WithObjectConfig(fsmtest.AsymmetricTimings(400*time.Millisecond)),
+		fsmtest.WithObjectConfig(fsmtest.AsymmetricTimings(2*time.Second)),
 	)
 	ctx := context.Background()
 	var allowComplete atomic.Bool

@@ -419,9 +419,10 @@ that manifest's owner. So E is five guarantees, and no more:
 3. A takeover that succeeded refuses every later manifest mutation from the previous owner.
 4. At most one execution of a run is registered in a process, through final persistence, panic
    recovery and unwind.
-5. Two processes can overlap on one run, **with no bound**: a node cut off from storage keeps
-   executing until it can read that it was fenced, and the liveness addendum puts no limit on how
-   long a partition lasts. Nothing it writes to the run is accepted. What a transition does outside the
+5. Two processes can overlap on one run. A node cut off from storage stops its runs before its
+   registration expires (liveness addendum, *Unrenewed registrations*), so what is left is a clock
+   further ahead than the allowance, a handler that does not return when its context ends, which
+   has no bound, and a suspended machine. Nothing it writes to the run is accepted. What a transition does outside the
    bucket needs idempotence, or the fencing token checked by the external system.
 ### Retention classes
 

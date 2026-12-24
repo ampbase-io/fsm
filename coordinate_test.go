@@ -267,10 +267,10 @@ func TestClaimPassContinuesPastFailedDispatch(t *testing.T) {
 	b := newObjectBackendWith(t, func(cfg *ObjectStorageConfig) {
 		nodes++
 		cfg.LeaseTimeout = 150 * time.Millisecond
-		cfg.HeartbeatPeriod = 75 * time.Millisecond
+		cfg.HeartbeatPeriod = 50 * time.Millisecond
 		cfg.ClaimInterval = 75 * time.Millisecond
 		if nodes == 1 {
-			cfg.HeartbeatPeriod = time.Hour
+			cfg.LeaseTimeout, cfg.HeartbeatPeriod = 2*time.Hour, time.Hour
 			cfg.ClaimInterval = time.Hour
 		}
 	})
@@ -305,6 +305,8 @@ func TestClaimPassContinuesPastFailedDispatch(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("failed to corrupt resource: %v", err)
 	}
+
+	expireRecord(t, store)
 
 	// No explicit Resume: only m2's claim loop can complete the healthy run.
 	m2, _ := b.newManager(nil)

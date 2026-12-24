@@ -194,7 +194,11 @@ backend's distributed-execution design is the active work.
   admitted again. A lost lease keeps its entry until the run's goroutine returns (`leaveLost`). A
   reclaim spares the entries of runs this node holds. The entries of a crashed process stand until
   they are stale, for the same node id's next process too.
-- `objstore_node.go` — the node's registration: `register`, the renewal goroutine (`maintain`,
+- `objstore_node.go` — the node's registration: `register`, the timer that ends one gone unrenewed
+  (`lapse`: at `registration.until`, a tenth of the lease before peers may fence it, on the monotonic
+  clock from the sending of the last acknowledged renewal; the next registration then waits, tick by
+  tick, while a run is still returning and the record still keeps peers off, `errRunsReturning`: a
+  later epoch is a death, so peers would take the run at once), the renewal goroutine (`maintain`,
   apart from the coordination loop, which a claim pass can hold up), `fence`/`judge` for a peer's
   death, and `handOver` at Close. `registration` and `retired` live under `leaseMu` with the slots:
   `reserve` pins the current registration on the acquisition, and `loseRegistration` ends it and
@@ -203,7 +207,9 @@ backend's distributed-execution design is the active work.
   (`stopUnleased`) stops the runs. **A registration ends for the whole node, through `endRegistration`,
   never for one run alone**: it takes the registration the news is about, so late news leaves a
   successor alone, and it tells a fenced node, which registers again, from a superseded one, which
-  retires. Only the node's own record says that a registration is over. A manifest or a roster entry
+  retires. A lapse is ended there too (`errNodeLapsed`), and refused if the registration was renewed
+  as its timer fired. A renewal answered once `until` has passed extends nothing (`extendRegistration`), whether or not
+  the timer has ended the registration yet. Apart from that only the node's own record says that a registration is over. A manifest or a roster entry
   that names another holder of this node's run (`heedOwner`), or a later epoch of this node, is
   evidence: it wakes the renewal (`renewSoon`), which asks the record, and nothing waits for that. A
   re-admission reads the record itself (`checkRegistration`) and acts on it at once. In a test that
