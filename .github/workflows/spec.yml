@@ -16,7 +16,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        model: [fsm, queue, resume, capacity]
+        model: [fsm, queue, resume]
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-java@v5

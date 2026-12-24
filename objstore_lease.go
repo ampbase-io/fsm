@@ -139,10 +139,9 @@ type acquisition struct {
 	queue        string
 
 	// admission is the identity of the run's entry on its queue's roster, or nil when it has none
-	// and no write that would add one can still land. It is recorded before that write is sent, and
-	// admitted once the entry has been seen on the roster. leaseMu guards both.
+	// and no write that would add one can still land. It is recorded before that write is sent
+	// (leaseMu).
 	admission []byte
-	admitted  bool
 }
 
 func (a *acquisition) fence() FencingToken {
@@ -251,15 +250,6 @@ func (s *objectStore) holds(f fenceable) bool {
 	return token != nil && s.leases[token.version].holds(token)
 }
 
-// executing reports whether the goroutine running token's run has yet to return, whether or not the
-// lease is still held.
-func (s *objectStore) executing(token *acquisition) bool {
-	s.leaseMu.Lock()
-	defer s.leaseMu.Unlock()
-	l := s.leases[token.version]
-	return l.token == token && l.state.running()
-}
-
 func acquisitionFor(run Run) *acquisition {
 	token := acquisitionOf(run.token)
 	if token == nil || token.version != run.StartVersion {
@@ -343,11 +333,14 @@ func (s *objectStore) endExecution(f fenceable) {
 	s.advance(token, executionEnded)
 	// After the event, not before: a lease lost in between would be taken for one still held.
 	s.leaveLost(token)
+	if epoch := token.registration.epoch; s.currentRegistration() == nil && !s.returning(epoch) && !s.draining(epoch) {
+		// The last run a new registration waited for.
+		signal(s.renewSoon)
+	}
 }
 
-// leaveLost gives back the queue admission of a lease that ended with nobody to release it. This
-// node's own next claim of the run would otherwise be refused by the entry until it is stale, which
-// is still what bounds it when the write fails or the store has retired.
+// leaveLost gives back the queue admission of a lease that ended with nobody to release it. While
+// the node's registration stands nobody else may.
 func (s *objectStore) leaveLost(token *acquisition) {
 	if token.queue == "" || s.admissionOf(token) == nil || s.holds(token) || s.begin() != nil {
 		return
@@ -442,10 +435,10 @@ func (s *objectStore) claimable(version ulid.ULID, m *fsmv1.RunManifest, reg *re
 		// An earlier epoch is dead by this registration's existence.
 		return nil
 	}
-	switch dead, judged := seen[o]; {
+	switch death, judged := seen[o]; {
 	case !judged:
 		return &errOwnerUnjudged{owner: o}
-	case !dead:
+	case death == nil:
 		return errClaimLost
 	}
 	return nil
@@ -637,7 +630,7 @@ func (s *objectStore) claimReserved(ctx context.Context, r *acquisition, queue s
 			break
 		}
 		s.judge(ctx, unjudged.owner, seen)
-		if !seen[unjudged.owner] {
+		if seen[unjudged.owner] == nil {
 			err = errClaimLost
 			break
 		}
@@ -847,7 +840,7 @@ func (s *objectStore) claimQueued(ctx context.Context, key fsmKey, e lockEntry, 
 	// Keep the slot reserved through compensation so a local successor does not
 	// ask for an admission the entry being released would refuse it.
 	defer s.advance(r, claimAbandoned)
-	switch verdict, err := s.admitQueued(ctx, queue, r); {
+	switch verdict, err := s.admitQueued(ctx, queue, r, seen); {
 	case errors.Is(err, ErrLeaseLost):
 		return claimedRun{}, false // the slot went with the node's registration, and no entry was added
 	case err != nil:

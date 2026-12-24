@@ -85,7 +85,7 @@ the snapshot, so there is no old one.
 ## A cancel that was accepted
 
 `Cancel` returning nil says that the request is taken, and not that the run will end canceled. The model has the rules
-of #143, which is in the code compared here, and of #151 at 8124fc5 (object storage) and #152 at 41c0dea (BoltDB),
+of #143, which is in the code compared here, and of #151 at 808167d (object storage) and #152 at f64a3d9 (BoltDB),
 **which are not**: without those two the next owner does not ask, and `takes-over-unasked` is what the code does.
 
 - **The record decides** (`RecordDecides`). Once the last transition is recorded as done, the run ends with its own
@@ -94,6 +94,8 @@ of #143, which is in the code compared here, and of #151 at 8124fc5 (object stor
   runs, or the run goes to its finalizers once a transition that ignored it is recorded.
 - **An execution that takes a run over asks for an accepted cancel** before it runs a transition, until that is answered
   (`KeptByTheNextOwner`). With none left it does not ask.
+- #151 has a run that waited ask before its first dispatch too. The model has no such cancel: one comes only after the
+  first claim.
 
 | Configuration | Unanswered writes | Also | Distinct states | Time, 4 cores |
 |---|---|---|---|---|
@@ -155,6 +157,6 @@ Most of these rules were written from the guards. `goes-on-unrecorded` is a defe
 
 ## Keeping it in step
 
-**Compared with the Go code at `831acc89f8a9b2c6e197bf5b0f6dd441c5c9d4bf`** (24 December 2026, storage generation
-1016). `StorageGeneration` in `fsm.tla` covers this model too. The rest of *Keeping it in step* in `README.md` holds
+**Compared with the Go code at `c7e68d13f981fdcf07f51a8abd76c86a1b361f7f`** (24 December 2026, storage generation
+1017). `StorageGeneration` in `fsm.tla` covers this model too. The rest of *Keeping it in step* in `README.md` holds
 here as well.

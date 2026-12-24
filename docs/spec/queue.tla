@@ -1,6 +1,6 @@
 ------------------------------- MODULE queue -------------------------------
-(* Queue admission: the roster of one queue, the claim that goes through it, re-admission, and the end of a
-   node's registration. queue.md says how to run it, what the properties mean and what is left out.
+(* Queue admission: the roster of one queue, the claim that goes through it, and what the end of a node's
+   registration does to both. queue.md says how to run it, what the properties mean and what is left out.
 
    It extends fsm.tla, whose claims, releases, fencing and registrations are used as they are. A run here is
    one whose queued START is durable and left it without an owner: START itself is fsm.tla's to check. So is
@@ -8,17 +8,27 @@
 
    A step is as in fsm.tla. A roster write is a compare-and-swap that every other roster write refuses,
    because each raises the revision (casQueue, objstore_queue.go). So the read before it and the write are
-   one step, unless something else than the roster is asked in between. *)
+   one step. *)
 EXTENDS fsm, FiniteSets
 
 CONSTANTS
     Capacity,           \* the queue's limit
     Exclusive,          \* the versions that hold their resource's lock exclusively (Run.stacks), all of one
                         \* resource. The others stack: each has a lock of its own
-    Late,               \* whether the entry of a run that a live node holds may be taken for stale
+    Assumed,            \* what is taken to be so of the world: see Assumptions
     Cancels,            \* whether runs that wait may be canceled
-    Superseded,         \* the nodes whose id another process may register
+    Superseded,         \* the nodes whose id another process may register, unless one-process is assumed
     Regenerated         \* whether a manifest may become one of another storage generation
+
+(* Each is an order between two moments. queue.md says what in the code is to give it.
+     clocks       a peer that takes the expiry, or the drain time after it, to be over is right
+     no-pause     a node has ended its runs' contexts by the time its record expires
+     prompt       a handler returns within the drain time of that, or of its context ending
+     one-process  no two live processes have one node id
+     no-edits     nobody but the library writes the roster *)
+Assumptions == {"clocks", "no-pause", "prompt", "one-process", "no-edits"}
+ASSUME Assumed \subseteq Assumptions
+Assume(what) == what \in Assumed
 
 VARIABLES
     roster,             \* queues/<name>: its entries
@@ -27,14 +37,12 @@ VARIABLES
     leaving,            \* each node's entries to give back for runs whose slot it no longer has
     exec,               \* the registration a run's goroutine was begun under, 0 for none
     started,            \* the runs whose manifest says RUNNING
-    news,               \* the registration a node has read is over, and has yet to act on, 0 for none
-    known,              \* a registration a node goes on with though it has acted on its end: a broken rule's
+    age,                \* how far each registration's record is: "renewed", "expired" or "drained"
     other,              \* the nodes whose id another process has registered since
-    excused,            \* entries nobody will give back: their holder crashed, or its removal went unanswered
-    owed,               \* runs that execute without the entry they had, which was taken for stale
+    gone,               \* the nodes whose process has closed or crashed, and has not started again
     wrong               \* what was done that may not be, by name
 
-admissions == <<roster, rosterFlying, token, leaving, exec, started, news, known, other, excused, owed, wrong>>
+admissions == <<roster, rosterFlying, token, leaving, exec, started, age, other, gone, wrong>>
 QState == <<State, admissions>>
 qvars == <<QState, step>>
 
@@ -42,11 +50,13 @@ qvars == <<QState, step>>
 unused == <<lock, events, entry, markers, history, start, reaping>>
 
 -----------------------------------------------------------------------------
-(* An entry is named by its admission's identity (QueueJob.admission). An identity is never used twice, which
-   here is that it is none that anything still names. *)
+(* An entry is <<node, epoch, run, id>>: the registration it was added under, and its admission's identity
+   (QueueJob). An identity is never used twice, which here is that it is none that anything still names. *)
 
-Entry(n, v, k) == <<n, v, k>>
-RunOf(e) == e[2]
+NoEntry == <<NoNode, 0, NoVersion, 0>>
+RunOf(e) == e[3]
+Owner(e) == [node |-> e[1], epoch |-> e[2]]
+Epochs == 1..2
 IDs == 1..4
 
 (* A token's at is
@@ -55,47 +65,23 @@ IDs == 1..4
      admitted    its entry is on the roster, and its claim is next
      ending      its slot is kept until its entry is given back (leaveUnclaimed, endRelease)
      run         the claim was sent. Whether it is held is the slot's to say (fsm.tla)
-     asked       held. A re-admission has read the roster, and then a manifest that names it (stillOurs)
-     sent        held. The write that adds its entry is on its way
-     check       held. The node's own record is next (checkRegistration)
-     giveback    held. The record says that the registration is over
      ceded       being released, and its owner may not be cleared yet. That is asked again (resendRelease),
                  and the entry does not wait for it (endRelease)
      settling    a cancel claimed it, without admission (claimPending)
      unwinding   not held, and its goroutine has yet to return (leaseUnwinding)
-   Its id is that of the admission recorded on it, 0 for none (recordAdmission). *)
-NoToken == [at |-> "idle", id |-> 0]
-Readmitting == {"asked", "sent", "check", "giveback"}
+   Its entry is the admission recorded on it (recordAdmission). *)
+NoToken == [at |-> "idle", entry |-> NoEntry]
 
-TokenEntry(n, v) == IF token[n][v].id = 0 THEN {} ELSE {Entry(n, v, token[n][v].id)}
-InFlight == UNION {w.puts : w \in rosterFlying}
+TokenEntry(n, v) == IF token[n][v].entry = NoEntry THEN {} ELSE {token[n][v].entry}
+Has(n) == leaving[n] \cup UNION {TokenEntry(n, v) : v \in Versions}
+Known == roster \cup UNION {w.puts : w \in rosterFlying} \cup UNION {Has(n) : n \in Nodes}
 
-FreshId(n, v) ==
-    CHOOSE k \in IDs :
-        /\ Entry(n, v, k) \notin roster \cup InFlight \cup leaving[n] \cup TokenEntry(n, v) \cup excused
-        /\ \A j \in 1..(k-1) :
-             Entry(n, v, j) \in roster \cup InFlight \cup leaving[n] \cup TokenEntry(n, v) \cup excused
-
-Admitted(v) == \E e \in roster : RunOf(e) = v
-Room == Cardinality(roster) < Capacity
+Fresh(n, v) ==
+    LET free == IDs \ {e[4] : e \in {x \in Known : Owner(x) = Me(n) /\ RunOf(x) = v}}
+    IN <<n, registered[n], v, CHOOSE k \in free : \A j \in free : k <= j>>
 
 Held(n, v) == slot[n][v].state = "held"
 Ours(n, v) == ~Fenced(n, v)
-
-(* A goroutine at work that no other node may be running beside: its registration is not dead yet. *)
-Executing(n, v) == exec[n][v] # 0 /\ ~Dead([node |-> n, epoch |-> exec[n][v]])
-
-(* The entry of a run that a live node is claiming, holding or giving back. A held one's heartbeat is renewed,
-   and the others are over within a lease timeout, unless Late says otherwise. Nobody renews the entry of a run
-   whose lease was lost, however long its goroutine takes to return. *)
-Current(e) ==
-    LET n == e[1]
-        v == e[2]
-    IN
-    /\ e \in TokenEntry(n, v)
-    /\ token[n][v].at # "unwinding"
-    /\ registered[n] # 0
-    /\ ~Dead(Me(n))
 
 -----------------------------------------------------------------------------
 QInit ==
@@ -106,43 +92,26 @@ QInit ==
     /\ leaving = [n \in Nodes |-> {}]
     /\ exec = [n \in Nodes |-> [v \in Versions |-> 0]]
     /\ started = {}
-    /\ news = [n \in Nodes |-> 0]
-    /\ known = [n \in Nodes |-> 0]
+    /\ age = [n \in Nodes |-> [e \in Epochs |-> "renewed"]]
     /\ other = {}
-    /\ excused = {}
-    /\ owed = {}
+    /\ gone = {}
     /\ wrong = {}
 
-Set(n, v, at, id) == [token EXCEPT ![n][v] = [at |-> at, id |-> id]]
+Set(n, v, at, e) == [token EXCEPT ![n][v] = [at |-> at, entry |-> e]]
 Now(n, v, at) == [token EXCEPT ![n][v].at = at]
 
-(* A roster write that lands, over the tokens as the step leaves them. The revision it raises refuses every
-   write that is on its way. A re-admission that was going by the roster as it was begins again (casQueue). *)
-Refuse(tokens, puts) ==
-    [n \in Nodes |-> [v \in Versions |->
-        LET t == tokens[n][v] IN
-        CASE t.at = "asked" /\ "readmit-on-belief" \notin Broken -> [t EXCEPT !.at = "run"]
-          [] t.at = "sent" /\ Entry(n, v, t.id) \notin puts /\ "no-revision" \notin Broken ->
-               [at |-> "run", id |-> 0]
-          [] OTHER -> t]]
-
+(* The revision a roster write raises refuses every write that is on its way. *)
 StillFlying == IF "no-revision" \in Broken THEN rosterFlying ELSE {}
+WriteRoster(puts) == roster' = puts /\ rosterFlying' = StillFlying
 
-WriteRoster(puts, tokens) ==
-    /\ roster' = puts
-    /\ rosterFlying' = StillFlying
-    /\ token' = Refuse(tokens, puts)
+(* A roster write whose sender is not told what became of it. *)
+SendRoster(puts) ==
+    /\ unanswered < MaxUnanswered
+    /\ unanswered' = unanswered + 1
+    /\ rosterFlying' = rosterFlying \cup {[expect |-> roster, puts |-> puts]}
+    /\ UNCHANGED <<bucket, registered, slot, start, reaping, flying, violated, roster>>
 
-SendRoster(puts) == rosterFlying' = rosterFlying \cup {[expect |-> roster, puts |-> puts]}
-
-Unanswered == unanswered < MaxUnanswered /\ unanswered' = unanswered + 1
-
-(* What the ghosts keep: only what is still there to be named. *)
-Excuse(more) == excused' = (excused \cup more) \cap (roster' \cup UNION {w.puts : w \in rosterFlying'})
 Wrong(name, when) == wrong' = IF when THEN wrong \cup {name} ELSE wrong
-
-(* An action of a node that has already learned that its registration is over. *)
-AfterLoss(n) == registered[n] # 0 /\ registered[n] = known[n]
 
 -----------------------------------------------------------------------------
 (* The runs. *)
@@ -157,7 +126,8 @@ Submit(v) ==
     /\ UNCHANGED <<unused, record, registered, slot, flying, unanswered, violated, admissions>>
 
 (* Something rewrites a manifest as one of another storage generation: an operator, or a build that should not
-   share the bucket. Nothing in the protocol does. *)
+   share the bucket. Nothing in the protocol does. It is here as the way that a live node loses one lease and
+   not its registration. *)
 Regenerate(v) ==
     /\ Regenerated
     /\ runs[v].status = "live"
@@ -165,7 +135,32 @@ Regenerate(v) ==
     /\ UNCHANGED <<unused, record, registered, slot, flying, unanswered, violated, admissions>>
 
 -----------------------------------------------------------------------------
-(* The claim of a queued run: claimQueued, admit (objstore_lease.go, objstore_queue.go). *)
+(* Time. A record is renewed until it is not, and then it expires, and then the drain time passes. *)
+
+(* Its process runs, and goes by that registration. *)
+Goes(n, e) == registered[n] = e
+
+(* A node ends its registration, and its runs' contexts, before its record can expire (lapse). One that is
+   paused does not. *)
+Expire(n, e) ==
+    /\ e <= record[n].epoch
+    /\ age[n][e] = "renewed"
+    /\ Goes(n, e) => ~Assume("no-pause")
+    /\ age' = [age EXCEPT ![n][e] = "expired"]
+    /\ UNCHANGED <<State, roster, rosterFlying, token, leaving, exec, started, other, gone, wrong>>
+
+Drain(n, e) ==
+    /\ age[n][e] = "expired"
+    /\ Assume("prompt") => Goes(n, e) \/ \A v \in Versions : exec[n][v] # e
+    /\ age' = [age EXCEPT ![n][e] = "drained"]
+    /\ UNCHANGED <<State, roster, rosterFlying, token, leaving, exec, started, other, gone, wrong>>
+
+(* What a peer's clock says of them. *)
+Expired(o) == ~Assume("clocks") \/ age[o.node][o.epoch] # "renewed"
+Drained(o) == ~Assume("clocks") \/ age[o.node][o.epoch] = "drained"
+
+-----------------------------------------------------------------------------
+(* The claim of a queued run: claimQueued, admitQueued, admit (objstore_lease.go, objstore_queue.go). *)
 
 SlotFree(n, v) == MayReserve(n, v) /\ token[n][v] = NoToken /\ exec[n][v] = 0
 
@@ -174,37 +169,50 @@ Reserve(n, v) ==
     /\ SlotFree(n, v)
     /\ Claimable(n, v)
     /\ token' = Now(n, v, "reserved")
-    /\ Wrong("after loss", AfterLoss(n))
-    /\ UNCHANGED <<State, roster, rosterFlying, leaving, exec, started, news, known, other, excused, owed>>
+    /\ UNCHANGED <<State, roster, rosterFlying, leaving, exec, started, age, other, gone, wrong>>
 
-MayAdmit(v) ==
-    /\ ~Admitted(v) \/ "second-entry" \in Broken
-    /\ Room \/ "over-capacity" \in Broken
+(* dropVacated and vacated: the entries that n may take for over. One of its own is once it has a later
+   registration. Another node's is once that has a later one, or is fenced and has had its drain time. *)
+Own(n) == {e \in roster : e[1] = n /\ e[2] < registered[n] /\ "never-vacated" \notin Broken}
+Peers(n) ==
+    {e \in roster : e[1] # n /\ "never-vacated" \notin Broken /\
+        \/ record[e[1]].epoch > e[2]
+        \/ Dead(Owner(e)) /\ (Drained(Owner(e)) \/ "no-drain" \in Broken)
+        \/ "drops-live" \in Broken}
+
+(* A pass has judged some of the owners, and drops the entries that it can. It judges the others before it takes
+   the queue for full. *)
+MayAdmit(left, v) ==
+    /\ \A e \in left : RunOf(e) # v \/ "second-entry" \in Broken
+    /\ Cardinality(left) < Capacity \/ "over-capacity" \in Broken
 
 Admit(n, v) ==
     /\ token[n][v].at = "reserved"
-    /\ MayAdmit(v)
-    /\ LET k == FreshId(n, v) IN WriteRoster(roster \cup {Entry(n, v, k)}, Set(n, v, "admitted", k))
-    /\ Excuse({})
-    /\ UNCHANGED <<State, leaving, exec, started, news, known, other, owed, wrong>>
+    /\ \E judged \in SUBSET Peers(n) :
+         LET left == (roster \ Own(n)) \ judged IN
+         /\ MayAdmit(left, v)
+         /\ WriteRoster(left \cup {Fresh(n, v)})
+         /\ Wrong("dropped a live node's entry", \E e \in judged : ~Dead(Owner(e)))
+    /\ token' = Set(n, v, "admitted", Fresh(n, v))
+    /\ UNCHANGED <<State, leaving, exec, started, age, other, gone>>
 
 (* The write went unanswered, and the claim gives back the admission that it may have. *)
 AdmitUnanswered(n, v) ==
     /\ token[n][v].at = "reserved"
-    /\ MayAdmit(v)
-    /\ Unanswered
-    /\ LET k == FreshId(n, v) IN
-       /\ SendRoster(roster \cup {Entry(n, v, k)})
-       /\ token' = Set(n, v, "ending", k)
-    /\ UNCHANGED <<bucket, registered, slot, start, reaping, flying, violated, roster, leaving, exec, started,
-                   news, known, other, excused, owed, wrong>>
+    /\ \E judged \in SUBSET Peers(n) :
+         LET left == (roster \ Own(n)) \ judged IN
+         /\ MayAdmit(left, v)
+         /\ SendRoster(left \cup {Fresh(n, v)})
+         /\ Wrong("dropped a live node's entry", \E e \in judged : ~Dead(Owner(e)))
+    /\ token' = Set(n, v, "ending", Fresh(n, v))
+    /\ UNCHANGED <<leaving, exec, started, age, other, gone>>
 
 (* The queue is full, or another admission of the run is still on the roster. *)
 Refused(n, v) ==
     /\ token[n][v].at = "reserved"
-    /\ ~MayAdmit(v)
-    /\ token' = Set(n, v, "idle", 0)
-    /\ UNCHANGED <<State, roster, rosterFlying, leaving, exec, started, news, known, other, excused, owed, wrong>>
+    /\ ~MayAdmit((roster \ Own(n)) \ Peers(n), v)
+    /\ token' = Set(n, v, "idle", NoEntry)
+    /\ UNCHANGED <<State, roster, rosterFlying, leaving, exec, started, age, other, gone, wrong>>
 
 MayClaim(n, v) == token[n][v].at = "admitted" \/ ("unadmitted-claim" \in Broken /\ token[n][v].at = "reserved")
 
@@ -212,97 +220,86 @@ ClaimQueued(n, v) ==
     /\ MayClaim(n, v)
     /\ Claim(n, v)
     /\ token' = Now(n, v, "run")
-    /\ Wrong("after loss", AfterLoss(n))
-    /\ UNCHANGED <<roster, rosterFlying, leaving, exec, started, news, known, other, excused, owed>>
+    /\ UNCHANGED <<roster, rosterFlying, leaving, exec, started, age, other, gone, wrong>>
 
 ClaimQueuedUnanswered(n, v) ==
     /\ MayClaim(n, v)
     /\ ClaimUnanswered(n, v)
     /\ token' = Now(n, v, "run")
-    /\ Wrong("after loss", AfterLoss(n))
-    /\ UNCHANGED <<roster, rosterFlying, leaving, exec, started, news, known, other, excused, owed>>
+    /\ UNCHANGED <<roster, rosterFlying, leaving, exec, started, age, other, gone, wrong>>
 
 (* The slot is kept until the entry is given back. *)
-End(n, v) == IF token[n][v].id = 0 \/ "claim-keeps-entry" \in Broken THEN NoToken
+End(n, v) == IF token[n][v].entry = NoEntry \/ "claim-keeps-entry" \in Broken THEN NoToken
              ELSE [token[n][v] EXCEPT !.at = "ending"]
 
 ClaimLost(n, v) ==
     /\ token[n][v].at = "admitted"
     /\ ~Claimable(n, v)
     /\ token' = [token EXCEPT ![n][v] = End(n, v)]
-    /\ UNCHANGED <<State, roster, rosterFlying, leaving, exec, started, news, known, other, excused, owed, wrong>>
+    /\ UNCHANGED <<State, roster, rosterFlying, leaving, exec, started, age, other, gone, wrong>>
 
 ResolveQueued(n, v) ==
     /\ ResolveClaim(n, v)
     /\ token' = IF slot'[n][v] = FreeSlot THEN [token EXCEPT ![n][v] = End(n, v)] ELSE token
-    /\ UNCHANGED <<roster, rosterFlying, leaving, exec, started, news, known, other, excused, owed, wrong>>
+    /\ UNCHANGED <<roster, rosterFlying, leaving, exec, started, age, other, gone, wrong>>
 
 -----------------------------------------------------------------------------
-(* Giving an entry back: leaveQueue. It goes by the entry's identity, and writes the roster even if the entry
-   is not there: the write that adds it may be on its way. *)
+(* Giving an entry back: releaseQueued, leaveQueue. It goes by the entry's identity, and writes the roster even
+   if the entry is not there: the write that adds it may be on its way. *)
 
-Without(entries) ==
-    IF "leave-by-run" \in Broken
-    THEN {e \in roster : ~\E gone \in entries : RunOf(e) = RunOf(gone)}
-    ELSE roster \ entries
+Without(e) == IF "leave-by-run" \in Broken THEN {x \in roster : RunOf(x) # RunOf(e)} ELSE roster \ {e}
 
-LeaveRoster(e, tokens) ==
+LeaveRoster(e) ==
     IF "leave-writes-nothing" \in Broken /\ e \notin roster
-    THEN token' = tokens /\ UNCHANGED <<roster, rosterFlying>>
-    ELSE WriteRoster(Without({e}), tokens)
+    THEN UNCHANGED <<roster, rosterFlying>>
+    ELSE WriteRoster(Without(e))
 
-MayLeave(n, v) == token[n][v].id # 0 /\ token[n][v].at \in {"ending", "ceded"}
-AfterLeaving(n, v) == IF token[n][v].at = "ending" THEN Set(n, v, "idle", 0) ELSE Set(n, v, "ceded", 0)
+MayLeave(n, v) == token[n][v].entry # NoEntry /\ token[n][v].at \in {"ending", "ceded"}
+AfterLeaving(n, v) == Set(n, v, IF token[n][v].at = "ending" THEN "idle" ELSE "ceded", NoEntry)
 
 Leave(n, v) ==
     /\ MayLeave(n, v)
-    /\ LeaveRoster(Entry(n, v, token[n][v].id), AfterLeaving(n, v))
-    /\ Excuse({})
-    /\ UNCHANGED <<State, leaving, exec, started, news, known, other, owed, wrong>>
+    /\ LeaveRoster(token[n][v].entry)
+    /\ token' = AfterLeaving(n, v)
+    /\ UNCHANGED <<State, leaving, exec, started, age, other, gone, wrong>>
 
-(* Nothing asks again: the entry goes once it is stale, unless the write lands. *)
+(* It is sent again, apart from the run (leaveLater). *)
+Again(n, more) == IF "left-once" \in Broken THEN leaving ELSE [leaving EXCEPT ![n] = @ \cup more]
+
 LeaveUnanswered(n, v) ==
     /\ MayLeave(n, v)
-    /\ Unanswered
-    /\ SendRoster(Without({Entry(n, v, token[n][v].id)}))
+    /\ SendRoster(Without(token[n][v].entry))
     /\ token' = AfterLeaving(n, v)
-    /\ UNCHANGED roster
-    /\ Excuse({Entry(n, v, token[n][v].id)})
-    /\ UNCHANGED <<bucket, registered, slot, start, reaping, flying, violated, leaving, exec, started, news,
-                   known, other, owed, wrong>>
+    /\ leaving' = Again(n, {token[n][v].entry})
+    /\ UNCHANGED <<exec, started, age, other, gone, wrong>>
 
-(* The same for a run whose slot is gone: leaveLost, and cleanUpFinished. *)
+(* The same for a run whose slot is gone: leaveLost, cleanUpFinished, and leaveLater itself. One that goes
+   unanswered there stays to be sent again. *)
 LeaveLost(n, e) ==
     /\ e \in leaving[n]
-    /\ LeaveRoster(e, token)
+    /\ LeaveRoster(e)
     /\ leaving' = [leaving EXCEPT ![n] = @ \ {e}]
-    /\ Excuse({})
-    /\ UNCHANGED <<State, exec, started, news, known, other, owed, wrong>>
+    /\ UNCHANGED <<State, token, exec, started, age, other, gone, wrong>>
 
 LeaveLostUnanswered(n, e) ==
     /\ e \in leaving[n]
-    /\ Unanswered
-    /\ SendRoster(Without({e}))
-    /\ leaving' = [leaving EXCEPT ![n] = @ \ {e}]
-    /\ UNCHANGED <<roster, token>>
-    /\ Excuse({e})
-    /\ UNCHANGED <<bucket, registered, slot, start, reaping, flying, violated, exec, started, news, known,
-                   other, owed, wrong>>
+    /\ SendRoster(Without(e))
+    /\ leaving' = IF "left-once" \in Broken THEN [leaving EXCEPT ![n] = @ \ {e}] ELSE leaving
+    /\ UNCHANGED <<token, exec, started, age, other, gone, wrong>>
 
-(* reclaimStaleJobs, which any roster write of a claim or a heartbeat does first. A node spares the entries of
-   the leases it holds, however late (holdsEntry). *)
-Reclaim(n, e) ==
-    /\ "no-reclaim" \notin Broken
-    /\ registered[n] # 0
+(* leaveLater ends with the registration that the entry names. *)
+StopLeaving(n, e) ==
+    /\ e \in leaving[n]
+    /\ ~Goes(n, e[2])
+    /\ leaving' = [leaving EXCEPT ![n] = @ \ {e}]
+    /\ UNCHANGED <<State, roster, rosterFlying, token, exec, started, age, other, gone, wrong>>
+
+(* An operator's hand. *)
+Edit(e) ==
+    /\ ~Assume("no-edits")
     /\ e \in roster
-    /\ Late \/ ~Current(e)
-    /\ LET own == Held(n, RunOf(e)) /\ e \in TokenEntry(n, RunOf(e)) IN
-       /\ ~own \/ "own-entry-reclaimed" \in Broken
-       /\ owed' = IF Executing(e[1], e[2]) /\ e \in TokenEntry(e[1], e[2]) /\ ~own
-                  THEN owed \cup {<<e[1], e[2]>>} ELSE owed
-    /\ WriteRoster(roster \ {e}, token)
-    /\ Excuse({})
-    /\ UNCHANGED <<State, leaving, exec, started, news, known, other, wrong>>
+    /\ WriteRoster(roster \ {e})
+    /\ UNCHANGED <<State, token, leaving, exec, started, age, other, gone, wrong>>
 
 -----------------------------------------------------------------------------
 (* Execution. *)
@@ -316,16 +313,13 @@ Dispatch(n, v) ==
     /\ Ours(n, v) \/ "unfenced-dispatch" \in Broken
     /\ exec' = [exec EXCEPT ![n][v] = registered[n]]
     /\ started' = started \cup {v}
-    /\ owed' = IF token[n][v].id # 0 /\ TokenEntry(n, v) \subseteq roster THEN owed ELSE
-               IF "unadmitted-claim" \in Broken THEN owed ELSE owed \cup {<<n, v>>}
-    /\ wrong' = wrong \cup (IF AfterLoss(n) THEN {"after loss"} ELSE {})
-                      \cup (IF AfterLoss(n) /\ n \in other THEN {"after supersession"} ELSE {})
-                      \cup (IF Ours(n, v) THEN {} ELSE {"dispatched another's run"})
-    /\ UNCHANGED <<State, roster, rosterFlying, token, leaving, news, known, other, excused>>
+    /\ Wrong("dispatched another's run", ~Ours(n, v))
+    /\ UNCHANGED <<State, roster, rosterFlying, token, leaving, age, other, gone>>
 
 (* What a node does with the entry of a run whose slot it no longer has, and no goroutine of which runs. *)
 LeaveLater(n, v) ==
-    leaving' = IF "lost-lease-keeps-entry" \in Broken THEN leaving ELSE [leaving EXCEPT ![n] = @ \cup TokenEntry(n, v)]
+    leaving' = IF "lost-lease-keeps-entry" \in Broken THEN leaving
+               ELSE [leaving EXCEPT ![n] = @ \cup TokenEntry(n, v)]
 
 EndSlot(n, v) == slot' = [slot EXCEPT ![n][v] = FreeSlot]
 
@@ -335,10 +329,10 @@ DispatchRefused(n, v) ==
     /\ exec[n][v] = 0
     /\ ~Ours(n, v)
     /\ EndSlot(n, v)
-    /\ token' = Set(n, v, "idle", 0)
+    /\ token' = Set(n, v, "idle", NoEntry)
     /\ LeaveLater(n, v)
     /\ UNCHANGED <<bucket, registered, start, reaping, flying, unanswered, violated, roster, rosterFlying, exec,
-                   started, news, known, other, excused, owed, wrong>>
+                   started, age, other, gone, wrong>>
 
 (* A write of the run is refused by its manifest (checkFence). The lease ends, and the goroutine is stopped. *)
 WriteRefused(n, v) ==
@@ -346,20 +340,21 @@ WriteRefused(n, v) ==
     /\ exec[n][v] # 0
     /\ ~Ours(n, v)
     /\ EndSlot(n, v)
-    /\ token' = Now(n, v, "unwinding")
+    /\ IF "left-while-executing" \in Broken
+       THEN token' = Set(n, v, "unwinding", NoEntry) /\ LeaveLater(n, v)
+       ELSE token' = Now(n, v, "unwinding") /\ UNCHANGED leaving
     /\ UNCHANGED <<bucket, registered, start, reaping, flying, unanswered, violated, roster, rosterFlying,
-                   leaving, exec, started, news, known, other, excused, owed, wrong>>
+                   exec, started, age, other, gone, wrong>>
 
 (* endExecution, for a run whose lease was lost: leaveLost gives its entry back only now. *)
 ExecutionReturns(n, v) ==
     /\ token[n][v].at = "unwinding"
     /\ exec' = [exec EXCEPT ![n][v] = 0]
-    /\ owed' = owed \ {<<n, v>>}
-    /\ token' = Set(n, v, "idle", 0)
+    /\ token' = Set(n, v, "idle", NoEntry)
     /\ LeaveLater(n, v)
-    /\ UNCHANGED <<State, roster, rosterFlying, started, news, known, other, excused, wrong>>
+    /\ UNCHANGED <<State, roster, rosterFlying, started, age, other, gone, wrong>>
 
-(* A FINISH that won: the flip, and then cleanUpFinished frees the entry whose identity the token has. *)
+(* A FINISH that won: the flip, and then cleanUpFinished frees the entry that the token has. *)
 Finish(n, v) ==
     /\ Held(n, v)
     /\ exec[n][v] # 0
@@ -371,11 +366,10 @@ Finish(n, v) ==
     /\ runs' = [runs EXCEPT ![v] = Finished(n, v)]
     /\ EndSlot(n, v)
     /\ exec' = [exec EXCEPT ![n][v] = 0]
-    /\ owed' = owed \ {<<n, v>>}
-    /\ token' = Set(n, v, "idle", 0)
+    /\ token' = Set(n, v, "idle", NoEntry)
     /\ LeaveLater(n, v)
-    /\ UNCHANGED <<unused, record, registered, flying, unanswered, violated, roster, rosterFlying, started, news,
-                   known, other, excused>>
+    /\ UNCHANGED <<unused, record, registered, flying, unanswered, violated, roster, rosterFlying, started, age,
+                   other, gone>>
 
 (* reconcileFinish gives the lease back. *)
 FinishUnanswered(n, v) ==
@@ -385,39 +379,37 @@ FinishUnanswered(n, v) ==
     /\ Send(Write(n, v, Finished(n, v), "flip"))
     /\ slot' = [slot EXCEPT ![n][v].state = "releasing"]
     /\ exec' = [exec EXCEPT ![n][v] = 0]
-    /\ owed' = owed \ {<<n, v>>}
-    /\ token' = Now(n, v, "run")
-    /\ UNCHANGED <<bucket, registered, start, reaping, violated, roster, rosterFlying, leaving, started, news,
-                   known, other, excused, wrong>>
+    /\ UNCHANGED <<bucket, registered, start, reaping, violated, roster, rosterFlying, token, leaving, started,
+                   age, other, gone, wrong>>
 
 (* A run is given back: its resume failed, or its cancel could not be settled. *)
 GiveBack(n, v) ==
     /\ exec[n][v] = 0
     /\ Release(n, v)
     /\ token' = Now(n, v, "run")
-    /\ UNCHANGED <<roster, rosterFlying, leaving, exec, started, news, known, other, excused, owed, wrong>>
+    /\ UNCHANGED <<roster, rosterFlying, leaving, exec, started, age, other, gone, wrong>>
 
 ClearQueued(n, v) ==
     /\ ClearOwner(n, v)
     /\ token' = [token EXCEPT ![n][v] = End(n, v)]
-    /\ UNCHANGED <<roster, rosterFlying, leaving, exec, started, news, known, other, excused, owed, wrong>>
+    /\ UNCHANGED <<roster, rosterFlying, leaving, exec, started, age, other, gone, wrong>>
 
 ClearQueuedUnanswered(n, v) ==
     /\ ClearOwnerUnanswered(n, v)
     /\ token' = Now(n, v, "ceded")
-    /\ UNCHANGED <<roster, rosterFlying, leaving, exec, started, news, known, other, excused, owed, wrong>>
+    /\ UNCHANGED <<roster, rosterFlying, leaving, exec, started, age, other, gone, wrong>>
 
 (* The manifest could not be read, so nothing was sent. *)
 ClearFails(n, v) ==
     /\ slot[n][v].state = "releasing"
     /\ token[n][v].at # "ceded"
     /\ token' = Now(n, v, "ceded")
-    /\ UNCHANGED <<State, roster, rosterFlying, leaving, exec, started, news, known, other, excused, owed, wrong>>
+    /\ UNCHANGED <<State, roster, rosterFlying, leaving, exec, started, age, other, gone, wrong>>
 
 StopReleasingQueued(n, v) ==
     /\ StopReleasing(n, v)
     /\ token' = [token EXCEPT ![n][v] = End(n, v)]
-    /\ UNCHANGED <<roster, rosterFlying, leaving, exec, started, news, known, other, excused, owed, wrong>>
+    /\ UNCHANGED <<roster, rosterFlying, leaving, exec, started, age, other, gone, wrong>>
 
 -----------------------------------------------------------------------------
 (* A cancel of a run that waits: cancelPending. It claims the run without admission, and only one that never
@@ -431,8 +423,7 @@ CancelClaim(n, v) ==
     /\ NeverStarted(v)
     /\ Claim(n, v)
     /\ token' = Now(n, v, "settling")
-    /\ Wrong("after loss", AfterLoss(n))
-    /\ UNCHANGED <<roster, rosterFlying, leaving, exec, started, news, known, other, excused, owed>>
+    /\ UNCHANGED <<roster, rosterFlying, leaving, exec, started, age, other, gone, wrong>>
 
 CancelClaimUnanswered(n, v) ==
     /\ Cancels
@@ -440,8 +431,7 @@ CancelClaimUnanswered(n, v) ==
     /\ NeverStarted(v)
     /\ ClaimUnanswered(n, v)
     /\ token' = Now(n, v, "settling")
-    /\ Wrong("after loss", AfterLoss(n))
-    /\ UNCHANGED <<roster, rosterFlying, leaving, exec, started, news, known, other, excused, owed>>
+    /\ UNCHANGED <<roster, rosterFlying, leaving, exec, started, age, other, gone, wrong>>
 
 (* cancelOwnedRun: a FINISH that is refused once the run has started (errRunStarted). *)
 SettleCancel(n, v) ==
@@ -451,129 +441,30 @@ SettleCancel(n, v) ==
     /\ NeverStarted(v)
     /\ runs' = [runs EXCEPT ![v] = Finished(n, v)]
     /\ EndSlot(n, v)
-    /\ token' = Set(n, v, "idle", 0)
+    /\ token' = Set(n, v, "idle", NoEntry)
     /\ Wrong("settled a started run", v \in started)
     /\ UNCHANGED <<unused, record, registered, flying, unanswered, violated, roster, rosterFlying, leaving, exec,
-                   started, news, known, other, excused, owed>>
+                   started, age, other, gone>>
 
 -----------------------------------------------------------------------------
-(* The heartbeat of the queue, and re-admission: renewAdmissions, readmit. *)
+(* The end of a registration, and the next: objstore_node.go. *)
 
-(* An admission found gone. The roster is written, which refuses the write that may yet add it. *)
-NoticeGone(n, v) ==
-    /\ Held(n, v)
-    /\ token[n][v].at = "run"
-    /\ token[n][v].id # 0
-    /\ Entry(n, v, token[n][v].id) \notin roster
-    /\ IF "heartbeat-writes-nothing" \in Broken
-       THEN token' = Set(n, v, "run", 0) /\ UNCHANGED <<roster, rosterFlying>>
-       ELSE WriteRoster(roster, Set(n, v, "run", 0))
-    /\ Excuse({})
-    /\ UNCHANGED <<State, leaving, exec, started, news, known, other, owed, wrong>>
-
-(* The roster is read, and then the manifest (stillOurs). *)
-Ask(n, v) ==
-    /\ Held(n, v)
-    /\ token[n][v] = [at |-> "run", id |-> 0]
-    /\ MayAdmit(v)
-    /\ Ours(n, v)
-    /\ token' = Now(n, v, "asked")
-    /\ UNCHANGED <<State, roster, rosterFlying, leaving, exec, started, news, known, other, excused, owed, wrong>>
-
-(* The roster is as it was when it was read, or the step before this is taken again (Refuse). *)
-Readmit(n, v) ==
-    /\ Held(n, v)
-    /\ token[n][v].at = "asked"
-    /\ MayAdmit(v)
-    /\ LET k == FreshId(n, v) IN
-       /\ SendRoster(roster \cup {Entry(n, v, k)})
-       /\ token' = Set(n, v, "sent", k)
-    /\ Wrong("after loss", AfterLoss(n))
-    /\ UNCHANGED <<State, roster, leaving, exec, started, news, known, other, excused, owed>>
-
-ReadmitUnanswered(n, v) ==
-    /\ token[n][v].at = "sent"
-    /\ Unanswered
-    /\ token' = Now(n, v, "check")
-    /\ UNCHANGED <<bucket, registered, slot, start, reaping, flying, violated, roster, rosterFlying, leaving,
-                   exec, started, news, known, other, excused, owed, wrong>>
-
-(* A re-admission is over, and leaves its entry where it is. The entry of a run of another generation is
-   given back by the write of the run that finds it so (endSettled). *)
-Kept(n, v) ==
-    /\ token' = Now(n, v, "run")
-    /\ LET stale == TokenEntry(n, v) \subseteq roster /\ ~Ours(n, v) /\ runs[v].status # "regenerated" IN
-       wrong' = wrong \cup (IF stale THEN {"kept another's entry"} ELSE {})
-                      \cup (IF stale /\ Terminal(runs[v]) THEN {"kept a finished run's entry"} ELSE {})
-
-Unchecked == "readmit-on-belief" \in Broken \/ "readmit-without-record" \in Broken
-
-(* checkRegistration: the node's own record, once the entry may be there. *)
-CheckRecord(n, v) ==
-    /\ Held(n, v)
-    /\ token[n][v].at = "check"
-    /\ IF Dead(Me(n)) /\ ~Unchecked
-       THEN /\ token' = Now(n, v, "giveback")
-            /\ news' = [news EXCEPT ![n] = registered[n]]
-            /\ UNCHANGED wrong
-       ELSE Kept(n, v) /\ UNCHANGED news
-    /\ UNCHANGED <<State, roster, rosterFlying, leaving, exec, started, known, other, excused, owed>>
-
-(* The record was not read. The entry stays until the node learns more. *)
-CheckUnanswered(n, v) ==
-    /\ Held(n, v)
-    /\ token[n][v].at = "check"
-    /\ Unanswered
-    /\ token' = Now(n, v, "run")
-    /\ UNCHANGED <<bucket, registered, slot, start, reaping, flying, violated, roster, rosterFlying, leaving,
-                   exec, started, news, known, other, excused, owed, wrong>>
-
------------------------------------------------------------------------------
-(* The end of a registration: endRegistration, loseRegistration (objstore_node.go), for whatever reason. *)
-
-(* What becomes of each token of n. One being released keeps its slot, and is released all the same. A
-   goroutine at work keeps its entry, except where a re-admission has read that the registration is over. *)
-Kin(n, v) ==
-    LET t == token[n][v] IN
-    CASE slot[n][v].state = "releasing" -> "stays"
-      [] t.at = "unwinding" -> "stays"
-      [] exec[n][v] = 0 -> "leaves"
-      [] t.at = "giveback" -> "leaves its entry"
-      [] "left-while-executing" \in Broken /\ t.at \in {"sent", "check"} -> "leaves its entry"
-      [] OTHER -> "unwinds"
-
+(* endRegistration, loseRegistration, for whatever reason: it lapsed, the renewal found the record fenced or
+   another's, or the store closes. A slot being released is released all the same. A goroutine at work keeps its
+   entry. Any other claim or lease gives its own back, once. *)
 EndTokens(n) ==
-    /\ token' = [token EXCEPT ![n] = [v \in Versions |->
-         CASE Kin(n, v) = "stays" -> token[n][v]
-           [] Kin(n, v) = "leaves" -> NoToken
-           [] Kin(n, v) = "leaves its entry" -> [at |-> "unwinding", id |-> 0]
-           [] OTHER -> [token[n][v] EXCEPT !.at = "unwinding"]]]
-    /\ leaving' = IF "lost-lease-keeps-entry" \in Broken THEN leaving ELSE [leaving EXCEPT ![n] =
-         @ \cup UNION {TokenEntry(n, v) : v \in {u \in Versions : Kin(n, u) \in {"leaves", "leaves its entry"}}}]
+    LET stays(v) == slot[n][v].state = "releasing" \/ token[n][v].at = "unwinding"
+        after(v) == IF stays(v) THEN token[n][v] ELSE
+                    IF exec[n][v] # 0 THEN [token[n][v] EXCEPT !.at = "unwinding"] ELSE NoToken
+    IN
+    /\ token' = [token EXCEPT ![n] = [v \in Versions |-> after(v)]]
+    /\ leaving' = [leaving EXCEPT ![n] =
+         @ \cup UNION {TokenEntry(n, v) : v \in {u \in Versions : after(u) = NoToken}}]
 
-(* It lapsed, or the renewal found the record fenced or another's. *)
 Lose(n) ==
     /\ LoseRegistration(n)
     /\ EndTokens(n)
-    /\ UNCHANGED <<roster, rosterFlying, exec, started, news, known, other, excused, owed, wrong>>
-
-(* The re-admission that read of it ends the registration that it read of, and no later one. *)
-EndRegistration(n) ==
-    /\ news[n] # 0
-    /\ news' = [news EXCEPT ![n] = 0]
-    /\ IF registered[n] # 0 /\ (registered[n] = news[n] \/ "late-news" \in Broken)
-          /\ "one-lease-ended" \notin Broken
-       THEN /\ LoseRegistration(n)
-            /\ EndTokens(n)
-            /\ Wrong("ended a successor", registered[n] # news[n])
-            /\ UNCHANGED known
-       ELSE /\ UNCHANGED <<State, wrong>>
-            /\ known' = IF registered[n] = news[n] THEN [known EXCEPT ![n] = news[n]] ELSE known
-            /\ token' = [token EXCEPT ![n] = [v \in Versions |->
-                 IF token[n][v].at = "giveback" THEN [at |-> "run", id |-> 0] ELSE token[n][v]]]
-            /\ leaving' = [leaving EXCEPT ![n] =
-                 @ \cup UNION {TokenEntry(n, v) : v \in {u \in Versions : token[n][u].at = "giveback"}}]
-    /\ UNCHANGED <<roster, rosterFlying, exec, started, other, excused, owed>>
+    /\ UNCHANGED <<roster, rosterFlying, exec, started, age, other, gone, wrong>>
 
 (* heedOwner: a manifest that names another owner only has the renewal run, which is Lose. The rule broken:
    it is taken for proof. *)
@@ -588,19 +479,42 @@ HeedOwner(n, v) ==
     /\ LoseRegistration(n)
     /\ EndTokens(n)
     /\ Wrong("ended a live registration", ~Dead(Me(n)))
-    /\ UNCHANGED <<roster, rosterFlying, exec, started, news, known, other, excused, owed>>
+    /\ UNCHANGED <<roster, rosterFlying, exec, started, age, other, gone>>
 
-(* attemptRegistration. While the record of the last registration is good, neither fenced nor expired, it waits for
-   the runs of that one to return (errRunsReturning). Expiry is not modelled: a node that registers over its own
-   expired record does what FenceNode and then this step do, as a peer may fence that record. A node whose id
-   another process has taken registers no more. *)
+(* A peer fences a node whose record has expired (judge, fence). *)
+FenceNode(n) ==
+    /\ Expired([node |-> n, epoch |-> record[n].epoch])
+    /\ Fence(n)
+    /\ UNCHANGED admissions
+
+(* handOver, fenceSelf and clearExpiry: a node that closes, once it has no goroutine at work (quiet), writes a
+   record that is fenced and has expired, or takes the expiry off the one a peer fenced. The entries that it could
+   not remove before have nothing to wait for. Its process does no more. *)
+CloseNode(n) ==
+    /\ registered[n] = 0
+    /\ n \notin other \cup gone
+    /\ \A v \in Versions : exec[n][v] = 0 \/ "closes-early" \in Broken
+    /\ gone' = gone \cup {n}
+    /\ record' = [record EXCEPT ![n].fenced = TRUE]
+    /\ age' = [age EXCEPT ![n][record[n].epoch] = "drained"]
+    /\ slot' = [slot EXCEPT ![n] = [v \in Versions |-> FreeSlot]]
+    /\ token' = [token EXCEPT ![n] = [v \in Versions |-> IF exec[n][v] # 0 THEN token[n][v] ELSE NoToken]]
+    /\ leaving' = [leaving EXCEPT ![n] = {}]
+    /\ UNCHANGED <<lock, runs, events, entry, markers, history, registered, start, reaping, flying, unanswered,
+                   violated, roster, rosterFlying, exec, started, other, wrong>>
+
+(* attemptRegistration: a later epoch gives the node's places away at once, so it waits for the queued runs of
+   the last one to return, or to have had their drain time, whatever its record says (draining). Before #148 it
+   waited only while that was neither fenced nor expired (returning). A node whose id another process has taken
+   registers no more. *)
 RegisterAgain(n) ==
-    /\ LET returned == record[n].fenced \/ \A v \in Versions : exec[n][v] = 0 IN
-       /\ returned \/ "registers-early" \in Broken
-       /\ Wrong("registered over its own run", ~returned)
     /\ n \notin other
+    /\ \A v \in Versions : IF exec[n][v] = 0 THEN TRUE ELSE
+         \/ age[n][exec[n][v]] = "drained"
+         \/ "registers-early" \in Broken /\ (record[n].fenced \/ age[n][exec[n][v]] = "expired")
     /\ Register(n)
-    /\ UNCHANGED <<roster, rosterFlying, token, leaving, exec, started, news, known, other, excused, owed>>
+    /\ gone' = gone \ {n}
+    /\ UNCHANGED <<roster, rosterFlying, token, leaving, exec, started, age, other, wrong>>
 
 (* The rule broken: it registers over the other, which the bound of fsm.tla on epochs would not let it. *)
 RegisterOverOther(n) ==
@@ -611,46 +525,35 @@ RegisterOverOther(n) ==
     /\ registered' = [registered EXCEPT ![n] = record[n].epoch + 1]
     /\ Wrong("registered over another", TRUE)
     /\ UNCHANGED <<lock, runs, events, entry, markers, history, slot, start, reaping, flying, unanswered,
-                   violated, roster, rosterFlying, token, leaving, exec, started, news, known, other, excused, owed>>
+                   violated, roster, rosterFlying, token, leaving, exec, started, age, other, gone>>
 
 (* Another process registers n's id. What that one does then is not modelled. *)
 Supersede(n) ==
+    /\ ~Assume("one-process")
     /\ n \in Superseded \ other
     /\ record[n].epoch < 2
     /\ record' = [record EXCEPT ![n] = [epoch |-> @.epoch + 1, fenced |-> FALSE]]
     /\ other' = other \cup {n}
     /\ UNCHANGED <<lock, runs, events, entry, markers, history, registered, slot, start, reaping, flying,
-                   unanswered, violated, roster, rosterFlying, token, leaving, exec, started, news, known,
-                   excused, owed, wrong>>
+                   unanswered, violated, roster, rosterFlying, token, leaving, exec, started, age, gone, wrong>>
 
-FenceNode(n) == Fence(n) /\ UNCHANGED admissions
-
+(* Its goroutines are gone with it. *)
 CrashNode(n) ==
     /\ Crash(n)
     /\ token' = [token EXCEPT ![n] = [v \in Versions |-> NoToken]]
     /\ leaving' = [leaving EXCEPT ![n] = {}]
     /\ exec' = [exec EXCEPT ![n] = [v \in Versions |-> 0]]
-    /\ owed' = {x \in owed : x[1] # n}
-    /\ news' = [news EXCEPT ![n] = 0]
-    /\ known' = [known EXCEPT ![n] = 0]
     /\ other' = other \ {n}
-    /\ UNCHANGED <<roster, rosterFlying, started, wrong>>
-    /\ Excuse(leaving[n] \cup UNION {TokenEntry(n, v) : v \in Versions})
+    /\ gone' = gone \cup {n}
+    /\ UNCHANGED <<roster, rosterFlying, started, age, wrong>>
 
 -----------------------------------------------------------------------------
-(* A roster write arrives: a re-admission's, or one whose sender was not told. *)
 LandRoster(w) ==
     /\ w \in rosterFlying
     /\ roster = w.expect
     /\ roster' = w.puts
     /\ rosterFlying' = StillFlying \ {w}
-    /\ LET told == [n \in Nodes |-> [v \in Versions |->
-             IF token[n][v].at = "sent" /\ TokenEntry(n, v) \subseteq w.puts THEN [token[n][v] EXCEPT !.at = "check"]
-             ELSE token[n][v]]]
-       IN token' = Refuse(told, w.puts)
-    /\ owed' = {x \in owed : ~TokenEntry(x[1], x[2]) \subseteq w.puts \/ token[x[1]][x[2]].id = 0}
-    /\ Excuse({})
-    /\ UNCHANGED <<State, leaving, exec, started, news, known, other, wrong>>
+    /\ UNCHANGED <<State, token, leaving, exec, started, age, other, gone, wrong>>
 
 LandWrite(w) == Land(w) /\ UNCHANGED admissions
 
@@ -680,12 +583,6 @@ Run(n, v) ==
     \/ CancelClaim(n, v) /\ Did(<<"CancelClaim", n, v>>)
     \/ CancelClaimUnanswered(n, v) /\ Did(<<"CancelClaimUnanswered", n, v>>)
     \/ SettleCancel(n, v) /\ Did(<<"SettleCancel", n, v>>)
-    \/ NoticeGone(n, v) /\ Did(<<"NoticeGone", n, v>>)
-    \/ Ask(n, v) /\ Did(<<"Ask", n, v>>)
-    \/ Readmit(n, v) /\ Did(<<"Readmit", n, v>>)
-    \/ ReadmitUnanswered(n, v) /\ Did(<<"ReadmitUnanswered", n, v>>)
-    \/ CheckRecord(n, v) /\ Did(<<"CheckRecord", n, v>>)
-    \/ CheckUnanswered(n, v) /\ Did(<<"CheckUnanswered", n, v>>)
     \/ HeedOwner(n, v) /\ Did(<<"HeedOwner", n, v>>)
 
 QNext ==
@@ -694,16 +591,19 @@ QNext ==
          \/ Regenerate(v) /\ Did(<<"Regenerate", v>>)
     \/ \E n \in Nodes, v \in Versions : Run(n, v)
     \/ \E n \in Nodes :
-         \/ \E e \in leaving[n] : LeaveLost(n, e) /\ Did(<<"LeaveLost", n, e[2]>>)
-         \/ \E e \in leaving[n] : LeaveLostUnanswered(n, e) /\ Did(<<"LeaveLostUnanswered", n, e[2]>>)
-         \/ \E e \in roster : Reclaim(n, e) /\ Did(<<"Reclaim", n, e[1], e[2]>>)
+         \/ \E e \in leaving[n] : LeaveLost(n, e) /\ Did(<<"LeaveLost", n, RunOf(e)>>)
+         \/ \E e \in leaving[n] : LeaveLostUnanswered(n, e) /\ Did(<<"LeaveLostUnanswered", n, RunOf(e)>>)
+         \/ \E e \in leaving[n] : StopLeaving(n, e) /\ Did(<<"StopLeaving", n, RunOf(e)>>)
+         \/ \E e \in Epochs : Expire(n, e) /\ Did(<<"Expire", n, e>>)
+         \/ \E e \in Epochs : Drain(n, e) /\ Did(<<"Drain", n, e>>)
          \/ Lose(n) /\ Did(<<"Lose", n>>)
-         \/ EndRegistration(n) /\ Did(<<"EndRegistration", n>>)
          \/ RegisterAgain(n) /\ Did(<<"RegisterAgain", n>>)
          \/ RegisterOverOther(n) /\ Did(<<"RegisterOverOther", n>>)
          \/ Supersede(n) /\ Did(<<"Supersede", n>>)
          \/ FenceNode(n) /\ Did(<<"FenceNode", n>>)
+         \/ CloseNode(n) /\ Did(<<"CloseNode", n>>)
          \/ CrashNode(n) /\ Did(<<"CrashNode", n>>)
+    \/ \E e \in roster : Edit(e) /\ Did(<<"Edit", e[1], RunOf(e)>>)
     \/ \E w \in flying : LandWrite(w) /\ Did(<<"LandWrite", w.kind, w.version>>)
     \/ \E w \in rosterFlying : LandRoster(w) /\ Did(<<"LandRoster">>)
 
@@ -714,8 +614,8 @@ QSymmetry ==
     \cup {p \in Permutations(Versions) : {p[v] : v \in Exclusive} = Exclusive}
 
 (* For liveness: every step of the protocol that stays possible is taken in the end. Faults never have to
-   happen: a write that goes unanswered, a crash, the fencing of a node that is registered, a lapse, another
-   process or generation. Nor does a node that has none have to register again. *)
+   happen: a write that goes unanswered, a crash, the end of a registration, another process or generation, an
+   operator. Nor does a node that has none have to register again. *)
 Progress(n, v) ==
     \/ Reserve(n, v) \/ Admit(n, v) \/ Refused(n, v) \/ ClaimQueued(n, v) \/ ClaimLost(n, v)
     \/ ResolveQueued(n, v) \/ Leave(n, v) \/ Dispatch(n, v) \/ DispatchRefused(n, v) \/ WriteRefused(n, v)
@@ -724,10 +624,10 @@ Progress(n, v) ==
 
 Fairness ==
     /\ \A n \in Nodes, v \in Versions : WF_QState(Progress(n, v))
-    /\ \A n \in Nodes : WF_QState(\E e \in leaving[n] : LeaveLost(n, e))
-    /\ \A n \in Nodes : WF_QState(\E e \in roster : ~Current(e) /\ Reclaim(n, e))
-    (* A node that has no registration renews no record, and its peers fence one that has expired. *)
+    /\ \A n \in Nodes : WF_QState(\E e \in leaving[n] : Goes(n, e[2]) /\ LeaveLost(n, e))
+    (* A node that has no registration renews no record. That expires, a peer fences it, and time goes on. *)
     /\ \A n \in Nodes : WF_QState(registered[n] = 0 /\ FenceNode(n))
+    /\ \A n \in Nodes, e \in Epochs : WF_QState(~Goes(n, e) /\ (Expire(n, e) \/ Drain(n, e)))
 (* Did, for liveness: the steps are not told apart, as they are nowhere else than in VIEW. *)
 Silent(what) == step' = step
 
@@ -737,13 +637,14 @@ QFairSpec == QSpec /\ Fairness
    bound on lease epochs is the model's. *)
 Waiting(v) ==
     /\ runs[v].status = "live"
-    /\ runs[v].lease < MaxLease
+    /\ \A u \in Versions : runs[u].status = "live" => runs[u].lease < MaxLease
     /\ \E n \in Nodes : registered[n] # 0 /\ ~Dead(Me(n))
     /\ \A n \in Nodes : slot[n][v] = FreeSlot
 
-PlaceFree == Cardinality({e \in roster : Current(e)}) < Capacity
+(* A place that some run of a live process has: one it is claiming, running or giving back. *)
+PlaceFree == Cardinality({e \in roster : e \in Has(e[1])}) < Capacity
 
-(* No run waits forever while the queue has a place that no live node's run has. *)
+(* No run waits forever while the queue has a place that no run of a live process has. *)
 NoneIsStarved == \A v \in Versions : ~<>[](Waiting(v) /\ PlaceFree)
 
 -----------------------------------------------------------------------------
@@ -752,48 +653,37 @@ QTypeOK ==
     /\ \A n \in Nodes, v \in Versions :
          /\ slot[n][v].state \in {"none", "claiming", "held", "releasing"}
          /\ token[n][v].at \in {"idle", "reserved", "admitted", "ending"} => slot[n][v] = FreeSlot
-         /\ token[n][v].at \in Readmitting \cup {"settling"} => slot[n][v].state # "none"
+         /\ token[n][v].at = "settling" => slot[n][v].state # "none"
          /\ token[n][v].at = "ceded" => slot[n][v].state = "releasing"
          /\ slot[n][v].state # "none" => token[n][v].at \notin {"idle", "reserved", "admitted", "ending"}
          /\ token[n][v].at = "unwinding" <=> (exec[n][v] # 0 /\ slot[n][v] = FreeSlot)
 
-(* The limit. The roster never holds more than the queue's capacity. *)
+(* The limit. The roster never holds more than the queue's capacity, nor two entries of one run. *)
 RosterWithinLimit == Cardinality(roster) <= Capacity
 OneEntryPerRun == \A a, b \in roster : RunOf(a) = RunOf(b) => a = b
 
-(* No more runs than that execute, of those that execute under a registration that is not dead, but for the
-   ones whose entry was taken for stale all the same (owed). *)
-ExecutingWithinLimit ==
-    Cardinality({x \in Nodes \X Versions : Executing(x[1], x[2]) /\ x \notin owed}) <= Capacity
+(* What is promised of the handlers, if all of Assumptions are so: no more of them run than the limit, whatever
+   their registrations have come to. *)
+HandlersWithinLimit == Cardinality({x \in Nodes \X Versions : exec[x[1]][x[2]] # 0}) <= Capacity
 
-(* What gives that: a run that executes has its entry, with the same exceptions. *)
+(* What holds without them, but for no-edits: a handler has its entry on the roster until its registration is dead,
+   and nobody but its own node takes that away. *)
 ExecutingIsAdmitted ==
     \A n \in Nodes, v \in Versions :
-        Executing(n, v) /\ <<n, v>> \notin owed =>
-            /\ token[n][v].id # 0
-            /\ TokenEntry(n, v) \subseteq roster
+        exec[n][v] # 0 /\ ~Dead([node |-> n, epoch |-> exec[n][v]]) =>
+            token[n][v].entry # NoEntry /\ token[n][v].entry \in roster
+LiveEntryIsKept == "dropped a live node's entry" \notin wrong
 
-(* While heartbeats arrive in time, the only exceptions are runs whose lease was lost and whose goroutine took
-   longer than a lease timeout to return. *)
-FewAreOwed ==
-    Late \/ \A x \in owed : Executing(x[1], x[2]) => token[x[1]][x[2]].at = "unwinding"
-
-(* Every entry is one that somebody will give back, or that is left to go stale for a reason known (excused). *)
-Named == UNION ({TokenEntry(n, v) : n \in Nodes, v \in Versions} \cup {leaving[n] : n \in Nodes})
-NoStrandedEntry == roster \subseteq Named \cup excused
+(* While a registration stands nobody but its node may remove its entries, so there is none that the node does
+   not know of. Those of one that is over are vacated. *)
+NoStrandedEntry == \A e \in roster : Goes(e[1], e[2]) => e \in Has(e[1])
 
 (* An unfinished exclusive run is the only one of its resource. *)
 ExclusiveRunsAlone ==
     \A a, b \in Exclusive : runs[a].status = "live" /\ runs[b].status = "live" => a = b
 
-NothingAfterLoss == "after loss" \notin wrong
-NothingAfterSupersession == "after supersession" \notin wrong   \* the part of it where another has the id
-SuccessorIsSpared == "ended a successor" \notin wrong
 LiveRegistrationIsKept == "ended a live registration" \notin wrong
 SupersededStaysDown == "registered over another" \notin wrong
-RunsReturnFirst == "registered over its own run" \notin wrong
-KeptEntryIsOurs == "kept another's entry" \notin wrong
-FinishedRunHasNoEntry == "kept a finished run's entry" \notin wrong   \* the part of it after a FINISH
 DispatchedByItsOwner == "dispatched another's run" \notin wrong
 StartedRunIsNotSettled == "settled a started run" \notin wrong
 OtherGenerationIsLeft == "wrote over another generation" \notin wrong

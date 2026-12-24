@@ -160,7 +160,7 @@ func (w *formatWire) open(t *testing.T) error {
 
 func (w *formatWire) openWith(t *testing.T, logger *slog.Logger, cfg *ObjectStorageConfig) error {
 	t.Helper()
-	store, err := newObjectStore(context.Background(), logger, testInstruments(t), cfg, "node", nil, nil)
+	store, err := newObjectStore(context.Background(), logger, testInstruments(t), cfg, "node", nil, nil, defaultDrainTimeout)
 	if err != nil {
 		return err
 	}

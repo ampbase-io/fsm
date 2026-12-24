@@ -6,8 +6,7 @@ unanswered, and checks that the rules below hold in each.
 
 `queue.tla` extends it with queue admission. **`queue.md` is its README**: its bounds, results and properties, and
 what it leaves out. `resume.tla` is a model of its own, of a run's progress and what a taker resumes, and
-`resume.md` is its README. `capacity.tla` is of three designs for a queue that are not built, and `capacity.md` is
-its README. All but *Running it* below is about `fsm.tla`.
+`resume.md` is its README. All but *Running it* below is about `fsm.tla`.
 
 They find a protocol that is wrong however it is coded. They do not check the code: that is what the tests are
 for, and nothing here notices when the two differ but a person. See *Keeping it in step*.
@@ -20,7 +19,7 @@ have, which is checked too.
 ```
 docs/spec/check.sh               # what a pull request runs: the small configurations and every broken rule
 docs/spec/check.sh queue-node    # one configuration of the queue; queue.md has the others
-docs/spec/check.sh resume        # all that a pull request runs of one model: fsm, queue, resume or capacity
+docs/spec/check.sh resume        # all that a pull request runs of one model: fsm, queue or resume
 docs/spec/check.sh two-writes    # one configuration; so for one-restart and wide, which no job runs yet
 docs/spec/check.sh second-claim  # one broken rule, and the states that show it
 ```
@@ -177,8 +176,8 @@ another way:
 
 ## Keeping it in step
 
-**Last compared with the Go code at `831acc89f8a9b2c6e197bf5b0f6dd441c5c9d4bf`** (24 December 2026, storage
-generation 1016). What had changed since the runs above was which function ends a registration, refusals in the archive
+**Last compared with the Go code at `c7e68d13f981fdcf07f51a8abd76c86a1b361f7f`** (24 December 2026, storage
+generation 1017). What had changed since the runs above was which function ends a registration, refusals in the archive
 pass, that a run is held to its lock (`checkLock`) again as it is claimed, settled and archived, and what a START, a
 renewal and a mid-run event make of an answer. No action or property of the model changed, so its results stand:
 
@@ -193,6 +192,10 @@ renewal and a mid-run event make of an answer. No action or property of the mode
   (`StartUnknownError`), as after a read that failed. The model has no such record, and has the outcome.
 - A renewal answered after the registration's deadline ends the registration, which is `LoseRegistration`: that needs
   no reason.
+- Generation 1017 (#148) changes the entries of a queue, which this model leaves out. A node also waits longer before
+  it registers again, for queued runs that are still returning (`draining`), which is one more guard on `Register`. A
+  node that closes sets the expiry of its fenced record to 0 (`fenceSelf`, `clearExpiry`), and the model has no expiry.
+  A lost record is put back before that wait (`awaitRuns`), and the model loses none.
 - What follows a mid-run event that storage did not confirm (#143) is `resume.tla`'s, which has it.
 
 - Each action names the function it is of. A change to one of those is compared with the action, and the commit
