@@ -2,6 +2,8 @@ package fsm
 
 import (
 	"context"
+	"errors"
+	"net/http"
 	"slices"
 	"sync"
 	"testing"
@@ -177,6 +179,40 @@ func TestFirstCancelStands(t *testing.T) {
 	}
 }
 
+// TestSecondCancelDoesNotWaitForAStalledRead verifies a second cancel ends the run though the read of the
+// first one's cause gets no answer: it may be there to release a run that waits for that very read.
+func TestSecondCancelDoesNotWaitForAStalledRead(t *testing.T) {
+	bucket := fake.NewS3(t)
+	wire := newFormatWire(bucket)
+	cfg := &ObjectStorageConfig{Bucket: bucket.Bucket(), Client: wire.client()}
+	quietLeases(cfg)
+	m, err := New(Config{ObjectStorage: cfg, NodeID: "node-1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { m.Shutdown(5 * time.Second) })
+	second := make(chan struct{}, 1)
+	start, _ := startedFSM(t, m, "stalled", make(chan struct{}, 1), second, make(chan RunErr, 1))
+	version, err := start(context.Background(), "stalled-1", NewRequest(&orderReq{}, &orderResp{}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	within(t, second, 5*time.Second, "the second transition")
+	if _, err := m.store.requestCancel(context.Background(), version, &CancelError{Reason: "operator"}); err != nil {
+		t.Fatal(err)
+	}
+	wire.on("GET "+m.store.(*objectStore).cancelKey(version), 1, func(req *http.Request, _ sender) (*http.Response, error) {
+		<-req.Context().Done()
+		return nil, req.Context().Err()
+	})
+	answered := make(chan error, 1)
+	go func() { answered <- m.Cancel(context.Background(), version, "another") }()
+	if err := within(t, answered, 5*time.Second, "the second cancel"); err != nil {
+		t.Errorf("Cancel = %v", err)
+	}
+	mustCancelError(t, waitFor(m, version), "another", "Wait")
+}
+
 // TestCancelThatIsNotRecordedIsRefused verifies Cancel answers the error of a BoltDB file that takes no
 // write, and leaves the run executing: nil would promise what a crash then loses.
 func TestCancelThatIsNotRecordedIsRefused(t *testing.T) {
@@ -207,7 +243,8 @@ func TestCancelThatIsNotRecordedIsRefused(t *testing.T) {
 }
 
 // TestUnstartedCancelIsSettledOrRefused verifies the cancel of a BoltDB run that never started leaves
-// nothing half done when its FINISH is not recorded: Cancel answers the error, and a restart finds a run
+// nothing half done when its FINISH is not recorded: Cancel answers the error, asked again it settles the
+// run, and a restart meanwhile finds a run
 // that was not canceled, since one that was would wait out its delay and then run finalizers.
 func TestUnstartedCancelIsSettledOrRefused(t *testing.T) {
 	m, _ := newBoltBackend(t).newManager(nil)
@@ -229,6 +266,21 @@ func TestUnstartedCancelIsSettledOrRefused(t *testing.T) {
 	}
 	if canceled, err := s.recordedCancel(context.Background(), run); err != nil || canceled != nil {
 		t.Errorf("recorded cancel %v, %v, want none", canceled, err)
+	}
+
+	if err := s.db.Update(func(tx *bbolt.Tx) error {
+		return tx.Bucket(archiveBucket).DeleteBucket([]byte(version.String()))
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Cancel(context.Background(), version, "another"); err != nil {
+		t.Errorf("Cancel, asked again = %v", err)
+	}
+	if live, err := s.active(run); err != nil || live {
+		t.Errorf("active: %v, %v, want the run finished", live, err)
+	}
+	if err := m.Cancel(context.Background(), version, "late"); !errors.Is(err, ErrFsmNotFound) {
+		t.Errorf("Cancel of the finished run = %v", err)
 	}
 }
 

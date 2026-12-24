@@ -947,7 +947,7 @@ func (s *boltStore) SetRunning(ctx context.Context, run Run) error {
 		return errDispatchStale
 	}
 
-	if err := txn.Insert(fsmTable, runSnapshot{Run: run, State: fsmv1.RunState_RUN_STATE_RUNNING}); err != nil {
+	if err := txn.Insert(fsmTable, runSnapshot{Run: run, State: fsmv1.RunState_RUN_STATE_RUNNING, begun: true}); err != nil {
 		return err
 	}
 	txn.Commit()
@@ -989,7 +989,7 @@ func (s *boltStore) requestCancel(ctx context.Context, version ulid.ULID, cause 
 		return nil, err
 	}
 	if rs.State == fsmv1.RunState_RUN_STATE_COMPLETE {
-		return nil, ErrFsmNotFound
+		return standing, s.resettle(ctx, rs.Run)
 	}
 	return standing, s.db.Update(func(tx *bbolt.Tx) error {
 		ae, err := activeEntry(tx, rs.Run)
@@ -1039,11 +1039,29 @@ func (s *boltStore) cancelPending(ctx context.Context, version ulid.ULID, cause 
 		return err
 	}
 
+	return s.settle(ctx, run)
+}
+
+// resettle records the settle of a run whose row was settled and whose FINISH was then not recorded: its
+// entry is still there. Reports ErrFsmNotFound for one that has finished.
+func (s *boltStore) resettle(ctx context.Context, run Run) error {
+	switch live, err := s.active(run); {
+	case err != nil:
+		return err
+	case !live:
+		return ErrFsmNotFound
+	}
+	return s.settle(ctx, run)
+}
+
+// settle records the FINISH of a run takePending took.
+func (s *boltStore) settle(ctx context.Context, run Run) error {
 	event := finishEvent(run, cancelBeforeExecState)
+	var err error
 	// A run canceled before it ran read nothing, so every signal sent to it is discarded.
-	event.DiscardedSignals, err = s.unreadSignalIDs(ctx, version)
+	event.DiscardedSignals, err = s.unreadSignalIDs(ctx, run.StartVersion)
 	if err != nil {
-		s.logger.WarnContext(ctx, "failed to list unread signals at cancel", "error", err, versionAttr(version))
+		s.logger.WarnContext(ctx, "failed to list unread signals at cancel", "error", err, versionAttr(run.StartVersion))
 	}
 	if _, err := s.Append(ctx, run, event); !errors.Is(err, errRunSettled) {
 		return err
@@ -1081,6 +1099,11 @@ func (s *boltStore) ForgetRun(run Run) error {
 	txn := s.memDB.Txn(true)
 	defer txn.Abort()
 
+	// A run that began here is known to its waiters and to Cancel by its row, whatever a second Resume
+	// made of it.
+	if rs, err := runRow(txn, run.StartVersion); err != nil || rs.begun {
+		return err
+	}
 	if err := txn.Delete(fsmTable, runSnapshot{Run: run}); err != nil {
 		return err
 	}

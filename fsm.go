@@ -488,6 +488,9 @@ type runSnapshot struct {
 	State fsmv1.RunState
 
 	Error RunErr
+
+	// begun is set on BoltDB once this process has begun to execute the run.
+	begun bool
 }
 
 // nodeIdentified is a backend with a node identity; one without is single-process and has no
@@ -518,11 +521,6 @@ func (m *Manager) resume(ctx context.Context, f *fsm) error {
 func (m *Manager) resumeOne[R, W any](f *fsm) func(ctx context.Context, resource *activeResource) error {
 	return func(ctx context.Context, resource *activeResource) error {
 		clearRun := func(run Run) {
-			// A run that is executing here is known to its waiters and to Cancel by its row, whatever a
-			// second Resume made of it.
-			if _, executing := m.executing(run.StartVersion); executing {
-				return
-			}
 			if err := m.store.ForgetRun(run); err != nil {
 				m.logger.ErrorContext(ctx, "failed to update fsm state store", "error", err)
 			}

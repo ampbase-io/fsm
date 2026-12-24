@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"time"
 
 	fsmv1 "github.com/ampbase-io/fsm/gen/fsm/v1"
 
@@ -27,6 +28,9 @@ func (s *objectStore) cancelPrefix() string {
 	return s.key("cancel") + "/"
 }
 
+// cancelReadTimeout bounds the read of a prior cancel's cause, which a later cancel does not wait for long.
+const cancelReadTimeout = time.Second
+
 // requestCancel records a cancel durably, then broadcasts it. The sentinel is write-once, so
 // concurrent cancels of the same run collapse to the first cause — a 412 is success, the run is
 // already being canceled. A terminal or missing run has nothing to cancel and reports
@@ -48,7 +52,9 @@ func (s *objectStore) requestCancel(ctx context.Context, version ulid.ULID, caus
 	case errors.Is(err, errPreconditionFailed):
 		// Recorded by a prior cancel, whose cause is the one to report. One that cannot be read does not
 		// fail this cancel, which may be there to release a run that waits for that very read.
-		if prior, err := s.readCancel(ctx, version); err == nil {
+		readCtx, cancel := context.WithTimeout(ctx, cancelReadTimeout)
+		defer cancel()
+		if prior, err := s.readCancel(readCtx, version); err == nil {
 			standing = prior
 		}
 	case err != nil:
