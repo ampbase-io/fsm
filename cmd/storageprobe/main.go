@@ -49,6 +49,9 @@
 // bucket: FAIL, the provider does not do it; NOT-CONFIGURED, the provider can and this bucket is
 // not set up so; INCONCLUSIVE, the probe could not tell.
 //
+// Every run also reads the bucket's versioning, from both sides, and refuses one that has it, or
+// had it: storage there never shrinks. On Tigris that is a bucket with snapshots enabled.
+//
 // FSM_PROBE_PROTECTIONS=require adds the checks of what a bucket's keys and rules must be before
 // storage format 2 is activated on it, and they need more than the probe's own credentials, on
 // both machines:
@@ -387,6 +390,9 @@ type answer struct {
 	// Rules is the bucket's lifecycle configuration.
 	Rules []lifecycleRule `json:"rules"`
 
+	// Versioning is the bucket's versioning status, empty for one that never had it.
+	Versioning string `json:"versioning"`
+
 	// Identity is what the answering side is, on the operation that asks where it runs.
 	Identity *identity `json:"identity,omitempty"`
 
@@ -666,6 +672,8 @@ func (s *store) run(ctx context.Context, r request) answer {
 		return acting.list(ctx, r)
 	case "lifecycle":
 		return acting.lifecycle(ctx)
+	case "versioning":
+		return acting.versioning(ctx)
 	case "burst":
 		return acting.burst(ctx, r)
 	case "where":

@@ -395,7 +395,10 @@ backend's distributed-execution design is the active work.
   **both** hold: the location type is eligible, and every leader-routed check passed. They are
   separate requirements on purpose — a Global bucket passes the measurements and is still not a
   bucket to deploy across regions, because what it did under one load is not what it promises
-  under the next. Run it before deploying across regions and whenever the bucket's type changes. `FSM_PROBE_MODE` is `verify`
+  under the next. A location the probe does not know is `INCONCLUSIVE`, never a pass: extend
+  `multiRegions` or `singleRegions` (checks.go) only from what the provider documents. A bucket
+  with versioning, on Tigris one with snapshots enabled, is `NOT-CONFIGURED` in every mode
+  (`checkVersioning`): storage there never shrinks. Run it before deploying across regions and whenever the bucket's type changes. `FSM_PROBE_MODE` is `verify`
   (leader-routed only, the deployment gate), `compare` (both routing modes, routed decides the
   exit status) or `control` (same, labelling the unrouted runs as controls). A check that does not
   pass reports one of **three failing verdicts, none of which approves a bucket** — `FAIL` (the
