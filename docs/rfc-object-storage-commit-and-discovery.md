@@ -3,26 +3,25 @@
 |               |                                                                          |
 |---------------|--------------------------------------------------------------------------|
 |**Created**    |2026-12-19                                                                |
-|**Revision**   |7, condensed                                                              |
-|**Status**     |Draft, for review. Design only: nothing here is implemented               |
+|**Revision**   |8, condensed                                                              |
+|**Status**     |Draft, for review. Rows 1 to 5b and 7 to 9 of the plan are merged           |
 |**Owner**      |JP                                                                        |
-|**Baseline**   |`main` at `e1d2915`. #54, #59 and #64 are open and are not baseline       |
+|**Baseline**   |`main` at `3c1197d`. Open pull requests are not baseline                    |
 |**Detail**     |[Reference](rfc-object-storage-commit-and-discovery-reference.md): every table, case, test and cost figure|
 
 This is the whole proposal at reading length. Each section ends with the name of the reference
 section that holds its detail.
 
-Revision 7 answers the node-liveness workstream's review of revision 6. The model and the offline
-migration are unchanged. What changed: conversion clears ownership on finished runs too and never
-changes a fencing token; verification checks tokens against an independent inventory of the
-source; a lock written late by the old fleet has a defined recovery; queue admissions get a
-durable identity; and two guarantees are stated more narrowly. *Reference: Changes in revision 7.*
+Revision 8 changes how format 2 is built, not what it is. v0.1.0 is released first and its line
+carries format 1. `main` then becomes format 2 in place, behind a format record that names a
+development generation until the release. The model and the offline migration are unchanged.
+*Reference: Changes in revision 8.*
 
 ## Overview
 
-Today a run's index marker and parent link are written *before* the manifest that commits the
-run. When a START fails partway, those records describe a run that never existed, and every
-query has to either trust them or read one object per run in history to check.
+On format 1, which v0.1.x runs, a run's index marker and parent link are written *before* the
+manifest that commits the run. When a START fails partway, those records describe a run that never
+existed, and every query has to either trust them or read one object per run in history to check.
 
 This RFC defines **storage format 2**, which fixes that by making one object decide whether a
 run exists and by writing discovery records only for runs that are committed. It also adopts
@@ -31,7 +30,7 @@ offline maintenance operation.
 
 ## Background
 
-What goes wrong on `main` today:
+What goes wrong on format 1:
 
 1. `WaitByID` can resolve to a start that failed, hiding the last real outcome.
 2. `Runs(id)` and `Children` list starts that never happened.
@@ -80,7 +79,7 @@ What stays in storage:
 
 ### What callers see
 
-| | Today | Format 2 |
+| | Format 1 | Format 2 |
 |---|---|---|
 | `Runs(id)`, `Children` | can include failed starts | only runs that exist; optional "newest n" |
 | `WaitByID(id)` | can return a failed start; slower as history grows | a real run; cost does not grow |
@@ -96,7 +95,7 @@ twice. Preventing that needs an idempotency key, which is a separate proposal.
 
 ### What it costs
 
-| | `main` | Format 2 |
+| | Format 1 | Format 2 |
 |---|---|---|
 | START | 4 writes, 4 round trips | 3 writes, 3 round trips |
 | FINISH | 3 writes | 5 writes, same round trips |
@@ -115,7 +114,7 @@ million records a future format change gets slow, and that is the point to plan 
 One offline operation, in place, with every worker stopped. No binary runs both formats, and
 there is no rollback other than restoring a backup.
 
-Three programs: the existing binary (unchanged), a migration tool, and the upgraded binary
+Three programs: a v0.1.x binary (format 1 only), a migration tool, and the upgraded binary
 (format 2 only). A small `format` record in the bucket tells the upgraded binary whether it may
 start.
 
@@ -155,7 +154,7 @@ Add the stop, the backup and the start. The number of records is bounded by your
 lifecycle rule; `inspect` reports it.
 
 **Effect on node liveness:** its mixed-version rollout, sentinel value and rollback preflight
-are no longer needed. #64 would be reworked by its owner onto the single representation.
+are no longer needed. #64 was closed, and #104 built the single representation instead.
 
 *Reference: Migration (Procedure, Quiescence, Conversion, Queues, Verification, Recovery
 boundaries, Node liveness).*
@@ -180,7 +179,7 @@ What was measured on 2026-12-20, by hand, against scratch Single-region buckets:
 | A worker key can be denied deletes under the permanent prefixes | **Works** |
 | A worker key can be forced to make only conditional writes there | **Not available on Tigris** |
 | A revoked key stops working | **Works**, within seconds (one trial) |
-| LIST sees every write, in order, across pages | **Works** from one region; across regions not yet measured |
+| LIST sees every write, in order, across pages | **Works**, from one region on 2026-12-20 and across two on 2026-12-21, on one bucket |
 | An overwritten record can be recovered | **Works** on a snapshots-enabled bucket, at the cost of one kept version per rewrite |
 
 Risks that remain and are accepted or need a decision:
@@ -201,35 +200,48 @@ Risks that remain and are accepted or need a decision:
 - **Queue capacity limits admissions, not running work.** A paused worker can lose its queue
   slot to another run and keep executing its own. Format 2 stops a stale worker from damaging
   the roster; it does not stop the overlap. Accepted, as today, and counted in a metric.
-- **One run can execute in two processes** between a node being fenced and noticing, which a
-  storage partition can stretch without limit.
-  Every write to the run's record is refused for the stale one; what a transition does outside
+- **One run can execute in two processes.** A node cut off from storage stops its runs before its
+  registration expires. What is left is a clock too far ahead, a handler that does not return when it
+  is stopped, which has no bound, and a suspended machine. Every write to the run's record is refused for the stale one; what a transition does outside
   the bucket needs to be idempotent or to check the fencing token.
 
 *Reference: Correctness (storage properties, Cases), Regression tests.*
 
 ## Implementation Plan
 
-Thirteen pull requests, each separate. Row 1 is merged, rows 2 and 3 are in flight, and no format 2 row is started.
+Each row is one or more pull requests, separate from the others. As of 2026-12-24, rows 1 to 5b
+and 7 to 9 are merged, and row 6 is in review.
 
-| # | Pull request |
-|---|---|
-| 1 | Storage probe checks for LIST, delete denial, revocation |
-| 2 | Local execution identity (with the liveness workstream) |
-| 3 | FINISH outcome and recovery |
-| 4 | The format record |
-| 5 | Node-epoch ownership (liveness workstream) |
-| 5b | Durable queue admission identity (liveness workstream) |
-| 6 | Permanent occupation and START arbitration |
-| 7 | Committed discovery |
-| 8 | Bounded `Runs` |
-| 9 | Archive |
-| 10 | Administrative `settle` (`release` accepted, may be left out) |
-| 11 | Migration tool, verification, runbook |
-| 12 | Activation: switch to format 2 and delete format 1. Approved jointly |
+| # | Row | State |
+|---|---|---|
+| 1 | Storage probe checks for LIST, delete denial, revocation | Merged: #73, #84, #87, #100. Follow-ups, #119 and #136, are open |
+| 2 | Local execution identity (with the liveness workstream) | Merged: #71, #75 |
+| 3 | FINISH outcome and recovery | Merged: #72 (design note), #80, #81, #83, #85, #86, #88, #89 |
+| 4 | The format record | Merged: #91 (design note), #92 |
+| 5 | Node-epoch ownership (liveness workstream) | Merged: #104, without the rule for format 1 locks, and #121 |
+| 5b | Durable queue admission identity (liveness workstream) | Merged: #110 |
+| 6 | Permanent occupation and START arbitration | In review: #122 (design note), #124, #125 |
+| 7 | Committed discovery | Merged: #96. A follow-up, #126, is in review |
+| 8 | Bounded `Runs` | Merged: #105 |
+| 9 | Archive | Merged: #97, #103, #111, #116, #117, #120 |
+| 10 | Administrative `settle` (`release` accepted, may be left out) | |
+| 11 | Migration tool, verification, runbook. Must leave no format 1 lock behind, and say how to remove one that lands later | |
+| 12 | Release: the format 2 generation becomes 2. Approved jointly | |
 
-Rows 1–3 are useful on today's format. Rows 4–11 build format 2 as a separate store that only
-tests can reach, so `main` stays releasable until row 12.
+**Two lines.** v0.1.0 was cut from `main` with rows 1 to 3 in it, except #84. v0.1.0 is what
+anyone with data on object storage runs until the migration tool exists. `release/v0.1` is there
+for fixes to it; no further release is planned. `main` is format 2 under construction.
+
+**One store, changed in place.** From row 4 on, `main` refuses a format 1 bucket. Until the
+release its format record carries a development generation, counted from 1001 and changed by every
+change to what is stored, so two builds with different layouts refuse each other's buckets. JP's rule:
+"Assign generations in merge order, never reusing a generation previously assigned to a different
+storage layout, including unmerged branches."
+`main` is at 1015, #124 and #148 hold 1016 and 1017, and the next unused number is 1018. 2 is reserved for the release. A development
+bucket is thrown away, never converted.
+
+**The two lines never share a prefix.** `main` refuses a v0.1.x store. v0.1.0 does not read the
+record, and a check for it is deferred to the design of the cutover (#102, closed unmerged).
 
 *Reference: Implementation Plan.*
 
@@ -249,8 +261,32 @@ Accepted on 2026-12-21, from revision 7: fencing tokens preserved through conver
 incremented only by an acquisition; a durable queue admission identity as its own row, with
 execution capacity a soft limit and unadmitted execution measured; an independent source
 inventory required for verification, checked in both directions; a narrow recovery rule for late
-format 1 locks; the shared lock, manifest and roster schema reviewed jointly before START
+format 1 locks (replaced on 2026-12-23, below); the shared lock, manifest and roster schema reviewed jointly before START
 arbitration; joint approval of activation.
 
-Open: cross-region LIST behaviour is still unmeasured; the first pull request automates it and
-the real-bucket run is owed.
+Decided on 2026-12-22: v0.1.0 is released first, and format 2 is then built in place on `main`; a
+development generation from 1001, with 2 reserved for the release; a second read of the format
+record after a listing that is not empty; a deadline on the start-up check; an exported
+`ErrStorageFormat`; a format record that is empty or does not parse is an error that may pass, not
+a permanent refusal.
+
+Also decided on 2026-12-22 and 23: how generations are numbered; the fields the abort and compact
+records keep; what a START that failed answers, and that it gives up its version at once; a halted
+run's result is its last recorded response; a node that cannot renew its registration stops its own
+runs; the list of signals a run left unread stays best effort; nothing starts after a transition until
+its COMPLETE is recorded; a cancel after the last transition is too late, and one before it survives a
+takeover; a queue entry is tied to its owner's node registration, in place of the roster's heartbeat;
+FINISH stops writing the history record, which the archive pass writes. *Reference: Decided on 2026-12-22 and
+23.*
+
+Deferred on 2026-12-22: a check in v0.1 for the format record. Work on v0.1.x has stopped and no
+v0.1.1 is planned; #102 was closed unmerged, and the design of the migration tool decides.
+
+Answered on 2026-12-22: Tigris answers a listing with every field the start-up check requires, as
+measured on one bucket (#118, in review).
+
+Decided on 2026-12-23: no rule is built for a format 1 lock that lands after activation. Row 11's
+runbook has an operator find and remove it.
+
+Answered on 2026-12-23: Tigris steps over delete markers in a listing. The
+reference's *Open* list is now empty.
