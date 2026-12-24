@@ -65,8 +65,8 @@ var defects = []defect{
 		id: "R4", from: "#57", what: "a 409 on the lock's delete fails the START",
 		edits: []edit{{
 			file: "objstore.go",
-			old:  `isPreconditionFailed(err), isConditionalConflict(err), isNotFound(err):`,
-			new:  `isPreconditionFailed(err), isNotFound(err):`,
+			old:  `isPreconditionFailed(err), isConditionalConflict(err), isNoSuchKey(err):`,
+			new:  `isPreconditionFailed(err), isNoSuchKey(err):`,
 		}},
 		caught: []witness{{"TestStartRetriesALockDeleteRefusedByAConflict", "expected the start to take the lock after a refused reap"}},
 	},
@@ -405,7 +405,7 @@ var defects = []defect{
 		id: "R32", from: "#116", what: "any 404 is taken for an object that is not there",
 		edits: []edit{{
 			file: "objstore.go",
-			old:  `if _, absent := errors.AsType[*s3types.NoSuchKey](err); absent {`,
+			old:  `if isNoSuchKey(err) {`,
 			new:  `if isNotFound(err) {`,
 		}},
 		caught: []witness{
@@ -570,6 +570,18 @@ func (e *UnrecordableError) Error() string {`,
 		}},
 		caught: []witness{
 			{"TestEveryEndIsRecordedBeforeTheFinalizers", "timed out waiting for the finalizer"},
+		},
+	},
+	{
+		id: "R45", from: "#118", what: "a conditional delete that a missing bucket refuses counts as done",
+		edits: []edit{{
+			file: "objstore.go",
+			old:  `isConditionalConflict(err), isNoSuchKey(err):`,
+			new:  `isConditionalConflict(err), isNotFound(err):`,
+		}},
+		caught: []witness{
+			{"TestConditionalWriteOnMissingKey", "want the storage error"},
+			{"TestLockNotDeletedByOtherNotFound", "failed lock deletes are counted, want 1"},
 		},
 	},
 }
