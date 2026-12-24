@@ -113,10 +113,10 @@ func (r wireReply) absent() bool {
 }
 
 // settles reports whether the answer says how the provider behaves: it did as asked, or refused because
-// of what the key or the bucket holds. Any other, a 5xx, a 429 or a 409 among them, says that this
-// request failed, and the next one like it may not.
-func (r wireReply) settles() bool {
-	return r.answered() && (r.status < 300 || r.status == http.StatusNotFound || r.status == http.StatusPreconditionFailed)
+// of what the key or the bucket holds, or with a status that is an answer to this one question as well. Any
+// other, a 5xx, a 429 or a 409 among them, says that this request failed, and the next one like it may not.
+func (r wireReply) settles(also ...int) bool {
+	return r.answered() && (r.status < 300 || slices.Contains(append(also, http.StatusNotFound, http.StatusPreconditionFailed), r.status))
 }
 
 // routingHeader is what leader-routes a request on Tigris. It is spelled out, and not taken from
@@ -372,9 +372,9 @@ func (i *interview) tally(question, answer string) {
 
 // settled fails the test for a request whose answer is none to the question: it got no answer, or one that
 // says it failed. Such an answer is never noted, so no recording can hold it.
-func (i *interview) settled(question string, r wireReply) bool {
+func (i *interview) settled(question string, r wireReply, also ...int) bool {
 	i.t.Helper()
-	if !r.settles() {
+	if !r.settles(also...) {
 		i.t.Errorf("%s (%s): %s, which is no answer to it: %v", question, i.routing, r, r.err)
 		return false
 	}
@@ -446,6 +446,57 @@ func (i *interview) list(ctx context.Context, routed bool, in *s3.ListObjectsV2I
 		return err
 	})
 	return page, listed
+}
+
+// pages reads a listing to its end and gives visit each page, with its answer on the wire. Only without an
+// error was all of the listing read, each page one that can be believed (unusable): that it held no key says
+// nothing otherwise. visit gets a page before it is judged.
+func (i *interview) pages(ctx context.Context, routed bool, in *s3.ListObjectsV2Input, visit func(*s3.ListObjectsV2Output, wireReply)) error {
+	seen := map[string]bool{}
+	for n := 1; ; n++ {
+		page, listed := i.list(ctx, routed, in)
+		if listed.err != nil || !listed.settles() {
+			return fmt.Errorf("page %d: %s: %w", n, listed, listed.err)
+		}
+		visit(page, listed)
+		if err := unusable(page, listed, in); err != nil {
+			return fmt.Errorf("page %d is not one the backend uses: %w:\n%s", n, err, listed.body)
+		}
+		if !*page.IsTruncated {
+			return nil
+		}
+		token := *page.NextContinuationToken
+		if seen[token] {
+			return fmt.Errorf("page %d repeats a continuation token", n)
+		}
+		seen[token] = true
+		in.ContinuationToken = &token
+	}
+}
+
+// unusable says why a page cannot be believed: it has to say how many keys it holds and whether there are
+// more, and nothing in it may contradict that or be of another listing. It is written apart from the
+// backend's usablePage, which is not to vouch for itself.
+func unusable(page *s3.ListObjectsV2Output, listed wireReply, in *s3.ListObjectsV2Input) error {
+	prefix := aws.ToString(in.Prefix)
+	for _, object := range page.Contents {
+		if object.Key == nil || !strings.HasPrefix(*object.Key, prefix) {
+			return fmt.Errorf("asked for %s, it holds %s", prefix, keyOf(object))
+		}
+	}
+	switch more, token := aws.ToBool(page.IsTruncated), aws.ToString(page.NextContinuationToken); {
+	case !listed.has("KeyCount"), page.KeyCount == nil, !listed.has("IsTruncated"), page.IsTruncated == nil:
+		return errors.New("it does not say both how many keys it holds and whether there are more")
+	case int(*page.KeyCount) != len(page.Contents), len(page.CommonPrefixes) > 0:
+		return fmt.Errorf("it counts %d keys and holds %d, and %d common prefixes", *page.KeyCount, len(page.Contents), len(page.CommonPrefixes))
+	case more != (token != ""):
+		return fmt.Errorf("it says there are more: %t, and its token is %q", more, token)
+	case page.Name != nil && *page.Name != *in.Bucket:
+		return fmt.Errorf("it is of bucket %q", *page.Name)
+	case page.Prefix != nil && *page.Prefix != prefix:
+		return fmt.Errorf("it is of prefix %q", *page.Prefix)
+	}
+	return nil
 }
 
 func (i *interview) mustPut(name string, body []byte) string {
@@ -529,9 +580,8 @@ type askedListing struct {
 	want     []string
 }
 
-// walk reads every page of a listing, holding each to what the backend refuses a page for: a count
-// and a truncation flag on the wire, a count that is the keys it holds, a token exactly when there
-// is more, the bucket and prefix it was asked for where it names them, and no token twice.
+// walk reads a listing and holds it to the keys it is to have, in order. What is recorded is which elements
+// each page has.
 func (i *interview) walk(l askedListing) {
 	i.t.Helper()
 	in := &s3.ListObjectsV2Input{Bucket: &i.bucket, Prefix: i.key(l.under), MaxKeys: l.maxKeys}
@@ -539,41 +589,20 @@ func (i *interview) walk(l askedListing) {
 		in.StartAfter = i.key(l.under + l.after)
 	}
 	var keys []string
-	seen := map[string]bool{}
-	for n := 1; ; n++ {
-		page, listed := i.list(i.t.Context(), i.routed, in)
-		if listed.err != nil {
-			i.t.Errorf("LIST %s, page %d: %v", l.question, n, listed.err)
-			return
-		}
-		more, token := aws.ToBool(page.IsTruncated), aws.ToString(page.NextContinuationToken)
+	if err := i.pages(i.t.Context(), i.routed, in, func(page *s3.ListObjectsV2Output, listed wireReply) {
 		last := "last page"
-		if more {
+		if aws.ToBool(page.IsTruncated) {
 			last = "more to come"
 		}
 		i.note("LIST "+l.question+", "+last, listed.holds("KeyCount", "IsTruncated", "NextContinuationToken"))
-		if !listed.has("KeyCount") || !listed.has("IsTruncated") ||
-			int(aws.ToInt32(page.KeyCount)) != len(page.Contents) || more != (token != "") ||
-			(page.Name != nil && *page.Name != i.bucket) || (page.Prefix != nil && *page.Prefix != *in.Prefix) {
-			i.t.Errorf("LIST %s, page %d is not one the backend uses:\n%s", l.question, n, listed.body)
-		}
 		for _, object := range page.Contents {
-			key, ours := strings.CutPrefix(aws.ToString(object.Key), *in.Prefix)
-			if !ours {
-				i.t.Errorf("LIST %s, page %d, asked for %s, holds %s", l.question, n, *in.Prefix, keyOf(object))
-				continue
+			if key, ours := strings.CutPrefix(aws.ToString(object.Key), *in.Prefix); ours {
+				keys = append(keys, key)
 			}
-			keys = append(keys, key)
 		}
-		if !more {
-			break
-		}
-		if seen[token] {
-			i.t.Errorf("LIST %s, page %d repeats a continuation token", l.question, n)
-			return
-		}
-		seen[token] = true
-		in.ContinuationToken = &token
+	}); err != nil {
+		i.t.Errorf("LIST %s (%s): %v", l.question, i.routing, err)
+		return
 	}
 	if !slices.Equal(keys, l.want) {
 		i.t.Errorf("LIST %s holds %q, want %q", l.question, keys, l.want)
@@ -885,11 +914,7 @@ func (i *interview) settings() {
 		}
 		return err
 	})
-	answer := lifecycle.String()
-	if lifecycle.err == nil {
-		answer = fmt.Sprintf("200 with %d rules", rules)
-	}
-	i.tally("lifecycle configuration", answer)
+	i.setting("lifecycle configuration", lifecycle, fmt.Sprintf("with %d rules", rules))
 
 	var constraint types.BucketLocationConstraint
 	location := i.send(i.t.Context(), i.routed, func(ctx context.Context, _ *wireReply, opts ...func(*s3.Options)) error {
@@ -899,30 +924,34 @@ func (i *interview) settings() {
 		}
 		return err
 	})
-	answer = location.String()
-	if location.err == nil {
-		answer = fmt.Sprintf("200 with constraint %q", constraint)
-	}
-	i.tally("location", answer)
+	i.setting("location", location, fmt.Sprintf("with constraint %q", constraint))
 
 	head := i.send(i.t.Context(), i.routed, func(ctx context.Context, _ *wireReply, opts ...func(*s3.Options)) error {
 		_, err := i.client.HeadBucket(ctx, &s3.HeadBucketInput{Bucket: &i.bucket}, opts...)
 		return err
 	})
-	said := []string{head.String()}
+	var said []string
 	for name, values := range head.header {
 		if lower := strings.ToLower(name); strings.Contains(lower, "region") || strings.Contains(lower, "tigris") {
 			said = append(said, lower+"="+strings.Join(values, ","))
 		}
 	}
-	slices.Sort(said[1:])
-	i.tally("HEAD bucket", strings.Join(said, " "))
+	slices.Sort(said)
+	i.setting("HEAD bucket", head, strings.Join(said, " "))
+}
 
-	for _, r := range []wireReply{lifecycle, location, head} {
-		if !r.answered() || r.status >= http.StatusInternalServerError {
-			i.t.Errorf("a read of the bucket's settings (%s): %s: %v", i.routing, r, r.err)
-		}
+// setting counts an answer to a read of the bucket's settings, with what it said if it was given. That the key
+// may not read them is an answer too.
+func (i *interview) setting(question string, r wireReply, said string) {
+	i.t.Helper()
+	if !i.settled(question, r, http.StatusForbidden) {
+		return
 	}
+	answer := r.String()
+	if r.err == nil && said != "" {
+		answer += " " + said
+	}
+	i.tally(question, answer)
 }
 
 // report prints the tally, which is what a note about a bucket quotes.
@@ -934,49 +963,39 @@ func (i *interview) report() {
 	}
 }
 
-// sweep deletes every object under the interview's own prefix and returns how many. An error says
-// what may be left, or what the listing had no business holding.
+// sweep deletes every object under the interview's own prefix and returns how many. Without an error the
+// prefix is empty: a whole listing said so, and nothing went wrong on the way there.
 //
-// The bucket's own answer says what to delete, and what the bucket answers is what is being asked. So
-// a key outside the prefix, which a listing of it must not hold, is never deleted: it is reported,
-// and is somebody else's object.
+// The bucket's own answer says what to delete, and what the bucket answers is what is being asked. So a page
+// that cannot be believed fails the sweep for good, and a key outside the prefix is never deleted, since it is
+// somebody else's object. Keys under the prefix are this run's alone, and go whatever page they were on.
 func (i *interview) sweep(ctx context.Context) (deleted int, err error) {
-	foreign := map[string]error{}
-	var failed error
 	for range 3 {
-		failed = nil
 		found := 0
 		in := &s3.ListObjectsV2Input{Bucket: &i.bucket, Prefix: &i.prefix}
-		for {
-			page, listed := i.list(ctx, true, in)
-			if listed.err != nil {
-				failed = errors.Join(failed, fmt.Errorf("failed to list %s: %w", i.prefix, listed.err))
-				break
-			}
+		listed := i.pages(ctx, true, in, func(page *s3.ListObjectsV2Output, _ wireReply) {
 			for _, object := range page.Contents {
 				key := aws.ToString(object.Key)
 				if !strings.HasPrefix(key, i.prefix) {
-					foreign[key] = fmt.Errorf("a listing of %s holds %s, which is not this run's: it was not deleted", i.prefix, keyOf(object))
 					continue
 				}
 				found++
 				if removed := i.deleteFrom(ctx, true, i.bucket, key, nil); removed.err != nil {
-					failed = errors.Join(failed, fmt.Errorf("failed to delete %s: %w", key, removed.err))
+					err = errors.Join(err, fmt.Errorf("failed to delete %s: %w", key, removed.err))
 					continue
 				}
 				deleted++
 			}
-			if !aws.ToBool(page.IsTruncated) || aws.ToString(page.NextContinuationToken) == "" {
-				break
-			}
-			in.ContinuationToken = page.NextContinuationToken
+		})
+		if listed != nil {
+			err = errors.Join(err, fmt.Errorf("failed to list %s: %w", i.prefix, listed))
+			continue
 		}
 		if found == 0 {
-			return deleted, errors.Join(append(slices.Collect(maps.Values(foreign)), failed)...)
+			return deleted, err
 		}
 	}
-	failed = errors.Join(failed, fmt.Errorf("objects are still listed under %s", i.prefix))
-	return deleted, errors.Join(append(slices.Collect(maps.Values(foreign)), failed)...)
+	return deleted, errors.Join(err, fmt.Errorf("no whole listing of %s was empty", i.prefix))
 }
 
 // holdTo fails the test for every question whose answers are not the ones recorded.
@@ -1096,9 +1115,26 @@ func (l strayListing) Do(req *http.Request) (*http.Response, error) {
 	}
 	const end = "</ListBucketResult>"
 	body = bytes.Replace(body, []byte(end), []byte("<Contents><Key>"+l.key+"</Key></Contents>"+end), 1)
+	held := bytes.Count(body, []byte("<Contents>"))
+	body = bytes.Replace(body, fmt.Appendf(nil, "<KeyCount>%d</KeyCount>", held-1), fmt.Appendf(nil, "<KeyCount>%d</KeyCount>", held), 1)
 	resp.Body, resp.ContentLength = io.NopCloser(bytes.NewReader(body)), int64(len(body))
 	resp.Header.Del("Content-Length")
 	return resp, nil
+}
+
+// everyKey returns the keys of all that a fake holds.
+func everyKey(t *testing.T, f *fake.S3) (keys []string) {
+	t.Helper()
+	bucket := f.Bucket()
+	i := &interview{t: t, client: recorded(f.Client()), bucket: bucket}
+	if err := i.pages(t.Context(), true, &s3.ListObjectsV2Input{Bucket: &bucket}, func(page *s3.ListObjectsV2Output, _ wireReply) {
+		for _, object := range page.Contents {
+			keys = append(keys, aws.ToString(object.Key))
+		}
+	}); err != nil {
+		t.Fatalf("failed to list the fake: %v", err)
+	}
+	return keys
 }
 
 // TestSweepDeletesOnlyItsOwn covers a bucket whose listing of the interview's prefix holds an object
@@ -1124,12 +1160,8 @@ func TestSweepDeletesOnlyItsOwn(t *testing.T) {
 			if deleted != 2 {
 				t.Errorf("the sweep deleted %d objects, want its own 2", deleted)
 			}
-			left, err := f.Client().ListObjectsV2(t.Context(), &s3.ListObjectsV2Input{Bucket: &i.bucket})
-			if err != nil {
-				t.Fatalf("failed to list what is left: %v", err)
-			}
-			if len(left.Contents) != 1 || aws.ToString(left.Contents[0].Key) != stray {
-				t.Errorf("%d objects are left, want only %s", len(left.Contents), stray)
+			if left := everyKey(t, f); !slices.Equal(left, []string{stray}) {
+				t.Errorf("%q are left, want only %s", left, stray)
 			}
 		})
 	}
