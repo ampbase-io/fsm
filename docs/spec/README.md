@@ -174,10 +174,10 @@ another way:
 
 ## Keeping it in step
 
-**Last compared with the Go code at `9080844393c721b68186232a6eca06f7943a5ae8`** (23 December 2026, storage
+**Last compared with the Go code at `fa5d51cfd0fcf86066cad4e4fcbbb11ad7fc1e99`** (24 December 2026, storage
 generation 1016). What had changed since the runs above was which function ends a registration, refusals in the archive
-pass, and that a run is held to its lock (`checkLock`) again as it is claimed, settled and archived. No action or
-property of the model changed, so its results stand:
+pass, that a run is held to its lock (`checkLock`) again as it is claimed, settled and archived, and what a START, a
+renewal and a mid-run event make of an answer. No action or property of the model changed, so its results stand:
 
 - A manifest that names another owner (`heedOwner`) ends nothing by itself: it wakes the renewal, which goes by the
   node's record.
@@ -186,6 +186,11 @@ property of the model changed, so its results stand:
   land after that refusal: the same manifest had passed the check before the write was sent, so the manifest has
   changed since.
 - A settle that is refused gives the lease back, which is `Release`.
+- A START whose create was sent and that then reads a record contradicting it is told that nobody knows
+  (`StartUnknownError`), as after a read that failed. The model has no such record, and has the outcome.
+- A renewal answered after the registration's deadline ends the registration, which is `LoseRegistration`: that needs
+  no reason.
+- What follows a mid-run event that storage did not confirm (#143) is `resume.tla`'s, in a pull request on top of this.
 
 - Each action names the function it is of. A change to one of those is compared with the action, and the commit
   above is moved on.

@@ -17,6 +17,7 @@ import (
 
 	"connectrpc.com/connect"
 	"github.com/oklog/ulid/v2"
+	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -56,6 +57,12 @@ func abortRecordOf(run Run) *fsmv1.RunManifest {
 		Generation: storageGeneration, CompletionStamp: 1700000000,
 		AbortCause: fsmv1.StartAbortCause_START_ABORT_CAUSE_READER, Error: "gave up",
 	}
+}
+
+// becomeAborted puts the abort record of a run's version where its manifest was.
+func (h *nodeHarness) becomeAborted(run Run) {
+	h.t.Helper()
+	h.replace(h.peer.manifestKey(run.StartVersion), objectOf(h.t, abortRecordOf(run)))
 }
 
 func (h *nodeHarness) storeRecord(run Run, record *fsmv1.RunManifest) {
@@ -110,12 +117,11 @@ func TestClaimTakesOnlyRunnableStates(t *testing.T) {
 				run := h.unowned("subject")
 				h.unowned("bystander")
 				set := func() {
-					setManifest(t, h.peer, run.StartVersion, func(m *fsmv1.RunManifest) {
-						m.Status = state
-						if state == fsmv1.RunState_RUN_STATE_ABORTED {
-							m.AbortCause, m.CompletionStamp = fsmv1.StartAbortCause_START_ABORT_CAUSE_READER, 1700000000
-						}
-					})
+					if state == fsmv1.RunState_RUN_STATE_ABORTED {
+						h.becomeAborted(run)
+						return
+					}
+					setManifest(t, h.peer, run.StartVersion, func(m *fsmv1.RunManifest) { m.Status = state })
 				}
 				if met == "scan" {
 					set()
@@ -340,6 +346,37 @@ func TestStoppedAbortIsFinished(t *testing.T) {
 	}
 }
 
+// TestAbortIsUnfinishedOverAnother404 answers the delete of an aborted version's lock with a 404 that is
+// not about the lock. The lock may be there, and is: a START in its way does not take the resource for
+// free, and the next to read the lock finishes the abort.
+func TestAbortIsUnfinishedOverAnother404(t *testing.T) {
+	t.Parallel()
+	for name, body := range otherNotFound {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			h := newNodeHarness(t)
+			ctx := context.Background()
+			run := oldRun(t, "abandoned")
+			h.abandon(run)
+			hold, err := h.self.lockOwner(ctx, h.self.lockKey(run))
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			h.next("DELETE "+hold.key, answers(http.StatusNotFound, body))
+			if _, err := h.self.settleHolder(ctx, hold); !errors.Is(err, errAbortUnfinished) {
+				t.Errorf("settling = %v, want errAbortUnfinished", err)
+			}
+			if objectGone(t, h.peer, hold.key) {
+				t.Fatal("the lock went")
+			}
+			if _, err := h.self.settleHolder(ctx, hold); err != nil || !objectGone(t, h.peer, hold.key) {
+				t.Errorf("settling again = %v, want the lock gone", err)
+			}
+		})
+	}
+}
+
 // TestUnansweredAbortWrites loses the answer of each write of an abort once it has landed. The abort
 // is still finished, by this pass or the next, with one marker.
 func TestUnansweredAbortWrites(t *testing.T) {
@@ -513,6 +550,12 @@ func TestContradictoryLockAbortsNothing(t *testing.T) {
 		{"a record of an unknown cause", record(func(m *fsmv1.RunManifest) { m.AbortCause = 3 })},
 		{"a record of a parent that is none", record(func(m *fsmv1.RunManifest) { m.Parent = []byte("x") })},
 		{"a record that names no marker", record(func(m *fsmv1.RunManifest) { m.CompletionStamp = 0 })},
+		{"a record that names a start event", record(func(m *fsmv1.RunManifest) { m.StartEventKey = []byte("event") })},
+		{"a record that names an owner", record(func(m *fsmv1.RunManifest) { m.OwnerNode, m.OwnerEpoch, m.LeaseEpoch = "self", 1, 1 })},
+		{"a record of a pending run", record(func(m *fsmv1.RunManifest) { m.Status = fsmv1.RunState_RUN_STATE_PENDING })},
+		{"a record of a running run", record(func(m *fsmv1.RunManifest) { m.Status = fsmv1.RunState_RUN_STATE_RUNNING })},
+		{"a record of a finished run", record(func(m *fsmv1.RunManifest) { m.Status = fsmv1.RunState_RUN_STATE_COMPLETE })},
+		{"a record of an archived run", record(func(m *fsmv1.RunManifest) { m.Status = fsmv1.RunState_RUN_STATE_ARCHIVED })},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -656,11 +699,11 @@ func TestSurplusMarkerOfAnAbort(t *testing.T) {
 // transition's work again each time.
 func TestOwnerStopsAtAnAbortRecord(t *testing.T) {
 	t.Parallel()
-	for name, become := range map[string]func(*fsmv1.RunManifest){
-		"aborted": func(m *fsmv1.RunManifest) {
-			m.Status, m.AbortCause, m.CompletionStamp = fsmv1.RunState_RUN_STATE_ABORTED, fsmv1.StartAbortCause_START_ABORT_CAUSE_READER, 1
+	for name, become := range map[string]func(*nodeHarness, Run){
+		"aborted": (*nodeHarness).becomeAborted,
+		"unknown state": func(h *nodeHarness, run Run) {
+			setManifest(h.t, h.peer, run.StartVersion, func(m *fsmv1.RunManifest) { m.Status = 99 })
 		},
-		"unknown state": func(m *fsmv1.RunManifest) { m.Status = 99 },
 	} {
 		for op, do := range map[string]func(*objectStore, Run) error{
 			"complete": appendComplete,
@@ -671,7 +714,7 @@ func TestOwnerStopsAtAnAbortRecord(t *testing.T) {
 				t.Parallel()
 				h := newNodeHarness(t)
 				run := startRun(t, h.self, "owned")
-				setManifest(t, h.peer, run.StartVersion, become)
+				become(h, run)
 				before := objectAt(t, h.s3, h.peer.manifestKey(run.StartVersion))
 				if err := do(h.self, run); !errors.Is(err, ErrLeaseLost) {
 					t.Errorf("%s = %v, want ErrLeaseLost", op, err)
@@ -684,6 +727,67 @@ func TestOwnerStopsAtAnAbortRecord(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// TestAbortRecordHoldsNothingElse sets each field of a manifest, by descriptor, on an abort record: any
+// that abortRecord does not write is a run's, and a record with one is neither. A field added later is
+// refused until abortRecord writes it.
+func TestAbortRecordHoldsNothingElse(t *testing.T) {
+	t.Parallel()
+	hold := lockHold{typeName: "deploy", id: "id", action: "action", version: ulid.Make(), parent: ulid.Make()}
+	record := func() *fsmv1.RunManifest {
+		return abortRecord(hold, fsmv1.StartAbortCause_START_ABORT_CAUSE_READER, "gave up")
+	}
+	if err := checkStatus(record()); !errors.Is(err, ErrStartAborted) {
+		t.Fatalf("an abort record = %v", err)
+	}
+
+	written := 0
+	fields := record().ProtoReflect().Descriptor().Fields()
+	for i := range fields.Len() {
+		field, m := fields.Get(i), record()
+		if m.ProtoReflect().Has(field) {
+			written++
+			continue
+		}
+		changeField(m.ProtoReflect(), field)
+		if err := checkStatus(m); !errors.Is(err, errManifestUnusable) {
+			t.Errorf("with %s it is %v, want errManifestUnusable", field.Name(), err)
+		}
+	}
+	if written != 10 {
+		t.Errorf("an abort record has %d fields, want the 10 its schema names", written)
+	}
+
+	m := record()
+	m.ProtoReflect().SetUnknown(protowire.AppendVarint(protowire.AppendTag(nil, 1000, protowire.VarintType), 1))
+	if err := checkStatus(m); !errors.Is(err, errManifestUnusable) {
+		t.Errorf("with a field this version does not know it is %v, want errManifestUnusable", err)
+	}
+}
+
+// TestRefusedEndOverAnAbortRecord verifies the two reads that settle a refused end of a transition do not
+// take an abort record for storage that failed: the end would be appended again for as long as the node
+// lives. The event is not recorded, and the append that takes its place is told the run is lost.
+func TestRefusedEndOverAnAbortRecord(t *testing.T) {
+	t.Parallel()
+	h := newNodeHarness(t)
+	ctx := context.Background()
+	run := startRun(t, h.self, "owned")
+	h.replace(h.peer.manifestKey(run.StartVersion), objectOf(t, abortRecordOf(run)))
+	refused := ulid.Make()
+
+	run.pending = &pendingAppend{version: refused}
+	if recorded, err := h.self.recorded(ctx, run, endEvent(run, fsmv1.EventType_EVENT_TYPE_COMPLETE)); recorded || err != nil {
+		t.Errorf("recorded = %t, %v; want that it is not", recorded, err)
+	}
+	run.pending = &pendingAppend{replaces: refused}
+	if _, err := h.self.Append(ctx, run, cancelEvent(run, halt(errors.New("refused")))); classifyAppend(err) != appendFenced {
+		t.Errorf("the append in its place = %v, want the lease lost", err)
+	}
+	if owns(h.self, run.StartVersion) {
+		t.Error("the node still holds the run")
 	}
 }
 
@@ -783,6 +887,7 @@ func TestArchivePassLeavesAnUnusableAbort(t *testing.T) {
 		"another generation":   func(m *fsmv1.RunManifest) { m.Generation++ },
 		"a parent that is not": func(m *fsmv1.RunManifest) { m.Parent = []byte("x") },
 		"an unknown cause":     func(m *fsmv1.RunManifest) { m.AbortCause = 99 },
+		"a start event":        func(m *fsmv1.RunManifest) { m.StartEventKey = []byte("event") },
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()

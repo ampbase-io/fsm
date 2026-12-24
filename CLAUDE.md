@@ -56,7 +56,8 @@ backend's distributed-execution design is the active work.
   **A change to what the object backend
   stores raises `storageGeneration` (objstore_format.go) by one in the same pull request** — a key,
   a manifest field's meaning, an event a reader must not ignore. Development generations count from
-  1001 and are never reused; 2 is reserved for the release, which sets it there. There is no
+  1001 and are never reused. Assign generations in merge order, never reusing a generation previously
+  assigned to a different storage layout, including unmerged branches. 2 is reserved for the release, which sets it there. There is no
   conversion between development generations: a refused development bucket is emptied.
 - **Logging is `log/slog` via `Config.Logger`; metrics are OpenTelemetry via
   `Config.MeterProvider`** (the global provider by default). Never import a logging framework or a
@@ -80,7 +81,8 @@ backend's distributed-execution design is the active work.
   once, through `beginRun` (fsm.go): the one place a run is refused before its first side effect,
   and the loop's only store *write*. It must stay between the `m.running` registration (so a cancel
   arriving in that window reaches the run's context instead of being lost) and the first
-  transition. That registration is `Manager.register`, which refuses a run whose earlier dispatch
+  transition. It runs under the run's own context (`runCtx`), which a cancel does not end: a start cut off by one
+  hands the run back to be claimed again. That registration is `Manager.register`, which refuses a run whose earlier dispatch
   has not returned — one goroutine per run per process, on both backends — so the entry a goroutine
   removes as it returns (`deregister`) is always its own. It is BoltDB's only guard. On the object
   backend the lease slot refuses such a run at claim time (`executionHolder`, coordinate.go): the
@@ -104,7 +106,8 @@ backend's distributed-execution design is the active work.
 - `store.go` — the BoltDB implementation. `boltStore` is memdb-backed and private; the object
   impl is `objectStore`. A dispatch can be stale — a Resume's scan outlived the run — so `SetRunning`
   and FINISH both ask whether the run is still the one its ACTIVE entry names (`activeIn`), read
-  under the index writer: `SetRunning` refuses any other run, and a FINISH from one writes nothing
+  under the index writer: `SetRunning` refuses any other run, and one that recorded more ends of transitions
+  than the dispatch was made from (`Run.ends`, `errDispatchStale`), and a FINISH from one writes nothing
   and drops only an incomplete row. A missing row is never the evidence — `ForgetRun` leaves one
   for a run whose start is still to dispatch it. An id may hold the key separator, so `Runs` asks
   the event, not the key, whose run it is when the key has more parts than its form (`eventRun`), and
@@ -158,8 +161,8 @@ backend's distributed-execution design is the active work.
   `errRecordMismatch`, which
   leaves the run whole, is counted (`violationRecord`) and is never written over, nor served by `History` or `RunResult`. Read a
   record only through these. A missing record is written from the manifest and the FINISH event it names;
-  only when storage answers `NoSuchKey` for that event (`errKeyAbsent`, which no other 404 is) is it
-  built from the manifest alone, marked `reconstructed` (`reconstructHistory`), and it never replaces
+  only when storage answers `NoSuchKey` for that event (`ErrFsmNotFound` from `getObject`, which no other 404 is, for any key) is it
+  built from the manifest alone, with the origin `HISTORY_ORIGIN_MANIFEST` (`reconstructHistory`), and it never replaces
   a record. Until the pass gets there `History` answers `ErrHistoryUnavailable`, never not-found. The
   manifest is held first to the run's resource entry (`checkResourceEntry`) and to every FINISH and CANCEL event left of the run (`checkLeftEvents`): one that tells another
   end is never discounted, though it may be a fenced owner's stray, so a healthy run can wait for an operator. A manifest field is either copied by `compactRecord` or listed as dropped in its test: a new one
@@ -181,15 +184,16 @@ backend's distributed-execution design is the active work.
   run**, so a run claimed or finished since is a START that succeeded, with no lease; a START that
   failed creates an abort record at once, and that record's acknowledgement is what lets it say the
   run will never exist; `StartUnknownError` is only for one that sent its manifest's create
-  (`committing`). `loose` says a write of it may exist or come to: set by a lock's create that was not
+  (`committing`), and for each of those whose read-back is neither its manifest nor its abort record: one
+  that contradicts it may be its own run's, damaged. `loose` says a write of it may exist or come to: set by a lock's create that was not
   answered or a lock that cannot be read, and never by a refusal that names another run, which leaves
   no record. An aborted starter writes the marker, deletes its event and link, then its lock; without
   the marker it keeps the lock.
 - `objstore_abort.go` — a START that never commits. **A version is used once**: its manifest or an
   abort record (`RUN_STATE_ABORTED`) is created at `runs/<version>`, both conditionally, so one of
   them holds the key for good. `getManifest` is where a record is told from a manifest: it answers
-  one as `*startAborted` (`ErrStartAborted`), and a state or an abort cause it does not know as
-  `errManifestUnusable`, so no caller takes either for a run. `getRun` is `getManifest` for whoever
+  one as `*startAborted` (`ErrStartAborted`), and a state or an abort cause it does not know, a run with an abort cause
+  or an abort with any field an abort is not written with (`onlyAbort`) as `errManifestUnusable`, so no caller takes either for a run. `getRun` is `getManifest` for whoever
   asks after a run, and answers `ErrFsmNotFound`; only `Start` and `Wait` report the abort itself.
   `settleHolder` resolves the run under a lock for its two readers that write, the claim scan and a
   START the lock is in the way of: past two lease timeouts with nothing under the version it aborts,
@@ -239,7 +243,8 @@ backend's distributed-execution design is the active work.
   never for one run alone**: it takes the registration the news is about, so late news leaves a
   successor alone, and it tells a fenced node, which registers again, from a superseded one, which
   retires. A lapse is ended there too (`errNodeLapsed`), and refused if the registration was renewed
-  as its timer fired. Apart from that only the node's own record says that a registration is over. A manifest or a roster entry
+  as its timer fired. A renewal answered once `until` has passed extends nothing (`extendRegistration`), whether or not
+  the timer has ended the registration yet. Apart from that only the node's own record says that a registration is over. A manifest or a roster entry
   that names another holder of this node's run (`heedOwner`), or a later epoch of this node, is
   evidence: it wakes the renewal (`renewSoon`), which asks the record, and nothing waits for that. A
   re-admission reads the record itself (`checkRegistration`) and acts on it at once. In a test that
@@ -334,6 +339,29 @@ backend's distributed-execution design is the active work.
   response returned together with the halting error is not recorded. Nil means none supplied: `marshalResponse` is the one place a response is encoded and
   never returns nil. Test a response for nil, never for length, and in a test never with
   `bytes.Equal` alone (`sameResponse`).
+  **A transition is over once its COMPLETE (or CANCEL) is recorded**: the canceller, outermost and so
+  outside retry, returns only when `recordEnd` (record_end.go) says so, and appends the event again
+  until then without running the body again. `classifyAppend` is the one place that decides which
+  errors are tried again; one it does not know is. The attempts end with the run's own context
+  (`runContext`: shutdown, lost lease), never on an operator's cancel. An event that is refused for
+  what is in it halts the run: a CANCEL with an `UnrecordableError`, or the operator's cancel if one is
+  pending, is recorded in its place (`haltOnRefusal`), with no response, signals or iteration; a response
+  that does not encode takes the same way. **A refusal answers one attempt only**: it stands once the
+  store says the event is not `recorded`, and the CANCEL carries the version it `replaces`, which the
+  manifest CAS refuses to follow (`errReplacedRecorded`). Every error the canceller is given is recorded
+  as a CANCEL, except when the run stops here. **What a store or a codec answers is data**: only
+  `classifyAppend` reads it, backoff never sees it (`errAppendUnanswered`), and `UnrecordableError` does
+  not unwrap. The writes end with the run's context too (`writeContext`), a shutdown leaving them
+  `recordGrace`, so an event with a `pendingAppend` brings its own context to the store. A read that
+  failed refuses nothing, whatever its error looks like (`confirmRefusal`, `eventRefused`). **A cancel is
+  too late once the last transition succeeded**, even one its handler saw and ignored: the record holds the
+  COMPLETE and no cancel, so this execution ends as a resume from it would (`execute`'s `last`). Decide it
+  on nothing that is only in memory. Only a
+  store that takes no write, or that refuses the halt too, has the run given up (`giveUp`,
+  `errGivenUp`), which `execute` takes for a stop, not a halt: its lease goes back, and on BoltDB its row
+  stays, since `ForgetRun` would tell its waiters there is no run.
+  The attempts share a `pendingAppend` on the `Run`: it carries the event's version, by which either
+  backend finds what an unanswered attempt recorded, so an append that is tried again must go through it.
   An append that finds the run finished under another event (`errRunSettled`) stops the run like a
   lost lease does, in `retry`, `canceller` and `execute`: no retry, no outcome, no run metric. On
   the object backend the losing FINISH also gives up its lease and roster entry (`endSettled`,
@@ -356,7 +384,11 @@ backend's distributed-execution design is the active work.
   sweep or the `fsm.run.signal` broadcast.
 - `admin.go` — the Connect-RPC service (control API and admin listings). `Manager.ServiceHandler`
   returns it as a path and handler for a consumer's own listener; the admin unix socket serves the
-  same one. Proto sources in `proto/fsm/v1/`; generated code in `gen/`.
+  same one. Proto sources in `proto/fsm/v1/`; generated code in `gen/`. **A client is told the library's
+  own words, or what is about its own input, and never the text of another error**, which may be storage's:
+  send the sentinel and not what wraps it, and log the rest (`internalError`). A run's `UnrecordableError`
+  has storage's answer in it too (`outcomeText`). An embedding caller gets every error whole. A test
+  fails each handler with storage's words behind each known error: a new handler goes in its table.
 - `metrics.go` — the OTel `instruments`, built once in `New` from the Meter and threaded like
   the tracer (`Manager`, `retry`, `objectStore`); attribute keys and bucket advice live there.
 - `fsmtest/fake` — the in-memory S3 (`fake.S3`, with fault hooks and counters; paginated
@@ -382,6 +414,12 @@ backend's distributed-execution design is the active work.
   bucket's region rather than a laptop (`objstore_bench_test.go`; skipped when the bucket is
   unset). The idle test holds its runs for a minute. A change to the object backend's request pattern reports before and
   after from it.
+- **What the provider answers** (listing fields, the status of a conditional write on a missing key,
+  `NoSuchKey`) is asked of a real bucket by `TestBucketAnswers` (`objstore_answers_test.go`, skipped
+  unless `FSM_ANSWERS_BUCKET` is set) and recorded in `docs/notes/bucket-answers.md`. Before relying on
+  an answer only the fake has given, add the question there. Of the 404s only `NoSuchKey` says an
+  object is not there (`isNoSuchKey`, objstore.go): any other, a missing bucket's included, is an error to
+  a read, a conditional write and a conditional delete alike.
 - **Proto:** regenerate with `go run github.com/bufbuild/buf/cmd/buf@v1.28.1 generate`.
 - **Storage prerequisite:** the backend assumes conditional writes are exclusive and reads
   linearizable **across every region a node runs in**. That is a property of the bucket's location
@@ -393,13 +431,31 @@ backend's distributed-execution design is the active work.
   **both** hold: the location type is eligible, and every leader-routed check passed. They are
   separate requirements on purpose — a Global bucket passes the measurements and is still not a
   bucket to deploy across regions, because what it did under one load is not what it promises
-  under the next. Run it before deploying across regions and whenever the bucket's type changes. `FSM_PROBE_MODE` is `verify`
+  under the next. A location the probe does not know is `INCONCLUSIVE`, never a pass: extend
+  `multiRegions` or `singleRegions` (checks.go) only from what the provider documents. A bucket
+  with versioning, on Tigris one with snapshots enabled, is `NOT-CONFIGURED` in every mode
+  (`checkVersioning`): storage there never shrinks. Run it before deploying across regions and whenever the bucket's type changes. `FSM_PROBE_MODE` is `verify`
   (leader-routed only, the deployment gate), `compare` (both routing modes, routed decides the
   exit status) or `control` (same, labelling the unrouted runs as controls). A check that does not
   pass reports one of **three failing verdicts, none of which approves a bucket** — `FAIL` (the
   provider does not do it), `NOT-CONFIGURED` (it can, and this bucket is not set up so),
   `INCONCLUSIVE` (the probe could not tell); keep them apart wherever a result surfaces (`findings`
-  and `verdict.meaning`, checks.go). Every run checks LIST from both regions: list-after-create and
+  and `verdict.meaning`, checks.go). A request nobody answered (`answer.unanswered`) is silence,
+  never a fault. A success without what a success of its kind holds (no ETag, a listing that does
+  not say whether it is whole, a lifecycle configuration with no rule) is a wrong answer
+  (`unusable`, main.go): the SDK reads an unreadable body as an empty document and reports no
+  error, so a new operation must check for what it needs, and an acknowledged delete, which holds
+  nothing to check, is read back (`readsAbsent`). Any other answer that is not what the check needed is one, so classify it with
+  `findings.missed` and not by hand. Silence never erases a fault already proven: judge what was
+  answered before it (`judgeCounter`, `listing.owed`). A counter may be ahead of what was
+  acknowledged only by as many values as there were writes nobody answered (`answer.Unseen`),
+  under aborts too. Every S3 client is built by `newClient`,
+  which never retries: the SDK's own retry of a conditional write is refused by its first attempt,
+  and that 412 is not the provider's fault. What a check does after a write whose answer was lost must allow for its having
+  landed; a peer that stops answering ends the run in an `INCONCLUSIVE` refusal (`peer.reach`), and so
+  does a `SIGINT` or `SIGTERM` (`interruptible`). Every way a run ends goes through `cleanUp` once
+  it may have written: an object left under the store's prefix makes the prefix look in use, so
+  name every key through `d.key` or `controlKey`, which record it. Every run checks LIST from both regions: list-after-create and
   -delete, byte order and `max-keys=1`, and pagination under concurrent creates and deletes.
   `FSM_PROBE_PROTECTIONS=require` adds what storage format 2 needs of the bucket's settings, and
   is off by default because today's format deletes under `runs/`: a worker key
@@ -481,7 +537,14 @@ backend's distributed-execution design is the active work.
 - The generic plumbing on `Manager` (`Register`, `start`, `finisher`, `resumeOne`) uses Go 1.27
   generic methods; new R/W helpers follow. A helper whose receiver-shaped argument is an
   interface must stay a plain function — interfaces can't carry generic methods.
+- A new proto field that says which of several kinds or states something is, is an enum with an
+  `UNSPECIFIED` zero, never a bool.
 
 ## Pull requests
+- **This repository is public, and a project that uses fsm may be private.** Put nothing of a private
+  consumer's in a file, a commit message, a PR title or description, or a comment: no name, path,
+  function, alert or config name, or other internals. Say "a consumer".
 - Branch off `main` (or stack on a parent PR's branch); PRs are squash-merged. Run the full
   verify loop before opening. Keep PRs scoped — stacked PRs are fine for a large slice.
+- Fill in `.github/pull_request_template.md`. GitHub prefills it only in the web form: a PR opened through
+  the API starts empty, so copy the headings.
