@@ -181,12 +181,22 @@ func TestReadObjectBodyIsBounded(t *testing.T) {
 		tooLarge bool
 	}{
 		{name: "declared oversized", body: "ok", declared: &declaredLarge, tooLarge: true},
-		{name: "missing length", body: "12345", tooLarge: true},
-		{name: "falsely small", body: "12345", declared: &declaredSmall, tooLarge: true},
+		{name: "missing length", body: "123456789", tooLarge: true},
+		{name: "falsely small", body: "123456789", declared: &declaredSmall, tooLarge: true},
 		{name: "at limit", body: "1234", declared: &declaredExact},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			body, err := readObjectBody("fsm/test", strings.NewReader(tc.body), tc.declared, limit)
+			stream := strings.NewReader(tc.body)
+			body, err := readObjectBody("fsm/test", stream, tc.declared, limit)
+			// Check consumption independently of the returned error. An unbounded
+			// read followed by a size check would return the same error.
+			wantRead := min(len(tc.body), int(limit)+1)
+			if tc.declared != nil && *tc.declared > limit {
+				wantRead = 0
+			}
+			if got := len(tc.body) - stream.Len(); got != wantRead {
+				t.Fatalf("read %d bytes, want %d", got, wantRead)
+			}
 			if errors.Is(err, errObjectTooLarge) != tc.tooLarge {
 				t.Fatalf("readObjectBody error = %v, oversized = %t", err, tc.tooLarge)
 			}
