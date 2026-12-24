@@ -84,7 +84,7 @@ What stays in storage:
 | `Runs(id)`, `Children` | can include failed starts | only runs that exist; optional "newest n" |
 | `WaitByID(id)` | can return a failed start; slower as history grows | a real run; cost does not grow |
 | `Wait(version)` | not-found once history expires | the outcome, permanently |
-| `Start` that fails | resource blocked for a minute, or an error with no version | "not started", "aborted", or "unknown" with the version to check |
+| `Start` that fails | resource blocked for a minute, or an error with no version | "aborted", and the resource is free; "unknown", with the version to check; or the storage error, when not even the abort could be stored |
 | A waiting run | 6 writes a minute | none |
 | Storage errors in a query | sometimes a short list | always an error |
 

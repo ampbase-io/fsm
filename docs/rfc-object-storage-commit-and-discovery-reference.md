@@ -39,12 +39,11 @@ model, the layouts or the migration's conversion changes.
 | What JP decided on 2026-12-22 and 23 | *Decisions* |
 | Cross-region LIST is no longer listed as unmeasured, which contradicted *What storage must provide* | *Open* |
 
-**Not covered by this revision.** Three passages are behind what has been decided. Each is updated by the
+**Not covered by this revision.** Two passages are behind what has been decided. Each is updated by the
 pull request that changes the code:
 
 | Passage | Updated by |
 |---|---|
-| *START outcomes*: what a START that fails before its commit leaves | #125 |
 | *Lifecycle* and the cost tables: FINISH writes the history record | the pull request that trims a run's requests, not started |
 | The RFC's risks: queue capacity limits admissions, not running work | #148 |
 
@@ -454,7 +453,8 @@ named key once:
 already been answered for, or had given up on, and that lands after the pass that would have
 collected it:
 
-- an event written by a starter that stalled past its own abort's collection;
+- an event written by a starter that stalled past its own abort's collection, and whose process then
+  stopped. One that goes on finds the abort record, deletes what it wrote and writes the marker again;
 - **a parent link** written by such a starter. The abort's pass has deleted the link and its due
   marker, so nothing schedules a second collection. The link names a child whose key holds an
   abort record, which every read path already reads as not a child (see *Reads*);
@@ -465,8 +465,8 @@ The offline sweep lists `events/` and `children/` and removes what names an abor
 compact record. A late due marker and a late resource entry are not orphans: the pass that
 reaches a redundant marker deletes it, and an entry is a create-if-absent of a record the run is
 entitled to. Nothing else is left without a repairer: a starter that cannot delete its own
-pre-commit objects keeps its lock (below), so a scan aborts the version and the abort's pass
-collects them.
+pre-commit objects has marked its abort first, so the abort's pass collects them, and one that could
+not store or mark the abort keeps its lock (below), which brings a scan to do both.
 
 ### Reads
 
@@ -504,7 +504,7 @@ BoltDB implements the same contract from its own tables.
 | **P** | A key under `runs/`, `runs-by-resource/` or `runs-by-parent/` is never emptied | No protocol path deletes; worker credentials cannot |
 | **A** | Terminal is absorbing | Every mutation refuses a terminal manifest (#66) |
 | **O** | A run's outcome is the terminal manifest's triple and the FINISH event it names | The winner rule |
-| **K** | A committed, non-terminal run holds its lock, and the lock names it | A lock is deleted only after its key is read terminal, aborted or excluded, or by its starter before any commit was sent |
+| **K** | A committed, non-terminal run holds its lock, and the lock names it | A lock is deleted only after its key is read terminal, aborted or excluded, by its starter too |
 | **S** | A resource entry names a committed run; a completion entry names a child that finished | Written by a process that read that state |
 | **T**, **G** | A terminal or compact record has its resource entry; a terminal manifest has the marker it names | Written and acknowledged before the flip |
 | **R** | A terminal manifest's FINISH event exists until its history record does | Events are deleted only by the archive pass, after history |
@@ -556,17 +556,24 @@ No lifecycle rule may cover `events/`, `archive-due/` or the permanent prefixes.
 |---|---|
 | Committed | The key holds this START's manifest |
 | Aborted | The key holds an abort record |
-| Not started | The call returned before a manifest create was handed to the client |
-| Unknown | A create was sent and the key could not be read, or was read empty |
+| Not started | No manifest create was handed to the client, and no abort record is known to be stored |
+| Unknown | A create was sent, and the key could not be read, was read empty, or holds a record that contradicts this START |
 
-- **Not started.** The starter deletes its event and link, then releases its lock. If a delete
-  fails it **keeps the lock**: a scan then aborts the version at the stale age, and the abort's
-  pass collects what was left. The id is held until then, and the error says so.
-- **After a failed create.** A refusal: read the key. Anything else: attempt the abort record,
-  then read. Its manifest under its captured epoch: Committed, and it installs the lease if that
-  epoch is still current. Its manifest otherwise owned, or terminal: Committed, nothing
-  installed. An abort record: Aborted, and it cleans up. Empty or unreadable: Unknown, and it
-  **leaves the lock**.
+- **Before its first write can be there.** A START refused by another run's lock, or before it sent
+  anything, returns that and leaves no record.
+- **After any other failure** the starter settles its version at once, whether or not it had sent the
+  create. A create that was refused: read the key. Anything else: attempt the abort record, and read
+  the key if that was not acknowledged.
+  - **Its abort was acknowledged, or the key holds an abort record of this START:** Aborted. It writes
+    the marker, deletes its event and link, then releases its lock. Without the marker it **keeps the
+    lock**, whose next reader writes it. An event or link it cannot delete is left to the abort's pass.
+  - **The key holds its manifest:** Committed. It installs the lease if the manifest names the epoch it
+    captured and that is still current, and nothing if the run is otherwise owned, or terminal.
+  - **Neither, and a create was sent:** Unknown, and it **leaves the lock**. A record there that
+    contradicts this START, another resource's or another parent's, proves nothing: it may be this
+    START's own, damaged since. It is reported as a violation.
+  - **Neither, and none was sent:** Not started. The caller gets what failed. The lock may be there, and
+    the id is then held until a scan aborts the version at the stale age; the error says so.
 - **Reconciling Unknown.** The error carries the version. `Wait(version)` answering not-found
   means unresolved, not abandoned. The lock still stands, so a scan of its type settles it within
   the stale age plus a scan interval when storage is reachable. Otherwise the caller waits, or
@@ -1118,7 +1125,8 @@ fixtures are still owed, with row 11.
 | A recovery point restored after upgraded execution | Disaster recovery, with discarded progress and repeated side effects |
 | Two workers initializing an empty prefix | One conditional create wins |
 | An aborter stopping between the abort record and its marker | The lock stays; the next reader writes the marker, then deletes the lock |
-| A starter that cannot delete its pre-commit objects | It keeps the lock; a scan aborts; the abort's pass collects |
+| A starter that cannot store its abort, or mark it | It keeps the lock; a scan does what is missing; the abort's pass collects |
+| A starter that cannot delete its pre-commit objects | Its marker is written before; the abort's pass collects |
 | A finisher stopping before, or after, its terminal CAS | Before: the run is live and a claimant finishes it. After: any reader reaps the lock and the marker brings the archive pass |
 | FINISH against discovery; START against stale-lock reaping | Locks are read before the index and the entry precedes the flip; both contend for one key |
 | Competing finishers | The manifest's event decides; local precedence |
@@ -1294,8 +1302,8 @@ keys, so they should not carry data that may have to be erased. No purge tool is
 | `Wait(version)` | Not-found once history expires | The outcome, for good |
 | `Children`, `ActiveChildren` | Phantoms; a GET per child ever started; empty once the parent is archived | Exact; unaffected by the parent's archival |
 | Cancelling or finishing a parent | No stated guarantee | A stale owner can still add a child afterwards |
-| `Start` failing before its commit is sent | The id is held for the stale age | "Not started" |
-| `Start` aborted | Cannot happen; it commits over a reaped lock | A distinct aborted-START error |
+| `Start` failing before its commit is sent | The id is held for the stale age | A distinct aborted-START error, and the id is free. If the abort could not be stored either, the storage error, which says how long the id may be held |
+| `Start` aborted by another, having stalled | Cannot happen; it commits over a reaped lock | The same aborted-START error |
 | `Start` that cannot be reconciled | An error with no version | Unknown, carrying the version; resolve with `Wait(version)` before retrying |
 | `Wait(version)` on an aborted or excluded START | not-found | A distinct error for each |
 | `History` before a missing record is rebuilt | a read error | *History unavailable* |
@@ -1341,7 +1349,7 @@ The control is the rule reverted in the editor, the test shown failing, and the 
 | | A paused owner whose entry was reclaimed in a full queue does not put it back; the run keeps executing, and the unadmitted gauge and both counters move | Re-add a missing job without reading `capacity` |
 | | A heartbeat finds its entry gone and is held before its roster CAS while FINISH flips the manifest and releases the roster: the finished run has no entry afterwards. The same with the re-admission landing first: FINISH's release removes it | Revalidate the owner tuple only; check the local acquisition once, outside the CAS |
 | | A stale holder's heartbeat after a successor admitted the same run: the roster is unchanged, the successor renews, the stale holder stops at revalidation | Let the heartbeat upsert; re-attribute the entry to the caller |
-| START | Each outcome; Not started keeps its lock when a delete fails; Unknown keeps its lock | Release the lock regardless |
+| START | Each outcome; an abort that is not stored or not marked keeps the lock; Unknown keeps its lock, over a contradictory record too | Release the lock regardless; take a contradictory record for proof that nothing was committed |
 | Abort | An aborter stopped after the record: the next reader writes the marker, then deletes the lock | Delete the lock on sight |
 | FINISH | Competing finishers; fence before terminal; typed outcome before and after the local winner; the relinquish contract row by row | As in *FINISH outcome and recovery* |
 | Discovery | A run finishing between the two listings; a child whose flip was refused stays active; a link whose child key holds an abort record is not a child; query errors; queries write nothing | Index first; entry before the flip; log and skip |
