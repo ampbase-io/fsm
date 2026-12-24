@@ -41,6 +41,9 @@ type Request[R, W any] struct {
 	// stops ends when the run is stopped short of an outcome, by a shutdown or a lost lease, and not
 	// on an operator's cancel, which is all a transition's own context can say once it has come.
 	stops context.Context
+
+	// drained is what the report of a run late to return knows of this one; nil if no run loop drives it.
+	drained *drain
 }
 
 func (r *Request[_, _]) Any() any {
@@ -140,6 +143,10 @@ func (r *Request[_, _]) runContext() context.Context {
 
 func (r *Request[_, _]) withRunContext(runCtx context.Context) { r.stops = runCtx }
 
+func (r *Request[_, _]) draining() *drain { return r.drained }
+
+func (r *Request[_, _]) withDrain(d *drain) { r.drained = d }
+
 // NewRequest creates a new request to be used for starting a FSM.
 func NewRequest[R, W any](msg *R, w *W) *Request[R, W] {
 	return &Request[R, W]{
@@ -170,6 +177,10 @@ type AnyRequest interface {
 	runContext() context.Context
 
 	withRunContext(context.Context)
+
+	draining() *drain
+
+	withDrain(*drain)
 }
 
 // MockRequest takes an fsm request and customizes it with logger and run
@@ -596,6 +607,7 @@ func (m *Manager) resumeOne[R, W any](f *fsm) func(ctx context.Context, resource
 			iterations:      resource.iterations,
 			signals:         f.signals,
 			consumedSignals: resource.consumedSignals,
+			admitted:        m.takesSlot(&startOpt),
 		})
 		return nil
 	}
@@ -788,7 +800,12 @@ func (m *Manager) start[R, W any](f *fsm) func(ctx context.Context, id string, r
 		// A caller may start another run with the same request, which holds the last one's response.
 		request.setResponse(nil)
 
-		run(ctx, request, m, r, &runInstance{initializers: f.initializers, transitions: transitions, signals: f.signals})
+		run(ctx, request, m, r, &runInstance{
+			initializers: f.initializers,
+			transitions:  transitions,
+			signals:      f.signals,
+			admitted:     m.takesSlot(&startOpt),
+		})
 
 		return runVersion, nil
 	}
@@ -869,6 +886,9 @@ type runInstance struct {
 	// have already consumed, where the backend keeps them.
 	signals         map[string]AnySignal
 	consumedSignals []string
+
+	// admitted is whether the run executes in a slot of its queue (admissionControlled).
+	admitted bool
 }
 
 func run(ctx context.Context, request AnyRequest, m *Manager, r runner, ri *runInstance) {
@@ -922,16 +942,17 @@ func run(ctx context.Context, request AnyRequest, m *Manager, r runner, ri *runI
 
 	logger := m.logger.With(runAttr(run))
 
+	began := false // set by runFn, which has returned by the time Run has
 	runFn := func() {
 		if !m.beginExecution(run) {
 			logger.WarnContext(ctx, "run lease lost before dispatch")
-			span.End()
 			return
 		}
 		// The slot, and before it the registration, are the last two things this goroutine gives
 		// up: everything else it does on its way out, the span's End included, happens while a
 		// second dispatch of the run is still refused.
 		defer m.endExecution(run)
+		began = true
 
 		// What stops the run and what halts its transitions are different events: runCtx ends on
 		// a shutdown or a lost lease, ctx additionally on an operator's cancel.
@@ -956,6 +977,18 @@ func run(ctx context.Context, request AnyRequest, m *Manager, r runner, ri *runI
 		}
 		defer m.deregister(runVersion)
 		defer cleanup()
+		if closed(m.done) {
+			// Shutdown stops the runs it finds registered after it has closed done, and may have looked
+			// before this one was. Nothing of it has begun, and it is left for the next resume or claim.
+			logger.InfoContext(ctx, "shutting down, not starting the run")
+			return
+		}
+		// Always this run's own: the request may have carried another run before.
+		d := &drain{}
+		request.withDrain(d)
+		if ri.admitted {
+			defer m.watchDrain(runCtx, logger, run, d)()
+		}
 
 		m.loadSignals(ctx, runVersion, mb)
 		// Under runCtx: a cancel must not cut the write off, which would hand the run back to be claimed again
@@ -972,6 +1005,10 @@ func run(ctx context.Context, request AnyRequest, m *Manager, r runner, ri *runI
 
 		request.withLogger(m.logger)
 		for _, init := range ri.initializers {
+			// As execute asks before each transition: nothing of the run's begins once it has been stopped.
+			if stopped(runCtx, logger) {
+				return
+			}
 			ctx = init(ctx, request)
 		}
 
@@ -1007,6 +1044,11 @@ func run(ctx context.Context, request AnyRequest, m *Manager, r runner, ri *runI
 	go func() {
 		defer m.wg.Done()
 		r.Run(ctx, logger, ack, runFn)
+		if !began {
+			// The runner gave the run up, or its lease was gone. runFn ends the span of any other, before it
+			// gives the run's slot up.
+			span.End()
+		}
 		// A finished queued run on the object backend frees a roster slot; wake the local claim
 		// loop so the next pending run is admitted at once instead of on the periodic pass. This
 		// is the no-bus path — a live bus additionally gets the subjectPending publish from the
