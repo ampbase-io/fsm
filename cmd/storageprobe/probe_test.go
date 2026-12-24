@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"net/http/httptrace"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -109,19 +110,16 @@ const (
 // storeOn reaches s3 through transport with all three of the probe's credentials, for a test that
 // also sets what the fake allows each.
 func storeOn(s3 *fake.S3, transport http.RoundTripper) *store {
-	over := func(client *awss3.Client) *awss3.Client {
-		return awss3.New(client.Options(), func(o *awss3.Options) {
-			o.HTTPClient = &http.Client{Transport: transport}
-		})
-	}
-	return &store{
-		client: over(s3.Client()),
-		bucket: s3.Bucket(),
-		keys: map[string]*awss3.Client{
-			workerKey:  over(s3.ClientAs(fakeWorker)),
-			revokedKey: over(s3.ClientAs(fakeRevoked)),
-		},
-	}
+	given := s3.Client().Options()
+	return storeFrom(context.Background(), aws.Config{
+		Region:       given.Region,
+		BaseEndpoint: given.BaseEndpoint,
+		Credentials:  given.Credentials,
+		HTTPClient:   &http.Client{Transport: transport},
+	}, s3.Bucket(), map[string]keyPair{
+		workerKey:  {id: fakeWorker, secret: "test"},
+		revokedKey: {id: fakeRevoked, secret: "test"},
+	})
 }
 
 // protect configures s3 as a bucket ready for format 2: the worker key is scoped to the store's
@@ -283,7 +281,7 @@ func TestApprovalNeedsBothRequirements(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			d := &driver{cfg: settings{mode: "compare"}, outcomes: tc.outcomes, eligibility: tc.eligibility, sides: knownSides(), out: io.Discard}
+			d := &driver{peer: &peer{}, cfg: settings{mode: "compare"}, outcomes: tc.outcomes, eligibility: tc.eligibility, sides: knownSides(), out: io.Discard}
 			switch err := d.summarize(); {
 			case err == nil && tc.wantErr:
 				t.Fatal("the deployment was approved")
@@ -358,65 +356,41 @@ func TestAmbiguousWriteNeedsAnInterruption(t *testing.T) {
 		}
 	})
 
-	// A refused write is an answer: the writer was told it did not happen, so what the object
-	// holds afterwards decides nothing, and counting the round would let an unrelated fault stand
-	// in for the transport ambiguity the check exists to find.
-	t.Run("a refused write is inconclusive", func(t *testing.T) {
-		// The check scales its abort to the create that precedes it, so slowing the create is how
-		// a test gives the write under it enough room to answer rather than be cut off.
-		s := storeWith(t, &rewrite{
-			next: network(t),
-			delay: func(req *http.Request) time.Duration {
-				if isAmbiguousCreate(req) {
-					return 200 * time.Millisecond
-				}
-				return 0
-			},
-			bend: func(req *http.Request, resp *http.Response) *http.Response {
-				if isAmbiguousWrite(req) {
-					return answered(http.StatusPreconditionFailed, "")
-				}
-				return resp
-			},
-		})
+	// An answer is not an interruption, so neither round below counts as one. A refusal of a
+	// write sent on the etag the object has is a fault, and a 500 is silence.
+	for status, want := range map[int]verdict{http.StatusPreconditionFailed: fails, http.StatusInternalServerError: unclear} {
+		t.Run(fmt.Sprintf("a write answered %d is %s", status, want), func(t *testing.T) {
+			// The check scales its abort to the create that precedes it, so slowing the create is
+			// how a test gives the write under it room to answer rather than be cut off.
+			s := storeWith(t, &rewrite{
+				next: network(t),
+				delay: func(req *http.Request) time.Duration {
+					if isAmbiguousCreate(req) {
+						return 200 * time.Millisecond
+					}
+					return 0
+				},
+				bend: func(req *http.Request, resp *http.Response) *http.Response {
+					if isAmbiguousWrite(req) {
+						return answered(status, "")
+					}
+					return resp
+				},
+			})
 
-		d, here, there := probeOver(t, s)
-		d.ambiguousWrite(here, there, true)
+			d, here, there := probeOver(t, s)
+			d.ambiguousWrite(here, there, true)
 
-		got := d.last(t)
-		if got.verdict != unclear {
-			t.Fatalf("verdict %s when every write was refused outright, want %s (detail: %s)", got.verdict, unclear, got.detail)
-		}
-		if !strings.Contains(got.detail, "0 interrupted") {
-			t.Fatalf("a refused write was counted as an interruption: %s", got.detail)
-		}
-	})
-
-	// A server error the SDK retries until the injected deadline expires is a real interruption,
-	// and the write may well have landed before the error was manufactured. The check must keep
-	// counting that one, or narrowing the false positive above would blind it to the true case.
-	t.Run("a retried error the deadline cuts off is an interruption", func(t *testing.T) {
-		s := bentStore(t, func(req *http.Request, resp *http.Response) *http.Response {
-			if isAmbiguousWrite(req) {
-				return answered(http.StatusInternalServerError, "")
+			got := d.last(t)
+			if got.verdict != want {
+				t.Fatalf("verdict %s, want %s (detail: %s)", got.verdict, want, got.detail)
 			}
-			return resp
+			if !strings.Contains(got.detail, "0 interrupted") {
+				t.Fatalf("an answered write was counted as an interruption: %s", got.detail)
+			}
 		})
-
-		d, here, there := probeOver(t, s)
-		d.ambiguousWrite(here, there, true)
-
-		got := d.last(t)
-		if got.verdict != passes {
-			t.Fatalf("verdict %s when every write was cut off mid-retry, want %s (detail: %s, notes: %v)", got.verdict, passes, got.detail, got.notes)
-		}
-		if !strings.Contains(got.detail, fmt.Sprintf("%d interrupted", d.cfg.rounds)) {
-			t.Fatalf("the interruptions were not counted: %s", got.detail)
-		}
-	})
+	}
 }
-
-// TestExclusivityFailsWhenBothWritesWin
 
 // TestExclusivityFailsWhenBothWritesWin is the harness's own negative control: against a store
 // that accepts both creates of one key, the check must fail rather than report a winner.
@@ -515,6 +489,11 @@ func TestRaceVerdict(t *testing.T) {
 	}
 }
 
+// unseen is a burst that acknowledged these values and sent n writes nobody answered.
+func unseen(n int, values ...int64) answer {
+	return answer{OK: true, Status: http.StatusOK, Silent: n, Unseen: n, Values: values}
+}
+
 func TestCounterVerdict(t *testing.T) {
 	values := func(v ...int64) answer { return answer{OK: true, Values: v} }
 
@@ -529,14 +508,18 @@ func TestCounterVerdict(t *testing.T) {
 		{name: "a value allocated twice", a: values(1, 2, 3), b: values(3, 4, 5), final: "5", want: fails},
 		{name: "an increment never completed", a: values(1, 2), b: values(3, 4, 5), final: "5", want: fails},
 		{name: "not dense without aborts", a: values(1, 2, 3), b: values(4, 5, 7), final: "7", want: fails},
-		{name: "gaps are fine under aborts", a: values(1, 2), b: values(5, 6), aborted: true, final: "7", want: passes},
+		{name: "as many skipped under aborts as writes went unseen", a: unseen(1, 1, 2), b: unseen(2, 5, 6), aborted: true, final: "7", want: passes},
+		{name: "one more skipped than writes went unseen", a: unseen(1, 1, 2), b: unseen(1, 5, 6), aborted: true, final: "7", want: fails},
+		{name: "a gap under aborts with every request answered", a: values(1, 2), b: values(5, 6), aborted: true, final: "6", want: fails},
+		{name: "one more skipped than writes went unseen, without aborts", a: unseen(1, 1, 2, 3), b: values(4, 5, 8), final: "8", want: fails},
 		{name: "one region got nowhere under aborts", a: values(1, 2, 3), b: answer{OK: true}, aborted: true, final: "4", want: fails},
 		{name: "the counter is below the highest acknowledged", a: values(1, 2, 3), b: values(4, 5, 6), final: "4", want: fails},
 		{name: "the counter is not a number", a: values(1, 2, 3), b: values(4, 5, 6), final: "six", want: fails},
 		{name: "nobody got anywhere", a: answer{Err: "reset"}, b: answer{Err: "reset"}, aborted: true, final: "0", want: unclear},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			got, notes, detail := counterVerdict(tc.a, tc.b, 3, tc.aborted, tc.final)
+			f, detail := judgeCounter(tc.a, tc.b, 3, tc.aborted, answer{OK: true, Body: tc.final})
+			got, notes := f.verdict(), f.notes()
 			if got != tc.want {
 				t.Fatalf("verdict %s, want %s (%s; %v)", got, tc.want, detail, notes)
 			}
@@ -566,7 +549,7 @@ func TestCounterDetailNamesTheSurplus(t *testing.T) {
 	}{
 		{
 			name: "thirteen acknowledged and a counter of fourteen",
-			a:    values(1, 2, 4, 5, 7, 8, 10), b: values(3, 6, 9, 11, 13, 14), aborted: true, final: "14",
+			a:    unseen(1, 1, 2, 4, 5, 7, 8, 10), b: values(3, 6, 9, 11, 13, 14), aborted: true, final: "14",
 			want: passes,
 			says: []string{
 				"13 acknowledged (7 and 6)", `counter "14"`, "the highest acknowledged value is 14",
@@ -576,7 +559,7 @@ func TestCounterDetailNamesTheSurplus(t *testing.T) {
 		},
 		{
 			name: "a surplus of several",
-			a:    values(1, 2), b: values(5, 6), aborted: true, final: "7",
+			a:    unseen(1, 1, 2), b: unseen(2, 5, 6), aborted: true, final: "7",
 			want:  passes,
 			says:  []string{"the highest acknowledged value is 6", "the counter is 3 above the 4 acknowledged", "consistent with"},
 			omits: causes,
@@ -601,6 +584,12 @@ func TestCounterDetailNamesTheSurplus(t *testing.T) {
 			a:    values(1), b: values(9), aborted: true, final: "5",
 			want:  fails,
 			omits: []string{observed, "above the", "equals the", "consistent with"},
+		},
+		{
+			name: "a surplus beyond the writes that went unseen",
+			a:    unseen(1, 1, 2), b: values(5, 6), aborted: true, final: "7",
+			want:  fails,
+			omits: []string{observed, "consistent with"},
 		},
 		{
 			name: "a value allocated twice",
@@ -628,7 +617,8 @@ func TestCounterDetailNamesTheSurplus(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			got, notes, detail := counterVerdict(tc.a, tc.b, 3, tc.aborted, tc.final)
+			f, detail := judgeCounter(tc.a, tc.b, 3, tc.aborted, answer{OK: true, Body: tc.final})
+			got, notes := f.verdict(), f.notes()
 			if got != tc.want {
 				t.Fatalf("verdict %s, want %s (%s; %v)", got, tc.want, detail, notes)
 			}
@@ -687,6 +677,55 @@ func TestConditionalDeleteChecksCatchAStaleDelete(t *testing.T) {
 
 			if got := d.last(t); got.verdict != fails {
 				t.Fatalf("verdict %s when a stale etag deleted the successor, want %s (detail: %s)", got.verdict, fails, got.detail)
+			}
+		})
+	}
+}
+
+// TestSuccessorIsDeletedUnderItsOwnETag: the delete a lock's release makes is of a key an earlier
+// run used. One that is acknowledged and not done, and one that is refused, each fail the check,
+// and the object it leaves is still gone once the run has cleaned up.
+func TestSuccessorIsDeletedUnderItsOwnETag(t *testing.T) {
+	t.Parallel()
+
+	for _, status := range []int{0, http.StatusNoContent, http.StatusPreconditionFailed} {
+		t.Run(fmt.Sprintf("answered %d without being done", status), func(t *testing.T) {
+			t.Parallel()
+
+			var deletes atomic.Int64
+			s3 := fake.NewS3(t)
+			s := storeOn(s3, &rewrite{next: network(t), intercept: func(req *http.Request) *http.Response {
+				// The first removes the first object, the second is the stale one, the third is the
+				// successor's own.
+				successors := req.Method == http.MethodDelete && strings.Contains(req.URL.Path, "/recreate-") && deletes.Add(1) == 3
+				if status == 0 || !successors {
+					return nil
+				}
+				return answered(status, "")
+			}})
+			d, here, there := probeOver(t, s)
+			d.cfg.rounds = 1
+			d.deleteThenRecreate(here, there, true)
+
+			// The other key the check uses is left to the cleanup where storage refuses its last delete.
+			got, left := d.last(t), 0
+			for key := range wholeBucket(t, s3) {
+				if strings.Contains(key, "/recreate-") {
+					left++
+				}
+			}
+			if status == 0 {
+				if got.verdict != passes || left != 0 {
+					t.Errorf("%s with %d objects left, want a pass and none: %v", got.verdict, left, got.notes)
+				}
+				return
+			}
+			if got.verdict != fails || left == 0 {
+				t.Errorf("%s with %d objects left, want a failure and the successor: %v", got.verdict, left, got.notes)
+			}
+			d.cleanUp(here)
+			if after := wholeBucket(t, s3); len(after) != 0 {
+				t.Errorf("after cleanup the bucket holds %v", after)
 			}
 		})
 	}
