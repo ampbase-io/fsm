@@ -65,8 +65,8 @@ func claimVersion(ctx context.Context, s *objectStore, version ulid.ULID, seen v
 	if err != nil {
 		return nil, err
 	}
-	held := lockRecord{version: version, parent: parent}
-	return s.claimManifest(ctx, lockEntry{key: s.lockKey(lockedRun(version, m)), held: held, version: version, manifest: m}, seen)
+	hold := lockHold{key: s.lockKey(lockedRun(version, m)), version: version, parent: parent}
+	return s.claimManifest(ctx, lockEntry{lockHold: hold, manifest: m}, seen)
 }
 
 func anyStatus(*fsmv1.RunManifest) bool { return true }
@@ -931,9 +931,9 @@ func TestCompletedRunLockCleanedAtStart(t *testing.T) {
 	putLock(t, a, lockKey, run.StartVersion)
 
 	next := startRun(t, a, "restart-1")
-	owner, _, err := a.lockOwner(ctx, lockKey)
-	if err != nil || owner != next.StartVersion {
-		t.Fatalf("expected the lock held by the new run %s, got %s (err=%v)", next.StartVersion, owner, err)
+	hold, err := a.lockOwner(ctx, lockKey)
+	if err != nil || hold.version != next.StartVersion {
+		t.Fatalf("expected the lock held by the new run %s, got %s (err=%v)", next.StartVersion, hold.version, err)
 	}
 }
 

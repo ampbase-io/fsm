@@ -616,6 +616,8 @@ func TestCompactRecordDecidesEveryField(t *testing.T) {
 		"owner_node", "owner_epoch", "lease_epoch",
 		// The run version tells it.
 		"created_at",
+		// Of a version that never had a run, which is not archived.
+		"abort_cause",
 	}
 
 	manifest := &fsmv1.RunManifest{}
