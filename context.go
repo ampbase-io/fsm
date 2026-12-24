@@ -91,9 +91,17 @@ type followKey struct{}
 // endOf is ctx.Err for whoever is about to begin something under ctx. A context that an interceptor derived from
 // a step's hears of the end of what an initializer returned a moment later; this has the step's follow first,
 // which ends those derived from it too.
+//
+// Err is asked only once Done is closed. It follows too, and with several initializers, each asking the one
+// before it, the asking would double with each.
 func endOf(ctx context.Context) error {
 	ctx.Value(followKey{})
-	return ctx.Err()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	default:
+		return nil
+	}
 }
 
 // endedWith is why a run's step ends once returned has. That may be since own did, whose cause it may not have,

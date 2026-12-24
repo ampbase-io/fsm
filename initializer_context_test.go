@@ -609,6 +609,43 @@ func TestStuckReturnedContext(t *testing.T) {
 	}
 }
 
+// countedContext counts how often it is asked whether it has ended.
+type countedContext struct {
+	context.Context
+	asked *int
+}
+
+func (c countedContext) Value(key any) any {
+	if key == (followKey{}) {
+		*c.asked++
+	}
+	return c.Context.Value(key)
+}
+
+// TestEachInitializerIsAskedOnce: a check goes through what each initializer returned once, however many there
+// are, and an end of the first one's is found through all.
+func TestEachInitializerIsAskedOnce(t *testing.T) {
+	first, end := context.WithCancel(context.Background())
+	asked := 0
+	ctx := rejoin(context.Background(), countedContext{first, &asked})
+	for range 11 {
+		ctx = rejoin(context.Background(), context.WithValue(ctx, initializerKey{}, 1))
+	}
+	for what, ask := range map[string]func() error{
+		"Err":   func() error { return ctx.Err() },
+		"endOf": func() error { return endOf(ctx) },
+	} {
+		asked = 0
+		if err := ask(); err != nil || asked != 1 {
+			t.Errorf("%s = %v, and asked the first of 12 %d times, want once", what, err, asked)
+		}
+	}
+	end()
+	if err := endOf(ctx); err != context.Canceled {
+		t.Errorf("after the first one's end: %v", err)
+	}
+}
+
 // TestWaitersHearAMomentLater: what is waiting already when the returned context ends hears of it with nobody
 // asking, and how it ended.
 func TestWaitersHearAMomentLater(t *testing.T) {
