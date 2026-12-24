@@ -339,10 +339,23 @@ same id is refused again.
 A process that stops in the middle of a `Start` can leave its resource locked by a run that was never
 made. Once such a start is two lease timeouts old, the next claim pass, or the next `Start` of that
 resource, aborts it: it records under `runs/` that the version has no run and never will, and frees
-the resource. If the first `Start` was only slow and goes on, it returns `fsm.ErrStartAborted`
-(`aborted` over the RPC); starting again is safe, and makes a run with a version of its own. `Wait`
-returns the same error for that version, no query lists it, and `Cancel`, `SendSignal`, `History` and
-`RunResult` answer `fsm.ErrFsmNotFound`.
+the resource. If the first `Start` was only slow and goes on, it returns `fsm.ErrStartAborted`. A
+`Start` whose storage failed aborts its own version in the same way, and frees the resource at once.
+`Wait` returns the same error for that version, no query lists it, and `Cancel`, `SendSignal`,
+`History` and `RunResult` answer `fsm.ErrFsmNotFound`.
+
+On the object backend a `Start` that fails says whether it is safe to start again:
+
+| `Start` returns | Over the RPC | The run | Start again? |
+|---|---|---|---|
+| no error | the version | exists, even if another node has taken it over since | |
+| `fsm.ErrStartAborted` | `aborted` | does not exist and never will | yes |
+| `*fsm.AlreadyRunningError` | `already_exists`, with the version | another run has the id | once that one has finished |
+| `*fsm.StartUnknownError` | `unknown`, with the version | may exist: storage did not say | not before `Wait` on the version answers: `fsm.ErrStartAborted` means there is no run |
+| any other error | | does not exist and never will | yes, when the cause is one that passes. If it says the resource may stay locked, a `Start` can meet `AlreadyRunningError` for this run until two lease timeouts have gone by |
+
+Storage that does not answer holds a `Start` for one lease timeout at most while it writes, and then
+for about 30 seconds while it settles what became of the writes.
 
 A run whose persisted request no longer decodes with the registered definition cannot be
 resumed. The node that fails it releases the run and leaves it for ten lease timeouts (five

@@ -173,6 +173,18 @@ backend's distributed-execution design is the active work.
   A pass reports `fsm.archive.oldest_due` only if it reached the oldest marker or ended its round.
   **Archiving a run must not change what `RunResult` or `History` answers for it.** That
   rests on every FINISH carrying the run's last response: history keeps it, the compact record does not.
+- `objstore_start.go` — a START's three writes and its outcome. The lock; the event and the parent's
+  link **together**, both returned before anything else is sent; the manifest, which commits. They
+  have one lease timeout in all (`writeStart`), and each request that settles a failure has time of
+  its own. Any failure ends in `settleStart`: **committed is what the key says, never who owns the
+  run**, so a run claimed or finished since is a START that succeeded, with no lease; a START that
+  failed creates an abort record at once, and that record's acknowledgement is what lets it say the
+  run will never exist; `StartUnknownError` is only for one that sent its manifest's create
+  (`committing`), and for each of those whose read-back is neither its manifest nor its abort record: one
+  that contradicts it may be its own run's, damaged. `loose` says a write of it may exist or come to: set by a lock's create that was not
+  answered or a lock that cannot be read, and never by a refusal that names another run, which leaves
+  no record. An aborted starter writes the marker, deletes its event and link, then its lock; without
+  the marker it keeps the lock.
 - `objstore_abort.go` — a START that never commits. **A version is used once**: its manifest or an
   abort record (`RUN_STATE_ABORTED`) is created at `runs/<version>`, both conditionally, so one of
   them holds the key for good. `getManifest` is where a record is told from a manifest: it answers
@@ -367,7 +379,11 @@ backend's distributed-execution design is the active work.
   sweep or the `fsm.run.signal` broadcast.
 - `admin.go` — the Connect-RPC service (control API and admin listings). `Manager.ServiceHandler`
   returns it as a path and handler for a consumer's own listener; the admin unix socket serves the
-  same one. Proto sources in `proto/fsm/v1/`; generated code in `gen/`.
+  same one. Proto sources in `proto/fsm/v1/`; generated code in `gen/`. **A client is told the library's
+  own words, or what is about its own input, and never the text of another error**, which may be storage's:
+  send the sentinel and not what wraps it, and log the rest (`internalError`). A run's `UnrecordableError`
+  has storage's answer in it too (`outcomeText`). An embedding caller gets every error whole. A test
+  fails each handler with storage's words behind each known error: a new handler goes in its table.
 - `metrics.go` — the OTel `instruments`, built once in `New` from the Meter and threaded like
   the tracer (`Manager`, `retry`, `objectStore`); attribute keys and bucket advice live there.
 - `fsmtest/fake` — the in-memory S3 (`fake.S3`, with fault hooks and counters; paginated

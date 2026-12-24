@@ -731,13 +731,14 @@ func TestOwnerStopsAtAnAbortRecord(t *testing.T) {
 }
 
 // TestAbortRecordHoldsNothingElse sets each field of a manifest, by descriptor, on an abort record: any
-// that an abort is not written with is a run's, and a record with one is neither. A field added later is
-// refused until an abort is written with it.
+// that abortRecord does not write is a run's, and a record with one is neither. A field added later is
+// refused until abortRecord writes it.
 func TestAbortRecordHoldsNothingElse(t *testing.T) {
 	t.Parallel()
-	run := oldRun(t, "aborted")
-	run.Parent = ulid.Make()
-	record := func() *fsmv1.RunManifest { return abortRecordOf(run) }
+	hold := lockHold{typeName: "deploy", id: "id", action: "action", version: ulid.Make(), parent: ulid.Make()}
+	record := func() *fsmv1.RunManifest {
+		return abortRecord(hold, fsmv1.StartAbortCause_START_ABORT_CAUSE_READER, "gave up")
+	}
 	if err := checkStatus(record()); !errors.Is(err, ErrStartAborted) {
 		t.Fatalf("an abort record = %v", err)
 	}
