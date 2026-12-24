@@ -11,7 +11,7 @@ table, case, test and cost figure. Read the RFC first; come here for the detail 
 |**Owner**      |JP                                                                                 |
 |**Parent**     |[Object Storage Backend](rfc-object-storage-backend.md), [Distributed Execution](rfc-object-storage-addendum-distributed-execution.md), [Node Liveness](rfc-addendum-node-liveness.md)|
 |**Target**     |ampbase-io/fsm v2                                                                  |
-|**Baseline**   |`main` at `b4c6317`. Open pull requests are not baseline|
+|**Baseline**   |`main` at `9f5b99e`. Open pull requests are not baseline|
 
 This document follows the HashiCorp RFC template: Overview, Background, Proposal, Abandoned
 Ideas, then the implementation sections, grouped under **correctness**, **scalability** and
@@ -1484,7 +1484,7 @@ Each row is one or more pull requests, reviewable alone, updating the documents 
 
 | Row | State |
 |---|---|
-| 1 | Merged: #73; #84, the probe's report; #87, on how a missing answer is reported. The two-region run against a real bucket was made on 2026-12-21 (*Storage verification*). Open: #100, #119 and #136, follow-ups to the probe |
+| 1 | Merged: #73; #84, the probe's report; #87, on how a missing answer is reported; #100, follow-ups to it. The two-region run against a real bucket was made on 2026-12-21 (*Storage verification*). Open: #119 and #136, on which buckets the probe refuses |
 | 2 | Merged: #71, the acquisition model, and #75, execution registration |
 | 3 | Merged: #72, the design note; #80, #81, #83, #85, #86, #88 and #89 |
 | 4 | Merged: #92, and #91, the design note |
