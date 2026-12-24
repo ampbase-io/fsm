@@ -178,7 +178,8 @@ backend's distributed-execution design is the active work.
   run**, so a run claimed or finished since is a START that succeeded, with no lease; a START that
   failed creates an abort record at once, and that record's acknowledgement is what lets it say the
   run will never exist; `StartUnknownError` is only for one that sent its manifest's create
-  (`committing`). `loose` says a write of it may exist or come to: set by a lock's create that was not
+  (`committing`), and for each of those whose read-back is neither its manifest nor its abort record: one
+  that contradicts it may be its own run's, damaged. `loose` says a write of it may exist or come to: set by a lock's create that was not
   answered or a lock that cannot be read, and never by a refusal that names another run, which leaves
   no record. An aborted starter writes the marker, deletes its event and link, then its lock; without
   the marker it keeps the lock.

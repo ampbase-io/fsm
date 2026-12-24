@@ -180,8 +180,9 @@ func TestStartAdoptsNoOtherRun(t *testing.T) {
 
 	other := run
 	other.ID, other.token = "second-1", nil
-	if err := appendStarted(s, &other); !errors.Is(err, errLockMismatch) {
-		t.Errorf("START = %v, want errLockMismatch", err)
+	err := appendStarted(s, &other)
+	if _, unknown := errors.AsType[*StartUnknownError](err); !unknown {
+		t.Errorf("START = %v, want unknown: its create was sent", err)
 	}
 	if owns(s, run.StartVersion) {
 		t.Error("the START took the lease of another resource's run")
