@@ -10,6 +10,7 @@ only by our own choice. These are the answers of a real bucket, measured from 20
 | **How** | `TestBucketAnswers` (`objstore_answers_test.go`), which records the response before the SDK interprets it, and compares a body as the SDK delivers it. Retries are off |
 | **Runs** | Thirteen: five on 2026-12-22, two on 2026-12-23 and six on 2026-12-24. Questions were added as they went: ETags, and a GET and a LIST of a missing bucket, from the third run; then the read after a refused write, old ETags, races, key order, the read after an accepted write and after a race; and on 2026-12-24 the writes and deletes to a missing bucket. The last run asked all of them and made the recording, which is the same as the one before it. The tenth was answered a 500 `InternalError` to one conditional create, with "Request body is not seekable", so it failed and recorded nothing. The key could read the lifecycle configuration only in the second, which followed the owner giving it the Admin role on the bucket. But for these two things, every question asked more than once was answered the same each time |
 | **What only the last two runs checked** | That each request left with the routing header, or without it, as was meant: the transport is asked what it wrote. That the 16 requests of a race were under way together: they were, all 16, in each of 36 races. That a body passes the SDK's checksum, if the answer has one. That every listed key is in full |
+| **Checked since, on the fake alone** | That the listings of the cleanup are ones to believe, by the rule that the questions about LIST go by: the count, whether there is more, the token, bucket and prefix. That no 429 or 409 passes for an answer about the settings. The requests sent are the same as in the last two runs, so the bucket was not asked again |
 | **Volume** | In each run: each question 3 times with the leader-routing header and 3 times without; each read-back 50 times with and 50 without |
 | **Left behind** | Nothing: from 236 to about 330 objects in each run, under a prefix of its own, deleted, and a listing of it is empty. The bucket was empty before, and is not versioned. A versioned one was asked separately (*A versioned bucket*) |
 
@@ -301,7 +302,8 @@ bucket's settings and changes none.
 
 **To record anew**, add `FSM_ANSWERS_RECORD=1`, against a Tigris bucket and no other. A run records only if
 everything in it went well, the emptying of its prefix included, which comes first. A request that got no answer,
-or a 5xx, 429 or 409 where nothing raced, fails the run, and is never taken for how the bucket behaves. The new
+or a 5xx, 429 or 409 where nothing raced, fails the run, and is never taken for how the bucket behaves.
+So does a listing of the cleanup that contradicts itself or leaves anything out. The new
 file replaces the old one whole. Do so after adding a question, and read the diff: an old answer that changed means
 Tigris did. Answers about the one bucket or key, which are its lifecycle, its location and
 `HeadBucket`, are logged and not recorded.

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -225,7 +226,7 @@ func TestDeliveredBodyIsTheSDKs(t *testing.T) {
 func TestWalkRefusesForeignKeys(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct{ name, key, says string }{
-		{"relative", "<Key>a</Key>", `holds "a"`},
+		{"relative", "<Key>a</Key>", `it holds "a"`},
 		{"its own prefix twice", "<Key>PREFIXPREFIXa</Key>", "want"},
 		{"another prefix", "<Key>elsewhere/a</Key>", `holds "elsewhere/a"`},
 		{"none", "", "an object with no key"},
@@ -274,11 +275,43 @@ func ofSweep(req *http.Request) bool {
 	return operation(req) == "LIST" && strings.Count(req.URL.Query().Get("prefix"), "/") == 2
 }
 
-// TestRecordingOutlivesAFailedRun has one thing go wrong in an interview that is to be recorded. The recording
-// that was there has to be there still, to the byte, with nothing beside it.
+// unusablePages are answers to a listing that say nothing certain of what is there, and that hold no key of the
+// prefix, so that whoever goes by the keys alone finds it empty. PREFIX is the prefix that was asked for.
+var unusablePages = map[string]string{
+	"with more to come, and no token": "<KeyCount>0</KeyCount><IsTruncated>true</IsTruncated>",
+	"with a token, and no more":       "<KeyCount>0</KeyCount><IsTruncated>false</IsTruncated><NextContinuationToken>t</NextContinuationToken>",
+	"from the same token for ever":    "<KeyCount>0</KeyCount><IsTruncated>true</IsTruncated><NextContinuationToken>t</NextContinuationToken>",
+	"without IsTruncated":             "<KeyCount>0</KeyCount>",
+	"with an empty IsTruncated":       "<KeyCount>0</KeyCount><IsTruncated></IsTruncated>",
+	"without KeyCount":                "<IsTruncated>false</IsTruncated>",
+	"with an empty KeyCount":          "<KeyCount></KeyCount><IsTruncated>false</IsTruncated>",
+	"with keys counted and not given": "<KeyCount>3</KeyCount><IsTruncated>false</IsTruncated>",
+	"with nothing in it":              "",
+	"for another prefix":              "<Prefix>elsewhere/</Prefix><KeyCount>0</KeyCount><IsTruncated>false</IsTruncated>",
+	"for another bucket":              "<Name>elsewhere</Name><KeyCount>0</KeyCount><IsTruncated>false</IsTruncated>",
+	"with common prefixes":            "<KeyCount>0</KeyCount><IsTruncated>false</IsTruncated><CommonPrefixes><Prefix>PREFIXdir/</Prefix></CommonPrefixes>",
+	"with another's key":              "<KeyCount>1</KeyCount><IsTruncated>false</IsTruncated><Contents><Key>elsewhere/a</Key></Contents>",
+	"with a relative key":             "<KeyCount>1</KeyCount><IsTruncated>false</IsTruncated><Contents><Key>a</Key></Contents>",
+	"with an object without a key":    "<KeyCount>1</KeyCount><IsTruncated>false</IsTruncated><Contents></Contents>",
+}
+
+// listedAs answers the listings of a cleanup with this page.
+func listedAs(page string) fault {
+	return func(req *http.Request, next s3.HTTPClient) (*http.Response, error) {
+		if !ofSweep(req) {
+			return next.Do(req)
+		}
+		return answerOf(req, next, func(resp *http.Response, _ []byte) []byte {
+			resp.StatusCode = http.StatusOK // the fake knows no token of ours
+			said := strings.ReplaceAll(page, "PREFIX", req.URL.Query().Get("prefix"))
+			return []byte("<ListBucketResult>" + said + "</ListBucketResult>")
+		})
+	}
+}
+
+// TestRecordingOutlivesAFailedRun has one thing go wrong in an interview that is to be recorded.
 func TestRecordingOutlivesAFailedRun(t *testing.T) {
 	t.Parallel()
-	const before = "{\n  \"what was\": []\n}\n"
 	// once fails the first request that is matched.
 	once := func(match func(*http.Request) bool, fail fault) func() fault {
 		return func() fault {
@@ -299,7 +332,9 @@ func TestRecordingOutlivesAFailedRun(t *testing.T) {
 		}
 	}
 
-	for name, broken := range map[string]func() fault{
+	setting := func(req *http.Request) bool { return req.URL.Query().Has("location") }
+
+	broken := map[string]func() fault{
 		"the cleanup's listing fails": once(ofSweep, says(http.StatusInternalServerError, "InternalError")),
 		"the cleanup's deletes fail": func() fault {
 			var sweeping atomic.Bool
@@ -316,7 +351,10 @@ func TestRecordingOutlivesAFailedRun(t *testing.T) {
 		},
 		"a GET is cut off":                      once(to(http.MethodGet, "existing-routed", ""), cut),
 		"a HEAD is cut off":                     once(to(http.MethodHead, "existing-routed", ""), cut),
-		"a read of the settings is cut off":     once(func(req *http.Request) bool { return req.URL.Query().Has("location") }, cut),
+		"a read of the settings is cut off":     once(setting, cut),
+		"a 429 to a read of the settings":       once(setting, says(http.StatusTooManyRequests, "TooManyRequests")),
+		"a 409 to a read of the settings":       once(setting, says(http.StatusConflict, "OperationAborted")),
+		"a 500 to a read of the settings":       once(setting, says(http.StatusInternalServerError, "InternalError")),
 		"a 500 where nothing is wanted, a HEAD": once(to(http.MethodHead, "existing-routed", ""), says(http.StatusInternalServerError, "")),
 		"a 500 where nothing is wanted, a PUT":  once(to(http.MethodPut, "rewritten-routed", "If-Match"), says(http.StatusInternalServerError, "InternalError")),
 		"a 503 where nothing is wanted":         once(to(http.MethodDelete, "rewritten-routed", "If-Match"), says(http.StatusServiceUnavailable, "SlowDown")),
@@ -325,30 +363,83 @@ func TestRecordingOutlivesAFailedRun(t *testing.T) {
 		"a 500 in the unrouted half":            once(to(http.MethodHead, "existing-unrouted", ""), says(http.StatusInternalServerError, "")),
 		"a 500 to a create":                     once(to(http.MethodPut, "manifest-routed", "If-None-Match"), says(http.StatusInternalServerError, "InternalError")),
 		"a 500 in a race":                       once(to(http.MethodPut, "race-swaps-routed", "If-Match"), says(http.StatusInternalServerError, "InternalError")),
-	} {
+	}
+	for name, broken := range broken {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			path := filepath.Join(t.TempDir(), "answers.json")
-			if err := os.WriteFile(path, []byte(before), 0o600); err != nil {
-				t.Fatal(err)
-			}
-			bucket := fake.NewS3(t)
-			failures := try(t, func(tb testing.TB) {
-				i := shortInterview(tb, withFault(bucket.Client(), broken()), bucket.Bucket())
-				i.run()
-				i.publish(path)
-			})
+			failures := keepsRecording(t, broken(), (*interview).run)
 			// One fault is one thing gone wrong, and what is said of it is about that.
 			if len(failures) == 0 || failedWith(failures, routingHeader) {
 				t.Errorf("the interview failed with %q, want the fault", failures)
 			}
-			if got, err := os.ReadFile(path); err != nil || string(got) != before {
-				t.Errorf("the recording is now %.120q (%v)", got, err)
-			}
-			if files, err := os.ReadDir(filepath.Dir(path)); err != nil || len(files) != 1 {
-				t.Errorf("beside the recording are %v (%v)", files, err)
-			}
 		})
+	}
+}
+
+// TestRecordingOutlivesAnUnusableCleanup has the listing that is to show the prefix empty say nothing certain,
+// each time it is asked for, and only the first, with good ones after it.
+func TestRecordingOutlivesAnUnusableCleanup(t *testing.T) {
+	t.Parallel()
+	for name, page := range unusablePages {
+		for _, times := range []int32{1, math.MaxInt32} {
+			t.Run(fmt.Sprintf("%s/times=%d", name, times), func(t *testing.T) {
+				t.Parallel()
+				var asked atomic.Int32
+				bent := listedAs(page)
+				failures := keepsRecording(t, func(req *http.Request, next s3.HTTPClient) (*http.Response, error) {
+					if ofSweep(req) && asked.Add(1) > times {
+						return next.Do(req)
+					}
+					return bent(req, next)
+				}, func(i *interview) {
+					i.routing, i.routed = "routed", true
+					i.ask("PUT", i.put("written", []byte("written")), "200")
+				})
+				if len(failures) != 1 || !strings.Contains(failures[0], "cleaning up after") {
+					t.Errorf("the interview failed with %q, want its cleanup alone", failures)
+				}
+			})
+		}
+	}
+}
+
+// keepsRecording asks a fake through a fault, publishes, and verifies the recording that was there is there still,
+// to the byte, with nothing beside it. It returns what the interview failed with.
+func keepsRecording(t *testing.T, f fault, ask func(*interview)) []string {
+	t.Helper()
+	const before = "{\n  \"what was\": []\n}\n"
+	path := filepath.Join(t.TempDir(), "answers.json")
+	if err := os.WriteFile(path, []byte(before), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	bucket := fake.NewS3(t)
+	failures := try(t, func(tb testing.TB) {
+		i := shortInterview(tb, withFault(bucket.Client(), f), bucket.Bucket())
+		ask(i)
+		i.publish(path)
+	})
+	if got, err := os.ReadFile(path); err != nil || string(got) != before {
+		t.Errorf("the recording is now %.120q (%v)", got, err)
+	}
+	if files, err := os.ReadDir(filepath.Dir(path)); err != nil || len(files) != 1 {
+		t.Errorf("beside the recording are %v (%v)", files, err)
+	}
+	return failures
+}
+
+// TestSettingsMayBeForbidden covers a key that may not read the bucket's settings, which is how the bucket is
+// set up and no failure of a request.
+func TestSettingsMayBeForbidden(t *testing.T) {
+	t.Parallel()
+	denied := refusing(t, http.StatusForbidden, "AccessDenied")
+	failures := interviewThrough(t, func(req *http.Request, next s3.HTTPClient) (*http.Response, error) {
+		if req.URL.Query().Has("lifecycle") || req.URL.Query().Has("location") {
+			return denied(req, next)
+		}
+		return next.Do(req)
+	})
+	if len(failures) != 0 {
+		t.Errorf("the interview failed with %q", failures)
 	}
 }
 
@@ -370,8 +461,8 @@ func TestRecordingIsReplacedWhole(t *testing.T) {
 	i := shortInterview(t, bucket.Client(), bucket.Bucket())
 	i.run()
 	i.publish(path)
-	if left, err := bucket.Client().ListObjectsV2(t.Context(), &s3.ListObjectsV2Input{Bucket: &i.bucket}); err != nil || len(left.Contents) != 0 {
-		t.Errorf("the recording is published with objects left in the bucket (%v)", err)
+	if left := everyKey(t, bucket); len(left) != 0 {
+		t.Errorf("the recording is published with %q left in the bucket", left)
 	}
 	got, err := os.ReadFile(path)
 	if err != nil {
