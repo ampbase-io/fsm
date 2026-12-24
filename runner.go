@@ -34,12 +34,22 @@ func admissionControlled(opts *startOptions) bool {
 	return queueGated(opts.queue, !opts.until.IsZero(), opts.runAfter.Compare(ulid.ULID{}) != 0)
 }
 
+// takesSlot reports whether a run executes in a slot of its queue. On BoltDB one of a queue this process has
+// not configured executes without (runnerFromOpts).
+func (m *Manager) takesSlot(opts *startOptions) bool {
+	if _, ok := m.store.(runClaimer); ok {
+		return admissionControlled(opts)
+	}
+	_, configured := m.runners[opts.queue]
+	return configured && admissionControlled(opts)
+}
+
 func runnerFromOpts(opts *startOptions, m *Manager) runner {
 	switch {
 	case !opts.until.IsZero():
-		return delayedRunner(opts.until)
+		return delayedRunner(opts.until, m.done)
 	case opts.runAfter.Compare(ulid.ULID{}) != 0:
-		return runAfter(m, opts.runAfter)
+		return runAfter(m, opts.runAfter, m.done)
 	case opts.queue != "":
 		if _, ok := m.store.(runClaimer); ok {
 			// Object backend: the queue's cluster-wide capacity was already enforced when the claim
@@ -64,7 +74,8 @@ func defaultRunner() runner {
 	})
 }
 
-func delayedRunner(delayUntil time.Time) runner {
+// delayedRunner calls fn once delayUntil has come, unless quit closes first.
+func delayedRunner(delayUntil time.Time, quit <-chan struct{}) runner {
 	return runnerFn(func(ctx context.Context, logger *slog.Logger, fn func()) {
 		delay := delayUntil.Sub(time.Now())
 		logger.DebugContext(ctx, "delaying start", "delay", delay)
@@ -74,6 +85,8 @@ func delayedRunner(delayUntil time.Time) runner {
 			fn()
 		case <-ctx.Done():
 			t.Stop()
+		case <-quit:
+			t.Stop()
 		}
 	})
 }
@@ -82,8 +95,20 @@ type waiter interface {
 	Wait(context.Context, ulid.ULID) error
 }
 
-func runAfter(w waiter, after ulid.ULID) runner {
+// runAfter calls fn once the run it follows has finished, unless quit closes first: that run may be one the
+// shutdown stopped, which will not finish here.
+func runAfter(w waiter, after ulid.ULID, quit <-chan struct{}) runner {
 	return runnerFn(func(ctx context.Context, logger *slog.Logger, fn func()) {
+		ctx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		go func() {
+			select {
+			case <-quit:
+				cancel()
+			case <-ctx.Done():
+			}
+		}()
+
 		err := w.Wait(ctx, after)
 		switch {
 		case errors.Is(err, context.Canceled):

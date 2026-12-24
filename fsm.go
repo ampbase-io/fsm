@@ -607,7 +607,7 @@ func (m *Manager) resumeOne[R, W any](f *fsm) func(ctx context.Context, resource
 			iterations:      resource.iterations,
 			signals:         f.signals,
 			consumedSignals: resource.consumedSignals,
-			admitted:        admissionControlled(&startOpt),
+			admitted:        m.takesSlot(&startOpt),
 		})
 		return nil
 	}
@@ -804,7 +804,7 @@ func (m *Manager) start[R, W any](f *fsm) func(ctx context.Context, id string, r
 			initializers: f.initializers,
 			transitions:  transitions,
 			signals:      f.signals,
-			admitted:     admissionControlled(&startOpt),
+			admitted:     m.takesSlot(&startOpt),
 		})
 
 		return runVersion, nil
@@ -945,7 +945,6 @@ func run(ctx context.Context, request AnyRequest, m *Manager, r runner, ri *runI
 	runFn := func() {
 		if !m.beginExecution(run) {
 			logger.WarnContext(ctx, "run lease lost before dispatch")
-			span.End()
 			return
 		}
 		// The slot, and before it the registration, are the last two things this goroutine gives
@@ -1004,6 +1003,10 @@ func run(ctx context.Context, request AnyRequest, m *Manager, r runner, ri *runI
 
 		request.withLogger(m.logger)
 		for _, init := range ri.initializers {
+			// As execute asks before each transition: nothing of the run's begins once it has been stopped.
+			if stopped(runCtx, logger) {
+				return
+			}
 			ctx = init(ctx, request)
 		}
 
@@ -1039,6 +1042,9 @@ func run(ctx context.Context, request AnyRequest, m *Manager, r runner, ri *runI
 	go func() {
 		defer m.wg.Done()
 		r.Run(ctx, logger, ack, runFn)
+		// For a run the runner gave up on, or whose lease was gone: runFn ends the span of any other, before
+		// it gives the run's slot up, and a span ends once.
+		span.End()
 		// A finished queued run on the object backend frees a roster slot; wake the local claim
 		// loop so the next pending run is admitted at once instead of on the periodic pass. This
 		// is the no-bus path — a live bus additionally gets the subjectPending publish from the
