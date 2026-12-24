@@ -15,6 +15,10 @@ import (
 // version used up; not started; or unknown, when the manifest's create was sent and storage does not
 // say what became of it.
 
+// errResourceHeld reports a START that did not happen and could not say so in storage: its lock may be
+// there, and keeps the resource until a reader of it aborts the version.
+var errResourceHeld = errors.New("start failed, and its resource may stay locked")
+
 // startAttempt is a START on its way to one of them.
 type startAttempt struct {
 	run      Run
@@ -157,7 +161,7 @@ func (s *objectStore) occupyVersion(ctx context.Context, a *startAttempt, cause 
 		// may be the other run's as well.
 		return fmt.Errorf("%w: %w", err, cause)
 	}
-	return fmt.Errorf("start failed, and its resource may stay locked for up to %s: %w", 2*s.cfg.leaseTimeout(), cause)
+	return fmt.Errorf("%w for up to %s: %w", errResourceHeld, 2*s.cfg.leaseTimeout(), cause)
 }
 
 // bounded runs one step of settling a START.
