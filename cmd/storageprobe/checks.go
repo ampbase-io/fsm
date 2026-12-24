@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/cenkalti/backoff/v4"
 	"github.com/oklog/ulid/v2"
 )
@@ -283,6 +284,7 @@ func (d *driver) drive() error {
 	}
 	d.checkLocation(here, there)
 	d.far.settle("the reading of the location type")
+	d.checkVersioning(here, there)
 	d.measureSkew(there)
 	d.far.settle("the measuring of the clock skew")
 
@@ -319,9 +321,31 @@ func locationVerdict(here, there string) (verdict, string) {
 		return misconfigured, fmt.Sprintf("%q is strongly consistent only within a region, so two regions can each win one conditional write", here)
 	case strings.Contains(here, ","):
 		return misconfigured, fmt.Sprintf("%q is a dual-region bucket, strongly consistent only within a region", here)
+	case slices.Contains(multiRegions(), here):
+		return passes, fmt.Sprintf("%q is a multi-region bucket, which is promised strongly consistent globally", here)
+	case slices.Contains(singleRegions(), here):
+		return passes, fmt.Sprintf("%q is a single region, which is promised strongly consistent globally", here)
 	default:
-		return passes, fmt.Sprintf("%q is a single location, which is promised strongly consistent globally", here)
+		return unclear, fmt.Sprintf("%q is not a location this probe knows, so it cannot say what the provider promises of it; if the provider documents it as strongly consistent globally, add it to the probe's list", here)
 	}
+}
+
+// multiRegions is the geographies Tigris documents for its Multi-region type:
+// https://www.tigrisdata.com/docs/buckets/locations/, read 2026-12-22. A new one belongs here once
+// that page promises the type strong consistency globally.
+func multiRegions() []string { return []string{"usa", "eur"} }
+
+// singleRegions is every location that names one region. Tigris's are the codes it documents,
+// https://www.tigrisdata.com/docs/concepts/regions/, read 2026-12-22, those it lists only for
+// Fly.io included. S3's are the location constraints the SDK enumerates, which a later SDK extends:
+// a bucket there is in one region, and S3 is strongly consistent. us-east-1 is not among them,
+// because S3 answers it with no constraint, which does not say whose default it is.
+func singleRegions() []string {
+	regions := []string{"sjc", "ord", "iad", "ams", "fra", "lhr", "sin", "nrt", "syd", "gru", "jnb"}
+	for _, constraint := range types.BucketLocationConstraint("").Values() {
+		regions = append(regions, string(constraint))
+	}
+	return regions
 }
 
 // judgeLocation judges the bucket's location type as each side read it. One side is enough to show

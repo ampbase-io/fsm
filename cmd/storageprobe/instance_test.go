@@ -116,7 +116,7 @@ func eligible(next http.RoundTripper) http.RoundTripper {
 				return nil
 			}
 			resp := answered(http.StatusOK, "")
-			resp.Body = io.NopCloser(strings.NewReader(`<LocationConstraint xmlns="http://s3.amazonaws.com/doc/2006-03-01/">single</LocationConstraint>`))
+			resp.Body = io.NopCloser(strings.NewReader(`<LocationConstraint xmlns="http://s3.amazonaws.com/doc/2006-03-01/">iad</LocationConstraint>`))
 			return resp
 		},
 	}
@@ -432,7 +432,7 @@ func TestInstanceIsOnEveryAnswer(t *testing.T) {
 	server := httptest.NewServer(handler(stores[0]))
 	t.Cleanup(server.Close)
 	far := &peer{addr: strings.TrimPrefix(server.URL, "http://"), client: server.Client()}
-	for _, op := range []string{"get", "put", "put-if-match", "put-if-absent", "delete", "delete-if-match", "delete-batch", "list", "lifecycle", "burst", "where", "no such op"} {
+	for _, op := range []string{"get", "put", "put-if-match", "put-if-absent", "delete", "delete-if-match", "delete-batch", "list", "lifecycle", "versioning", "burst", "where", "no such op"} {
 		for _, as := range []string{"", workerKey, "nobody"} {
 			if got := far.do(t.Context(), request{Op: op, Key: "k", N: 1, As: as}); !got.received || got.Instance != stores[0].self.Instance {
 				t.Errorf("%s as %q is answered by %q, received %t", op, as, got.Instance, got.received)
