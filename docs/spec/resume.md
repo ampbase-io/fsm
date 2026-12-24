@@ -171,5 +171,7 @@ These rules were written from the guards, and not from defects found in this rep
 ## Keeping it in step
 
 **Compared with the Go code at `9080844393c721b68186232a6eca06f7943a5ae8`** (23 December 2026, storage generation
-1016). `StorageGeneration` in `fsm.tla` covers this model too. The rest of *Keeping it in step* in `README.md` holds
-here as well.
+1016), **which does not have #143.** Since #143 nothing follows a transition until its end is recorded, so what this
+page says of a COMPLETE that storage did not confirm is no longer what the code does. The pull request on top of this
+one brings the model to it. `StorageGeneration` in `fsm.tla` covers this model too, and the rest of *Keeping it in
+step* in `README.md` holds here as well.
