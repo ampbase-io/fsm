@@ -37,12 +37,14 @@ func completingStart(t *testing.T, m *Manager, action string) (Start[orderReq, o
 	return start, resume
 }
 
-// crossManagerTimings expires leases quickly while suppressing heartbeats and the periodic
-// claim pass, so a second manager's explicit Resume is the deterministic takeover path.
-func crossManagerTimings(cfg *ObjectStorageConfig) {
-	cfg.LeaseTimeout = 250 * time.Millisecond
-	cfg.HeartbeatPeriod = time.Hour
-	cfg.ClaimInterval = time.Hour
+// crossManagerTimings suppresses the periodic claim pass, so a second manager's explicit Resume is
+// the deterministic takeover path. No node renews: the test ends the first's lease, and the second,
+// which claims once, must not lose its own for being late on a slow machine.
+func crossManagerTimings() func(*ObjectStorageConfig) {
+	return func(cfg *ObjectStorageConfig) {
+		cfg.ClaimInterval = time.Hour
+		cfg.LeaseTimeout, cfg.HeartbeatPeriod = 2*time.Hour, time.Hour
+	}
 }
 
 // takeOver starts a blocking run on a first manager, lets its lease expire, and completes the
@@ -65,8 +67,7 @@ func takeOver(t *testing.T, b *backend, action, id string) (m1 *Manager, version
 	}
 	<-entered
 
-	// Once the lease expires the run is claimable; the owner's heartbeat is suppressed.
-	time.Sleep(2 * 250 * time.Millisecond)
+	expireRecord(t, m1.store.(*objectStore))
 
 	m2, _ := b.newManager(nil)
 	resume := completingFSM(t, m2, action)
@@ -87,7 +88,7 @@ func takeOver(t *testing.T, b *backend, action, id string) (m1 *Manager, version
 // the first manager's Wait must observe the completion instead of parking on local state that
 // will never change.
 func TestObjectWaitCrossManager(t *testing.T) {
-	b := newObjectBackendWith(t, crossManagerTimings)
+	b := newObjectBackendWith(t, crossManagerTimings())
 
 	m1, version, release := takeOver(t, b, "xwait", "cross-1")
 	defer release()
@@ -102,7 +103,7 @@ func TestObjectWaitCrossManager(t *testing.T) {
 // TestObjectWaitByIDCrossManager covers id resolution once the resource lock is gone: the
 // completed run must be found through its resource entry and report its outcome.
 func TestObjectWaitByIDCrossManager(t *testing.T) {
-	b := newObjectBackendWith(t, crossManagerTimings)
+	b := newObjectBackendWith(t, crossManagerTimings())
 
 	m1, _, release := takeOver(t, b, "xwaitid", "cross-2")
 	defer release()
