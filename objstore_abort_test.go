@@ -825,7 +825,7 @@ func TestAbortedStartOverRPC(t *testing.T) {
 
 	var logs strings.Builder
 	ran := false
-	runAfter(m, run.StartVersion).Run(context.Background(), slog.New(slog.NewTextHandler(&logs, nil)), make(chan struct{}), func() { ran = true })
+	runAfter(m, run.StartVersion, m.done).Run(context.Background(), slog.New(slog.NewTextHandler(&logs, nil)), make(chan struct{}), func() { ran = true })
 	if !ran || strings.Contains(logs.String(), "level=ERROR") {
 		t.Errorf("a run set to follow the aborted one started: %t; it logged %s", ran, logs.String())
 	}
