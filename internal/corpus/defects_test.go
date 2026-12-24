@@ -48,16 +48,21 @@ var defects = []defect{
 	},
 	{
 		id: "R2", from: "#57", what: "a START that stalled commits after its lock was reaped, beside another run",
-		waits: "#124",
+		edits: []edit{{
+			file: "objstore_abort.go",
+			old:  `switch err := s.createAbort(ctx, hold.version, record); {`,
+			new:  `switch err := error(nil); {`,
+		}},
+		caught: []witness{{"TestStalledStartCannotCommit", "want ErrStartAborted"}},
 	},
 	{
 		id: "R3", from: "#57", what: "a START that cannot read the holder's manifest says it is running",
 		edits: []edit{{
 			file: "objstore_store.go",
 			old: `	case errors.Is(err, ErrFsmNotFound):
-		return &AlreadyRunningError{Version: held.version}`,
+		return &AlreadyRunningError{Version: hold.version}`,
 			new: `	case err != nil && !unusableRecord(err):
-		return &AlreadyRunningError{Version: held.version}`,
+		return &AlreadyRunningError{Version: hold.version}`,
 		}},
 		caught: []witness{{"TestTakeLockPropagatesAnUnreadableManifest", "an unreadable manifest was reported as a live run"}},
 	},
@@ -84,24 +89,11 @@ var defects = []defect{
 	},
 	{
 		id: "R6", from: "#96", what: "a lock over another resource's run is acted on",
-		// Two guards, each enough to keep the run from the wrong FSM: both go.
-		edits: []edit{
-			{
-				file: "objstore_store.go",
-				old:  `want := s.lockKey(lockedRun(held.version, m)); want != lockKey {`,
-				new:  `want := s.lockKey(lockedRun(held.version, m)); want == "" {`,
-			},
-			{
-				file: "objstore_store.go",
-				old:  "\t\"slices\"\n",
-				new:  "\t\"slices\"\n\t\"strings\"\n",
-			},
-			{
-				file: "objstore_store.go",
-				old:  `return &lockEntry{key: lockKey, held: held, action: manifest.GetAction(),`,
-				new:  `return &lockEntry{key: lockKey, held: held, action: lockKey[strings.LastIndex(lockKey, "/")+1:],`,
-			},
-		},
+		edits: []edit{{
+			file: "objstore_store.go",
+			old:  `want := s.lockKey(lockedRun(hold.version, m)); want != hold.key {`,
+			new:  `want := s.lockKey(lockedRun(hold.version, m)); want == "" {`,
+		}},
 		caught: []witness{
 			{"TestContradictoryLockRunsNoOtherFSM", "ran the run, and"},
 			{"TestContradictoryLockRefusesStart", "want the contradiction"},
@@ -115,19 +107,15 @@ var defects = []defect{
 			old: `	case unusableRecord(err):
 		s.reportUnusableLock(ctx, lockKey, err)
 		return nil, nil
-	case err != nil:
-		return nil, err
-	}`,
-			new: `	case err != nil:
-		return nil, err
-	}`,
+	case errors.Is(err, errAbortUnfinished):`,
+			new: `	case errors.Is(err, errAbortUnfinished):`,
 		}},
 		caught: []witness{{"TestClaimScanPassesAnUnusableManifest", "want the good run alone"}},
 	},
 	{
 		id: "R8", from: "#96", what: "a run with a key too long for storage starts, and can never finish",
 		edits: []edit{{
-			file: "objstore_store.go",
+			file: "objstore_start.go",
 			old:  `s.checkKeysFit(run); err != nil {`,
 			new:  `s.checkKeysFit(Run{}); err != nil {`,
 		}},
@@ -151,7 +139,19 @@ var defects = []defect{
 	},
 	{
 		id: "R11", from: "#104", what: "a START that committed reports failure, because another node had taken the run by then",
-		waits: "#125",
+		edits: []edit{{
+			file: "objstore_start.go",
+			old: `	case err == nil:
+		s.startCommitted(ctx, a, manifest)`,
+			new: `	case err == nil && a.r != nil && ownerOf(manifest) != s.ownerUnder(a.r):
+		return cause
+	case err == nil:
+		s.startCommitted(ctx, a, manifest)`,
+		}},
+		caught: []witness{
+			{"TestCommittedStartStaysCommitted/not_sent_again/unowned=false/claimed", "the START committed and returned"},
+			{"TestCommittedStartStaysCommitted/not_sent_again/unowned=false/finished", "the START committed and returned"},
+		},
 	},
 	{
 		id: "R12", from: "#104", what: "Cancel and SendSignal are accepted after Shutdown",
@@ -303,11 +303,21 @@ var defects = []defect{
 			new: `	if err != nil {
 		return nil, s.recordError(ctx, version, err)`,
 		}},
-		caught: []witness{{"TestRPCWaitAfterHistoryExpires", "internal: history event not found"}},
+		caught: []witness{{"TestRPCWaitAfterHistoryExpires", "internal: failed to read the run's record"}},
 	},
 	{
 		id: "R23", from: "#124", what: "a stalled START writes again after its abort was collected, and nothing collects what it left",
-		waits: "#125",
+		edits: []edit{{
+			file: "objstore_start.go",
+			old: `aborted *startAborted) error {
+`,
+			new: `aborted *startAborted) error {
+	if aborted.record.GetAbortCause() == fsmv1.StartAbortCause_START_ABORT_CAUSE_READER {
+		return aborted
+	}
+`,
+		}},
+		caught: []witness{{"TestStartResumedAfterItsArchive", "the START left"}},
 	},
 	{
 		id: "R24", from: "#121", what: "a node registers again while its stopped runs return, and a peer takes them",
