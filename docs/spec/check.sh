@@ -360,15 +360,29 @@ capacity_config() {
     must "${13}" "${14}"; } >"$work/tlc.cfg"
 }
 
-# tlc name workers runs what the last config said, and leaves TLC's own words in the log of that name. Which of
-# several ways round a liveness property is broken goes by TLC's hash, which it picks at random. One worker is for
-# the runs whose steps are compared, and gets the same one every time.
+# tlc name workers runs what the last config said, and leaves TLC's own words in the log of that name and its exit
+# status in $ended. Which of several ways round a liveness property is broken goes by TLC's hash, which it picks at
+# random. One worker is for the runs whose steps are compared, and gets the same one every time.
 tlc() {
   local hash=()
   [[ $2 != 1 ]] || hash=(-fp 0)
   log=$logs/$1.log
+  ended=0
   (cd "$here" && java -XX:+UseParallelGC -cp "$jar" tlc2.TLC "${hash[@]}" -workers "$2" -metadir "$work/states" \
-    -config "$work/tlc.cfg" "$model.tla") >"$log" 2>&1 || true
+    -config "$work/tlc.cfg" "$model.tla") >"$log" 2>&1 || ended=$?
+}
+
+# ended_with statuses... reports whether TLC came to its own end, with one of them: 0 when it found nothing, 12 for
+# an invariant that is violated and 13 for an action property or one of liveness. One that was killed, or that ran
+# out of memory or disk, may have said as much by then as one that did not.
+ended_with() {
+  local status
+  for status in "$@"; do
+    [[ $ended != "$status" ]] || { grep -q '^Finished in ' "$log" && return; }
+  done
+  cat "$log"
+  echo "TLC ended with status $ended, want $*, and a last line that says when it finished"
+  return 1
 }
 
 figures() { grep -E 'distinct states found, 0 states left|^The depth|^Finished in' "$log" | sed 's/^/    /' || true; }
@@ -376,7 +390,8 @@ figures() { grep -E 'distinct states found, 0 states left|^The depth|^Finished i
 # check_holds name runs what the last config said, which has to hold.
 check_holds() {
   tlc "$1" auto
-  if ! grep -q '^Model checking completed. No error has been found.' "$log"; then
+  ended_with 0 || { echo "FAIL $1: TLC did not come to its end without an error"; return 1; }
+  if ! grep -q '^Model checking completed. No error has been found.' "$log" || ! grep -q ' 0 states left on queue\.$' "$log"; then
     cat "$log"
     echo "FAIL $1"
     return 1
@@ -402,6 +417,7 @@ expected() {
 # time.
 check_broken() {
   tlc "$1-$2" 1
+  ended_with 12 13 || { echo "FAIL $1: TLC did not come to its end with $2 broken"; return 1; }
   if ! grep -qE "^Error: ((Invariant|Action property) $2 is|Temporal properties were) violated" "$log"; then
     cat "$log"
     echo "FAIL $1: $2 was not found broken"
