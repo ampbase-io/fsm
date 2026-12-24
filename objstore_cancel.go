@@ -3,6 +3,7 @@ package fsm
 import (
 	"context"
 	"errors"
+	"strings"
 
 	fsmv1 "github.com/ampbase-io/fsm/gen/fsm/v1"
 
@@ -56,24 +57,34 @@ func (s *objectStore) requestCancel(ctx context.Context, version ulid.ULID, caus
 }
 
 // pendingCancellations returns the cancel sentinels covering runs this node owns — keyed by
-// acquisition, valued by cause. Each locally owned run's canonical key is probed directly, so
-// unrelated or malformed objects under the global cancel/ prefix cost this node nothing. Sentinels
-// for runs another node owns are that node's concern; a sentinel for a terminal run is inert here
-// (its run is unowned) and waits for retention to prune it.
+// acquisition, valued by cause — as ONE keys-only listing of the cancel/ prefix intersected with the
+// owned set. The sentinel body (the cause) is fetched only on a match, so the check costs one
+// list plus a GET per owned cancel, never a GET per run. Sentinels for runs another node owns
+// are that node's concern; a sentinel for a terminal run is inert here (its run is unowned) and
+// waits for retention to prune the cancel/ prefix.
 func (s *objectStore) pendingCancellations(ctx context.Context) (map[fenceable]error, error) {
 	owned := s.snapshotOwned()
 	if len(owned) == 0 {
 		return nil, nil
 	}
+	keys, err := s.listKeys(ctx, s.cancelPrefix())
+	if err != nil {
+		return nil, err
+	}
 
 	cancels := map[fenceable]error{}
-	for version, token := range owned {
-		key := s.cancelKey(version)
-		body, _, err := s.getObject(ctx, key)
-		switch {
-		case errors.Is(err, ErrFsmNotFound):
+	for _, key := range keys {
+		version, err := canonicalVersion(strings.TrimPrefix(key, s.cancelPrefix()))
+		if err != nil {
+			s.reportMalformedKey(ctx, key, err)
 			continue
-		case err != nil:
+		}
+		token, ok := owned[version]
+		if !ok {
+			continue
+		}
+		body, _, err := s.getObject(ctx, key)
+		if err != nil {
 			s.logger.ErrorContext(ctx, "failed to read cancel sentinel", "error", err, "key", key)
 			continue
 		}

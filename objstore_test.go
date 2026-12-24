@@ -19,10 +19,16 @@ import (
 func newTestObjectStore(t *testing.T) (*objectStore, *fake.S3) {
 	t.Helper()
 
+	return newTestObjectStoreWithLimit(t, 0)
+}
+
+func newTestObjectStoreWithLimit(t *testing.T, limit int64) (*objectStore, *fake.S3) {
+	t.Helper()
 	s3 := fake.NewS3(t)
 	store, err := newObjectStore(context.Background(), slog.Default(), testInstruments(t), &ObjectStorageConfig{
-		Bucket: s3.Bucket(),
-		Client: s3.Client(),
+		Bucket:         s3.Bucket(),
+		Client:         s3.Client(),
+		MaxObjectBytes: limit,
 	}, "node-test", nil, nil)
 	if err != nil {
 		t.Fatalf("failed to create object store: %v", err)
@@ -191,37 +197,56 @@ func TestReadObjectBodyIsBounded(t *testing.T) {
 	}
 }
 
-func TestListKeysRefusesPartialResultAtLimit(t *testing.T) {
-	store, storage := newTestObjectStore(t)
+func TestObjectLimitAppendOutcomes(t *testing.T) {
+	const limit = 1024
+	store, storage := newTestObjectStoreWithLimit(t, limit)
 	ctx := context.Background()
-	const prefix = "fsm/list-limit/"
-	for _, key := range []string{"a", "b", "c"} {
-		if err := store.putIfAbsent(ctx, prefix+key, nil); err != nil {
-			t.Fatalf("planting %s: %v", key, err)
+	version := testULID(t, 1)
+	event := &fsmv1.StateEvent{State: strings.Repeat("x", limit+1)}
+	err := store.appendEvent(ctx, "app", "deploy", version, testULID(t, 2), event)
+	if !errors.Is(err, errObjectWriteTooLarge) || classifyAppend(err) != appendRefused {
+		t.Fatalf("oversized event must be refused, got %v", err)
+	}
+	if key, err := store.firstKey(ctx, store.eventPrefix("app", "deploy", version)); err != nil || key != "" {
+		t.Fatalf("refused event left key %q, error %v", key, err)
+	}
+
+	// Another worker can have a higher limit. A local read failure must neither
+	// condemn the manifest nor authorize replacing the event.
+	seed(t, storage, store.manifestKey(version), make([]byte, limit+1))
+	_, _, err = store.getManifest(ctx, version)
+	if !errors.Is(err, errObjectTooLarge) || unusableRecord(err) || classifyAppend(err) != appendUnanswered {
+		t.Fatalf("oversized manifest should remain a read error, got %v", err)
+	}
+}
+
+func TestLongEventPrefix(t *testing.T) {
+	store, storage := newTestObjectStore(t)
+	storage.PageSize = 50 // Exercise more than 16 pages as well as more than 1,000 keys.
+	ctx := context.Background()
+	version := testULID(t, 1)
+	const count = 1001
+	for i := range count {
+		event := &fsmv1.StateEvent{State: fmt.Sprint(i)}
+		if err := store.appendEvent(ctx, "app", "deploy", version, testULID(t, uint64(i+2)), event); err != nil {
+			t.Fatal(err)
 		}
 	}
-
-	store.cfg.MaxListKeys = 2
-	if keys, err := store.listKeys(ctx, prefix); !errors.Is(err, errListingTooLarge) || keys != nil {
-		t.Fatalf("limited listing = %v, %v; want no partial result and errListingTooLarge", keys, err)
+	events, err := store.listRunEvents(ctx, "app", "deploy", version)
+	if err != nil || len(events) != count {
+		t.Fatalf("listed %d events, want %d, error %v", len(events), count, err)
 	}
-
-	store.cfg.MaxListKeys = 3
-	keys, err := store.listKeys(ctx, prefix)
-	if err != nil || len(keys) != 3 {
-		t.Fatalf("listing at the configured limit = %v, %v; want all three keys", keys, err)
+	for i, event := range events {
+		if event.GetState() != fmt.Sprint(i) {
+			t.Fatalf("event %d out of order, got %q", i, event.GetState())
+		}
 	}
-
-	storage.PageSize = 1
-	store.cfg.MaxListPages = 2
-	if keys, err := store.listKeys(ctx, prefix); !errors.Is(err, errListingTooLarge) || keys != nil {
-		t.Fatalf("page-limited listing = %v, %v; want no partial result and errListingTooLarge", keys, err)
+	prefix := store.eventPrefix("app", "deploy", version)
+	if err := store.deletePrefix(ctx, prefix); err != nil {
+		t.Fatal(err)
 	}
-
-	store.cfg.MaxListPages = 3
-	keys, err = store.listKeys(ctx, prefix)
-	if err != nil || len(keys) != 3 {
-		t.Fatalf("listing at the configured page limit = %v, %v; want all three keys", keys, err)
+	if key, err := store.firstKey(ctx, prefix); err != nil || key != "" {
+		t.Fatalf("after deletion got key %q, error %v", key, err)
 	}
 }
 

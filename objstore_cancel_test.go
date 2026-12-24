@@ -13,7 +13,7 @@ import (
 )
 
 // plantSentinel writes a cancel sentinel directly, bypassing requestCancel's manifest guard, so
-// pendingCancellations can be exercised against owned and unowned run keys.
+// pendingCancellations can be exercised against arbitrary (owned, unowned, malformed) keys.
 func plantSentinel(t *testing.T, s *objectStore, version ulid.ULID, cause string) {
 	t.Helper()
 	if err := s.putIfAbsent(context.Background(), s.cancelKey(version), []byte(cause)); err != nil {
@@ -133,7 +133,7 @@ func TestPendingCancellationsSkipsMalformedKey(t *testing.T) {
 
 	run := startRun(t, s, "pc-mal")
 	plantSentinel(t, s, run.StartVersion, "good")
-	// A stray non-ULID key under the cancel prefix must be ignored, not fail the owned-key sweep.
+	// A stray non-ULID key under the cancel prefix must be skipped, not fail the whole sweep.
 	if err := s.putIfAbsent(ctx, s.cancelPrefix()+"not-a-ulid", []byte("garbage")); err != nil {
 		t.Fatalf("failed to plant malformed key: %v", err)
 	}
@@ -176,7 +176,8 @@ func TestCancelOwnedRunDrivesTerminal(t *testing.T) {
 }
 
 // TestCancelOwnedRunDeletesSentinel verifies a run driven terminal by its sentinel takes the
-// sentinel with it, so later heartbeat probes do not keep finding it until the archive reap.
+// sentinel with it, so the cancel/ prefix the heartbeat sweeps list does not carry it until the
+// archive reap.
 func TestCancelOwnedRunDeletesSentinel(t *testing.T) {
 	h := newLeaseHarness(t)
 	s := h.store("node-a", 10*time.Second)

@@ -295,12 +295,10 @@ A consumer that already operates an S3 client — with its own credentials, retr
 middleware — passes it as `ObjectStorageConfig.Client` and the library uses it as is; `Endpoint`
 and `Region` are then the client's. The client must address the bucket path-style.
 
-Object reads and prefix listings have fail-closed resource limits. `MaxObjectBytes` defaults to
-16 MiB per record, while `MaxListKeys` and `MaxListPages` default to 1,000 keys and 16 pages per
-logical listing. Raise these limits explicitly when a workflow legitimately stores larger records
-or wider prefixes; an over-limit read or listing returns an error instead of a partial result.
-Periodic resource-lock scans and individual archive-record passes also stop after `ScanTimeout`,
-which defaults to five seconds.
+Object storage limits each read and write to 16 MiB by default. Set `MaxObjectBytes` consistently
+across workers sharing a prefix, allowing for existing records and growth of run manifests.
+An oversized write is refused before upload. A worker unable to read a record under its local
+limit returns a read error. Raise the limit to process larger records.
 
 Use a bucket without versioning, which on Tigris means one created without snapshots or Object Lock:
 a versioned bucket keeps the old bytes at every overwrite and delete, so its storage never shrinks.

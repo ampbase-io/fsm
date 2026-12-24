@@ -47,16 +47,6 @@ type ObjectStorageConfig struct {
 	// storage can omit or misstate it. Default 16 MiB.
 	MaxObjectBytes int64
 
-	// MaxListKeys and MaxListPages bound one logical prefix listing. A listing that still has more
-	// after either limit fails instead of returning a partial answer. Raise both for prefixes that
-	// legitimately contain more records or whose storage returns unusually small pages.
-	MaxListKeys  int // Default 1000
-	MaxListPages int // Default 16
-
-	// ScanTimeout bounds one periodic resource-lock scan or one archive-record pass, including its
-	// listing and record reads. It does not shorten caller-driven discovery queries. Default 5s.
-	ScanTimeout time.Duration
-
 	// LeaseTimeout is how long a node's registration stands without a renewal, after which a peer
 	// may take its runs. The node stops them itself a tenth earlier. HeartbeatPeriod is how often it
 	// renews: at most a third of LeaseTimeout, so that one renewal may fail. From nine tenths up, no
@@ -117,11 +107,7 @@ func (c *ObjectStorageConfig) prefix() string {
 	return "fsm/"
 }
 
-const (
-	defaultMaxObjectBytes int64 = 16 << 20
-	defaultMaxListKeys          = 1000
-	defaultMaxListPages         = 16
-)
+const defaultMaxObjectBytes int64 = 16 << 20
 
 func (c *ObjectStorageConfig) maxObjectBytes() int64 {
 	if c.MaxObjectBytes > 0 && c.MaxObjectBytes < math.MaxInt64 {
@@ -130,34 +116,12 @@ func (c *ObjectStorageConfig) maxObjectBytes() int64 {
 	return defaultMaxObjectBytes
 }
 
-func (c *ObjectStorageConfig) maxListKeys() int {
-	if c.MaxListKeys > 0 {
-		return c.MaxListKeys
-	}
-	return defaultMaxListKeys
-}
-
-func (c *ObjectStorageConfig) maxListPages() int {
-	if c.MaxListPages > 0 {
-		return c.MaxListPages
-	}
-	return defaultMaxListPages
-}
-
-func (c *ObjectStorageConfig) scanTimeout() time.Duration {
-	return orDefault(c.ScanTimeout, 5*time.Second)
-}
-
 func (c *ObjectStorageConfig) validateResourceLimits() error {
 	switch {
 	case c.MaxObjectBytes < 0:
 		return errors.New("object storage MaxObjectBytes cannot be negative")
 	case c.MaxObjectBytes == math.MaxInt64:
 		return errors.New("object storage MaxObjectBytes must leave room for an overflow byte")
-	case c.MaxListKeys < 0:
-		return errors.New("object storage MaxListKeys cannot be negative")
-	case c.MaxListPages < 0:
-		return errors.New("object storage MaxListPages cannot be negative")
 	default:
 		return nil
 	}
@@ -560,7 +524,7 @@ func (s *objectStore) waitBackoff(ctx context.Context) backoff.BackOff {
 // the object's new ETag, or the raw PutObject error; callers map a 412 to their own sentinel.
 func (s *objectStore) putConditional(ctx context.Context, key string, body []byte, set func(*s3.PutObjectInput)) (string, error) {
 	if int64(len(body)) > s.cfg.maxObjectBytes() {
-		return "", fmt.Errorf("put object %s: %w: body is %d bytes, limit is %d", key, errObjectTooLarge, len(body), s.cfg.maxObjectBytes())
+		return "", fmt.Errorf("%w: body is %d bytes, limit is %d", errObjectWriteTooLarge, len(body), s.cfg.maxObjectBytes())
 	}
 	var etag string
 	op := func() error {
@@ -690,9 +654,11 @@ func (s *objectStore) deletePrefix(ctx context.Context, prefix string) error {
 	return nil
 }
 
+// A refused write is definitive. A read over this worker's limit says nothing about
+// whether an append committed, or whether the stored record is usable by another worker.
 var (
-	errObjectTooLarge  = errors.New("object exceeds configured size limit")
-	errListingTooLarge = errors.New("object listing exceeds configured limit")
+	errObjectTooLarge      = errors.New("object exceeds configured read limit")
+	errObjectWriteTooLarge = errors.New("object exceeds configured write limit")
 )
 
 // getObject reads an object and returns its body and ETag. The error is ErrFsmNotFound only when
@@ -775,24 +741,13 @@ func (s *objectStore) firstKey(ctx context.Context, prefix string) (string, erro
 // no more. Every page has to be usable (usablePage), and one that says there are more must not send
 // the listing back to where that page started. The SDK's paginator checks neither: it ends the
 // listing without an error at a page that does not say where the rest is, which passes a partial
-// listing off as a whole one, and asks for a repeated page for ever. One logical listing is also
-// bounded by the configured key and page budgets; exhausting either is an error, never a partial
-// successful answer.
+// listing off as a whole one, and asks for a repeated page for ever.
 func (s *objectStore) listPages(ctx context.Context, prefix, after string, pageSize *int32, visit func([]s3types.Object) bool) error {
-	in := &s3.ListObjectsV2Input{Bucket: &s.cfg.Bucket, Prefix: &prefix}
+	in := &s3.ListObjectsV2Input{Bucket: &s.cfg.Bucket, Prefix: &prefix, MaxKeys: pageSize}
 	if after != "" {
 		in.StartAfter = &after
 	}
-	keyLimit, pageLimit := s.cfg.maxListKeys(), s.cfg.maxListPages()
-	listed := 0
-	for pages := 1; ; pages++ {
-		remaining := keyLimit - listed
-		maxKeys := int32(min(remaining, maxPageKeys))
-		if pageSize != nil {
-			maxKeys = min(maxKeys, *pageSize)
-		}
-		in.MaxKeys = &maxKeys
-
+	for {
 		start := time.Now()
 		page, err := s.client.ListObjectsV2(ctx, in, leaderRouted)
 		s.instruments.observeStorage(ctx, "list", start, err)
@@ -802,10 +757,6 @@ func (s *objectStore) listPages(ctx context.Context, prefix, after string, pageS
 		if err := s.usablePage(page, prefix); err != nil {
 			return fmt.Errorf("list objects with prefix %s: unusable answer: %w", prefix, err)
 		}
-		if len(page.Contents) > remaining {
-			return fmt.Errorf("list objects with prefix %s: %w: response exceeds the %d-key limit", prefix, errListingTooLarge, keyLimit)
-		}
-		listed += len(page.Contents)
 		if !visit(page.Contents) || !aws.ToBool(page.IsTruncated) {
 			return nil
 		}
@@ -813,12 +764,6 @@ func (s *objectStore) listPages(ctx context.Context, prefix, after string, pageS
 		next := aws.ToString(page.NextContinuationToken)
 		if next == aws.ToString(in.ContinuationToken) {
 			return fmt.Errorf("list objects with prefix %s: unusable answer: it says there are more where it started", prefix)
-		}
-		if listed >= keyLimit {
-			return fmt.Errorf("list objects with prefix %s: %w: more than %d keys", prefix, errListingTooLarge, keyLimit)
-		}
-		if pages >= pageLimit {
-			return fmt.Errorf("list objects with prefix %s: %w: more than %d pages", prefix, errListingTooLarge, pageLimit)
 		}
 		in.ContinuationToken = &next
 	}

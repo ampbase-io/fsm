@@ -105,6 +105,7 @@ func eventRefused(err error) bool {
 	for _, refusal := range []error{
 		proto.Error, // it does not marshal
 		errInvalidEventType,
+		errObjectWriteTooLarge,
 		bbolt.ErrKeyRequired,
 		bbolt.ErrKeyTooLarge,
 		bbolt.ErrValueTooLarge,
