@@ -1635,7 +1635,7 @@ decision is written down, or built.
 
 | | Decision | Recorded in |
 |---|---|---|
-| Numbering generations | "Assign generations in merge order, never reusing a generation previously assigned to a different storage layout, including unmerged branches." | *The storage format record*; `CLAUDE.md`, changed with this revision |
+| Numbering generations | "Assign generations in merge order, never reusing a generation previously assigned to a different storage layout, including unmerged branches." | *The storage format record*; `CLAUDE.md`, with #124, in review |
 | Schema of the abort record | `RunState` 5 and manifest field 35. It carries `generation` and the completion stamp | Built in #124, in review |
 | The compact record | Keeps `generation`, `queue` and `exclusive` | Built in #111, merged |
 | `completed_at` | Reserved, in row 9 | Built in #111, merged |
