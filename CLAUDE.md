@@ -321,7 +321,10 @@ backend's distributed-execution design is the active work.
   payload, run-addressed subjects, no-op default.
 - `manager.go` / `fsm.go` / `builder.go` / `runner.go` / `interceptor.go` — the `Manager` API,
   run lifecycle, the fluent FSM builder, runners (queue/delay/run-after; each returns only once the run's
-  goroutine has, which is what `Shutdown` waits for, and gives up on a run that has yet to begin when `m.done` closes), and transition
+  goroutine has, which is what `Shutdown` waits for, and gives up on a run that has yet to begin when `m.done` closes;
+  `Shutdown` closes that first, then stops every registered run, holding no lock, and closes `m.runsStopped`, which is
+  what ends the lease-loss watcher (`stopUnleased`): never end it on `m.done`. What ends a run runs no caller's code: a
+  context derived from one that a caller returned starts behind `context.WithoutCancel`), and transition
   interceptors (retry, cancel, finish). `Start`/`To` only record declarations; `End` builds every
   chain in one place (`build`): canceller, retry, the repeat gate, `InterceptAll`'s interceptors,
   the transition's own. A run's outcome is persisted as the `error` /
@@ -537,6 +540,12 @@ backend's distributed-execution design is the active work.
   exported in `fsmtest`; keep the two in step.
 - Object-backend managers take the fake's client (`Client: s3.Client()`, static credentials), so
   nothing calls `t.Setenv` except the one test of the `Endpoint`-built client.
+- **The regression corpus** (`internal/corpus`) holds this repository's past defects, each as the
+  smallest edit that puts it back and the tests that must then fail:
+  `go test ./internal/corpus -reintroduce`. A plain `go test ./...` checks only that every edit still
+  applies, and the runner itself. A change that moves an edit's text updates the row, and never deletes it.
+  A witness is named down to the subtest, runs alone, and says what only the defect makes it say; a new row
+  has one for each way the defect shows and each backend, and a line in the `roster`.
 - **Prove a test catches its bug**: temporarily revert the fix with the editor and confirm the
   test fails — never `git checkout <file>`, which discards all uncommitted work in that file.
 
