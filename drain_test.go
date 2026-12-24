@@ -184,6 +184,7 @@ func testNoOverrunIsReported(t *testing.T, b *backend) {
 					h.t.Errorf("cancel: %v", err)
 				}
 			}},
+		"a queue this process has not configured": {untilStopped, noFinalizer, []StartOptionsFn{WithQueue("unknown")}, nil},
 		"no queue":        {ignoresStop, noFinalizer, nil, shutdown},
 		"skips its queue": {ignoresStop, noFinalizer, []StartOptionsFn{WithQueue("jobs"), WithDelayedStart(time.Now())}, shutdown},
 	} {
@@ -191,6 +192,12 @@ func testNoOverrunIsReported(t *testing.T, b *backend) {
 			b := newBoltBackend(t)
 			if object {
 				b = newObjectBackend(t)
+			}
+			if tc.act == nil {
+				if object {
+					t.Skip("only BoltDB runs it, without a slot")
+				}
+				tc.body, tc.act = ignoresStop, shutdown
 			}
 			h := newDrainHarness(t, b)
 			version := h.begin(tc.body, tc.finalizer, tc.opts...)
