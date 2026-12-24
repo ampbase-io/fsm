@@ -1,7 +1,6 @@
 package fake
 
 import (
-	"encoding/xml"
 	"net/http"
 	"strings"
 	"sync"
@@ -176,14 +175,4 @@ func (f *S3) deniesDelete(who, key string) bool {
 		}
 	}
 	return false
-}
-
-func accessDenied(w http.ResponseWriter) {
-	w.Header().Set("Content-Type", "application/xml")
-	w.WriteHeader(http.StatusForbidden)
-	xml.NewEncoder(w).Encode(struct {
-		XMLName xml.Name `xml:"Error"`
-		Code    string   `xml:"Code"`
-		Message string   `xml:"Message"`
-	}{Code: "AccessDenied", Message: "Access Denied"})
 }

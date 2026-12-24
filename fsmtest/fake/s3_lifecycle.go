@@ -33,13 +33,8 @@ func (f *S3) SetLifecycle(rules ...LifecycleRule) {
 
 // readLifecycle answers GetBucketLifecycleConfiguration. Callers hold f.mu.
 func (f *S3) readLifecycle(w http.ResponseWriter) {
-	w.Header().Set("Content-Type", "application/xml")
 	if len(f.lifecycle) == 0 {
-		w.WriteHeader(http.StatusNotFound)
-		xml.NewEncoder(w).Encode(struct {
-			XMLName xml.Name `xml:"Error"`
-			Code    string   `xml:"Code"`
-		}{Code: "NoSuchLifecycleConfiguration"})
+		refuse(w, http.StatusNotFound, "NoSuchLifecycleConfiguration")
 		return
 	}
 
@@ -75,5 +70,6 @@ func (f *S3) readLifecycle(w http.ResponseWriter) {
 		}
 		result.Rules = append(result.Rules, r)
 	}
+	w.Header().Set("Content-Type", "application/xml")
 	xml.NewEncoder(w).Encode(result)
 }
