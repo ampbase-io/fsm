@@ -94,8 +94,8 @@ type Store interface {
 	// recorded reports whether an attempt to append the event is in the run's record, whatever that
 	// attempt was answered.
 	recorded(ctx context.Context, run Run, event *fsmv1.StateEvent) (bool, error)
-	// requestCancel records a cancel durably, the first one of a run standing, and returns the one to end
-	// the run's context with: on BoltDB the one that stands, on the object backend the caller's. On a backend with several nodes it broadcasts it. BoltDB settles a run that never started instead. It never drives a
+	// requestCancel records a cancel durably, the first one of a run standing, and returns the one that
+	// stands. On a backend with several nodes it broadcasts it. BoltDB settles a run that never started instead. It never drives a
 	// started run. Reports ErrFsmNotFound for a terminal or unknown run.
 	requestCancel(ctx context.Context, version ulid.ULID, cause error) (*CancelError, error)
 	// recordedCancel returns the cancel recorded for the run, nil if there is none that an earlier
