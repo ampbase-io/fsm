@@ -25,15 +25,20 @@ message QueueFile {
 message QueueJob {
   bytes run_version = 1;
 
-  // owner_node is the node that admitted the run, for an operator reading the roster. Nothing goes
-  // by it: the slot is admission's. It is a node identity, never a network address.
+  // owner_node and owner_epoch are the registration the run was admitted under, as a manifest names
+  // one. While it stands only its own process takes the entry off. Once it is dead others may: at
+  // once if the node has registered at a later epoch, and drain past the expiry of its record if that
+  // was fenced. owner_node is a node identity, never a network address.
   string owner_node = 2;
+  int64 owner_epoch = 5;
 
-  // heartbeat is Unix milliseconds, refreshed by the owner's lease heartbeat. A job whose
-  // heartbeat is older than the lease timeout is stale and its slot is reclaimed.
-  int64 heartbeat = 3;
+  // drain is how long, in milliseconds, the owner's stopped runs may take to return.
+  int64 drain = 6;
 
-  // admission names one admission, a textual ULID minted for it. Only the acquisition that recorded
-  // it renews or removes the entry.
+  // admission names one admission, a textual ULID minted for it. The owner removes the entry by it.
   bytes admission = 4;
+
+  // Of generation 1016 and before: the entry's own heartbeat.
+  reserved 3;
+  reserved "heartbeat";
 }
