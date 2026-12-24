@@ -17,6 +17,7 @@ import (
 
 	"connectrpc.com/connect"
 	"github.com/oklog/ulid/v2"
+	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -58,11 +59,10 @@ func abortRecordOf(run Run) *fsmv1.RunManifest {
 	}
 }
 
-// becomeAborted makes a run's manifest the abort record of its version, with nothing of the run left.
-func becomeAborted(m *fsmv1.RunManifest) {
-	run := lockedRun(ulid.MustParse(string(m.GetRunVersion())), m)
-	proto.Reset(m)
-	proto.Merge(m, abortRecordOf(run))
+// becomeAborted puts the abort record of a run's version where its manifest was.
+func (h *nodeHarness) becomeAborted(run Run) {
+	h.t.Helper()
+	h.replace(h.peer.manifestKey(run.StartVersion), objectOf(h.t, abortRecordOf(run)))
 }
 
 func (h *nodeHarness) storeRecord(run Run, record *fsmv1.RunManifest) {
@@ -117,12 +117,11 @@ func TestClaimTakesOnlyRunnableStates(t *testing.T) {
 				run := h.unowned("subject")
 				h.unowned("bystander")
 				set := func() {
-					setManifest(t, h.peer, run.StartVersion, func(m *fsmv1.RunManifest) {
-						m.Status = state
-						if state == fsmv1.RunState_RUN_STATE_ABORTED {
-							becomeAborted(m)
-						}
-					})
+					if state == fsmv1.RunState_RUN_STATE_ABORTED {
+						h.becomeAborted(run)
+						return
+					}
+					setManifest(t, h.peer, run.StartVersion, func(m *fsmv1.RunManifest) { m.Status = state })
 				}
 				if met == "scan" {
 					set()
@@ -669,9 +668,11 @@ func TestSurplusMarkerOfAnAbort(t *testing.T) {
 // transition's work again each time.
 func TestOwnerStopsAtAnAbortRecord(t *testing.T) {
 	t.Parallel()
-	for name, become := range map[string]func(*fsmv1.RunManifest){
-		"aborted":       becomeAborted,
-		"unknown state": func(m *fsmv1.RunManifest) { m.Status = 99 },
+	for name, become := range map[string]func(*nodeHarness, Run){
+		"aborted": (*nodeHarness).becomeAborted,
+		"unknown state": func(h *nodeHarness, run Run) {
+			setManifest(h.t, h.peer, run.StartVersion, func(m *fsmv1.RunManifest) { m.Status = 99 })
+		},
 	} {
 		for op, do := range map[string]func(*objectStore, Run) error{
 			"complete": appendComplete,
@@ -682,7 +683,7 @@ func TestOwnerStopsAtAnAbortRecord(t *testing.T) {
 				t.Parallel()
 				h := newNodeHarness(t)
 				run := startRun(t, h.self, "owned")
-				setManifest(t, h.peer, run.StartVersion, become)
+				become(h, run)
 				before := objectAt(t, h.s3, h.peer.manifestKey(run.StartVersion))
 				if err := do(h.self, run); !errors.Is(err, ErrLeaseLost) {
 					t.Errorf("%s = %v, want ErrLeaseLost", op, err)
@@ -695,6 +696,42 @@ func TestOwnerStopsAtAnAbortRecord(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// TestAbortRecordHoldsNothingElse sets each field of a manifest, by descriptor, on an abort record: any
+// that an abort is not written with is a run's, and a record with one is neither. A field added later is
+// refused until an abort is written with it.
+func TestAbortRecordHoldsNothingElse(t *testing.T) {
+	t.Parallel()
+	run := oldRun(t, "aborted")
+	run.Parent = ulid.Make()
+	record := func() *fsmv1.RunManifest { return abortRecordOf(run) }
+	if err := checkStatus(record()); !errors.Is(err, ErrStartAborted) {
+		t.Fatalf("an abort record = %v", err)
+	}
+
+	written := 0
+	fields := record().ProtoReflect().Descriptor().Fields()
+	for i := range fields.Len() {
+		field, m := fields.Get(i), record()
+		if m.ProtoReflect().Has(field) {
+			written++
+			continue
+		}
+		changeField(m.ProtoReflect(), field)
+		if err := checkStatus(m); !errors.Is(err, errManifestUnusable) {
+			t.Errorf("with %s it is %v, want errManifestUnusable", field.Name(), err)
+		}
+	}
+	if written != 10 {
+		t.Errorf("an abort record has %d fields, want the 10 its schema names", written)
+	}
+
+	m := record()
+	m.ProtoReflect().SetUnknown(protowire.AppendVarint(protowire.AppendTag(nil, 1000, protowire.VarintType), 1))
+	if err := checkStatus(m); !errors.Is(err, errManifestUnusable) {
+		t.Errorf("with a field this version does not know it is %v, want errManifestUnusable", err)
 	}
 }
 

@@ -66,12 +66,23 @@ func checkAbort(m *fsmv1.RunManifest) error {
 		return fmt.Errorf("%w: %w", errManifestUnusable, badParent)
 	case cause != fsmv1.StartAbortCause_START_ABORT_CAUSE_STARTER && cause != fsmv1.StartAbortCause_START_ABORT_CAUSE_READER:
 		return fmt.Errorf("%w: %s is aborted by cause %s", errManifestUnusable, m.GetRunVersion(), cause)
-	case len(m.GetStartEventKey()) != 0 || ownerOf(m) != (owner{}) || m.GetLeaseEpoch() != 0:
-		return fmt.Errorf("%w: %s is aborted and has what only a run has", errManifestUnusable, m.GetRunVersion())
+	case !onlyAbort(m):
+		return fmt.Errorf("%w: %s is aborted and has what no abort record has", errManifestUnusable, m.GetRunVersion())
 	case m.GetCompletionStamp() <= 0:
 		return fmt.Errorf("%w: %s is aborted and names no marker", errManifestUnusable, m.GetRunVersion())
 	}
 	return &startAborted{record: m}
+}
+
+// onlyAbort reports whether m has nothing but the fields an abort is written with. Any other, one this version
+// does not know included, was a run's: which of the two the version is, storage does not say.
+func onlyAbort(m *fsmv1.RunManifest) bool {
+	rest := proto.Clone(m).(*fsmv1.RunManifest)
+	rest.Status, rest.AbortCause, rest.Error = 0, 0, ""
+	rest.ResourceType, rest.ResourceId, rest.Action = "", "", ""
+	rest.RunVersion, rest.Parent = nil, nil
+	rest.Generation, rest.CompletionStamp = 0, 0
+	return proto.Equal(rest, &fsmv1.RunManifest{})
 }
 
 // startOverdue reports whether the START of a version is old enough to be given up. It says when to
