@@ -3,10 +3,24 @@
 | | |
 |---|---|
 | **For** | The owner's request for verification that runs on every pull request and continuously against `main`, with a model of the protocol outside the code |
-| **Status** | Design only. The architecture and the correction of the fake are approved; this revision answers the review of the guarantees |
+| **Status** | Design. Parts 1, 2 and 7 of the build plan are built, in pull requests of their own; the rest is not started. See *Where it stands* |
 | **Designed against** | `claude/row-7-claim-scan-order-stacked` at `2d881f2`, the newest protocol code (storage generation 1016). The measurements were made at `9af3a75`, generation 1012 |
 | **Measured** | 2026-12-22, on a 4-core Linux container with go1.27.5, with throwaway code that is not in this pull request |
 | **Not run** | RustFS and MinIO. The session's permission checks refused to fetch them; see *Not checked* |
+
+## Where it stands, 24 December 2026
+
+| Part of the plan | State |
+|---|---|
+| 1. The fake answers as Tigris does | Built, in #129. Not merged. #118, the measured answers it is held to, is on `main` |
+| 2. The regression corpus | Built, in #130. Not merged. **Its rows are kept there and not here**: it has 44, with 18 defects found in #111, #116, #121 and #143 after the table below was written |
+| 7, 12. The model | Built, in #132, #140, #142, #144 and #145, with more than was planned: queues, resume, the queue options and an accepted cancel. Not merged; the stack is based on #126 |
+| 3 to 6, 8 to 11, 13 to 15. The checker, the simulation, the nightly and weekly runs, clock skew | **Not started.** What this note says of them is a proposal |
+
+- `main` is at storage generation 1015. #124 to #126, which the rules for START and abort below rest on, are not on it.
+- #121 is on `main`, so a node stops its runs before its registration expires (R24).
+- #116 replaced `errKeyAbsent`: `getObject` itself takes only `NoSuchKey` for a missing object.
+- #143 made a new rule that a checker or simulation has to have: nothing follows a transition until its end is recorded.
 
 ## Summary
 
@@ -18,7 +32,7 @@ that `DELETE` differs: by published reports it gives the fake's answer there, no
 The recommendation is:
 
 1. Hold the fake to **recorded Tigris answers** on every pull request, and ask Tigris again nightly.
-2. Measure it against real defects: the regression corpus, 26 bugs of this repository put back.
+2. Measure it against real defects: the regression corpus, bugs of this repository put back. 26 when this was written.
 3. Add RustFS as a second real server later, if it proves useful. It blocks nothing.
 4. Keep the fake for simulation, because only an in-process store works with virtual time.
 
@@ -55,7 +69,7 @@ Tigris bucket. The other answers agreed.
 | PUT `If-Match` with the first ETag, after the body went A, B, A | **200** | 412 | **Yes: the fake is stricter** |
 | DELETE `If-Match` with an old ETag, after a delete and a re-create with the same bytes | **204** | 412 | **Yes: the fake is stricter** |
 | DELETE `If-Match`, key missing | 404 `NoSuchKey` | 412 | The one caller takes both |
-| GET in a bucket that does not exist | 404 `NoSuchBucket` | 404 `NoSuchKey` | Yes: the archive pass rebuilds history only on `NoSuchKey` (`errKeyAbsent`), so no test on the fake can show that it tells the two apart |
+| GET in a bucket that does not exist | 404 `NoSuchBucket` | 404 `NoSuchKey` | Yes: the archive pass rebuilds history only on `NoSuchKey`, so no test on the fake can show that it tells the two apart |
 | PUT, 1,025-byte key | 200 | 400 | No. fsm refuses it itself |
 | PUT `If-Match: *`, key exists | 200 | 412 | No. fsm sends none |
 | HEAD | 200 or 404 | 501 | No. fsm sends none |
