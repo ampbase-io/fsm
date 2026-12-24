@@ -76,7 +76,8 @@ backend's distributed-execution design is the active work.
   once, through `beginRun` (fsm.go): the one place a run is refused before its first side effect,
   and the loop's only store *write*. It must stay between the `m.running` registration (so a cancel
   arriving in that window reaches the run's context instead of being lost) and the first
-  transition. A run that had an owner before (lease epoch above 1) is then asked for a recorded cancel
+  transition. It runs under the run's own context (`runCtx`), which a cancel does not end: a start cut off by one
+  hands the run back to be claimed again. A run that had an owner before (lease epoch above 1) is then asked for a recorded cancel
   (`applyRecordedCancel`), once per dispatch and only with a transition left: a read that fails is no
   answer. One with none left is past canceling, and the finisher never asks. That registration is `Manager.register`, which refuses a run whose earlier dispatch
   has not returned — one goroutine per run per process, on both backends — so the entry a goroutine
@@ -376,6 +377,12 @@ backend's distributed-execution design is the active work.
   bucket's region rather than a laptop (`objstore_bench_test.go`; skipped when the bucket is
   unset). The idle test holds its runs for a minute. A change to the object backend's request pattern reports before and
   after from it.
+- **What the provider answers** (listing fields, the status of a conditional write on a missing key,
+  `NoSuchKey`) is asked of a real bucket by `TestBucketAnswers` (`objstore_answers_test.go`, skipped
+  unless `FSM_ANSWERS_BUCKET` is set) and recorded in `docs/notes/bucket-answers.md`. Before relying on
+  an answer only the fake has given, add the question there. Of the 404s only `NoSuchKey` says an
+  object is not there (`isNoSuchKey`, objstore.go): any other, a missing bucket's included, is an error to
+  a read, a conditional write and a conditional delete alike.
 - **Proto:** regenerate with `go run github.com/bufbuild/buf/cmd/buf@v1.28.1 generate`.
 - **Storage prerequisite:** the backend assumes conditional writes are exclusive and reads
   linearizable **across every region a node runs in**. That is a property of the bucket's location

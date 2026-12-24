@@ -959,7 +959,9 @@ func run(ctx context.Context, request AnyRequest, m *Manager, r runner, ri *runI
 		defer cleanup()
 
 		m.loadSignals(ctx, runVersion, mb)
-		if err := m.beginRun(ctx, request); err != nil {
+		// Under runCtx: a cancel must not cut the write off, which would hand the run back to be claimed again
+		// instead of ending it here.
+		if err := m.beginRun(runCtx, request); err != nil {
 			stop(err)
 			return
 		}
