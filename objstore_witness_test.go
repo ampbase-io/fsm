@@ -102,8 +102,8 @@ func TestCancelHoldsTheManifestToTheLock(t *testing.T) {
 	}
 }
 
-// TestCancelOfARunWithNoLock: a START that stalled until its lock was reaped leaves a run no claim
-// finds, so a cancel has to be able to end it, whether or not another run has the resource by then.
+// TestCancelOfARunWithNoLock: a run whose lock was deleted by hand is found by no claim, so a cancel
+// has to be able to end it, whether or not another run has the resource by then.
 // What it is settled as is held to the START event and the parent's link instead.
 func TestCancelOfARunWithNoLock(t *testing.T) {
 	t.Parallel()

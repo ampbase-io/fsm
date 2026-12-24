@@ -111,7 +111,7 @@ func TestStaleOwnerFreesNoOtherLock(t *testing.T) {
 	run := startQueuedRun(t, s, "live-1", "jobs")
 	old := testULID(t, uint64(time.Now().Add(-time.Hour).UnixMilli()))
 	ctx := context.Background()
-	_, etag, err := s.lockOwner(ctx, s.lockKey(run))
+	hold, err := s.lockOwner(ctx, s.lockKey(run))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -119,7 +119,7 @@ func TestStaleOwnerFreesNoOtherLock(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := s.putIfMatch(ctx, s.lockKey(run), body, etag); err != nil {
+	if err := s.putIfMatch(ctx, s.lockKey(run), body, hold.etag); err != nil {
 		t.Fatal(err)
 	}
 
@@ -159,8 +159,8 @@ func TestContradictoryLockRefusesStart(t *testing.T) {
 			if n := countRequests(wire.since(sent)); n.puts != 1 || n.deletes != 0 {
 				t.Errorf("the refused START sent %q, want no write but its attempt at the lock", wire.since(sent))
 			}
-			if owner, _, err := s.lockOwner(context.Background(), lock); err != nil || owner != other.StartVersion {
-				t.Errorf("the lock names %v, %v; want it left as it was", owner, err)
+			if hold, err := s.lockOwner(context.Background(), lock); err != nil || hold.version != other.StartVersion {
+				t.Errorf("the lock names %v, %v; want it left as it was", hold.version, err)
 			}
 			if n := lockViolations(t, reader); n != 1 {
 				t.Errorf("%d violations counted, want 1", n)
@@ -180,8 +180,9 @@ func TestStartAdoptsNoOtherRun(t *testing.T) {
 
 	other := run
 	other.ID, other.token = "second-1", nil
-	if err := appendStarted(s, &other); !errors.Is(err, errLockMismatch) {
-		t.Errorf("START = %v, want errLockMismatch", err)
+	err := appendStarted(s, &other)
+	if _, unknown := errors.AsType[*StartUnknownError](err); !unknown {
+		t.Errorf("START = %v, want unknown: its create was sent", err)
 	}
 	if owns(s, run.StartVersion) {
 		t.Error("the START took the lease of another resource's run")

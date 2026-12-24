@@ -23,7 +23,7 @@ func (s *objectStore) signalPrefix(version ulid.ULID) string {
 // liveRun returns the run a command is addressed to, refusing a terminal or unknown run with
 // ErrFsmNotFound.
 func (s *objectStore) liveRun(ctx context.Context, version ulid.ULID) (Run, error) {
-	manifest, _, err := s.getManifest(ctx, version)
+	manifest, err := s.getRun(ctx, version)
 	if err != nil {
 		return Run{}, err
 	}

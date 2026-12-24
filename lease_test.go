@@ -65,8 +65,8 @@ func claimVersion(ctx context.Context, s *objectStore, version ulid.ULID, seen v
 	if err != nil {
 		return nil, err
 	}
-	held := lockRecord{version: version, parent: parent}
-	return s.claimManifest(ctx, lockEntry{key: s.lockKey(lockedRun(version, m)), held: held, version: version, manifest: m}, seen)
+	hold := lockHold{key: s.lockKey(lockedRun(version, m)), version: version, parent: parent}
+	return s.claimManifest(ctx, lockEntry{lockHold: hold, manifest: m}, seen)
 }
 
 func anyStatus(*fsmv1.RunManifest) bool { return true }
@@ -605,10 +605,10 @@ func TestForgetRunDefersReclaim(t *testing.T) {
 	h := newLeaseHarness(t)
 	ctx := context.Background()
 	a := h.store("node-a", time.Minute)
-	a.cfg.LeaseTimeout = 20 * time.Millisecond // a 200ms retry interval, under a registration that stands
 	b := h.store("node-b", 10*time.Second)
 
 	run := startRun(t, a, "defer-1")
+	a.cfg.LeaseTimeout = 20 * time.Millisecond // a 200ms retry interval, under a registration that stands
 	if err := a.ForgetRun(run); err != nil {
 		t.Fatalf("failed to forget run: %v", err)
 	}
@@ -737,7 +737,7 @@ func TestCommittedStartOutlivesItsOwner(t *testing.T) {
 // TestStartLinksParentBeforeManifest pins the START order for a child run: the parent link is
 // written before the manifest, so a link can only be missing from a run that does not exist,
 // and a link without a manifest is inert — never a live, lock-holding run its parent cannot
-// find. (A failed START leaves its lock for the reaper either way; that is not new.)
+// find. A START that failed has used its version up: another one of the resource starts.
 func TestStartLinksParentBeforeManifest(t *testing.T) {
 	h := newLeaseHarness(t)
 	ctx := context.Background()
@@ -763,8 +763,8 @@ func TestStartLinksParentBeforeManifest(t *testing.T) {
 	if err := appendStarted(s, &unlinked); err == nil {
 		t.Fatal("expected Start to fail when the parent link cannot be written")
 	}
-	if !objectGone(t, s, s.manifestKey(unlinked.StartVersion)) {
-		t.Fatal("expected no manifest for a run whose link failed")
+	if _, _, err := s.getManifest(ctx, unlinked.StartVersion); !errors.Is(err, ErrStartAborted) {
+		t.Fatalf("a run whose link failed has a manifest (err=%v), want its version aborted", err)
 	}
 	noActiveChildren("after a failed link")
 
@@ -774,14 +774,19 @@ func TestStartLinksParentBeforeManifest(t *testing.T) {
 	if err := appendStarted(s, &linked); err == nil {
 		t.Fatal("expected Start to fail when the manifest cannot be written")
 	}
-	if objectGone(t, s, s.childKey(parent.StartVersion, linked.StartVersion)) {
-		t.Fatal("expected the link written before the manifest")
-	}
 	noActiveChildren("for a link without a manifest")
 
+	// Its abort was refused as well, so the next START of the resource cannot tell it from one that
+	// is still on its way, until the same START sent again settles it.
 	h.s3.SetFailPut("")
 	if err := appendStarted(s, &linked); err != nil {
 		t.Fatalf("failed START blocked its retry: %v", err)
+	}
+	if objectGone(t, s, s.childKey(parent.StartVersion, linked.StartVersion)) {
+		t.Fatal("expected the link of a live child")
+	}
+	if err := appendStarted(s, &unlinked); !errors.Is(err, ErrStartAborted) {
+		t.Fatalf("an aborted START sent again = %v, want ErrStartAborted", err)
 	}
 }
 
@@ -931,9 +936,9 @@ func TestCompletedRunLockCleanedAtStart(t *testing.T) {
 	putLock(t, a, lockKey, run.StartVersion)
 
 	next := startRun(t, a, "restart-1")
-	owner, _, err := a.lockOwner(ctx, lockKey)
-	if err != nil || owner != next.StartVersion {
-		t.Fatalf("expected the lock held by the new run %s, got %s (err=%v)", next.StartVersion, owner, err)
+	hold, err := a.lockOwner(ctx, lockKey)
+	if err != nil || hold.version != next.StartVersion {
+		t.Fatalf("expected the lock held by the new run %s, got %s (err=%v)", next.StartVersion, hold.version, err)
 	}
 }
 
