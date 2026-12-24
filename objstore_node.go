@@ -737,7 +737,31 @@ func (s *objectStore) fenceSelf(ctx context.Context) bool {
 	if err != nil {
 		s.logger.ErrorContext(ctx, "failed to fence this node, its runs wait out its lease", "error", err)
 	}
+	if death.GetEpoch() == self.epoch && death.GetExpiry() != 0 {
+		s.clearExpiry(ctx, self)
+	}
 	return death != nil
+}
+
+// clearExpiry has the record of this node's registration, which a peer fenced with the expiry it had, say
+// what fenceSelf's own does. It is only for the entries left on a roster: the registration is over.
+func (s *objectStore) clearExpiry(ctx context.Context, self owner) {
+	op := func() error {
+		record, err := s.readNode(ctx, self.node)
+		if err != nil {
+			return backoff.Permanent(err)
+		}
+		if record.live.GetEpoch() != self.epoch || record.live.GetExpiry() == 0 {
+			return nil // a later registration frees them itself
+		}
+		live := cloneLiveness(record.live)
+		live.Expiry = 0
+		_, err = s.writeNode(ctx, self.node, live, record.etag)
+		return err
+	}
+	if err := backoff.Retry(op, retryBackoff(ctx, maxNodeAttempts)); err != nil {
+		s.logger.WarnContext(ctx, "failed to clear this node's expiry, queue entries it left wait out its drain time", "error", err)
+	}
 }
 
 // begin counts a storage operation that can write a run's state, and refuses one once the store

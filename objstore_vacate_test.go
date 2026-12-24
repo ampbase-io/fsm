@@ -597,6 +597,29 @@ func TestShutdownAndTheSlots(t *testing.T) {
 			h.wantEntries("after the claim", "peer")
 		})
 	}
+	// A peer that found the node dead has fenced it with the expiry it had.
+	for _, lost := range []bool{false, true} {
+		t.Run(fmt.Sprintf("returned, fenced by a peer, refused, known=%t", lost), func(t *testing.T) {
+			t.Parallel()
+			h := newNodeHarness(t)
+			run := h.admitted("stopped")
+			h.capacity(1)
+			h.down(putRoster)
+			h.expires("self", draining)
+			h.peer.judge(context.Background(), owner{node: "self", epoch: h.self.currentRegistration().epoch}, verdicts{})
+			if lost {
+				h.self.endRegistration(context.Background(), h.self.currentRegistration(), errNodeDead)
+			}
+			h.self.endExecution(run.token)
+			peerClaims(h, "before Close", 0)
+			h.self.Close()
+			if len(h.roster()) != 1 {
+				t.Fatal("the entry went")
+			}
+			peerClaims(h, "after Close", 1)
+			h.wantEntries("after the claim", "peer")
+		})
+	}
 	t.Run("still running", func(t *testing.T) {
 		t.Parallel()
 		h := newNodeHarness(t)
