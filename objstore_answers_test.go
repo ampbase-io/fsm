@@ -11,7 +11,9 @@ import (
 	"io"
 	"maps"
 	"net/http"
+	"net/http/httptrace"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -41,8 +43,7 @@ const answersRecordEnv = "FSM_ANSWERS_RECORD"
 const answersRecording = "testdata/answers-tigris.json"
 
 const (
-	// answersRepeats is how often each question is asked, answersRounds how often an object is
-	// written, read, replaced and read again.
+	// How much an interview asks: see its repeats and rounds.
 	answersRepeats = 3
 	answersRounds  = 50
 
@@ -93,7 +94,12 @@ func (a wireAnswer) holds(elements ...string) string {
 type wireReply struct {
 	wireAnswer
 	etag string
-	err  error
+
+	// delivered is the body of a GET as the SDK gave it to the caller, which is what the backend gets. The
+	// answer's own body is what was on the wire, whatever the SDK thought of it.
+	delivered []byte
+
+	err error
 }
 
 // answered reports whether storage answered, and the SDK could read it.
@@ -106,24 +112,126 @@ func (r wireReply) absent() bool {
 	return ok && refusal.ErrorCode() == "NoSuchKey" && r.status == http.StatusNotFound
 }
 
-// wireKey is the context key under which a request carries the place for its answer.
+// settles reports whether the answer says how the provider behaves: it did as asked, or refused because
+// of what the key or the bucket holds. Any other, a 5xx, a 429 or a 409 among them, says that this
+// request failed, and the next one like it may not.
+func (r wireReply) settles() bool {
+	return r.answered() && (r.status < 300 || r.status == http.StatusNotFound || r.status == http.StatusPreconditionFailed)
+}
+
+// routingHeader is what leader-routes a request on Tigris. It is spelled out, and not taken from
+// leaderRouted, which is what it is to check.
+const routingHeader = "X-Tigris-Consistent"
+
+// wireKey is the context key under which a request carries its wire.
 type wireKey struct{}
 
-// send makes one request, which must use the context it is given, and returns what became of it.
-func send(ctx context.Context, request func(context.Context) (etag *string, err error)) wireReply {
-	var r wireReply
-	etag, err := request(context.WithValue(ctx, wireKey{}, &r.wireAnswer))
-	r.etag, r.err = aws.ToString(etag), err
-	return r
+// wire is what a request meets on its way out: the start it waits for, if it is one of a race, and
+// the places for its answer and for the routing it was sent with.
+type wire struct {
+	start  *start
+	answer wireAnswer
+
+	mu      sync.Mutex // the transport writes a request on a goroutine of its own
+	routing []string
+}
+
+// traced has the transport say which routing headers it writes to the connection. That is below every
+// client and middleware, so what one of them took off or put on is seen.
+func (w *wire) traced(ctx context.Context) context.Context {
+	return httptrace.WithClientTrace(context.WithValue(ctx, wireKey{}, w), &httptrace.ClientTrace{
+		GetConn: func(string) { w.sent(nil) }, // the transport may send a request again on another connection
+		WroteHeaderField: func(name string, values []string) {
+			if strings.EqualFold(name, routingHeader) {
+				w.sent(values)
+			}
+		},
+	})
+}
+
+func (w *wire) sent(routing []string) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.routing = slices.Clone(routing)
+}
+
+// checkRouting says how the request that was sent differs from the one that was meant.
+func (w *wire) checkRouting(routed bool) error {
+	var want []string
+	if routed {
+		want = []string{"true"}
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if !slices.Equal(w.routing, want) {
+		return fmt.Errorf("sent with %s %q, want %q", routingHeader, w.routing, want)
+	}
+	return nil
+}
+
+// start lets the requests of a race go together: each waits at the transport until all are there.
+type start struct {
+	all      chan struct{}
+	patience time.Duration
+
+	mu                      sync.Mutex
+	missing, inFlight, peak int
+}
+
+func newStart(requests int, patience time.Duration) *start {
+	return &start{all: make(chan struct{}), missing: requests, patience: patience}
+}
+
+// send makes a request once all are here, and counts how many are under way at once.
+func (s *start) send(req *http.Request, next s3.HTTPClient) (*http.Response, error) {
+	s.mu.Lock()
+	if s.missing--; s.missing == 0 {
+		close(s.all)
+	}
+	s.mu.Unlock()
+	select {
+	case <-s.all:
+	case <-time.After(s.patience):
+		return nil, errors.New("not every request of the race came to its start")
+	}
+
+	s.count(1)
+	defer s.count(-1)
+	return next.Do(req)
+}
+
+func (s *start) count(n int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.inFlight += n
+	s.peak = max(s.peak, s.inFlight)
+}
+
+// overlapped says how many requests were under way at the same moment, and fails when no two were:
+// those raced nobody.
+func (s *start) overlapped() (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.peak < 2 {
+		return s.peak, fmt.Errorf("%d requests were under way at once, so none raced another", s.peak)
+	}
+	return s.peak, nil
 }
 
 // answerRecorder gives each request made through send its answer as it arrived.
 type answerRecorder struct{ next s3.HTTPClient }
 
 func (r answerRecorder) Do(req *http.Request) (*http.Response, error) {
-	resp, err := r.next.Do(req)
-	answer, asked := req.Context().Value(wireKey{}).(*wireAnswer)
-	if err != nil || !asked {
+	w, asked := req.Context().Value(wireKey{}).(*wire)
+	if !asked {
+		return r.next.Do(req)
+	}
+	do := r.next.Do
+	if w.start != nil {
+		do = func(req *http.Request) (*http.Response, error) { return w.start.send(req, r.next) }
+	}
+	resp, err := do(req)
+	if err != nil {
 		return resp, err
 	}
 	body, err := io.ReadAll(resp.Body)
@@ -132,21 +240,42 @@ func (r answerRecorder) Do(req *http.Request) (*http.Response, error) {
 		return nil, err
 	}
 	resp.Body = io.NopCloser(bytes.NewReader(body))
-	*answer = wireAnswer{status: resp.StatusCode, header: resp.Header, body: body}
+	w.answer = wireAnswer{status: resp.StatusCode, header: resp.Header, body: body}
 	return resp, nil
+}
+
+// recorded is client with its answers recorded, its retries off, since one would hide the first answer, and
+// checksums checked as the SDK's default configuration has it, which the backend's own client uses.
+func recorded(client *s3.Client) *s3.Client {
+	return s3.New(client.Options(), func(o *s3.Options) {
+		o.UsePathStyle, o.Retryer = true, aws.NopRetryer{}
+		o.ResponseChecksumValidation = aws.ResponseChecksumValidationWhenSupported
+		o.DisableLogOutputChecksumValidationSkipped = true
+		o.HTTPClient = answerRecorder{next: o.HTTPClient}
+	})
 }
 
 // interview asks one bucket what the backend rests on, under a prefix of its own, and tallies the
 // answers by question.
 type interview struct {
-	t      *testing.T
+	t      testing.TB
 	client *s3.Client
 	bucket string
 	prefix string
 
-	// opts is the routing the requests carry: leaderRouted, or nothing.
-	opts    []func(*s3.Options)
+	// clean empties the prefix, once, and fails the test if it could not.
+	clean func()
+
+	// routed is whether the requests of this half are leader-routed, and routing is its name.
+	routed  bool
 	routing string
+
+	// repeats is how often each question is asked, and rounds how often an object is written, read, replaced
+	// and read again.
+	repeats, rounds int
+
+	// start is what the requests of the race under way wait for, or nil.
+	start *start
 
 	// answers counts every answer. recorded is what a recording holds of them: the distinct answers
 	// to a leader-routed request, the only kind the backend makes.
@@ -156,20 +285,15 @@ type interview struct {
 
 // newInterview prepares to ask the bucket behind client, under a prefix nothing else uses, and
 // empties that prefix when the test ends.
-func newInterview(t *testing.T, client *s3.Client, bucket string) *interview {
+func newInterview(t testing.TB, client *s3.Client, bucket string) *interview {
 	i := &interview{
-		t: t, bucket: bucket,
-		prefix:   "fsm-check/" + ulid.Make().String() + "/",
+		t: t, bucket: bucket, client: recorded(client),
+		prefix:  "fsm-check/" + ulid.Make().String() + "/",
+		repeats: answersRepeats, rounds: answersRounds,
 		answers:  map[string]map[string]int{},
 		recorded: map[string][]string{},
-		// A retry would hide the first answer.
-		client: s3.New(client.Options(), func(o *s3.Options) {
-			o.UsePathStyle, o.Retryer = true, aws.NopRetryer{}
-			o.DisableLogOutputChecksumValidationSkipped = true
-			o.HTTPClient = answerRecorder{next: o.HTTPClient}
-		}),
 	}
-	t.Cleanup(func() {
+	i.clean = sync.OnceFunc(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 		defer cancel()
 		deleted, err := i.sweep(ctx)
@@ -179,21 +303,19 @@ func newInterview(t *testing.T, client *s3.Client, bucket string) *interview {
 		}
 		t.Logf("deleted %d objects; a listing of %s is empty", deleted, i.prefix)
 	})
+	t.Cleanup(i.clean)
 	return i
 }
 
 // run asks every question, with the leader-routing header and without.
 func (i *interview) run() {
 	defer i.report()
-	for _, routing := range []struct {
-		name string
-		opts []func(*s3.Options)
-	}{
-		{"routed", []func(*s3.Options){leaderRouted}},
-		{"unrouted", nil},
-	} {
-		i.routing, i.opts = routing.name, routing.opts
-		for round := range answersRepeats {
+	for _, half := range []struct {
+		routing string
+		routed  bool
+	}{{"routed", true}, {"unrouted", false}} {
+		i.routing, i.routed = half.routing, half.routed
+		for round := range i.repeats {
 			i.settings()
 			i.missing(round)
 			i.refused(round)
@@ -202,11 +324,29 @@ func (i *interview) run() {
 			i.races(round)
 			i.noBucket()
 		}
-		for round := range answersRounds {
+		for round := range i.rounds {
 			i.readsBack("roster", 600, round)
 			i.readsBack("manifest", 4096, round)
 		}
 	}
+}
+
+// send makes one request, which must use the context and options it is given, and returns what became of it.
+// The request that left has to be routed as was meant, whatever became of it.
+func (i *interview) send(ctx context.Context, routed bool, request func(context.Context, *wireReply, ...func(*s3.Options)) error) wireReply {
+	i.t.Helper()
+	var opts []func(*s3.Options)
+	if routed {
+		opts = append(opts, leaderRouted)
+	}
+	w := &wire{start: i.start}
+	var r wireReply
+	r.err = request(w.traced(ctx), &r, opts...)
+	r.wireAnswer = w.answer
+	if err := w.checkRouting(routed); err != nil && r.status != 0 {
+		i.t.Errorf("a request (%s): %v", i.routing, err)
+	}
+	return r
 }
 
 func (i *interview) key(name string) *string { return aws.String(i.prefix + name) }
@@ -214,7 +354,7 @@ func (i *interview) key(name string) *string { return aws.String(i.prefix + name
 // note counts an answer that says how the provider behaves, which is what a recording is of.
 func (i *interview) note(question, answer string) {
 	i.tally(question, answer)
-	if i.opts == nil || slices.Contains(i.recorded[question], answer) {
+	if !i.routed || slices.Contains(i.recorded[question], answer) {
 		return
 	}
 	i.recorded[question] = append(i.recorded[question], answer)
@@ -230,13 +370,23 @@ func (i *interview) tally(question, answer string) {
 	i.answers[question][answer]++
 }
 
+// settled fails the test for a request whose answer is none to the question: it got no answer, or one that
+// says it failed. Such an answer is never noted, so no recording can hold it.
+func (i *interview) settled(question string, r wireReply) bool {
+	i.t.Helper()
+	if !r.settles() {
+		i.t.Errorf("%s (%s): %s, which is no answer to it: %v", question, i.routing, r, r.err)
+		return false
+	}
+	return true
+}
+
 // ask notes the answer a request was given, and fails the test unless it is one of those the backend
 // takes for what it is: a status alone where that is all the backend reads, and a status and code where
 // it reads both. With none given the answer is only noted.
 func (i *interview) ask(question string, r wireReply, want ...string) {
 	i.t.Helper()
-	if !r.answered() {
-		i.t.Errorf("%s (%s): %s: %v", question, i.routing, r, r.err)
+	if !i.settled(question, r) {
 		return
 	}
 	got := r.String()
@@ -255,34 +405,47 @@ func (i *interview) putTo(bucket, key string, body []byte, conditions ...func(*s
 	for _, condition := range conditions {
 		condition(in)
 	}
-	return send(i.t.Context(), func(ctx context.Context) (*string, error) {
-		out, err := i.client.PutObject(ctx, in, i.opts...)
+	return i.send(i.t.Context(), i.routed, func(ctx context.Context, r *wireReply, opts ...func(*s3.Options)) error {
+		out, err := i.client.PutObject(ctx, in, opts...)
 		if err != nil {
-			return nil, err
+			return err
 		}
-		return out.ETag, nil
+		r.etag = aws.ToString(out.ETag)
+		return nil
 	})
 }
 
-func (i *interview) get(name string, opts ...func(*s3.Options)) wireReply {
-	return i.getFrom(i.bucket, *i.key(name), opts...)
+func (i *interview) get(name string, routed bool) wireReply {
+	return i.getFrom(i.bucket, *i.key(name), routed)
 }
 
-func (i *interview) getFrom(bucket, key string, opts ...func(*s3.Options)) wireReply {
-	return send(i.t.Context(), func(ctx context.Context) (*string, error) {
+// getFrom reads an object to its end, as the backend does: the SDK checks the body as it is read, so a
+// GET that failed then has failed.
+func (i *interview) getFrom(bucket, key string, routed bool) wireReply {
+	return i.send(i.t.Context(), routed, func(ctx context.Context, r *wireReply, opts ...func(*s3.Options)) error {
 		out, err := i.client.GetObject(ctx, &s3.GetObjectInput{Bucket: &bucket, Key: &key}, opts...)
 		if err != nil {
-			return nil, err
+			return err
 		}
-		return out.ETag, nil
+		r.etag = aws.ToString(out.ETag)
+		r.delivered, err = io.ReadAll(out.Body)
+		return errors.Join(err, out.Body.Close())
 	})
 }
 
 func (i *interview) head(name string) wireReply {
-	return send(i.t.Context(), func(ctx context.Context) (*string, error) {
-		_, err := i.client.HeadObject(ctx, &s3.HeadObjectInput{Bucket: &i.bucket, Key: i.key(name)}, i.opts...)
-		return nil, err
+	return i.send(i.t.Context(), i.routed, func(ctx context.Context, _ *wireReply, opts ...func(*s3.Options)) error {
+		_, err := i.client.HeadObject(ctx, &s3.HeadObjectInput{Bucket: &i.bucket, Key: i.key(name)}, opts...)
+		return err
 	})
+}
+
+func (i *interview) list(ctx context.Context, routed bool, in *s3.ListObjectsV2Input) (page *s3.ListObjectsV2Output, _ wireReply) {
+	listed := i.send(ctx, routed, func(ctx context.Context, _ *wireReply, opts ...func(*s3.Options)) (err error) {
+		page, err = i.client.ListObjectsV2(ctx, in, opts...)
+		return err
+	})
+	return page, listed
 }
 
 func (i *interview) mustPut(name string, body []byte) string {
@@ -301,13 +464,13 @@ func onlyIf(etag string) func(*s3.PutObjectInput) {
 func onlyIfAbsent(in *s3.PutObjectInput) { in.IfNoneMatch = aws.String("*") }
 
 func (i *interview) delete(name string, etag *string) wireReply {
-	return i.deleteFrom(i.bucket, *i.key(name), etag)
+	return i.deleteFrom(i.t.Context(), i.routed, i.bucket, *i.key(name), etag)
 }
 
-func (i *interview) deleteFrom(bucket, key string, etag *string) wireReply {
-	return send(i.t.Context(), func(ctx context.Context) (*string, error) {
-		_, err := i.client.DeleteObject(ctx, &s3.DeleteObjectInput{Bucket: &bucket, Key: &key, IfMatch: etag}, i.opts...)
-		return nil, err
+func (i *interview) deleteFrom(ctx context.Context, routed bool, bucket, key string, etag *string) wireReply {
+	return i.send(ctx, routed, func(ctx context.Context, _ *wireReply, opts ...func(*s3.Options)) error {
+		_, err := i.client.DeleteObject(ctx, &s3.DeleteObjectInput{Bucket: &bucket, Key: &key, IfMatch: etag}, opts...)
+		return err
 	})
 }
 
@@ -325,7 +488,7 @@ func (i *interview) missing(round int) {
 		{"never written", never, neverWritten},
 		{"deleted", deleted, held},
 	} {
-		i.ask("GET, "+object.kind, i.get(object.name, i.opts...), "404 NoSuchKey")
+		i.ask("GET, "+object.kind, i.get(object.name, i.routed), "404 NoSuchKey")
 		i.ask("HEAD, "+object.kind, i.head(object.name)) // the backend sends none
 		i.ask("PUT If-Match, "+object.kind, i.put(object.name, []byte("new"), onlyIf(object.etag)), "404 NoSuchKey", "412")
 		i.stillAbsent("a refused PUT If-Match, "+object.kind, object.name)
@@ -337,7 +500,7 @@ func (i *interview) missing(round int) {
 // stillAbsent asks whether a write that was refused left nothing behind all the same.
 func (i *interview) stillAbsent(after, name string) {
 	i.t.Helper()
-	i.ask("GET after "+after, i.get(name, i.opts...), "404 NoSuchKey")
+	i.ask("GET after "+after, i.get(name, i.routed), "404 NoSuchKey")
 }
 
 // refused asks for conditional writes an existing object has to refuse, and reads it after each: an
@@ -378,11 +541,7 @@ func (i *interview) walk(l askedListing) {
 	var keys []string
 	seen := map[string]bool{}
 	for n := 1; ; n++ {
-		var page *s3.ListObjectsV2Output
-		listed := send(i.t.Context(), func(ctx context.Context) (_ *string, err error) {
-			page, err = i.client.ListObjectsV2(ctx, in, i.opts...)
-			return nil, err
-		})
+		page, listed := i.list(i.t.Context(), i.routed, in)
 		if listed.err != nil {
 			i.t.Errorf("LIST %s, page %d: %v", l.question, n, listed.err)
 			return
@@ -399,7 +558,12 @@ func (i *interview) walk(l askedListing) {
 			i.t.Errorf("LIST %s, page %d is not one the backend uses:\n%s", l.question, n, listed.body)
 		}
 		for _, object := range page.Contents {
-			keys = append(keys, strings.TrimPrefix(aws.ToString(object.Key), *in.Prefix))
+			key, ours := strings.CutPrefix(aws.ToString(object.Key), *in.Prefix)
+			if !ours {
+				i.t.Errorf("LIST %s, page %d, asked for %s, holds %s", l.question, n, *in.Prefix, keyOf(object))
+				continue
+			}
+			keys = append(keys, key)
 		}
 		if !more {
 			break
@@ -414,6 +578,14 @@ func (i *interview) walk(l askedListing) {
 	if !slices.Equal(keys, l.want) {
 		i.t.Errorf("LIST %s holds %q, want %q", l.question, keys, l.want)
 	}
+}
+
+// keyOf quotes the key a listing gave an object, or says that it gave none.
+func keyOf(object types.Object) string {
+	if object.Key == nil {
+		return "an object with no key"
+	}
+	return fmt.Sprintf("%q", *object.Key)
 }
 
 func (i *interview) listings(round int) {
@@ -529,35 +701,63 @@ type racer struct {
 	mine []byte // what a put writes, and nil for a delete
 }
 
+// contender is one kind of request in a race for the object of that name, all under one condition.
+type contender func(i *interview, name string, r *racer, etag string)
+
+func creates(i *interview, name string, r *racer, _ string) {
+	r.wireReply = i.put(name, r.mine, onlyIfAbsent)
+}
+
+func swaps(i *interview, name string, r *racer, etag string) {
+	r.wireReply = i.put(name, r.mine, onlyIf(etag))
+}
+
+func removes(i *interview, name string, r *racer, etag string) {
+	r.mine, r.wireReply = nil, i.delete(name, &etag)
+}
+
+// answersPatience is how long the requests of a race wait for each other before they start.
+const answersPatience = 30 * time.Second
+
 // races has many requests contend for one object under one condition, of which storage may accept
 // exactly one: that is what makes a lock, a claim and a FINISH exclusive.
 func (i *interview) races(round int) {
-	create := func(name string, r *racer, _ string) { r.wireReply = i.put(name, r.mine, onlyIfAbsent) }
-	swap := func(name string, r *racer, etag string) { r.wireReply = i.put(name, r.mine, onlyIf(etag)) }
-	remove := func(name string, r *racer, etag string) { r.mine, r.wireReply = nil, i.delete(name, &etag) }
-
 	for _, race := range []struct {
 		kind     string
-		contends []func(name string, r *racer, etag string)
+		contends []contender
 		exists   bool
 	}{
-		{kind: "creates", contends: []func(string, *racer, string){create}},
-		{kind: "swaps", contends: []func(string, *racer, string){swap}, exists: true},
-		{kind: "swaps and deletes", contends: []func(string, *racer, string){swap, remove}, exists: true},
+		{kind: "creates", contends: []contender{creates}},
+		{kind: "swaps", contends: []contender{swaps}, exists: true},
+		{kind: "swaps and deletes", contends: []contender{swaps, removes}, exists: true},
 	} {
 		name, etag := fmt.Sprintf("race-%s-%s-%d", race.kind, i.routing, round), ""
 		if race.exists {
 			etag = i.mustPut(name, []byte("contended"))
 		}
-		racers := make([]racer, answersRacers)
-		var running sync.WaitGroup
-		for n := range racers {
-			racers[n].mine = fmt.Appendf(nil, "racer %d", n)
-			running.Go(func() { race.contends[n%len(race.contends)](name, &racers[n], etag) })
-		}
-		running.Wait()
-		i.raced(fmt.Sprintf("%d %s at once", answersRacers, race.kind), name, racers)
+		question := fmt.Sprintf("%d %s at once", answersRacers, race.kind)
+		i.raced(question, name, i.race(question, name, etag, race.contends...))
 	}
+}
+
+// race sends as many requests as there are racers, of the kinds in turn, from one start.
+func (i *interview) race(question, name, etag string, contends ...contender) []racer {
+	i.t.Helper()
+	i.start = newStart(answersRacers, answersPatience)
+	racers := make([]racer, answersRacers)
+	var running sync.WaitGroup
+	for n := range racers {
+		racers[n].mine = fmt.Appendf(nil, "racer %d", n)
+		running.Go(func() { contends[n%len(contends)](i, name, &racers[n], etag) })
+	}
+	running.Wait()
+	peak, err := i.start.overlapped()
+	i.start = nil
+	if err != nil {
+		i.t.Errorf("%s (%s): %v", question, i.routing, err)
+	}
+	i.tally(question+", under way at once", fmt.Sprint(peak))
+	return racers
 }
 
 // raced notes how a race ended: how many requests were accepted, and whether the object is as the one
@@ -568,6 +768,7 @@ func (i *interview) raced(question, name string, racers []racer) {
 	won, err := winners(racers)
 	if err != nil {
 		i.t.Errorf("%s (%s): %v", question, i.routing, err)
+		return
 	}
 	i.note(question, fmt.Sprintf("%d accepted", len(won)))
 	if len(won) != 1 {
@@ -606,9 +807,8 @@ const asWritten = "as the accepted write left it"
 // is asked for and not what an unrouted read may answer.
 func (i *interview) left(question, name string, body []byte, etag string) {
 	i.t.Helper()
-	read := i.get(name, leaderRouted)
-	if !read.answered() {
-		i.t.Errorf("%s (%s): %s: %v", question, i.routing, read, read.err)
+	read := i.get(name, true)
+	if !i.settled(question, read) {
 		return
 	}
 	got := standing(read, body, etag)
@@ -627,7 +827,7 @@ func standing(read wireReply, body []byte, etag string) string {
 		return "not seen to be gone after an accepted delete: " + read.String()
 	case read.err != nil:
 		return read.String()
-	case !bytes.Equal(read.body, body):
+	case !bytes.Equal(read.delivered, body):
 		return "another write's body"
 	case read.etag != etag:
 		return "the accepted write's body, under another etag"
@@ -641,38 +841,35 @@ func standing(read wireReply, body []byte, etag string) string {
 func (i *interview) noBucket() {
 	const noBucketAnswer = "404 NoSuchBucket"
 	bucket, never := "fsm-check-"+strings.ToLower(ulid.Make().String()), neverWritten
-	i.ask("GET, no such bucket", i.getFrom(bucket, "absent", i.opts...), noBucketAnswer)
-	i.ask("LIST, no such bucket", send(i.t.Context(), func(ctx context.Context) (*string, error) {
-		_, err := i.client.ListObjectsV2(ctx, &s3.ListObjectsV2Input{Bucket: &bucket}, i.opts...)
-		return nil, err
-	}), noBucketAnswer)
+	_, listed := i.list(i.t.Context(), i.routed, &s3.ListObjectsV2Input{Bucket: &bucket})
+	i.ask("GET, no such bucket", i.getFrom(bucket, "absent", i.routed), noBucketAnswer)
+	i.ask("LIST, no such bucket", listed, noBucketAnswer)
 	i.ask("PUT If-Match, no such bucket", i.putTo(bucket, "absent", []byte("new"), onlyIf(never)), noBucketAnswer)
 	i.ask("PUT If-None-Match: *, no such bucket", i.putTo(bucket, "absent", []byte("new"), onlyIfAbsent), noBucketAnswer)
-	i.ask("DELETE If-Match, no such bucket", i.deleteFrom(bucket, "absent", &never), noBucketAnswer)
-	i.ask("DELETE, no such bucket", i.deleteFrom(bucket, "absent", nil), noBucketAnswer)
+	i.ask("DELETE If-Match, no such bucket", i.deleteFrom(i.t.Context(), i.routed, bucket, "absent", &never), noBucketAnswer)
+	i.ask("DELETE, no such bucket", i.deleteFrom(i.t.Context(), i.routed, bucket, "absent", nil), noBucketAnswer)
 }
 
 func (i *interview) readBack(what, name string, want []byte, etag string) {
 	i.t.Helper()
-	read := i.get(name, i.opts...)
-	if !read.answered() {
-		i.t.Errorf("GET %s (%s): %s: %v", what, i.routing, read, read.err)
+	read := i.get(name, i.routed)
+	if !i.settled("GET "+what, read) {
 		return
 	}
 	got := "what was written"
 	switch {
 	case read.err != nil:
 		got = read.String()
-	case len(read.body) == 0:
+	case len(read.delivered) == 0:
 		got = "200 with no body"
-	case !bytes.Equal(read.body, want):
-		got = fmt.Sprintf("another body, %d bytes for %d", len(read.body), len(want))
+	case !bytes.Equal(read.delivered, want):
+		got = fmt.Sprintf("another body, %d bytes for %d", len(read.delivered), len(want))
 	case read.etag != etag:
 		got = "what was written, under another etag"
 	}
 	i.note("GET "+what, got)
 	// Only a leader-routed read is one the backend makes, so only that is held to it.
-	if got != "what was written" && i.opts != nil {
+	if got != "what was written" && i.routed {
 		i.t.Errorf("GET %s: %s", what, got)
 	}
 }
@@ -681,12 +878,12 @@ func (i *interview) readBack(what, name string, want []byte, etag string) {
 // bucket is and what the key may read, so no recording holds them.
 func (i *interview) settings() {
 	var rules int
-	lifecycle := send(i.t.Context(), func(ctx context.Context) (*string, error) {
-		out, err := i.client.GetBucketLifecycleConfiguration(ctx, &s3.GetBucketLifecycleConfigurationInput{Bucket: &i.bucket}, i.opts...)
+	lifecycle := i.send(i.t.Context(), i.routed, func(ctx context.Context, _ *wireReply, opts ...func(*s3.Options)) error {
+		out, err := i.client.GetBucketLifecycleConfiguration(ctx, &s3.GetBucketLifecycleConfigurationInput{Bucket: &i.bucket}, opts...)
 		if err == nil {
 			rules = len(out.Rules)
 		}
-		return nil, err
+		return err
 	})
 	answer := lifecycle.String()
 	if lifecycle.err == nil {
@@ -695,12 +892,12 @@ func (i *interview) settings() {
 	i.tally("lifecycle configuration", answer)
 
 	var constraint types.BucketLocationConstraint
-	location := send(i.t.Context(), func(ctx context.Context) (*string, error) {
-		out, err := i.client.GetBucketLocation(ctx, &s3.GetBucketLocationInput{Bucket: &i.bucket}, i.opts...)
+	location := i.send(i.t.Context(), i.routed, func(ctx context.Context, _ *wireReply, opts ...func(*s3.Options)) error {
+		out, err := i.client.GetBucketLocation(ctx, &s3.GetBucketLocationInput{Bucket: &i.bucket}, opts...)
 		if err == nil {
 			constraint = out.LocationConstraint
 		}
-		return nil, err
+		return err
 	})
 	answer = location.String()
 	if location.err == nil {
@@ -708,9 +905,9 @@ func (i *interview) settings() {
 	}
 	i.tally("location", answer)
 
-	head := send(i.t.Context(), func(ctx context.Context) (*string, error) {
-		_, err := i.client.HeadBucket(ctx, &s3.HeadBucketInput{Bucket: &i.bucket}, i.opts...)
-		return nil, err
+	head := i.send(i.t.Context(), i.routed, func(ctx context.Context, _ *wireReply, opts ...func(*s3.Options)) error {
+		_, err := i.client.HeadBucket(ctx, &s3.HeadBucketInput{Bucket: &i.bucket}, opts...)
+		return err
 	})
 	said := []string{head.String()}
 	for name, values := range head.header {
@@ -720,6 +917,12 @@ func (i *interview) settings() {
 	}
 	slices.Sort(said[1:])
 	i.tally("HEAD bucket", strings.Join(said, " "))
+
+	for _, r := range []wireReply{lifecycle, location, head} {
+		if !r.answered() || r.status >= http.StatusInternalServerError {
+			i.t.Errorf("a read of the bucket's settings (%s): %s: %v", i.routing, r, r.err)
+		}
+	}
 }
 
 // report prints the tally, which is what a note about a bucket quotes.
@@ -743,26 +946,30 @@ func (i *interview) sweep(ctx context.Context) (deleted int, err error) {
 	for range 3 {
 		failed = nil
 		found := 0
-		pages := s3.NewListObjectsV2Paginator(i.client, &s3.ListObjectsV2Input{Bucket: &i.bucket, Prefix: &i.prefix})
-		for pages.HasMorePages() {
-			page, err := pages.NextPage(ctx, leaderRouted)
-			if err != nil {
-				failed = errors.Join(failed, fmt.Errorf("failed to list %s: %w", i.prefix, err))
+		in := &s3.ListObjectsV2Input{Bucket: &i.bucket, Prefix: &i.prefix}
+		for {
+			page, listed := i.list(ctx, true, in)
+			if listed.err != nil {
+				failed = errors.Join(failed, fmt.Errorf("failed to list %s: %w", i.prefix, listed.err))
 				break
 			}
 			for _, object := range page.Contents {
 				key := aws.ToString(object.Key)
 				if !strings.HasPrefix(key, i.prefix) {
-					foreign[key] = fmt.Errorf("a listing of %s holds %q, which is not this run's: it was not deleted", i.prefix, key)
+					foreign[key] = fmt.Errorf("a listing of %s holds %s, which is not this run's: it was not deleted", i.prefix, keyOf(object))
 					continue
 				}
 				found++
-				if _, err := i.client.DeleteObject(ctx, &s3.DeleteObjectInput{Bucket: &i.bucket, Key: &key}, leaderRouted); err != nil {
-					failed = errors.Join(failed, fmt.Errorf("failed to delete %s: %w", key, err))
+				if removed := i.deleteFrom(ctx, true, i.bucket, key, nil); removed.err != nil {
+					failed = errors.Join(failed, fmt.Errorf("failed to delete %s: %w", key, removed.err))
 					continue
 				}
 				deleted++
 			}
+			if !aws.ToBool(page.IsTruncated) || aws.ToString(page.NextContinuationToken) == "" {
+				break
+			}
+			in.ContinuationToken = page.NextContinuationToken
 		}
 		if found == 0 {
 			return deleted, errors.Join(append(slices.Collect(maps.Values(foreign)), failed)...)
@@ -797,18 +1004,40 @@ func readRecording(t *testing.T) map[string][]string {
 	return recording
 }
 
-func writeRecording(t *testing.T, recording map[string][]string) {
-	t.Helper()
+// publish replaces the recording at path with what this interview was answered, if all of it went well: the
+// questions, and the emptying of the prefix, which is done first.
+func (i *interview) publish(path string) {
+	i.t.Helper()
+	i.clean()
+	if i.t.Failed() {
+		i.t.Log("the recording is left as it was")
+		return
+	}
+	if err := replaceRecording(path, i.recorded); err != nil {
+		i.t.Errorf("failed to record the answers: %v", err)
+	}
+}
+
+// replaceRecording puts a recording in the place of the one at path, whole or not at all.
+func replaceRecording(path string, recording map[string][]string) error {
 	var raw bytes.Buffer
 	out := json.NewEncoder(&raw)
 	out.SetEscapeHTML(false)
 	out.SetIndent("", "  ")
 	if err := out.Encode(recording); err != nil {
-		t.Fatalf("failed to encode the answers: %v", err)
+		return err
 	}
-	if err := os.WriteFile(answersRecording, raw.Bytes(), 0o644); err != nil {
-		t.Fatalf("failed to record the answers: %v", err)
+	// Beside it, so that the rename stays on one file system.
+	draft, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+"-*")
+	if err != nil {
+		return err
 	}
+	defer os.Remove(draft.Name()) // nothing is there once it is renamed
+	_, err = draft.Write(raw.Bytes())
+	if err := errors.Join(err, draft.Chmod(0o644), draft.Sync(), draft.Close()); err != nil {
+		return err
+	}
+	return os.Rename(draft.Name(), path)
 }
 
 // TestFakeAnswersLikeTigris holds the in-memory S3 to what Tigris answered to the same requests.
@@ -829,8 +1058,8 @@ func TestFakeAnswersLikeTigris(t *testing.T) {
 //
 //	FSM_ANSWERS_BUCKET=<bucket> go test -run TestBucketAnswers -v -count=1 .
 //
-// To record a Tigris bucket's answers anew, add FSM_ANSWERS_RECORD=1. A run that failed records
-// nothing.
+// To record a Tigris bucket's answers anew, add FSM_ANSWERS_RECORD=1. A run that failed, or that could not
+// empty its prefix, records nothing.
 func TestBucketAnswers(t *testing.T) {
 	bucket := os.Getenv(answersBucketEnv)
 	if bucket == "" {
@@ -842,14 +1071,11 @@ func TestBucketAnswers(t *testing.T) {
 	}
 	i := newInterview(t, s3.NewFromConfig(cfg), bucket)
 	i.run()
-	switch {
-	case os.Getenv(answersRecordEnv) == "":
-		i.holdTo(readRecording(t))
-	case t.Failed():
-		t.Log("the recording is left as it was")
-	default:
-		writeRecording(t, i.recorded)
+	if os.Getenv(answersRecordEnv) != "" {
+		i.publish(answersRecording)
+		return
 	}
+	i.holdTo(readRecording(t))
 }
 
 // strayListing adds a key to every listing that passes through it.
@@ -882,9 +1108,9 @@ func TestSweepDeletesOnlyItsOwn(t *testing.T) {
 	for _, stray := range []string{"fsm/runs/somebody", "fsm-check/02/somebody", "fsm-check/01"} {
 		t.Run(stray, func(t *testing.T) {
 			f := fake.NewS3(t)
-			i := &interview{t: t, bucket: f.Bucket(), prefix: prefix, client: s3.New(f.Client().Options(), func(o *s3.Options) {
+			i := &interview{t: t, bucket: f.Bucket(), prefix: prefix, client: recorded(s3.New(f.Client().Options(), func(o *s3.Options) {
 				o.HTTPClient = strayListing{next: o.HTTPClient, key: stray}
-			})}
+			}))}
 			for _, key := range []string{stray, prefix + "a", prefix + "b"} {
 				if _, err := f.Client().PutObject(t.Context(), &s3.PutObjectInput{Bucket: &i.bucket, Key: &key, Body: strings.NewReader(key), IfNoneMatch: aws.String("*")}); err != nil {
 					t.Fatalf("failed to write %s: %v", key, err)
@@ -929,12 +1155,12 @@ func TestAbsenceIsTheReadsOwnAnswer(t *testing.T) {
 	client := s3.New(f.Client().Options(), func(o *s3.Options) { o.HTTPClient = cutGets{next: o.HTTPClient, cut: &cut} })
 	i := newInterview(t, client, f.Bucket())
 	i.mustPut("there", []byte("there"))
-	if never := i.get("never", leaderRouted); !never.absent() || standing(never, nil, "") != asWritten {
+	if never := i.get("never", true); !never.absent() || standing(never, nil, "") != asWritten {
 		t.Fatalf("a read of a key never written: %s: %v, want it absent", never, never.err)
 	}
 
 	cut = true
-	read := i.get("there", leaderRouted)
+	read := i.get("there", true)
 	cut = false
 	if read.answered() || read.absent() || read.String() != "no answer" {
 		t.Errorf("a read that failed in transport has the answer %s, want none", read)
