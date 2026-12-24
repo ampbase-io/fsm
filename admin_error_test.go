@@ -41,7 +41,11 @@ func (s failingStore) recordedOutcome(context.Context, ulid.ULID) (RunErr, error
 	return RunErr{Err: s.outcome, State: "last"}, s.err
 }
 func (s failingStore) cancelPending(context.Context, ulid.ULID, error) error { return s.err }
-func (s failingStore) liveRun(context.Context, ulid.ULID) (Run, error)       { return Run{}, s.err }
+
+func (s failingStore) requestCancel(context.Context, ulid.ULID, error) (*CancelError, error) {
+	return nil, s.err
+}
+func (s failingStore) liveRun(context.Context, ulid.ULID) (Run, error) { return Run{}, s.err }
 func (s failingStore) Runs(context.Context, string, string, int) ([]ulid.ULID, error) {
 	return nil, s.err
 }

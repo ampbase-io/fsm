@@ -720,6 +720,10 @@ func (s *objectStore) undoClaim(ctx context.Context, r *acquisition) {
 // pass or a caller-invoked Resume. One lock scan per distinct resource type serves every
 // action registered on it; failures on individual runs are logged and skipped so one bad
 // manifest cannot block the rest.
+//
+// A type whose scan storage failed ends the pass, which holds up the coordination loop's heartbeat and
+// the dispatch of what the pass has claimed: storage that fails slowly must not do so once per type.
+// The next pass begins with the type after it, so one that fails every time starves no other.
 func (s *objectStore) claimRuns(ctx context.Context, keys []fsmKey) ([]claimedRun, error) {
 	if err := s.begin(); err != nil {
 		return nil, err
@@ -731,9 +735,14 @@ func (s *objectStore) claimRuns(ctx context.Context, keys []fsmKey) ([]claimedRu
 	registered, seen := keySet(keys), verdicts{}
 
 	var claimed []claimedRun
-	for _, typeName := range resourceTypes(keys) {
+	types := resourceTypes(keys)
+	for _, typeName := range startAfter(types, s.failedScan.Load()) {
 		runs, err := s.claimLocks(ctx, typeName, registered, seen)
 		if err != nil {
+			// A Resume of one FSM is not a pass, and must not move where the next one begins.
+			if len(types) > 1 {
+				s.failedScan.Store(&typeName)
+			}
 			return claimed, err
 		}
 		claimed = append(claimed, runs...)
@@ -775,6 +784,18 @@ func resourceTypes(keys []fsmKey) []string {
 	}
 	slices.Sort(types)
 	return slices.Compact(types)
+}
+
+// startAfter is the sorted types, beginning with the one after last and coming round to it at the end.
+func startAfter(types []string, last *string) []string {
+	if last == nil {
+		return types
+	}
+	i, found := slices.BinarySearch(types, *last)
+	if found {
+		i++
+	}
+	return slices.Concat(types[i:], types[:i])
 }
 
 func keySet(keys []fsmKey) map[fsmKey]struct{} {

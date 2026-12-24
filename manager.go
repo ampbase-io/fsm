@@ -95,8 +95,8 @@ type Store interface {
 	// attempt was answered.
 	recorded(ctx context.Context, run Run, event *fsmv1.StateEvent) (bool, error)
 	// requestCancel records a cancel durably, the first one of a run standing, and returns the one that
-	// stands. On a backend with several nodes it broadcasts it. BoltDB settles a run that never started instead. It never drives a
-	// started run. Reports ErrFsmNotFound for a terminal or unknown run.
+	// stands. On a backend with several nodes it broadcasts it. BoltDB settles a run that never started
+	// instead. It never drives a started run. Reports ErrFsmNotFound for a terminal or unknown run.
 	requestCancel(ctx context.Context, version ulid.ULID, cause error) (*CancelError, error)
 	// recordedCancel returns the cancel recorded for the run, nil if there is none that an earlier
 	// execution can have left unread.
@@ -201,6 +201,8 @@ type Config struct {
 	// the stored capacity when the queue is first used: changing it later has no effect. The README's
 	// "Queues and exclusivity" has the cases. A run with a delay or a run-after skips its queue.
 	// New copies the map: a later change to it has no effect on either backend.
+	// With object storage New refuses a name whose object key, with the prefix, would be longer than the
+	// 1,024 bytes S3 allows.
 	Queues map[string]int
 
 	// NodeID uniquely identifies this node in the object storage backend's run leases, for
