@@ -54,6 +54,7 @@ func countingFSM(t *testing.T, m *Manager, action string, entered chan<- struct{
 			}
 			return nil, nil
 		}).
+		To("after", noOp[orderReq, orderResp]). // so a cancel that work ignores is not too late
 		End("done").
 		Build(context.Background())
 	if err != nil {

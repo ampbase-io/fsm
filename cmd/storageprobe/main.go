@@ -39,6 +39,12 @@
 // Neither may be restarted during a run. Every answer names the process that gave it, and a run
 // answered by more than one on the far side is reported in full and approves nothing.
 //
+// The driver deletes everything it wrote before it reports, also when it is told to end by SIGINT
+// or SIGTERM, which stops the checks and refuses the run. An object it could not delete is named
+// in the output and the report. A driver that is killed deletes nothing: remove what is under
+// fsm-probe/ and, inside the store's key prefix, under fsm-probe/ there, or a store with no format
+// record yet will find the prefix in use and refuse to start.
+//
 // A check that does not pass says which of three things went wrong, and none of them approves a
 // bucket: FAIL, the provider does not do it; NOT-CONFIGURED, the provider can and this bucket is
 // not set up so; INCONCLUSIVE, the probe could not tell.
@@ -86,10 +92,12 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"os/signal"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 	"unicode"
 
@@ -386,6 +394,49 @@ type answer struct {
 	// answer the driver made up for a request that got none names no process because there is none.
 	Instance string `json:"instance"`
 	received bool
+
+	// Silent counts the requests inside a burst that were not answered, and Wrong those storage
+	// answered with something no compare-and-swap expects: a refusal other than for losing the
+	// race, or a success that holds no counter or no ETag. Both kinds are the storage's fault, so
+	// they are one count, and Err says which it was.
+	Silent int `json:"silent"`
+
+	// Unseen counts the writes among Silent. Each may have landed and taken a value of the counter
+	// that no increment was told of. A read that went unanswered cannot have.
+	Unseen int `json:"unseen"`
+	Wrong  int `json:"wrong"`
+
+	// Unfinished counts the increments that ended without a value though nothing cut them off.
+	Unfinished int `json:"unfinished"`
+}
+
+// unanswered reports a request nobody said the outcome of: it never got an answer, or got one
+// that only says the server could not deal with it now. It may have been applied or not, so it is
+// evidence of nothing. Any other refusal, a 501 included, is an answer.
+func (a answer) unanswered() bool {
+	if a.OK {
+		return false
+	}
+	switch a.Status {
+	case 0, http.StatusRequestTimeout, http.StatusTooManyRequests:
+		return true
+	case http.StatusNotImplemented:
+		return false
+	default:
+		return a.Status >= http.StatusInternalServerError
+	}
+}
+
+// unusable is a success that lacks what a success of its kind holds. It keeps the status, so it
+// counts as the answer it was, and a wrong one: the SDK reads a body that is not the document
+// asked for as an empty document, and an absent header as nothing, without an error for either.
+func unusable(format string, args ...any) answer {
+	return answer{Status: http.StatusOK, Err: "answered with a success and " + fmt.Sprintf(format, args...), Now: nowMs()}
+}
+
+// wentSilent reports a burst that was not answered, or that had a request inside it that was not.
+func (a answer) wentSilent() bool {
+	return a.unanswered() || a.Silent > 0
 }
 
 // lifecycleRule is one lifecycle rule, reduced to what decides whether it can delete an object.
@@ -478,21 +529,34 @@ func newStore(ctx context.Context, bucket string, keys map[string]keyPair) (*sto
 	return storeFrom(ctx, cfg, bucket, keys), nil
 }
 
-// storeFrom builds every client from cfg with its credentials pinned first, so none is left on a
-// provider that may later give another key.
+// storeFrom is a side's store: a client for the probe's own credentials, and one for each of the
+// others it was given. The credentials are pinned first, so no client is left on a provider that
+// may later give another key.
 func storeFrom(ctx context.Context, cfg aws.Config, bucket string, keys map[string]keyPair) *store {
 	cfg.Credentials = pinned(ctx, cfg.Credentials)
-	pathStyle := func(o *s3.Options) { o.UsePathStyle = true }
-	s := &store{client: s3.NewFromConfig(cfg, pathStyle), bucket: bucket, keys: map[string]*s3.Client{}}
+	s := &store{client: newClient(cfg), bucket: bucket, keys: map[string]*s3.Client{}}
 	for who, pair := range keys {
 		if pair.unset() {
 			continue
 		}
-		s.keys[who] = s3.NewFromConfig(cfg, pathStyle, func(o *s3.Options) {
-			o.Credentials = credentials.NewStaticCredentialsProvider(pair.id, pair.secret, "")
-		})
+		as := cfg.Copy()
+		as.Credentials = credentials.NewStaticCredentialsProvider(pair.id, pair.secret, "")
+		s.keys[who] = newClient(as)
 	}
 	return s
+}
+
+// newClient is the only way the probe makes a client, because none of them may retry by itself. A
+// conditional write that landed and lost its answer is refused when it is sent again, by its own
+// first attempt, and that 412 reads as storage breaking its word. So each request is sent once,
+// and one that is not answered is silence; the probe's own compare-and-swap loop reads the object
+// again before it writes. The retryer is replaced, not told to stop at one attempt, because
+// AWS_MAX_ATTEMPTS and a profile's max_attempts would put the attempts back.
+func newClient(cfg aws.Config) *s3.Client {
+	return s3.NewFromConfig(cfg, func(o *s3.Options) {
+		o.UsePathStyle = true
+		o.Retryer = aws.NopRetryer{}
+	})
 }
 
 // pinned retrieves once from a provider and gives that for the whole run, so the key a report
@@ -567,9 +631,10 @@ func (s *store) perform(ctx context.Context, r request) answer {
 	return s.run(ctx, r)
 }
 
-// cutOff marks an answer whose operation the injected deadline ended.
+// cutOff marks an answer whose operation the injected deadline ended. One with a status was
+// answered, however close behind it the deadline came.
 func cutOff(ctx context.Context, a answer) answer {
-	a.Aborted = !a.OK && errors.Is(ctx.Err(), context.DeadlineExceeded)
+	a.Aborted = !a.OK && a.Status == 0 && errors.Is(ctx.Err(), context.DeadlineExceeded)
 	return a
 }
 
@@ -577,6 +642,10 @@ func (s *store) run(ctx context.Context, r request) answer {
 	acting, ok := s.as(r.As)
 	if !ok {
 		return answer{Err: fmt.Sprintf("no %s key is set on this side", r.As), Now: nowMs()}
+	}
+	if r.ETag == "" && (r.Op == "put-if-match" || r.Op == "delete-if-match") {
+		// Sent, it would be an empty condition, which storage may read as none.
+		return answer{Err: r.Op + " was given no ETag, so it was not sent", Now: nowMs()}
 	}
 	switch r.Op {
 	case "get":
@@ -618,6 +687,9 @@ func (s *store) get(ctx context.Context, key string) answer {
 	if err != nil {
 		return answer{Err: errText(err), Now: nowMs()}
 	}
+	if aws.ToString(out.ETag) == "" {
+		return unusable("no ETag")
+	}
 	return answer{OK: true, ETag: aws.ToString(out.ETag), Body: string(body), Now: nowMs()}
 }
 
@@ -627,6 +699,9 @@ func (s *store) put(ctx context.Context, r request, condition func(*s3.PutObject
 	out, err := s.client.PutObject(ctx, in, routing(r.Routed)...)
 	if err != nil {
 		return answer{Status: statusOf(err), Err: errText(err), Now: nowMs()}
+	}
+	if aws.ToString(out.ETag) == "" {
+		return unusable("no ETag")
 	}
 	return answer{OK: true, ETag: aws.ToString(out.ETag), Now: nowMs()}
 }
@@ -656,8 +731,13 @@ func (s *store) removeBatch(ctx context.Context, key string) answer {
 	if err != nil {
 		return answer{Status: statusOf(err), Err: errText(err), Now: nowMs()}
 	}
-	if len(out.Errors) == 0 {
+	switch {
+	case len(out.Errors) > 0:
+	case len(out.Deleted) > 0:
 		return answer{OK: true, Now: nowMs()}
+	default:
+		// What became of the key is in the body alone, so without it the status says nothing.
+		return answer{Err: "the multi-object delete's answer does not say what became of the key", Now: nowMs()}
 	}
 	refused := out.Errors[0]
 	return answer{
@@ -694,8 +774,14 @@ func (s *store) list(ctx context.Context, r request) answer {
 		return answer{Status: statusOf(err), Err: errText(err), Now: nowMs()}
 	}
 
+	if out.IsTruncated == nil {
+		return unusable("a listing that does not say whether it is the whole of it")
+	}
 	keys := make([]string, 0, len(out.Contents))
 	for _, object := range out.Contents {
+		if aws.ToString(object.Key) == "" {
+			return unusable("a listing with an object that has no key")
+		}
 		keys = append(keys, aws.ToString(object.Key))
 	}
 	return answer{
@@ -716,6 +802,10 @@ func (s *store) lifecycle(ctx context.Context) answer {
 		return answer{OK: true, Now: nowMs()}
 	case err != nil:
 		return answer{Status: statusOf(err), Err: errText(err), Now: nowMs()}
+	case len(out.Rules) == 0:
+		// A bucket with no rules says so with an error. A configuration holding none is what an
+		// answer nobody could read looks like, and must not read as a bucket that expires nothing.
+		return unusable("a lifecycle configuration that holds no rule")
 	default:
 		rules := make([]lifecycleRule, 0, len(out.Rules))
 		for _, rule := range out.Rules {
@@ -730,13 +820,14 @@ func noLifecycle(err error) bool {
 	return ok && apiErr.ErrorCode() == "NoSuchLifecycleConfiguration"
 }
 
-// reduce keeps what decides whether a rule can delete an object. Expiring old versions counts: on
+// reduce keeps what decides whether a rule can delete an object. A status that is neither of the
+// two there are is read as on. Expiring old versions counts: on
 // a versioned bucket that is how a record that was overwritten stops being recoverable.
 func reduce(rule types.LifecycleRule) lifecycleRule {
 	return lifecycleRule{
 		ID:      aws.ToString(rule.ID),
 		Prefix:  rulePrefix(rule),
-		Enabled: rule.Status == types.ExpirationStatusEnabled,
+		Enabled: rule.Status != types.ExpirationStatusDisabled,
 		Expires: rule.Expiration != nil || rule.NoncurrentVersionExpiration != nil,
 	}
 }
@@ -776,28 +867,37 @@ func (s *store) where(ctx context.Context) answer {
 // the shape a cluster-wide epoch counter is read and written in.
 func (s *store) burst(ctx context.Context, r request) answer {
 	var (
-		mu     sync.Mutex
-		values []int64
-		errs   []string
-		wg     sync.WaitGroup
+		mu sync.Mutex
+		wg sync.WaitGroup
+
+		// The status says the burst itself was run, whatever became of its increments.
+		got  = answer{Status: http.StatusOK}
+		errs []string
 	)
 	for i := range r.N {
 		wg.Go(func() {
 			runCtx, stop := s.deadline(ctx, r, i)
 			defer stop()
 
-			value, err := s.increment(runCtx, r.Key, r.Routed)
+			value, cost, err := s.increment(runCtx, r.Key, r.Routed)
 			mu.Lock()
 			defer mu.Unlock()
+			got.Silent += cost.silent
+			got.Unseen += cost.unseen
+			got.Wrong += cost.wrong
 			if err != nil {
+				if runCtx.Err() == nil {
+					got.Unfinished++
+				}
 				errs = append(errs, err.Error())
 				return
 			}
-			values = append(values, value)
+			got.Values = append(got.Values, value)
 		})
 	}
 	wg.Wait()
-	return answer{OK: len(errs) == 0, Values: values, Err: strings.Join(errs, "; "), Now: nowMs()}
+	got.OK, got.Err, got.Now = len(errs) == 0, strings.Join(errs, "; "), nowMs()
+	return got
 }
 
 func (s *store) deadline(ctx context.Context, r request, i int) (context.Context, context.CancelFunc) {
@@ -807,34 +907,53 @@ func (s *store) deadline(ctx context.Context, r request, i int) (context.Context
 	return context.WithTimeout(ctx, time.Duration(r.Abort)*time.Millisecond)
 }
 
-// increment claims the next counter value, creating the object when absent.
-func (s *store) increment(ctx context.Context, key string, routed bool) (int64, error) {
+// toll is what one increment met on its way: the requests nobody answered, the writes among them,
+// and the wrong answers (answer.Silent, Unseen and Wrong).
+type toll struct{ silent, unseen, wrong int }
+
+// increment claims the next counter value, creating the object when absent, and says what that
+// cost. A wrong answer ends it: a store that will not do a compare-and-swap is not one to ask
+// again.
+func (s *store) increment(ctx context.Context, key string, routed bool) (value int64, cost toll, err error) {
 	for attempt := range casAttempts {
 		if attempt > 0 {
 			time.Sleep(time.Duration(10+attempt*5) * time.Millisecond)
 		}
 
 		read := s.get(ctx, key)
-		switch {
-		case read.Status == http.StatusNotFound:
-			if created := s.do(ctx, request{Op: "put-if-absent", Key: key, Body: "1", Routed: routed}); created.OK {
-				return 1, nil
+		if !read.OK && read.Status != http.StatusNotFound {
+			if read.unanswered() {
+				cost.silent++
+			} else {
+				cost.wrong++
 			}
-			continue
-		case !read.OK:
-			return 0, fmt.Errorf("read counter: %s", read.Err)
+			return 0, cost, fmt.Errorf("read counter: %s", read.Err)
 		}
 
-		last, err := strconv.ParseInt(strings.TrimSpace(read.Body), 10, 64)
-		if err != nil {
-			return 0, fmt.Errorf("counter body %q: %w", read.Body, err)
+		claim, next := request{Op: "put-if-absent", Key: key, Body: "1", Routed: routed}, int64(1)
+		if read.OK {
+			last, err := strconv.ParseInt(strings.TrimSpace(read.Body), 10, 64)
+			if err != nil || last < 1 {
+				cost.wrong++
+				return 0, cost, fmt.Errorf("the counter reads %q, and it only ever holds a number from 1 up", read.Body)
+			}
+			next = last + 1
+			claim = request{Op: "put-if-match", Key: key, ETag: read.ETag, Body: strconv.FormatInt(next, 10), Routed: routed}
 		}
-		next := strconv.FormatInt(last+1, 10)
-		if written := s.do(ctx, request{Op: "put-if-match", Key: key, ETag: read.ETag, Body: next, Routed: routed}); written.OK {
-			return last + 1, nil
+		written := s.do(ctx, claim)
+		if written.OK {
+			return next, cost, nil
+		}
+		switch {
+		case written.unanswered():
+			cost.silent++
+			cost.unseen++
+		case !refusedOnState(written):
+			cost.wrong++
+			return 0, cost, fmt.Errorf("write counter: %s", written.Err)
 		}
 	}
-	return 0, fmt.Errorf("counter %s: %d attempts exhausted", key, casAttempts)
+	return 0, cost, fmt.Errorf("counter %s: %d attempts exhausted", key, casAttempts)
 }
 
 // handler answers one operation at a time on behalf of the driver.
@@ -866,20 +985,111 @@ func newPeerClient() *http.Client {
 type peer struct {
 	addr   string
 	client *http.Client
+
+	// expected is set once the far side has been seen ready. Until then it may still be booting,
+	// and await is what gives up on it.
+	expected bool
+
+	// patience is how long a request may be out before the far side is asked whether it is still
+	// there, and how long it is given to say so. A burst may rightly take longer than this; a
+	// machine that has gone never answers either.
+	patience time.Duration
+
+	// mu guards lost, which is why the far side was given up on, or empty while it has not been.
+	mu   sync.Mutex
+	lost string
+}
+
+const (
+	peerPatience = 3 * time.Second
+
+	// peerProbes is how many times a far side is asked before it is given up on. One dropped
+	// connection is not a dead peer.
+	peerProbes = 3
+)
+
+// gone is why the far side was given up on, or empty.
+func (p *peer) gone() string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.lost
+}
+
+// watch gives a request up once the far side is gone, so that one sent to a machine that vanished
+// costs seconds and not the client's whole timeout.
+func (p *peer) watch(ctx context.Context, giveUp context.CancelFunc) {
+	ticker := time.NewTicker(p.patience)
+	defer ticker.Stop()
+	for p.gone() == "" {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			p.reach(ctx, fmt.Errorf("a request went unanswered for %s", p.patience))
+		}
+	}
+	giveUp()
+}
+
+// reach asks whether the far side is still there, and gives it up if nothing there answers at all.
+// Any HTTP response shows it is alive: what became of the request that raised the doubt is then
+// that request's own silence.
+func (p *peer) reach(ctx context.Context, doubt error) {
+	for i := range peerProbes {
+		if i > 0 {
+			time.Sleep(200 * time.Millisecond)
+		}
+		if p.gone() != "" || p.alive(ctx) {
+			return
+		}
+		// A probe cut short by its caller says nothing about the far side.
+		if ctx.Err() != nil {
+			return
+		}
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.lost = fmt.Sprintf("the peer at %s stopped answering: %v", p.addr, doubt)
+}
+
+func (p *peer) alive(ctx context.Context) bool {
+	ctx, stop := context.WithTimeout(ctx, p.patience)
+	defer stop()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+p.addr+"/", nil)
+	if err != nil {
+		return false
+	}
+	resp, err := p.client.Do(req)
+	if err != nil {
+		return false
+	}
+	resp.Body.Close()
+	return true
 }
 
 func (p *peer) do(ctx context.Context, r request) answer {
+	if lost := p.gone(); lost != "" {
+		return answer{Err: lost}
+	}
 	body, err := json.Marshal(r)
 	if err != nil {
 		return answer{Err: err.Error()}
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://"+p.addr+"/op", bytes.NewReader(body))
+	sending, stop := context.WithCancel(ctx)
+	defer stop()
+	if p.expected {
+		go p.watch(sending, stop)
+	}
+	req, err := http.NewRequestWithContext(sending, http.MethodPost, "http://"+p.addr+"/op", bytes.NewReader(body))
 	if err != nil {
 		return answer{Err: err.Error()}
 	}
 
 	resp, err := p.client.Do(req)
 	if err != nil {
+		if p.expected {
+			p.reach(ctx, err)
+		}
 		return answer{Err: err.Error()}
 	}
 	defer resp.Body.Close()
@@ -924,5 +1134,16 @@ func run(ctx context.Context) error {
 		say(os.Stdout, "serving in %s on %s", cfg.region, cfg.listen)
 		return cfg.secrets.cleanErr(http.ListenAndServe(cfg.listen, handler(s)))
 	}
+	ctx, stop := interruptible(ctx)
+	defer stop()
 	return newDriver(ctx, s, cfg).drive()
+}
+
+// interruptible is ctx until the process is told to end. The driver then stops its checks, deletes
+// what it wrote and leaves its report. A second signal ends it at once, as either does the serving
+// side, which has nothing of its own to delete.
+func interruptible(ctx context.Context) (context.Context, context.CancelFunc) {
+	ctx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
+	context.AfterFunc(ctx, stop)
+	return ctx, stop
 }

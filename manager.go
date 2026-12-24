@@ -599,9 +599,10 @@ func (m *Manager) ActiveChildren(ctx context.Context, parent ulid.ULID) ([]Run, 
 //
 // A nil error means the request is taken, not that the run will end canceled. The cancel takes effect when
 // it reaches the run: at once in the process that runs it, else at the owner's next heartbeat or the bus
-// event. A run that finishes before then keeps its own outcome, and one that has completed its last
-// transition is past canceling, also when it is resumed after a crash. A cancel its owner stopped before
-// applying is applied when the run is next executed. Read the outcome from Wait.
+// event. A run that finishes before then keeps its own outcome. So does one whose last transition returns
+// success, even if the cancel reached it while it executed: its work is done and the cancel is too late,
+// whether the run goes on or is resumed after a crash. A cancel its owner stopped before applying is
+// applied when the run is next executed, if a transition is left. Read the outcome from Wait.
 func (m *Manager) Cancel(ctx context.Context, version ulid.ULID, cause string) error {
 	cerr := &CancelError{Reason: cause}
 	// Record durably first — while the run is still active — so that whoever executes the run applies it,

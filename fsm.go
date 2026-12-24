@@ -1125,8 +1125,8 @@ func execute(runCtx, ctx context.Context, req AnyRequest, t *transition, iterati
 	}
 
 	// Once its last transition is recorded, a run leaves nothing to cancel. A resume would find that in the
-	// record and finish the run, and so does this execution, whenever it learned of it. A cancel that came
-	// before the transition's end was sent to be recorded is in err by now (canceller).
+	// record and finish the run, and so does this execution, though the cancel reached the transition's
+	// handler: one that did not stop it is too late. One that did is in err.
 	over := last && succeeded(err) && !(err == nil && t.repeats)
 	if cancel, canceled := errors.AsType[*CancelError](context.Cause(ctx)); canceled && succeeded(err) && !over {
 		// The handler finished its work after the cancel landed. The cancel is still the run's

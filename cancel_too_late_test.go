@@ -2,7 +2,10 @@ package fsm
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -115,6 +118,139 @@ func TestLateCancelOfARepeatedLastTransition(t *testing.T) {
 			})
 		}
 	})
+}
+
+// TestCancelTheLastStepIgnores verifies a cancel that reaches the last transition while it executes is too
+// late if the transition succeeds all the same: the record holds its COMPLETE and no cancel, so the run
+// ends alike whether its owner goes on or stops there. One that ends the transition is the outcome, and
+// so is one that finds another step owed: a later transition, or a repetition not said to be over.
+func TestCancelTheLastStepIgnores(t *testing.T) { runBackends(t, testCancelTheLastStepIgnores) }
+
+func testCancelTheLastStepIgnores(t *testing.T, b *backend) {
+	if b.name == "object" {
+		b = newObjectBackendWith(t, func(cfg *ObjectStorageConfig) { cfg.HeartbeatPeriod = 20 * time.Millisecond })
+	}
+	const done = "COMPLETE stage" // the predicate said the repetition is over
+	for name, tc := range map[string]struct {
+		at       string // where the cancel lands: the predicate asked at done, or the body whose COMPLETE this is
+		heeds    bool
+		crash    bool // the owner stops once that is recorded, and the run is resumed
+		canceled bool
+	}{
+		"the last, ignored":                    {at: "COMPLETE last"},
+		"the last, ignored, the owner stops":   {at: "COMPLETE last", crash: true},
+		"the last, heeded":                     {at: "COMPLETE last", heeds: true, canceled: true},
+		"an earlier one, ignored":              {at: "COMPLETE first", canceled: true},
+		"a repeated last, in its last body":    {at: "COMPLETE stage 1", canceled: true},
+		"a repeated last, over":                {at: done},
+		"a repeated last, over, owner stops":   {at: done, crash: true},
+		"a repeated last, the predicate heeds": {at: done, heeds: true, canceled: true},
+	} {
+		for _, peer := range []bool{false, true} {
+			if peer && b.name != "object" {
+				continue
+			}
+			t.Run(fmt.Sprintf("%s, by a peer: %v", name, peer), func(t *testing.T) {
+				entered, leave := make(chan context.Context, 1), make(chan struct{})
+				var once sync.Once
+				step := func(ctx context.Context, event string) (err error) {
+					if event == tc.at {
+						once.Do(func() {
+							entered <- ctx
+							<-leave
+							if tc.heeds {
+								err = ctx.Err()
+							}
+						})
+					}
+					return err
+				}
+				body := func(ctx context.Context, req *Request[orderReq, orderResp]) (*Response[orderResp], error) {
+					event := "COMPLETE " + req.Run().CurrentState
+					if req.Run().CurrentState == "stage" {
+						event += " 1"
+					}
+					return nil, step(ctx, event)
+				}
+				build := func(m *Manager) (Start[orderReq, orderResp], Resume) {
+					fsm := m.Register[orderReq, orderResp]("last-step").Start("first", body)
+					if strings.Contains(tc.at, "stage") {
+						fsm = fsm.To("stage", body, RepeatWhile(func(ctx context.Context, req *Request[orderReq, orderResp]) (Repeat, error) {
+							if req.Run().Iteration == 0 {
+								return RepeatAgain(), nil
+							}
+							return RepeatDone(), step(ctx, done)
+						}))
+					} else {
+						fsm = fsm.To("last", body)
+					}
+					start, resume, err := fsm.End("done").Build(context.Background())
+					if err != nil {
+						t.Fatal(err)
+					}
+					return start, resume
+				}
+
+				owner, stop := b.newManager(nil)
+				t.Cleanup(stop)
+				var landed <-chan struct{}
+				release := func() {}
+				if tc.crash {
+					landed, release = loseAnswer(t, faultAppends(owner), tc.at)
+				}
+				start, _ := build(owner)
+				version := startStaged(t, start)
+				ctx := within(t, entered, 5*time.Second, "the step")
+				node := owner
+				if peer {
+					var stopPeer func()
+					node, stopPeer = b.newManager(nil)
+					t.Cleanup(stopPeer)
+				}
+				if err := node.Cancel(context.Background(), version, "operator"); err != nil {
+					t.Fatalf("Cancel = %v", err)
+				}
+				within(t, ctx.Done(), 5*time.Second, "the cancel to reach the step")
+				close(leave)
+
+				waiter := owner
+				if tc.crash {
+					within(t, landed, 5*time.Second, tc.at)
+					run, _ := owner.executing(version)
+					run.stop(ErrShutdown)
+					release()
+					stop()
+					waiter, stop = b.newManager(nil)
+					t.Cleanup(stop)
+					_, resume := build(waiter)
+					if err := resume(context.Background()); err != nil {
+						t.Fatal(err)
+					}
+				}
+				err := waitFor(waiter, version)
+				if tc.canceled {
+					mustCancelError(t, err, "operator", "Wait")
+				} else if err != nil {
+					t.Errorf("Wait = %v, want the run's own outcome", err)
+				}
+			})
+		}
+	}
+}
+
+// TestPredicateIsNotAskedOnceCanceled verifies a cancel that lands before a predicate is asked is in time, as
+// one that lands before a body starts is: a RepeatDone given after it would make it too late.
+func TestPredicateIsNotAskedOnceCanceled(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	asked := false
+	g := gate[orderReq, orderResp]{predicate: func(context.Context, *Request[orderReq, orderResp]) (Repeat, error) {
+		asked = true
+		return RepeatDone(), nil
+	}}
+	if _, err := g.run(ctx, NewRequest(&orderReq{}, &orderResp{})); !errors.Is(err, context.Canceled) || asked {
+		t.Errorf("err = %v, asked: %v", err, asked)
+	}
 }
 
 // loseAnswer has the append of the named event recorded and its answer lost. The channel closes once it is

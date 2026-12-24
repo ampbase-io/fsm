@@ -710,7 +710,7 @@ var oddNames = []string{"", ".", "..", "/", "a/", "%2F", "#", "é"}
 func TestEveryNameRoundTrips(t *testing.T) {
 	t.Parallel()
 	h := newLeaseHarness(t)
-	s := h.store("node-a", 10*time.Second)
+	s := h.store("node-a", time.Minute)
 
 	// All of them are in one bucket and finished before any is asked for, so a resource that took
 	// another's run would show.
