@@ -4,7 +4,12 @@
 resource. TLC tries every order in which the storage requests of a few nodes can happen, with some of them
 unanswered, and checks that the rules below hold in each.
 
-It finds a protocol that is wrong however it is coded. It does not check the code: that is what the tests are
+`queue.tla` extends it with queue admission. **`queue.md` is its README**: its bounds, results and properties, and
+what it leaves out. `resume.tla` is a model of its own, of a run's progress and what a taker resumes, and
+`resume.md` is its README. `capacity.tla` is of three designs for a queue that are not built, and `capacity.md` is
+its README. All but *Running it* below is about `fsm.tla`.
+
+They find a protocol that is wrong however it is coded. They do not check the code: that is what the tests are
 for, and nothing here notices when the two differ but a person. See *Keeping it in step*.
 
 ## Running it
@@ -13,7 +18,9 @@ Java 11 or later. `check.sh` downloads `tla2tools.jar` and checks its SHA-256; s
 have, which is checked too.
 
 ```
-docs/spec/check.sh               # what a pull request runs: ownership, resource and every broken rule
+docs/spec/check.sh               # what a pull request runs: the small configurations and every broken rule
+docs/spec/check.sh queue-node    # one configuration of the queue; queue.md has the others
+docs/spec/check.sh resume        # all that a pull request runs of one model: fsm, queue, resume or capacity
 docs/spec/check.sh two-writes    # one configuration; so for one-restart and wide, which no job runs yet
 docs/spec/check.sh second-claim  # one broken rule, and the states that show it
 ```
@@ -157,12 +164,13 @@ another way:
 
 | Left out | So this is not checked here |
 |---|---|
-| Queues, children, signals, cancels, delayed runs | Their records and orders of writes |
+| Queues, and cancels of runs that wait | `queue.tla` has them |
+| Children, signals, delayed runs | Their records and orders of writes |
 | STARTs that leave the run unowned | The model reaches an unowned run by a release |
 | A START's event and link, and an abort's marker | What a stopped START leaves behind (#124, #125) |
 | Unanswered writes of `nodes/<node>`, and the epoch counter | A registration, a fence or a renewal that lands late, and a counter that is lost. An epoch is always the record's and one more |
-| Transitions between START and FINISH | A FINISH stands for every write an owner makes |
-| Two processes with one node id | `ErrNodeSuperseded`, after which a node registers no more. One that was fenced, or whose registration lapsed, may register again, and does in the model |
+| Transitions between START and FINISH | `resume.tla` has them. A FINISH stands for every write an owner makes |
+| Two processes with one node id | `queue.tla` has a little of it. `ErrNodeSuperseded`, after which a node registers no more. One that was fenced, or whose registration lapsed, may register again, and does in the model |
 | Records that contradict each other | The refusals of `checkLock` and `checkOwnLock`, and in the archive pass those of `ensureHistory`, `checkLockLeft`, `checkResourceEntry`, `checkParent` and `checkLeftEvents`, which leave a run as it is |
 | The format record, and other generations | `openFormat` |
 | Liveness | That a run finishes, or a lock is freed. Every property here is that nothing bad happens |
@@ -185,7 +193,7 @@ renewal and a mid-run event make of an answer. No action or property of the mode
   (`StartUnknownError`), as after a read that failed. The model has no such record, and has the outcome.
 - A renewal answered after the registration's deadline ends the registration, which is `LoseRegistration`: that needs
   no reason.
-- What follows a mid-run event that storage did not confirm (#143) is `resume.tla`'s, in a pull request on top of this.
+- What follows a mid-run event that storage did not confirm (#143) is `resume.tla`'s, which has it.
 
 - Each action names the function it is of. A change to one of those is compared with the action, and the commit
   above is moved on.
