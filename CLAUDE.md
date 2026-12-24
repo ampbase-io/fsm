@@ -194,7 +194,11 @@ backend's distributed-execution design is the active work.
   admitted again. A lost lease keeps its entry until the run's goroutine returns (`leaveLost`). A
   reclaim spares the entries of runs this node holds. The entries of a crashed process stand until
   they are stale, for the same node id's next process too.
-- `objstore_node.go` — the node's registration: `register`, the renewal goroutine (`maintain`,
+- `objstore_node.go` — the node's registration: `register`, the timer that ends one gone unrenewed
+  (`lapse`: at `registration.until`, a tenth of the lease before peers may fence it, on the monotonic
+  clock from the sending of the last acknowledged renewal; the next registration then waits, tick by
+  tick, while a run is still returning and the record still keeps peers off, `errRunsReturning`: a
+  later epoch is a death, so peers would take the run at once), the renewal goroutine (`maintain`,
   apart from the coordination loop, which a claim pass can hold up), `fence`/`judge` for a peer's
   death, and `handOver` at Close. `registration` and `retired` live under `leaseMu` with the slots:
   `reserve` pins the current registration on the acquisition, and `loseRegistration` ends it and
@@ -203,7 +207,9 @@ backend's distributed-execution design is the active work.
   (`stopUnleased`) stops the runs. **A registration ends for the whole node, through `endRegistration`,
   never for one run alone**: it takes the registration the news is about, so late news leaves a
   successor alone, and it tells a fenced node, which registers again, from a superseded one, which
-  retires. Only the node's own record says that a registration is over. A manifest or a roster entry
+  retires. A lapse is ended there too (`errNodeLapsed`), and refused if the registration was renewed
+  as its timer fired. A renewal answered once `until` has passed extends nothing (`extendRegistration`), whether or not
+  the timer has ended the registration yet. Apart from that only the node's own record says that a registration is over. A manifest or a roster entry
   that names another holder of this node's run (`heedOwner`), or a later epoch of this node, is
   evidence: it wakes the renewal (`renewSoon`), which asks the record, and nothing waits for that. A
   re-admission reads the record itself (`checkRegistration`) and acts on it at once. In a test that
@@ -359,7 +365,10 @@ backend's distributed-execution design is the active work.
   **both** hold: the location type is eligible, and every leader-routed check passed. They are
   separate requirements on purpose — a Global bucket passes the measurements and is still not a
   bucket to deploy across regions, because what it did under one load is not what it promises
-  under the next. Run it before deploying across regions and whenever the bucket's type changes. `FSM_PROBE_MODE` is `verify`
+  under the next. A location the probe does not know is `INCONCLUSIVE`, never a pass: extend
+  `multiRegions` or `singleRegions` (checks.go) only from what the provider documents. A bucket
+  with versioning, on Tigris one with snapshots enabled, is `NOT-CONFIGURED` in every mode
+  (`checkVersioning`): storage there never shrinks. Run it before deploying across regions and whenever the bucket's type changes. `FSM_PROBE_MODE` is `verify`
   (leader-routed only, the deployment gate), `compare` (both routing modes, routed decides the
   exit status) or `control` (same, labelling the unrouted runs as controls). A check that does not
   pass reports one of **three failing verdicts, none of which approves a bucket** — `FAIL` (the
@@ -372,10 +381,15 @@ backend's distributed-execution design is the active work.
   error, so a new operation must check for what it needs, and an acknowledged delete, which holds
   nothing to check, is read back (`readsAbsent`). Any other answer that is not what the check needed is one, so classify it with
   `findings.missed` and not by hand. Silence never erases a fault already proven: judge what was
-  answered before it (`judgeCounter`, `listing.owed`). Every S3 client is built by `newClient`,
+  answered before it (`judgeCounter`, `listing.owed`). A counter may be ahead of what was
+  acknowledged only by as many values as there were writes nobody answered (`answer.Unseen`),
+  under aborts too. Every S3 client is built by `newClient`,
   which never retries: the SDK's own retry of a conditional write is refused by its first attempt,
   and that 412 is not the provider's fault. What a check does after a write whose answer was lost must allow for its having
-  landed; a peer that stops answering ends the run in an `INCONCLUSIVE` refusal (`peer.reach`). Every run checks LIST from both regions: list-after-create and
+  landed; a peer that stops answering ends the run in an `INCONCLUSIVE` refusal (`peer.reach`), and so
+  does a `SIGINT` or `SIGTERM` (`interruptible`). Every way a run ends goes through `cleanUp` once
+  it may have written: an object left under the store's prefix makes the prefix look in use, so
+  name every key through `d.key` or `controlKey`, which record it. Every run checks LIST from both regions: list-after-create and
   -delete, byte order and `max-keys=1`, and pagination under concurrent creates and deletes.
   `FSM_PROBE_PROTECTIONS=require` adds what storage format 2 needs of the bucket's settings, and
   is off by default because today's format deletes under `runs/`: a worker key

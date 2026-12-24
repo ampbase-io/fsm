@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -12,6 +13,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/aws/aws-sdk-go-v2/service/s3/types"
+	"github.com/cenkalti/backoff/v4"
 	"github.com/oklog/ulid/v2"
 )
 
@@ -234,6 +237,11 @@ type driver struct {
 	patience time.Duration
 	stopped  string
 
+	// interrupted is set when the run was told to end before its checks were done, and left is
+	// every key it wrote that its cleanup could not delete.
+	interrupted bool
+	left        []string
+
 	// eligibility is the bucket's location type judged on its own. A deployment needs both this
 	// and the verification below: measurements say what this bucket did under this load, and the
 	// location type says what it is promised to do under any.
@@ -262,8 +270,10 @@ func newDriver(ctx context.Context, s *store, cfg settings) *driver {
 // drive runs every check and concludes. Every way out of it is through conclude, so a run that
 // had a driver leaves a report, including one that could not begin.
 func (d *driver) drive() error {
-	here := side{name: d.cfg.region, do: func(r request) answer { return d.store.do(d.ctx, r) }}
-	there := d.far.follow(side{name: d.cfg.peerRegion, do: func(r request) answer { return d.cfg.secrets.cleanAnswer(d.peer.do(d.ctx, r)) }})
+	sending, stop := lingering(d.ctx)
+	defer stop()
+	here := d.untilInterrupted(side{name: d.cfg.region, do: func(r request) answer { return d.store.do(sending, r) }})
+	there := d.far.follow(d.untilInterrupted(side{name: d.cfg.peerRegion, do: func(r request) answer { return d.cfg.secrets.cleanAnswer(d.peer.do(sending, r)) }}))
 
 	d.say("bucket=%s mode=%s rounds=%d burst=%d prefix=%s", d.store.bucket, d.cfg.mode, d.cfg.rounds, d.cfg.burst, d.prefix)
 	if err := d.await(there); err != nil {
@@ -274,6 +284,7 @@ func (d *driver) drive() error {
 	}
 	d.checkLocation(here, there)
 	d.far.settle("the reading of the location type")
+	d.checkVersioning(here, there)
 	d.measureSkew(there)
 	d.far.settle("the measuring of the clock skew")
 
@@ -285,8 +296,12 @@ func (d *driver) drive() error {
 		d.allChecks(here, there, true)
 	}
 	d.checkProtections(here, there)
+	d.interrupted = d.ctx.Err() != nil
 
-	d.cleanUp(here)
+	// Whatever ended the checks, what they wrote is deleted, on a context an interruption has not
+	// ended. An object left under the store's key prefix would make it look in use.
+	outlasting := context.WithoutCancel(d.ctx)
+	d.cleanUp(side{name: here.name, do: func(r request) answer { return d.store.do(outlasting, r) }})
 	return d.conclude()
 }
 
@@ -306,9 +321,31 @@ func locationVerdict(here, there string) (verdict, string) {
 		return misconfigured, fmt.Sprintf("%q is strongly consistent only within a region, so two regions can each win one conditional write", here)
 	case strings.Contains(here, ","):
 		return misconfigured, fmt.Sprintf("%q is a dual-region bucket, strongly consistent only within a region", here)
+	case slices.Contains(multiRegions(), here):
+		return passes, fmt.Sprintf("%q is a multi-region bucket, which is promised strongly consistent globally", here)
+	case slices.Contains(singleRegions(), here):
+		return passes, fmt.Sprintf("%q is a single region, which is promised strongly consistent globally", here)
 	default:
-		return passes, fmt.Sprintf("%q is a single location, which is promised strongly consistent globally", here)
+		return unclear, fmt.Sprintf("%q is not a location this probe knows, so it cannot say what the provider promises of it; if the provider documents it as strongly consistent globally, add it to the probe's list", here)
 	}
+}
+
+// multiRegions is the geographies Tigris documents for its Multi-region type:
+// https://www.tigrisdata.com/docs/buckets/locations/, read 2026-12-22. A new one belongs here once
+// that page promises the type strong consistency globally.
+func multiRegions() []string { return []string{"usa", "eur"} }
+
+// singleRegions is every location that names one region. Tigris's are the codes it documents,
+// https://www.tigrisdata.com/docs/concepts/regions/, read 2026-12-22, those it lists only for
+// Fly.io included. S3's are the location constraints the SDK enumerates, which a later SDK extends:
+// a bucket there is in one region, and S3 is strongly consistent. us-east-1 is not among them,
+// because S3 answers it with no constraint, which does not say whose default it is.
+func singleRegions() []string {
+	regions := []string{"sjc", "ord", "iad", "ams", "fra", "lhr", "sin", "nrt", "syd", "gru", "jnb"}
+	for _, constraint := range types.BucketLocationConstraint("").Values() {
+		regions = append(regions, string(constraint))
+	}
+	return regions
 }
 
 // judgeLocation judges the bucket's location type as each side read it. One side is enough to show
@@ -391,19 +428,40 @@ func (d *driver) allChecks(here, there side, routed bool) {
 			d.listOrder,
 			d.listPagination,
 		} {
-			d.whilePeerAnswers(func() { check(pair[0], pair[1], routed) })
+			d.unlessOver(func() { check(pair[0], pair[1], routed) })
 		}
 	}
-	d.whilePeerAnswers(func() { d.exclusiveUpdate(here, there, routed) })
-	d.whilePeerAnswers(func() { d.exclusiveCreate(here, there, routed) })
-	d.whilePeerAnswers(func() { d.counter(here, there, routed, false) })
-	d.whilePeerAnswers(func() { d.counter(here, there, routed, true) })
+	d.unlessOver(func() { d.exclusiveUpdate(here, there, routed) })
+	d.unlessOver(func() { d.exclusiveCreate(here, there, routed) })
+	d.unlessOver(func() { d.counter(here, there, routed, false) })
+	d.unlessOver(func() { d.counter(here, there, routed, true) })
 }
 
-// whilePeerAnswers runs a check unless the far side has gone. None of them can show anything
-// without it, and the run is refused for having lost it (refusals).
-func (d *driver) whilePeerAnswers(check func()) {
-	if d.peer.gone() == "" {
+// lingerCap is how long the requests already out when a run is interrupted are given to finish.
+const lingerCap = 2 * time.Second
+
+// lingering is ctx, lasting lingerCap longer. A write cut off on its way may still land, after the
+// cleanup has deleted its key, so what is out is waited for.
+func lingering(ctx context.Context) (context.Context, context.CancelFunc) {
+	longer, stop := context.WithCancel(context.WithoutCancel(ctx))
+	unwatch := context.AfterFunc(ctx, func() { time.AfterFunc(lingerCap, stop) })
+	return longer, func() { unwatch(); stop() }
+}
+
+// untilInterrupted is s, sending nothing more once the run has been told to end.
+func (d *driver) untilInterrupted(s side) side {
+	return side{name: s.name, do: func(r request) answer {
+		if d.ctx.Err() != nil {
+			return answer{Err: "the run was interrupted, so this was not sent"}
+		}
+		return s.do(r)
+	}}
+}
+
+// unlessOver runs a check unless the far side has gone or the run was told to end. None of them
+// can show anything then, and the run is refused for it (refusals).
+func (d *driver) unlessOver(check func()) {
+	if d.peer.gone() == "" && d.ctx.Err() == nil {
 		check()
 	}
 }
@@ -547,6 +605,9 @@ func (d *driver) refusals() []string {
 	if lost := d.peer.gone(); lost != "" {
 		why = append(why, inconclusive("the run stopped before its checks were done: %s", lost))
 	}
+	if d.interrupted {
+		why = append(why, inconclusive("the run was interrupted before its checks were done"))
+	}
 	if d.uncompared {
 		why = append(why, inconclusive("the two sides' clocks were never compared, so no race here was shown to be one"))
 	}
@@ -585,7 +646,11 @@ func (d *driver) await(there side) error {
 		if left <= 0 {
 			return fmt.Errorf("the peer in %s at %s was not ready within %s, %s", there.name, d.peer.addr, d.patience, describe(a))
 		}
-		time.Sleep(min(between, left))
+		select {
+		case <-d.ctx.Done():
+			return errors.New("the run was interrupted while it waited for the peer")
+		case <-time.After(min(between, left)):
+		}
 	}
 }
 
@@ -1105,13 +1170,15 @@ func (d *driver) agreeOnWinner(f *findings, round int, key string, a, b side, wo
 
 // judgeCounter judges one counter race. Every acknowledged value must be unique, and the
 // persisted counter must be at least the highest acknowledged one. With no aborts injected every
-// increment must complete and the counter must be dense; with aborts, gaps are expected — a write
-// that landed unseen consumes a value — but both regions must still have got somewhere, or the
-// check has not exercised contention at all.
+// increment must complete; with aborts, both regions must still have got somewhere, or the check
+// has not exercised contention at all.
 //
-// A request nobody answered leaves the same gaps an abort does, so where one happened uninvited
-// neither completeness nor density can be judged. What was acknowledged still can, and is judged
-// on its own: whether the counter could be read back afterwards changes none of it.
+// With aborts or without, the counter is dense but for the writes nobody was told the outcome of.
+// Each of those may have landed and taken one value, and nothing else takes a value unseen, so a
+// counter further ahead of what was acknowledged than there were such writes skipped one. Where a
+// whole burst was never heard from there is no such count, and density cannot be judged. Nor can
+// completeness be where a request went unanswered uninvited. What was acknowledged still can, and
+// is judged on its own: whether the counter could be read back afterwards changes none of it.
 func judgeCounter(ra, rb answer, burst int, aborted bool, final answer) (findings, string) {
 	claimed := slices.Concat(ra.Values, rb.Values)
 	slices.Sort(claimed)
@@ -1151,9 +1218,20 @@ func judgeCounter(ra, rb answer, burst int, aborted bool, final answer) (finding
 		f.fault(counter, "the counter is %d, below the highest acknowledged value %d", last, highest)
 	}
 
+	reached := highest
+	if read {
+		reached = max(reached, last)
+	}
+	unseen, wrong := ra.Unseen+rb.Unseen, ra.Wrong+rb.Wrong
+	heard := !ra.unanswered() && !rb.unanswered()
+	// A wrong answer to a write is already a fault, and that write may have landed too.
+	if skipped := reached - int64(len(claimed)+unseen+wrong); heard && skipped > 0 {
+		f.fault(counter, "the counter reached %d over %d acknowledged increments and %d writes that nobody answered, so %d values were skipped", reached, len(claimed), unseen, skipped)
+	}
+
 	detail := fmt.Sprintf("%d increments from each side, %d acknowledged (%d and %d), counter %q", burst, len(claimed), len(ra.Values), len(rb.Values), body)
 	// Only where the counter and the acknowledged values agree so far: a counter that failed
-	// either test above must not be described as holding to anything.
+	// any test above must not be described as holding to anything.
 	if aborted && read && f.verdict() == passes && len(claimed) > 0 {
 		detail += "; " + surplus(last, len(claimed), highest)
 	}
@@ -1179,17 +1257,9 @@ func judgeCounter(ra, rb answer, burst int, aborted bool, final answer) (finding
 		}
 	case silent && !(complete && dense):
 		f.silence(counter, "%d of %d increments completed, and some requests were not answered, so what is missing says nothing: %s %s", len(claimed), 2*burst, ra.Err, rb.Err)
-	case silent:
-	default:
-		if !complete {
-			f.fault(counter, "%d of %d increments completed with no aborts injected: %s %s", len(claimed), 2*burst, ra.Err, rb.Err)
-		}
-		if highest > int64(len(claimed)) {
-			f.fault(counter, "the acknowledged values reach %d over %d increments, with every request answered and no aborts injected, so a value was skipped", highest, len(claimed))
-		}
-		if read && !dense {
-			f.fault(counter, "the counter is %d after %d increments with no aborts injected, so it is not dense", last, 2*burst)
-		}
+	case silent: // it cost nothing: every increment completed and the counter is dense
+	case !complete:
+		f.fault(counter, "%d of %d increments completed with no aborts injected: %s %s", len(claimed), 2*burst, ra.Err, rb.Err)
 	}
 	return f, detail
 }
@@ -1232,6 +1302,7 @@ func counted(ra, rb answer, burst, abortMs int, final string) map[string]int64 {
 		"increments_sent_each_side": int64(burst),
 		"acknowledged_first_side":   int64(len(ra.Values)),
 		"acknowledged_second_side":  int64(len(rb.Values)),
+		"writes_unanswered":         int64(ra.Unseen + rb.Unseen),
 		"abort_ms":                  int64(abortMs),
 	}
 	if claimed := slices.Concat(ra.Values, rb.Values); len(claimed) > 0 {
@@ -1341,6 +1412,14 @@ func (d *driver) deleteThenRecreate(writer, reader side, routed bool) {
 			continue
 		}
 
+		// The successor's own etag does remove it. A resource's lock is one key, taken by run after
+		// run, so this is the delete every release of a lock makes.
+		if ended := writer.do(request{Op: "delete-if-match", Key: key, ETag: second.ETag, Routed: routed}); !ended.OK {
+			f.missed(key, ended, "round %d: deleting the successor under its own etag %s", round, describe(ended))
+			continue
+		}
+		readsAbsent(&f, reader, key, round)
+
 		// The same bytes again. Where an etag is a hash of content this successor carries the
 		// deleted object's etag and is deletable under it, which is reported rather than failed:
 		// the backend writes a run's own version into its lock, so two runs never hold the same
@@ -1385,14 +1464,46 @@ func (d *driver) pairs(tally map[verdict]int) string {
 		d.cfg.rounds, tally[passes], tally[fails], tally[unclear])
 }
 
+const (
+	// cleanUpTries is how often a delete that went unanswered is sent, and cleanUpCap how long each
+	// may take. A delete is safe to repeat, and one lost answer should not leave an object behind.
+	cleanUpTries = 4
+	cleanUpCap   = 10 * time.Second
+
+	// cleanUpMisses is how many keys may go unanswered through every try before storage is taken to
+	// have stopped answering, so that a run does not wait out the cap on each of hundreds.
+	cleanUpMisses = 3
+)
+
+// cleanUp deletes what the run wrote, newest first. The objects under the store's key prefix are
+// the last written and the ones that matter most: they make the prefix look in use, and a machine
+// that is being stopped may not leave time for all of them.
 func (d *driver) cleanUp(here side) {
-	gone, left := 0, 0
-	for _, key := range d.written {
-		if here.do(request{Op: "delete", Key: key}).OK {
-			gone++
+	misses := 0
+	for _, key := range slices.Backward(d.written) {
+		if misses == cleanUpMisses {
+			d.left = append(d.left, key)
 			continue
 		}
-		left++
+		var got answer
+		again := backoff.WithMaxRetries(backoff.NewExponentialBackOff(), cleanUpTries-1)
+		_ = backoff.Retry(func() error {
+			got = here.do(request{Op: "delete", Key: key, Abort: int(cleanUpCap.Milliseconds())})
+			if got.unanswered() {
+				return errors.New(got.Err)
+			}
+			return nil
+		}, again)
+		if got.OK {
+			continue
+		}
+		if got.unanswered() {
+			misses++
+		}
+		d.left = append(d.left, key)
 	}
-	d.say("cleanup: %d objects deleted, %d refused", gone, left)
+	d.say("cleanup: %d objects deleted, %d left behind", len(d.written)-len(d.left), len(d.left))
+	for _, key := range d.left {
+		d.say("               left behind: %s", key)
+	}
 }

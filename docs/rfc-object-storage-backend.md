@@ -67,6 +67,12 @@ Tigris (Fly.io's S3-compatible object storage) supports both primitives, plus a 
 > checks pass whether or not requests carry `X-Tigris-Consistent`; on a Global bucket setting it
 > on writes as well as reads made every check pass, but Tigris does not document the header as
 > applying to writes, so that is a measurement and not a guarantee to build on.
+>
+> **The bucket must also have no versioning**, which on Tigris means created without snapshots or
+> Object Lock. A versioned bucket answers the backend correctly, but keeps the old bytes at every
+> overwrite and delete, and Tigris does not support expiration on one, so storage never shrinks.
+> `cmd/storageprobe` reads the setting from both regions and approves no bucket that has versioning
+> enabled or suspended.
 
 ### Prior art: turbopuffer's object storage queue
 
@@ -518,7 +524,7 @@ type ObjectStorageConfig struct {
     Client   *s3.Client // Optional: a consumer-built client used as is; Endpoint/Region ignored
 
     LeaseTimeout    time.Duration // Default 30s
-    HeartbeatPeriod time.Duration // Default 10s
+    HeartbeatPeriod time.Duration // Default 10s, or a third of LeaseTimeout if that is less
 }
 ```
 

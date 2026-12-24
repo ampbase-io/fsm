@@ -22,6 +22,13 @@ var (
 	// errNodeDead reports that this node's registration is over and another may follow.
 	errNodeDead = errors.New("node registration lost")
 
+	// errNodeLapsed reports that this node's registration was not renewed for as long as the node may
+	// count on it. It is no word of the record, and another registration may follow.
+	errNodeLapsed = errors.New("node registration not renewed in time")
+
+	// errRunsReturning puts off the next registration while runs of the last one are still returning.
+	errRunsReturning = errors.New("runs of the last registration are still returning")
+
 	// errRecordUnusable is a node record or epoch counter storage answered with that says nothing:
 	// it does not parse, or names no epoch. It authorizes nothing and is never written over.
 	errRecordUnusable = errors.New("unusable record")
@@ -37,7 +44,14 @@ const maxNodeAttempts = 5
 
 // registration is one successful registration of this process. An acquisition points at the one it
 // was made under, and the store at the current one.
-type registration struct{ epoch int64 }
+type registration struct {
+	epoch int64
+
+	// until is when the node may no longer count on it, and lapse the timer that ends it then
+	// (leaseMu). Each renewal storage acknowledges moves both.
+	until time.Time
+	lapse *time.Timer
+}
 
 // nodeRecord is a node's liveness object and the ETag to replace it under. The zero value is no
 // object, which a write then has to create.
@@ -212,16 +226,16 @@ func (s *objectStore) counterNeverWritten(ctx context.Context, floor int64, repo
 // issued before the record is written, so no manifest names one no record ever had.
 func (s *objectStore) register(ctx context.Context) error {
 	op := func() error {
-		record, err := s.attemptRegistration(ctx)
+		record, until, err := s.attemptRegistration(ctx)
 		switch {
 		case errors.Is(err, ErrNodeSuperseded), errors.Is(err, errRecordUnusable),
-			errors.Is(err, errCounterLost), errors.Is(err, errEpochsExhausted):
+			errors.Is(err, errCounterLost), errors.Is(err, errEpochsExhausted), errors.Is(err, errRunsReturning):
 			return backoff.Permanent(err)
 		case err != nil:
 			return err
 		}
 		s.liveness = record
-		return s.beginRegistration(record.live.GetEpoch())
+		return s.beginRegistration(record.live.GetEpoch(), until)
 	}
 	if err := backoff.Retry(op, retryBackoff(ctx, maxNodeAttempts)); err != nil {
 		s.reportUnusable(ctx, err)
@@ -233,43 +247,60 @@ func (s *objectStore) register(ctx context.Context) error {
 
 // attemptRegistration makes one attempt. A write that did not succeed settles nothing, whether it
 // was refused or unanswered: the next attempt reads the record, and finds its own there if the
-// write landed.
-func (s *objectStore) attemptRegistration(ctx context.Context) (nodeRecord, error) {
+// write landed. It returns until when the registration can be counted on.
+func (s *objectStore) attemptRegistration(ctx context.Context) (nodeRecord, time.Time, error) {
 	held := s.liveness.live.GetEpoch()
 	found, err := s.readNode(ctx, s.node)
 	if err != nil && !errors.Is(err, ErrFsmNotFound) {
-		return nodeRecord{}, err
+		return nodeRecord{}, time.Time{}, err
 	}
 	mine := s.wroteRecord(found.live)
+	left := s.leaseLeft(found.live)
 	switch epoch := found.live.GetEpoch(); {
-	case epoch > held && mine && alive(found.live):
-		return found, nil
+	case epoch > held && mine && !found.live.GetFenced() && left > 0:
+		return found, time.Now().Add(left), nil
 	case epoch > held && held > 0 && !mine:
-		return nodeRecord{}, ErrNodeSuperseded
+		return nodeRecord{}, time.Time{}, ErrNodeSuperseded
+	case epoch == held && mine && !found.live.GetFenced() && !expired(found.live) && s.returning(epoch):
+		// Peers leave those runs alone until the record expires, but take a later epoch for the death
+		// of this one at once.
+		return nodeRecord{}, time.Time{}, errRunsReturning
 	}
 
 	epoch, err := s.issueEpoch(ctx, max(held, found.live.GetEpoch()))
 	if err != nil {
-		return nodeRecord{}, err
+		return nodeRecord{}, time.Time{}, err
 	}
-	return s.writeNode(ctx, s.node, &fsmv1.NodeLiveness{
+	sent := time.Now()
+	record, err := s.writeNode(ctx, s.node, &fsmv1.NodeLiveness{
 		Epoch:      epoch,
-		Expiry:     s.nextExpiry(),
+		Expiry:     s.expiryFrom(sent),
 		Registrant: s.registrant,
 	}, found.etag)
+	return record, s.reliableUntil(sent), err
 }
 
 func (s *objectStore) wroteRecord(live *fsmv1.NodeLiveness) bool {
 	return string(live.GetRegistrant()) == string(s.registrant)
 }
 
-func (s *objectStore) nextExpiry() int64 {
-	return time.Now().Add(s.cfg.leaseTimeout()).UnixMilli()
+// expiryFrom is the expiry a write to the node's record made at sent gives it, for its peers' clocks.
+func (s *objectStore) expiryFrom(sent time.Time) int64 {
+	return sent.Add(s.cfg.leaseTimeout()).UnixMilli()
 }
 
-// alive reports a record nobody has fenced and nobody may try to.
-func alive(live *fsmv1.NodeLiveness) bool {
-	return !live.GetFenced() && !expired(live)
+// reliableUntil is when this node stops counting on such a write once it is acknowledged. It runs
+// from before the write was sent, as the expiry does, and on this process's monotonic clock, which
+// no correction of the wall clock moves.
+func (s *objectStore) reliableUntil(sent time.Time) time.Time {
+	return sent.Add(s.cfg.leaseTimeout() - s.cfg.skewAllowance())
+}
+
+// leaseLeft is how long this node can count on a record it wrote and was not told of. When it sent
+// that is not known, so the wall clock says, and never more than a write made now would have.
+func (s *objectStore) leaseLeft(live *fsmv1.NodeLiveness) time.Duration {
+	left := min(time.Until(time.UnixMilli(live.GetExpiry())), s.cfg.leaseTimeout())
+	return left - s.cfg.skewAllowance()
 }
 
 func expired(live *fsmv1.NodeLiveness) bool {
@@ -277,14 +308,52 @@ func expired(live *fsmv1.NodeLiveness) bool {
 }
 
 // beginRegistration makes epoch the current registration, unless the store has retired meanwhile.
-func (s *objectStore) beginRegistration(epoch int64) error {
+func (s *objectStore) beginRegistration(epoch int64, until time.Time) error {
 	s.leaseMu.Lock()
 	defer s.leaseMu.Unlock()
 	if s.retired != nil {
 		return backoff.Permanent(s.retired)
 	}
-	s.registration = &registration{epoch: epoch}
+	reg := &registration{epoch: epoch, until: until}
+	reg.lapse = time.AfterFunc(time.Until(until), func() { s.lapse(reg) })
+	s.registration = reg
 	return nil
+}
+
+// extendRegistration counts on the current registration until then, and reports whether it does. One
+// that has lapsed stays so, though the renewal landed: its leases are gone. So does one past its time
+// that its timer has yet to end: which of the two gets the lock first must not decide it.
+func (s *objectStore) extendRegistration(until time.Time) bool {
+	s.leaseMu.Lock()
+	defer s.leaseMu.Unlock()
+	if s.registration == nil || !time.Now().Before(s.registration.until) {
+		return false
+	}
+	s.registration.until = until
+	s.registration.lapse.Reset(time.Until(until))
+	return true
+}
+
+// lapse ends reg once it has gone unrenewed for as long as the node may count on it. A renewal that
+// fails says nothing about the record, so with storage out of reach nothing else would stop the
+// node's runs, and a peer whose clock says the record has expired may fence it and run them too.
+func (s *objectStore) lapse(reg *registration) {
+	s.endRegistration(context.Background(), reg, errNodeLapsed)
+}
+
+// returning reports whether a run begun under the registration at epoch, which has ended, is still
+// returning. One a lease past the registration's end no longer counts, whatever the wall clock says of
+// the record: no renewal was sent after that end.
+func (s *objectStore) returning(epoch int64) bool {
+	s.leaseMu.Lock()
+	defer s.leaseMu.Unlock()
+	for _, l := range s.leases {
+		reg := l.token.registration
+		if l.state.running() && reg.epoch == epoch && time.Since(reg.until) < s.cfg.leaseTimeout() {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *objectStore) currentRegistration() *registration {
@@ -298,6 +367,9 @@ func (s *objectStore) currentRegistration() *registration {
 // execution afterwards: both are events on a slot this has taken away. A goroutine still running
 // a run keeps its slot until it returns. The Manager is told, to stop those. The caller holds leaseMu.
 func (s *objectStore) loseRegistration() []*acquisition {
+	if s.registration != nil {
+		s.registration.lapse.Stop()
+	}
 	s.registration = nil
 	var ended []*acquisition
 	for _, l := range s.leases {
@@ -326,30 +398,32 @@ func (s *objectStore) retireLocked(why error) []*acquisition {
 }
 
 // endRegistration is what this node does on learning that its registration reg is over, whoever
-// learned it: why is errNodeDead, after which the renewal registers again, or ErrNodeSuperseded,
-// after which the node stands down for good. One that has ended already is left alone, and so is its
-// successor: the news may be late. A nil reg is the node between registrations.
+// learned it: why is errNodeDead or errNodeLapsed, after which the renewal registers again, or
+// ErrNodeSuperseded, after which the node stands down for good. One that has ended already is left
+// alone, and so is its successor: the news may be late, and a lapse that of one renewed since. A nil reg is the node between registrations.
 func (s *objectStore) endRegistration(ctx context.Context, reg *registration, why error) {
-	superseded := errors.Is(why, ErrNodeSuperseded)
-	leases, ended := s.invalidate(reg, superseded)
+	leases, ended := s.invalidate(reg, why)
 	if !ended {
 		return
 	}
 	s.instruments.leaseRenewal(ctx, "lost")
-	if superseded {
+	if errors.Is(why, ErrNodeSuperseded) {
 		s.logger.ErrorContext(ctx, "another process registered this node id, standing down for good", "error", why, "leases", len(leases))
 		return
 	}
 	s.logger.WarnContext(ctx, "node registration lost, stopping its runs", "error", why, "epoch", reg.epoch, "leases", len(leases))
 }
 
-func (s *objectStore) invalidate(reg *registration, superseded bool) (leases []*acquisition, ended bool) {
+func (s *objectStore) invalidate(reg *registration, why error) (leases []*acquisition, ended bool) {
 	s.leaseMu.Lock()
 	defer s.leaseMu.Unlock()
 	switch {
 	case s.registration != reg:
 		return nil, false
-	case superseded:
+	case errors.Is(why, errNodeLapsed) && time.Now().Before(reg.until):
+		// Renewed as the timer fired.
+		return nil, false
+	case errors.Is(why, ErrNodeSuperseded):
 		return s.retireLocked(ErrNodeSuperseded), true
 	}
 	return s.loseRegistration(), true
@@ -390,9 +464,10 @@ func signal(ch chan struct{}) {
 	}
 }
 
-// registrationOver reports whether err is an answer, rather than storage's failure to give one.
+// registrationOver reports whether err is an answer, one that came too late included, rather than
+// storage's failure to give one.
 func registrationOver(err error) bool {
-	return errors.Is(err, errNodeDead) || errors.Is(err, ErrNodeSuperseded)
+	return errors.Is(err, errNodeDead) || errors.Is(err, errNodeLapsed) || errors.Is(err, ErrNodeSuperseded)
 }
 
 // refusal is why the store takes no new run: it retired, or is between registrations.
@@ -448,7 +523,8 @@ func (s *objectStore) startRenewing() {
 	}
 }
 
-// maintain is one tick: renew the registration, or replace one that was lost.
+// maintain is one tick: renew the registration, or replace one that was lost, unless that has to wait
+// for its runs.
 func (s *objectStore) maintain(ctx context.Context) {
 	if reg := s.currentRegistration(); reg != nil {
 		err := s.renewOnce(ctx)
@@ -459,13 +535,13 @@ func (s *objectStore) maintain(ctx context.Context) {
 			s.instruments.leaseRenewal(ctx, "extended")
 			return
 		case !registrationOver(err):
-			// Storage failed, which says nothing about the registration. The next tick tries again.
+			// Storage failed, which says nothing about the registration. The next tick tries again, and
+			// the registration lapses if none is answered in time.
 			s.logger.ErrorContext(ctx, "failed to renew node liveness", "error", err)
 			return
 		}
 		s.endRegistration(ctx, reg, err)
 	}
-
 	if !errors.Is(s.refusal(), ErrNodeUnregistered) {
 		return
 	}
@@ -474,9 +550,21 @@ func (s *objectStore) maintain(ctx context.Context) {
 	switch err := s.register(ctx); {
 	case errors.Is(err, ErrNodeSuperseded):
 		s.endRegistration(ctx, nil, err)
+	case errors.Is(err, errRunsReturning):
+		s.logger.DebugContext(ctx, "node not registered yet", "reason", err)
 	case err != nil && !errors.Is(err, ErrShutdown):
 		s.logger.ErrorContext(ctx, "failed to register node", "error", err)
 	}
+}
+
+// warnLateHeartbeat says so when no renewal can be in time. It is not refused: a test may want a
+// node that stops defending its runs.
+func (s *objectStore) warnLateHeartbeat(ctx context.Context) {
+	heartbeat, most := s.cfg.heartbeatPeriod(), s.cfg.leaseTimeout()-s.cfg.skewAllowance()
+	if heartbeat < most {
+		return
+	}
+	s.logger.WarnContext(ctx, "HeartbeatPeriod is too long for LeaseTimeout, this node will stop its runs before each renewal", "heartbeat_period", heartbeat, "lease_timeout", s.cfg.leaseTimeout())
 }
 
 // renewOnce bounds a tick's renewal, retries included, to a part of the lease: a request that hangs
@@ -492,9 +580,11 @@ func (s *objectStore) renewalTimeout() time.Duration {
 }
 
 // renew extends the registration. It reports errNodeDead or ErrNodeSuperseded when the record no
-// longer is this registration's, and any other error when storage did not say.
+// longer is this registration's, errNodeLapsed when the answer came too late to count on, and any
+// other error when storage did not say.
 func (s *objectStore) renew(ctx context.Context) error {
-	expiry := s.nextExpiry()
+	sent := time.Now()
+	expiry := s.expiryFrom(sent)
 	op := func() error {
 		live := cloneLiveness(s.liveness.live)
 		live.Expiry = expiry
@@ -521,7 +611,13 @@ func (s *objectStore) renew(ctx context.Context) error {
 		}
 		return nil
 	}
-	return backoff.Retry(op, retryBackoff(ctx, maxNodeAttempts))
+	if err := backoff.Retry(op, retryBackoff(ctx, maxNodeAttempts)); err != nil {
+		return err
+	}
+	if !s.extendRegistration(s.reliableUntil(sent)) {
+		return errNodeLapsed
+	}
+	return nil
 }
 
 // lostRecord classifies a failure to read the node's own record once a renewal was refused.

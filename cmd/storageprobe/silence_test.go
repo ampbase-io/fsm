@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -232,7 +233,9 @@ func TestCounterJudgesOnlyWhatWasAnswered(t *testing.T) {
 		want    verdict
 	}{
 		{name: "a silent request that cost nothing", a: ran(1, "", 1, 2, 3), b: ran(0, "", 4, 5, 6), final: read("6"), want: passes},
-		{name: "a silent write consumed a value", a: ran(1, "", 1, 2, 3), b: ran(0, "", 4, 6, 7), final: read("7"), want: unclear},
+		{name: "a silent write consumed a value", a: unseen(1, 1, 2, 3), b: ran(0, "", 4, 6, 7), final: read("7"), want: unclear},
+		{name: "a silent read consumed none", a: ran(1, "", 1, 2, 3), b: ran(0, "", 4, 6, 7), final: read("7"), want: fails},
+		{name: "a side never heard from leaves its writes uncounted", a: ran(0, "", 1, 9), b: gone, aborted: true, final: read("9"), want: unclear},
 		{name: "a silent increment did not finish", a: ran(1, "read counter: reset", 1, 2), b: ran(0, "", 3, 4, 5), final: read("5"), want: unclear},
 		{name: "a side was never heard from", a: ran(0, "", 1, 2, 3), b: gone, final: read("3"), want: unclear},
 		{name: "a side was never heard from under aborts", a: ran(0, "", 1, 2, 3), b: gone, aborted: true, final: read("3"), want: unclear},
@@ -250,6 +253,43 @@ func TestCounterJudgesOnlyWhatWasAnswered(t *testing.T) {
 	}
 }
 
+// TestAbortedWritesThatLandExplainTheirGaps runs the counter under aborts that really fire on
+// writes storage has carried out: every third one is answered only once its increment has given
+// up. The values they took are skipped, there are as many of them as such writes, and that is no
+// fault.
+func TestAbortedWritesThatLandExplainTheirGaps(t *testing.T) {
+	t.Parallel()
+
+	next := network(t)
+	var writes, landed atomic.Int64
+	s := storeWith(t, roundTrip(func(req *http.Request) (*http.Response, error) {
+		if req.Method != http.MethodPut || writes.Add(1)%3 != 0 {
+			return next.RoundTrip(req)
+		}
+		resp, err := next.RoundTrip(req.Clone(context.WithoutCancel(req.Context())))
+		if err != nil || resp.StatusCode != http.StatusOK {
+			return resp, err
+		}
+		resp.Body.Close()
+		landed.Add(1)
+		select {
+		case <-req.Context().Done():
+			return nil, req.Context().Err()
+		case <-time.After(2 * time.Second): // an increment no abort was given to
+			return nil, errors.New("connection reset")
+		}
+	}))
+	burst := request{Op: "burst", Key: "counter", N: 6, Abort: 300, Routed: true}
+	a, b := s.do(t.Context(), burst), s.do(t.Context(), burst)
+	f, detail := judgeCounter(a, b, burst.N, true, s.do(t.Context(), request{Op: "get", Key: burst.Key}))
+	if landed.Load() == 0 || a.Unseen+b.Unseen < int(landed.Load()) {
+		t.Fatalf("%d writes landed unseen and the bursts counted %d and %d", landed.Load(), a.Unseen, b.Unseen)
+	}
+	if f.verdict() != passes {
+		t.Fatalf("%s: %s %v", f.verdict(), detail, f.notes())
+	}
+}
+
 // TestBurstCountsItsSilence: a burst reports the requests in it that nobody answered.
 func TestBurstCountsItsSilence(t *testing.T) {
 	t.Parallel()
@@ -264,8 +304,8 @@ func TestBurstCountsItsSilence(t *testing.T) {
 		t.Errorf("a burst refused outright is %+v, want answered and with no silence", got)
 	}
 	s = storeWith(t, refused{})
-	if got := s.do(t.Context(), request{Op: "burst", Key: "k", N: 2}); got.OK || got.unanswered() || got.Silent != 2 {
-		t.Errorf("a burst storage never answered is %+v, want two silent requests", got)
+	if got := s.do(t.Context(), request{Op: "burst", Key: "k", N: 2}); got.OK || got.unanswered() || got.Silent != 2 || got.Unseen != 0 {
+		t.Errorf("a burst storage never answered is %+v, want two silent requests and no write among them", got)
 	}
 }
 

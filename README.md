@@ -110,7 +110,7 @@ A transition's context ends for one of three reasons, and `context.Cause(ctx)` n
 |---|---|---|
 | `*fsm.CancelError` | `Manager.Cancel` was called; `Reason` carries its cause. | Stop. The run halts, skips its remaining transitions, and runs its finalizers. |
 | `fsm.ErrShutdown` | This `Manager` is shutting down. | Return promptly and record nothing; the run resumes on the next start or claim. |
-| `fsm.ErrLeaseLost` | This node no longer owns the run (object storage backend only). | Return promptly and record nothing; another node may already be running it. |
+| `fsm.ErrLeaseLost` | This node no longer owns the run (object storage backend only). | Return promptly and record nothing; another node may already be running it. A node that storage has not answered for nine tenths of `LeaseTimeout` stops all of its runs this way. |
 
 ```go
 <-ctx.Done()
@@ -245,6 +245,11 @@ m, err := fsm.New(fsm.Config{
 A consumer that already operates an S3 client — with its own credentials, retryer, timeouts or
 middleware — passes it as `ObjectStorageConfig.Client` and the library uses it as is; `Endpoint`
 and `Region` are then the client's. The client must address the bucket path-style.
+
+Use a bucket without versioning, which on Tigris means one created without snapshots or Object Lock:
+a versioned bucket keeps the old bytes at every overwrite and delete, so its storage never shrinks.
+A cluster that spans regions also needs a Multi-region or Single-region bucket. `cmd/storageprobe`
+checks both.
 
 `New` reads the prefix's format record before it starts, and gives an empty prefix one. It returns
 an error matching `fsm.ErrStorageFormat` for a prefix on another storage format, one being
