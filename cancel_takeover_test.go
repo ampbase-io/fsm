@@ -127,3 +127,95 @@ func TestTakeoverAppliesTheCancel(t *testing.T) {
 		})
 	}
 }
+
+// TestStopWhileTheCancelIsUnread verifies what ends a dispatch held because storage does not say whether its
+// run was canceled. A cancel that reaches it sends the run to its finisher without entering the transition, as
+// a cancel that was read does. A shutdown or a lost lease is no cancel: nothing is recorded, and the run
+// goes on with its next owner.
+func TestStopWhileTheCancelIsUnread(t *testing.T) {
+	for name, cause := range map[string]error{"canceled": nil, "shut down": ErrShutdown, "lease lost": ErrLeaseLost} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			var wire *formatWire // the last node's
+			bucket := fake.NewS3(t)
+			b := newObjectBackendWith(t, func(cfg *ObjectStorageConfig) {
+				quietLeases(cfg)
+				wire = newFormatWire(bucket)
+				cfg.Bucket, cfg.Client = bucket.Bucket(), wire.client()
+			})
+			owner, stop := b.newManager(nil)
+			t.Cleanup(stop)
+			unrecorded := make(chan struct{})
+			reached := sync.OnceFunc(func() { close(unrecorded) })
+			faultAppends(owner).set(func(event *fsmv1.StateEvent) error {
+				if eventName(event) != "COMPLETE first" {
+					return nil
+				}
+				reached()
+				return errStorageDown
+			}, nil)
+			start, _, _ := stagedFSM(t, owner, &steps{})
+			version := startStaged(t, start)
+			within(t, unrecorded, 5*time.Second, "COMPLETE first")
+			stop()
+
+			taker, stop := b.newManager(nil)
+			t.Cleanup(stop)
+			taking, read := wire, "GET "+taker.store.(*objectStore).cancelKey(version)
+			for n := range 1000 {
+				taking.on(read, n+1, answers(http.StatusForbidden, ""))
+			}
+			faultAppends(taker)
+			ran := &steps{}
+			_, resume, _ := stagedFSM(t, taker, ran)
+			if err := resume(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			eventually(t, 5*time.Second, func() bool { return count(taking.requests(), read) > 0 }, "the cancel is not read")
+
+			reader, stopReader := b.newManager(nil)
+			t.Cleanup(stopReader)
+			faultAppends(reader)
+			run := Run{ID: "order-1", Action: "record-end", TypeName: "orderReq", StartVersion: version}
+			before := eventsOf(t, reader, run)
+
+			if cause == nil {
+				if err := taker.Cancel(context.Background(), version, "operator"); err != nil {
+					t.Fatalf("Cancel = %v", err)
+				}
+				mustCancelError(t, waitFor(taker, version), "operator", "Wait")
+				if got, want := ran.all(), []string{"finalizer"}; !slices.Equal(got, want) {
+					t.Errorf("ran %q, want %q", got, want)
+				}
+				if got, want := eventsOf(t, reader, run), append(before, "FINISH done"); !slices.Equal(got, want) {
+					t.Errorf("recorded %q, want %q", got, want)
+				}
+				return
+			}
+
+			handle, _ := taker.executing(version)
+			handle.stop(cause)
+			eventually(t, 5*time.Second, func() bool {
+				_, executing := taker.executing(version)
+				return !executing
+			}, "the stopped run to return")
+			if got := ran.all(); len(got) != 0 {
+				t.Errorf("a stopped run ran %q", got)
+			}
+			if got := eventsOf(t, reader, run); !slices.Equal(got, before) {
+				t.Errorf("a stopped run recorded %q, want still %q", got, before)
+			}
+			stop()
+			next, stopNext := b.newManager(nil)
+			t.Cleanup(stopNext)
+			faultAppends(next)
+			_, resume, _ = stagedFSM(t, next, &steps{})
+			if err := resume(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			if err := waitFor(next, version); err != nil {
+				t.Errorf("Wait = %v, want the run's own outcome from its next owner", err)
+			}
+		})
+	}
+}
