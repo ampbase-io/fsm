@@ -346,6 +346,37 @@ func TestStoppedAbortIsFinished(t *testing.T) {
 	}
 }
 
+// TestAbortIsUnfinishedOverAnother404 answers the delete of an aborted version's lock with a 404 that is
+// not about the lock. The lock may be there, and is: a START in its way does not take the resource for
+// free, and the next to read the lock finishes the abort.
+func TestAbortIsUnfinishedOverAnother404(t *testing.T) {
+	t.Parallel()
+	for name, body := range otherNotFound {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			h := newNodeHarness(t)
+			ctx := context.Background()
+			run := oldRun(t, "abandoned")
+			h.abandon(run)
+			hold, err := h.self.lockOwner(ctx, h.self.lockKey(run))
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			h.next("DELETE "+hold.key, answers(http.StatusNotFound, body))
+			if _, err := h.self.settleHolder(ctx, hold); !errors.Is(err, errAbortUnfinished) {
+				t.Errorf("settling = %v, want errAbortUnfinished", err)
+			}
+			if objectGone(t, h.peer, hold.key) {
+				t.Fatal("the lock went")
+			}
+			if _, err := h.self.settleHolder(ctx, hold); err != nil || !objectGone(t, h.peer, hold.key) {
+				t.Errorf("settling again = %v, want the lock gone", err)
+			}
+		})
+	}
+}
+
 // TestUnansweredAbortWrites loses the answer of each write of an abort once it has landed. The abort
 // is still finished, by this pass or the next, with one marker.
 func TestUnansweredAbortWrites(t *testing.T) {
