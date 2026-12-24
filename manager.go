@@ -155,6 +155,10 @@ type Manager struct {
 	// signal because only the lease-coordinated coordinate loop drains it.
 	claimNudge chan struct{}
 
+	// registering is held for the whole of an FSM's registration, which runs the caller's code; mu is not.
+	registering sync.Mutex
+
+	// mu guards what follows, and fsms. A run is stopped under it, so nothing that can wait holds it.
 	mu      sync.RWMutex
 	running map[ulid.ULID]runHandle
 }
@@ -397,22 +401,30 @@ func (m *Manager) serveAdmin(socket string) error {
 	return nil
 }
 
+// stopRuns ends what looks after this Manager's runs and stops every registered one, in one step with
+// nothing in it that can wait: stopUnleased ends with done, so a run not stopped by then would not hear that
+// it has lost its lease. No run is stopped before done: a slot it gives back must not go to the next in its
+// queue. One that registers later finds done closed, and stops itself (run).
+func (m *Manager) stopRuns() map[ulid.ULID]runHandle {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	close(m.done)
+	for _, run := range m.running {
+		run.stop(ErrShutdown)
+	}
+	return maps.Clone(m.running)
+}
+
 // Shutdown stops every run this Manager is executing and blocks until they have all stopped. A
 // stopped run's context — its finalizers' included — ends with cause ErrShutdown; the run
 // records nothing and resumes where it left off on the next start or claim.
 func (m *Manager) Shutdown(timeout time.Duration) {
 	m.logger.Info("shutting down", "shutdown_timeout", timeout)
 
-	// Before any run is stopped: a slot that one gives back must not go to the next in its queue, and a run
-	// that registers too late to be found below stops itself (run).
-	close(m.done)
-
-	m.mu.RLock()
-	for id, run := range m.running {
+	running := m.stopRuns()
+	for id := range running {
 		m.logger.Info("shutting down fsm", versionAttr(id))
-		run.stop(ErrShutdown)
 	}
-	m.mu.RUnlock()
 
 	wait := make(chan struct{})
 	go func() {

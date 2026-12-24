@@ -317,7 +317,9 @@ backend's distributed-execution design is the active work.
   payload, run-addressed subjects, no-op default.
 - `manager.go` / `fsm.go` / `builder.go` / `runner.go` / `interceptor.go` — the `Manager` API,
   run lifecycle, the fluent FSM builder, runners (queue/delay/run-after; each returns only once the run's
-  goroutine has, which is what `Shutdown` waits for, and gives up on a run that has yet to begin when `m.done` closes), and transition
+  goroutine has, which is what `Shutdown` waits for, and gives up on a run that has yet to begin when `m.done` closes;
+  `Shutdown` closes that and stops every registered run in one step under `m.mu`, since what watches over a run ends
+  with it: put nothing that can wait in there), and transition
   interceptors (retry, cancel, finish). `Start`/`To` only record declarations; `End` builds every
   chain in one place (`build`): canceller, retry, the repeat gate, `InterceptAll`'s interceptors,
   the transition's own. A run's outcome is persisted as the `error` /
