@@ -235,12 +235,17 @@ func TestFirstReasonStands(t *testing.T) {
 	}
 
 	t.Run("settled by the second", func(t *testing.T) {
-		b, _ := wiredBackend(t)
+		b, wire := wiredBackend(t)
 		version := recorded(t, b)
+		first := wire()
 		m, stop := b.newManager(nil)
 		t.Cleanup(stop)
 		if err := m.Cancel(context.Background(), version, "second"); err != nil {
 			t.Fatalf("Cancel = %v", err)
+		}
+		read := "GET " + m.store.(*objectStore).cancelKey(version)
+		if a, b := count(first.requests(), read), count(wire().requests(), read); a != 0 || b != 1 {
+			t.Errorf("the first cancel read the reason %d times and the second %d, want 0 and 1", a, b)
 		}
 		mustCancelError(t, waitFor(m, version), "original", "Wait")
 	})
