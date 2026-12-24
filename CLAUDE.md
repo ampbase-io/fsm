@@ -320,7 +320,8 @@ backend's distributed-execution design is the active work.
 - `eventbus.go` — `EventPublisher`/`EventSubscriber`/`EventBus`, the protobuf `fsmv1.RunEvent`
   payload, run-addressed subjects, no-op default.
 - `manager.go` / `fsm.go` / `builder.go` / `runner.go` / `interceptor.go` — the `Manager` API,
-  run lifecycle, the fluent FSM builder, runners (queue/delay/run-after), and transition
+  run lifecycle, the fluent FSM builder, runners (queue/delay/run-after; each returns only once the run's
+  goroutine has, which is what `Shutdown` waits for, and gives up on a run that has yet to begin when `m.done` closes), and transition
   interceptors (retry, cancel, finish). `Start`/`To` only record declarations; `End` builds every
   chain in one place (`build`): canceller, retry, the repeat gate, `InterceptAll`'s interceptors,
   the transition's own. A run's outcome is persisted as the `error` /
@@ -366,6 +367,12 @@ backend's distributed-execution design is the active work.
   lost lease does, in `retry`, `canceller` and `execute`: no retry, no outcome, no run metric. On
   the object backend the losing FINISH also gives up its lease and roster entry (`endSettled`,
   objstore_lease.go).
+- `drain.go` — `watchDrain`: a run in a queue's slot (`runInstance.admitted`) that has not returned
+  `Config.DrainTimeout` after `runCtx` ended is reported once. It follows `runCtx`, never `ctx`: an operator's
+  cancel ends only the latter, and finalizers go on after one. A run whose finalizers have returned
+  (`setFinalized`) is not reported: its own FINISH ends its lease, so the sweep stops it like any other. It only reports.
+  Its state is on the run's request, not in a context: an initializer may return another one, so read nothing
+  of the run's own back out of the context after them.
 - `repeat.go` — `RepeatWhile`: a repeated transition's predicate is a gate inside retry and
   outside the caller's interceptors; the run loop iterates it (`iterate`), each
   iteration's COMPLETE carries `iterations_completed`, a RepeatDone records a COMPLETE with zero
