@@ -161,7 +161,7 @@ the process that runs it, and from any other node at the owner's next heartbeat,
 `EventBus`. A run that finishes before then finishes with its own outcome, and one that has completed its
 last transition is past canceling, also when it is resumed after a crash. If the process that executes
 the run stops before the cancel reaches it, whoever resumes the run applies it before another transition
-runs. An error means the cancel was not taken, and the run goes on. Read the outcome from `Wait`.
+runs. After an error the cancel may not have been taken: call `Cancel` again. Read the outcome from `Wait`.
 
 Those three are every cause the library sets. A later version may add one — always an exported
 value, never an anonymous error — so treat a cause you do not recognize as a reason to stop, not
