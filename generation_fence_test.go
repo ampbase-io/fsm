@@ -152,8 +152,8 @@ func TestChangedFinishedRunStaysFinished(t *testing.T) {
 	if err := appendFinished(h.self, run); err != nil {
 		t.Errorf("the FINISH that landed returned %v", err)
 	}
-	if !objectGone(t, h.peer, h.peer.lockKey(run)) {
-		t.Error("the run was not cleaned up: its lock is there")
+	if _, err := h.peer.readHistory(context.Background(), run.StartVersion); err != nil {
+		t.Errorf("the run was not cleaned up: %v", err)
 	}
 }
 

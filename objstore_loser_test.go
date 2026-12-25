@@ -94,7 +94,7 @@ func TestFinishFencedBeforeSettled(t *testing.T) {
 	if !proto.Equal(before, mustManifest(t, a, run.StartVersion)) {
 		t.Error("the fenced FINISH changed the terminal manifest")
 	}
-	he, err := a.History(ctx, run.StartVersion)
+	he, err := a.readHistory(ctx, run.StartVersion)
 	if err != nil {
 		t.Fatalf("history: %v", err)
 	}
@@ -157,7 +157,7 @@ func TestLosingFinishEndsLease(t *testing.T) {
 	if !proto.Equal(before, mustManifest(t, a, version)) {
 		t.Error("the loser changed the terminal manifest")
 	}
-	he, err := twin.History(ctx, version)
+	he, err := twin.readHistory(ctx, version)
 	if err != nil {
 		t.Fatalf("history: %v", err)
 	}

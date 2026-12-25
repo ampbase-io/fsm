@@ -1067,11 +1067,12 @@ func (s *objectStore) settledAfter(ctx context.Context, run Run, token *acquisit
 	return release{settled: manifest}
 }
 
-// cleanUpFinished removes what a finished run no longer needs. It returns nothing, because the run is finished whatever becomes of it: an error from here would
+// cleanUpFinished removes what a finished run no longer needs and writes its history record. It
+// returns nothing, because the run is finished whatever becomes of it: an error from here would
 // reach the finisher's retry, which answers one by running the finalizers again. A step that
 // fails is logged and counted, and left to what repairs a crash at the same point — a lock scan
-// or a start for the lock, the archive loop for the sentinel and the child's completion, the removal
-// sent again (leaveLater) for the roster entry.
+// or a start for the lock, the archive loop for the sentinel, the history record and the child's
+// completion, the removal sent again (leaveLater) for the roster entry.
 func (s *objectStore) cleanUpFinished(ctx context.Context, run Run, manifest *fsmv1.RunManifest, event *fsmv1.StateEvent) {
 	failed := func(step, msg string, err error, attrs ...any) {
 		s.instruments.cleanupFailure(ctx, step)
@@ -1094,24 +1095,24 @@ func (s *objectStore) cleanUpFinished(ctx context.Context, run Run, manifest *fs
 		}
 	}
 
-	// The history record is the archive pass's to write (ensureHistory). Until then History answers from
-	// the terminal manifest and the event it names (terminalHistory).
+	// History is written before the queue slot is freed but does not gate it: this run is over
+	// either way, and a slot held back by a failed history write blocks the next run on a
+	// capacity-one queue. Until the archive loop rewrites a
+	// record that failed here, History answers from the terminal manifest (terminalHistory).
 	//
-	// Not so when the manifest has come to say something else of the run's parent or queue options than
-	// the run was started with, a cleared one included. The FINISH event carries none of them and this
-	// process is the last to know, so it writes the record, which says the run's: the archive pass then
-	// finds that it contradicts the manifest and keeps the run whole.
-	if own := ownOptions(run, manifest); !proto.Equal(own, activeEventFromManifest(manifest).Options) {
-		history := historyFromManifest(manifest, event)
-		history.ActiveEvent.Options = own
-		if err := s.writeHistory(ctx, run.StartVersion, history); err != nil {
-			failed(cleanupHistory, "failed to write history record", err)
-		}
-	}
-
 	// Until the completion entry is there a finished child is found by its link and its terminal
-	// manifest. The entry is for good, so the parent is the run's own: where the manifest names another,
-	// none is written and the link stays.
+	// manifest.
+	//
+	// Both are for good, so the parent is the run's own and not whatever the manifest has come to say,
+	// and in the history so are the queue options, which the FINISH event does not carry.
+	// Where the two differ, a cleared one included, the history says the run's, which has the archive
+	// pass find that it contradicts the manifest and keep the run whole, and the link stays.
+	history := historyFromManifest(manifest, event)
+	options := history.ActiveEvent.Options
+	options.Parent, options.Queue, options.Exclusive = optionalVersionBytes(run.Parent), run.Queue, run.Exclusive
+	if err := s.writeHistory(ctx, run.StartVersion, history); err != nil {
+		failed(cleanupHistory, "failed to write history record", err)
+	}
 	if err := checkRunParent(run, manifest); err != nil {
 		failed(cleanupCompletionEntry, "not recording a finished child whose manifest names another parent", err)
 	} else if step, err := s.completeChild(ctx, run.StartVersion, manifest); err != nil {
@@ -1134,14 +1135,6 @@ func (s *objectStore) cleanUpFinished(ctx context.Context, run Run, manifest *fs
 			s.publishControl(subjectPending, fsmv1.RunEventKind_RUN_EVENT_KIND_PENDING, run.StartVersion, "")
 		}
 	}
-}
-
-// ownOptions is what a run was started with, as far as the run knows it, and as its manifest has it for
-// the rest.
-func ownOptions(run Run, m *fsmv1.RunManifest) *fsmv1.EventOptions {
-	options := activeEventFromManifest(m).Options
-	options.Parent, options.Queue, options.Exclusive = optionalVersionBytes(run.Parent), run.Queue, run.Exclusive
-	return options
 }
 
 // checkRunParent refuses a manifest that names another parent than the run was started or resumed with.
@@ -1183,9 +1176,9 @@ func activeEventFromManifest(m *fsmv1.RunManifest) *fsmv1.ActiveEvent {
 	}
 }
 
-// historyFromManifest builds the history record of a completed run from its manifest and its FINISH
-// event. The archive pass, which writes it, and History, which answers from the two until then, both go
-// through it, so archiving a run cannot change the answer.
+// historyFromManifest builds the durable history record for a completed run from its manifest and
+// its FINISH event. Both the finish path and the archive loop's crash-repair go through it, so the
+// record the two write cannot drift.
 func historyFromManifest(m *fsmv1.RunManifest, finishEvent *fsmv1.StateEvent) *fsmv1.HistoryEvent {
 	return &fsmv1.HistoryEvent{
 		ActiveEvent: activeEventFromManifest(m),
@@ -1693,9 +1686,9 @@ func (s *objectStore) localFinish(version ulid.ULID) (RunErr, finishState) {
 }
 
 // History returns the terminal record for a completed run, on any node, from the moment the run
-// is observably terminal. The history object is the archive pass's to write, so a run without one is not
-// yet archived, not unknown, and is answered from its terminal manifest and the event it names. If that
-// is gone as well, the error is
+// is observably terminal. The history object is written after the manifest flip every waiter is
+// released at, so a run without one is not yet archived, not unknown, and is answered from its
+// terminal manifest. If the event it is answered with is gone as well, the error is
 // ErrHistoryUnavailable until the archive pass rebuilds the record.
 func (s *objectStore) History(ctx context.Context, runVersion ulid.ULID) (*fsmv1.HistoryEvent, error) {
 	history, err := s.readHistory(ctx, runVersion)
@@ -1719,7 +1712,8 @@ func (s *objectStore) History(ctx context.Context, runVersion ulid.ULID) (*fsmv1
 }
 
 // terminalHistory builds a run's history record from its terminal manifest and the FINISH event
-// it points at — the same record the archive pass makes durable. It writes nothing.
+// it points at — the same record the finish writes and the archive loop repairs. It writes
+// nothing: the owner's finish, or the archive loop after a crashed one, makes the record durable.
 func (s *objectStore) terminalHistory(ctx context.Context, runVersion ulid.ULID) (*fsmv1.HistoryEvent, error) {
 	notFound := fmt.Errorf("history event not found, %s, %w", runVersion, ErrFsmNotFound)
 

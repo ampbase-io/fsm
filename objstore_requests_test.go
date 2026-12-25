@@ -82,8 +82,8 @@ func TestRequestsOfARun(t *testing.T) {
 				execute(t, s, run, 1)
 				return run
 			},
-			run:     requests{puts: 10, deletes: 1},
-			archive: requests{puts: 2, gets: 5, lists: 2, deletes: 5},
+			run:     requests{puts: 11, deletes: 1},
+			archive: requests{puts: 1, gets: 3, lists: 2, deletes: 5},
 		},
 		{
 			name: "three transitions",
@@ -92,8 +92,8 @@ func TestRequestsOfARun(t *testing.T) {
 				execute(t, s, run, 3)
 				return run
 			},
-			run:     requests{puts: 14, deletes: 1},
-			archive: requests{puts: 2, gets: 5, lists: 2, deletes: 7},
+			run:     requests{puts: 15, deletes: 1},
+			archive: requests{puts: 1, gets: 3, lists: 2, deletes: 7},
 		},
 		{
 			name: "a child",
@@ -102,8 +102,8 @@ func TestRequestsOfARun(t *testing.T) {
 				execute(t, s, run, 1)
 				return run
 			},
-			run:     requests{puts: 12, deletes: 2},
-			archive: requests{puts: 3, gets: 7, lists: 2, deletes: 6},
+			run:     requests{puts: 13, deletes: 2},
+			archive: requests{puts: 2, gets: 3, lists: 2, deletes: 6},
 		},
 		{
 			name: "queued",
@@ -112,8 +112,8 @@ func TestRequestsOfARun(t *testing.T) {
 				execute(t, s, run, 1)
 				return run
 			},
-			run:     requests{puts: 13, gets: 5, lists: 1, deletes: 1},
-			archive: requests{puts: 2, gets: 5, lists: 2, deletes: 5},
+			run:     requests{puts: 14, gets: 5, lists: 1, deletes: 1},
+			archive: requests{puts: 1, gets: 3, lists: 2, deletes: 5},
 		},
 		{
 			name: "canceled before it began",
@@ -127,8 +127,8 @@ func TestRequestsOfARun(t *testing.T) {
 				}
 				return run
 			},
-			run:     requests{puts: 9, gets: 4, lists: 1, deletes: 1},
-			archive: requests{puts: 2, gets: 5, lists: 2, deletes: 4},
+			run:     requests{puts: 10, gets: 4, lists: 1, deletes: 1},
+			archive: requests{puts: 1, gets: 3, lists: 2, deletes: 4},
 		},
 		{
 			name: "canceled while it runs",
@@ -146,8 +146,8 @@ func TestRequestsOfARun(t *testing.T) {
 				}
 				return run
 			},
-			run:     requests{puts: 9, gets: 1, deletes: 2},
-			archive: requests{puts: 2, gets: 5, lists: 2, deletes: 4},
+			run:     requests{puts: 10, gets: 1, deletes: 2},
+			archive: requests{puts: 1, gets: 3, lists: 2, deletes: 4},
 		},
 		{
 			name: "taken over after a transition",
@@ -163,8 +163,8 @@ func TestRequestsOfARun(t *testing.T) {
 				execute(t, s, claim(t, s, run), 1)
 				return run
 			},
-			run:     requests{puts: 7, gets: 4, lists: 1, deletes: 1},
-			archive: requests{puts: 2, gets: 5, lists: 2, deletes: 6},
+			run:     requests{puts: 8, gets: 4, lists: 1, deletes: 1},
+			archive: requests{puts: 1, gets: 3, lists: 2, deletes: 6},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

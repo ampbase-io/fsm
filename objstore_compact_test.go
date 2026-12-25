@@ -34,22 +34,6 @@ func compactRun(t *testing.T, s *objectStore, version ulid.ULID) {
 	}
 }
 
-// recordHistory writes a finished run's history record, as the archive pass does before it deletes
-// anything, for a test of what comes after that or of a record that says something else.
-func recordHistory(t *testing.T, s *objectStore, version ulid.ULID) *fsmv1.HistoryEvent {
-	t.Helper()
-	manifest := mustManifest(t, s, version)
-	finish, err := s.finishEventFromManifest(context.Background(), manifest)
-	if err != nil {
-		t.Fatal(err)
-	}
-	history := historyFromManifest(manifest, finish)
-	if err := s.createHistory(context.Background(), version, history); err != nil {
-		t.Fatal(err)
-	}
-	return history
-}
-
 func deleteHistory(t *testing.T, s *objectStore, version ulid.ULID) {
 	t.Helper()
 	date := ulid.Time(version.Time()).Format(time.DateOnly)
@@ -74,7 +58,6 @@ func archivedRun(t *testing.T, s *objectStore, parent ulid.ULID, outcome RunErr)
 	if _, err := s.Append(ctx, run, event); err != nil {
 		t.Fatal(err)
 	}
-	recordHistory(t, s, run.StartVersion)
 	if err := s.deletePrefix(ctx, s.eventPrefix(run.ID, run.Action, run.StartVersion)); err != nil {
 		t.Fatal(err)
 	}

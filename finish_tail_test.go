@@ -42,7 +42,7 @@ func TestSweepBehindFinishKeepsOutcome(t *testing.T) {
 	}{
 		{name: "before the commit is confirmed", behind: func(_ *http.Request, terminal bool) bool { return terminal }},
 		{name: "before the commit of a halted run is confirmed", body: aborted, behind: func(_ *http.Request, terminal bool) bool { return terminal }},
-		{name: "during the cleanup", behind: func(req *http.Request, _ bool) bool { return strings.Contains(req.URL.Path, "/locks/") }},
+		{name: "during the cleanup", behind: func(req *http.Request, _ bool) bool { return strings.Contains(req.URL.Path, "/history/") }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
@@ -60,7 +60,7 @@ func TestSweepBehindFinishKeepsOutcome(t *testing.T) {
 					return nil, err
 				}
 				resp, err := http.DefaultClient.Do(req)
-				if (req.Method == http.MethodPut && manifest != nil || req.Method == http.MethodDelete) && tc.behind(req, manifestTerminal(manifest)) {
+				if req.Method == http.MethodPut && tc.behind(req, manifestTerminal(manifest)) {
 					passes.Add(1)
 					s := m.store.(*objectStore)
 					loseNode(t, s)

@@ -379,9 +379,9 @@ func compactRecord(m *fsmv1.RunManifest) *fsmv1.RunManifest {
 }
 
 // ensureHistory makes sure the run has a durable history record, and that it is this run's: all that
-// is left to tell what the pass deletes next. The pass writes it, from the manifest and the FINISH event.
-// One that is there, of an earlier pass, of a finisher whose run its manifest contradicted
-// (cleanUpFinished) or of a version whose every finisher wrote one, has every field held to those two. Only when storage says that event does not exist is it built
+// is left to tell what the pass deletes next. Every field of it is held to the manifest or to the
+// FINISH event. When a finish that crashed after the manifest flip left it missing, one is written as
+// that finish would have, from those two. Only when storage says that event does not exist is it built
 // from the manifest alone, and says so (HISTORY_ORIGIN_MANIFEST). An error leaves the run whole for a later pass:
 // storage failed, or what is stored of the run contradicts itself, which is never written over.
 func (s *objectStore) ensureHistory(ctx context.Context, version ulid.ULID, manifest *fsmv1.RunManifest) error {
@@ -423,7 +423,7 @@ func (s *objectStore) ensureHistory(ctx context.Context, version ulid.ULID, mani
 	return err
 }
 
-// checkLockLeft holds a run with no history record to its lock, if its finisher did not get to
+// checkLockLeft holds a run with no history record to its lock, if its finisher crashed before
 // deleting it. Nothing else tells of a parent or a queue option that the manifest has lost, so a lock
 // nobody can read keeps the run too: waiting for its repair costs a marker, and compaction is for good.
 func (s *objectStore) checkLockLeft(ctx context.Context, version ulid.ULID, manifest *fsmv1.RunManifest) error {
