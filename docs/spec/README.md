@@ -175,9 +175,10 @@ another way:
 ## Keeping it in step
 
 **Last compared with the Go code at `c7e68d13f981fdcf07f51a8abd76c86a1b361f7f`** (24 December 2026, storage
-generation 1017), and with #168 (generation 1018). What had changed since the runs above was which function ends a registration, refusals in the archive
-pass, that a run is held to its lock (`checkLock`) again as it is claimed, settled and archived, and what a START, a
-renewal and a mid-run event make of an answer. No action or property of the model changed, so its results stand:
+generation 1017), and with #168 (generation 1018). What had changed since the runs above was which function ends a
+registration, refusals in the archive pass, that a run is held to its lock (`checkLock`) again as it is claimed,
+settled and archived, and what a START, a renewal and a mid-run event make of an answer. No action or property of
+the model changed, so its results stand:
 
 - A manifest that names another owner (`heedOwner`) ends nothing by itself: it wakes the renewal, which goes by the
   node's record.
@@ -195,7 +196,8 @@ renewal and a mid-run event make of an answer. No action or property of the mode
   node that closes sets the expiry of its fenced record to 0 (`fenceSelf`, `clearExpiry`), and the model has no expiry.
   A lost record is put back before that wait (`awaitRuns`), and the model loses none.
 - Generation 1018 (#168) has a COMPLETE and a CANCEL unset the manifest's `retry_count`, and an ERROR name the step
-  it is of (`retried_state`), in the writes they made before. The model has no transition between START and FINISH and no retries, and nothing it has goes by that field.
+  it is of (`retried_state`), in the writes they made before. The model has no transition between START and FINISH
+  and no retries, and nothing it has goes by that field.
 - What follows a mid-run event that storage did not confirm (#143) is `resume.tla`'s, in a pull request on top of this.
 
 - Each action names the function it is of. A change to one of those is compared with the action, and the commit
