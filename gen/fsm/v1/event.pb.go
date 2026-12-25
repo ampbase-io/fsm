@@ -465,7 +465,9 @@ type StateEvent struct {
 	// protobuf message) replaces it. A FINISH carries the run's last response, whether the run
 	// succeeded or halted; one written by v0.1.x carries none for a halted run. Records written
 	// before the field carried presence stored an empty response as absent and read as none supplied.
-	Response   []byte `protobuf:"bytes,7,opt,name=response,proto3,oneof" json:"response,omitempty"`
+	Response []byte `protobuf:"bytes,7,opt,name=response,proto3,oneof" json:"response,omitempty"`
+	// retry_count is, on an ERROR, how many attempts at the transition, or at the iteration of a repeated one,
+	// had failed before the one it is of. Zero on every other event.
 	RetryCount uint64 `protobuf:"varint,8,opt,name=retry_count,json=retryCount,proto3" json:"retry_count,omitempty"`
 	RunVersion []byte `protobuf:"bytes,9,opt,name=run_version,json=runVersion,proto3" json:"run_version,omitempty"`
 	// halt_kind classifies a halted run's error so the typed error is rebuilt the same on every

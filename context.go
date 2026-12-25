@@ -23,9 +23,13 @@ func withRetry(ctx context.Context, count uint64) context.Context {
 	return context.WithValue(ctx, retryContextKey, count)
 }
 
-// RetryFromContext is how many attempts at the transition failed before this one. It counts those of the run
-// whose context ctx is: a run that is started from another run's handler, finalizer, initializer or interceptor
-// begins at zero.
+// RetryFromContext is how many attempts have failed at the step ctx is of: a transition, one iteration of a
+// repeated one, or the finalizers. It is zero at the first attempt of each. A run that is resumed goes on at what
+// was recorded of the step it was in, which its initializers find too. An attempt is recorded when its error
+// differs from the last, so after many failures with the same error a resumed run goes on at fewer.
+//
+// It counts those of the run whose context ctx is: a run that is started from another run's handler, finalizer,
+// initializer or interceptor begins at zero.
 func RetryFromContext(ctx context.Context) uint64 {
 	v := ctx.Value(retryContextKey)
 	if v == nil {

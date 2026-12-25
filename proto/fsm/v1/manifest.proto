@@ -65,6 +65,8 @@ message RunManifest {
 
   bytes run_after = 18;
 
+  // retry_count is how many attempts have failed at the step named in retried_state, as far as they were
+  // recorded: an ERROR sets both, a COMPLETE or a CANCEL unsets them, and a claim leaves them.
   uint64 retry_count = 19;
 
   string error = 20;
@@ -137,4 +139,9 @@ message RunManifest {
   // canceled before it began ends in a state of the library's naming, which an FSM may also have given
   // a transition.
   string final_state = 36;
+
+  // retried_state is the transition that retry_count is of, a repeated one's current iteration, or the finisher.
+  // The rest of the manifest does not say which: a cancel recorded beside the run takes it from a transition to
+  // its finisher, and no event tells of it.
+  string retried_state = 37;
 }

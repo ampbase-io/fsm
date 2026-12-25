@@ -20,12 +20,13 @@ type inherited struct {
 // TestNestedRunHasItsOwnRetries verifies a run that is started with the context of another run begins at no
 // retries and not as a restart, wherever in that run it is started and however it comes to execute. Its retry
 // policy, which goes by RetryFromContext, runs its body. The other run is a resumed one that has retried, so
-// that its initializers and finalizers have a count to hand on too.
+// that its initializers have a count to hand on too.
 func TestNestedRunHasItsOwnRetries(t *testing.T) {
 	runBackends(t, func(t *testing.T, b *backend) {
 		var (
 			mu   sync.Mutex
 			saw  = map[string]inherited{}
+			init = map[string]uint64{} // the retries that each child's initializer finds
 			runs = map[string]ulid.ULID{}
 		)
 		bounded := WithInterceptors[orderReq, orderResp](func(next TransitionFunc) TransitionFunc {
@@ -43,7 +44,12 @@ func TestNestedRunHasItsOwnRetries(t *testing.T) {
 					defer mu.Unlock()
 					saw[req.Run().ID] = inherited{RetryFromContext(ctx), IsRestartFromContext(ctx)}
 					return nil, nil
-				}, bounded).End("done").Build(context.Background())
+				}, bounded, WithInitializers(func(ctx context.Context, req *Request[orderReq, orderResp]) context.Context {
+					mu.Lock()
+					defer mu.Unlock()
+					init[req.Run().ID] = RetryFromContext(ctx)
+					return ctx
+				})).End("done").Build(context.Background())
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -52,7 +58,7 @@ func TestNestedRunHasItsOwnRetries(t *testing.T) {
 				if !resumed {
 					return
 				}
-				if got := RetryFromContext(ctx); got == 0 {
+				if got := RetryFromContext(ctx); got == 0 && from != "finalizer" {
 					t.Errorf("the %s has no retries to hand on", from)
 				}
 				for how, opts := range map[string][]StartOptionsFn{
@@ -133,8 +139,11 @@ func TestNestedRunHasItsOwnRetries(t *testing.T) {
 				continue
 			}
 			mu.Lock()
-			got := saw[id]
+			got, first := saw[id], init[id]
 			mu.Unlock()
+			if first != 0 {
+				t.Errorf("%s: its initializer found %d retries, want 0", id, first)
+			}
 			if got.retries != 0 {
 				t.Errorf("%s: began at retry %d, want 0", id, got.retries)
 			}
@@ -196,8 +205,7 @@ func TestResumeGoesByTheRecordedRetries(t *testing.T) {
 				if err := resume(asRun(context.Background(), false, 99)); err != nil {
 					t.Fatal(err)
 				}
-				// The last failure recorded is that of the attempt at two retries.
-				if got, want := within(t, went, 10*time.Second, "the resumed run"), (inherited{2, true}); got != want {
+				if got, want := within(t, went, 10*time.Second, "the resumed run"), (inherited{3, true}); got != want {
 					t.Errorf("resumed at %+v, want %+v", got, want)
 				}
 			})

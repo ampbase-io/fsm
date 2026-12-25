@@ -339,6 +339,18 @@ func retry(tracer trace.Tracer, instruments *instruments, store appender) Transi
 	})
 }
 
+// recordRetries makes of the recorded retries what event does: count attempts have failed at the transition named
+// of, an iteration of a repeated one, or the finisher. The next step has none. An ERROR says how many had failed
+// before the attempt that it is of.
+func recordRetries(count *uint64, of *string, event *fsmv1.StateEvent) {
+	switch event.GetType() {
+	case fsmv1.EventType_EVENT_TYPE_ERROR:
+		*count, *of = event.GetRetryCount()+1, event.GetState()
+	case fsmv1.EventType_EVENT_TYPE_COMPLETE, fsmv1.EventType_EVENT_TYPE_CANCEL:
+		*count, *of = 0, ""
+	}
+}
+
 // endedByContext reports whether the transition's context, not an attempt, ended the retries:
 // err is then a bare error no attempt classified — RetryNotify's own ctx.Err() from its sleep,
 // or the last attempt's — rather than a halt an attempt recorded. Such an end is the

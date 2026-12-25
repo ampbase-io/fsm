@@ -590,7 +590,9 @@ type activeResource struct {
 
 	response []byte
 
+	// retryCount is how many attempts have failed at the transition named retried (recordRetries).
 	retryCount uint64
+	retried    string
 
 	fsmError RunErr
 
@@ -745,8 +747,8 @@ func (s *boltStore) foldEvents(ctx context.Context, eventB *bbolt.Bucket, ae *fs
 			folded.fsmError = recordedRunErr(&event)
 		case fsmv1.EventType_EVENT_TYPE_ERROR:
 			folded.progressed = true
-			folded.retryCount = event.GetRetryCount()
 		}
+		recordRetries(&folded.retryCount, &folded.retried, &event)
 	}
 	return folded
 }

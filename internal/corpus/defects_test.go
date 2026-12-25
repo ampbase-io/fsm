@@ -845,8 +845,48 @@ func (e *UnrecordableError) Error() string {`,
 			new:  `		ctx = withRestart(ctx, false)`,
 		}},
 		caught: []witness{
-			{"TestNestedRunHasItsOwnRetries/bolt", "handler, at once: Wait = out of attempts"},
-			{"TestNestedRunHasItsOwnRetries/object", "handler, at once: Wait = out of attempts"},
+			{"TestNestedRunHasItsOwnRetries/bolt", "handler, at once: its initializer found 3 retries"},
+			{"TestNestedRunHasItsOwnRetries/object", "handler, at once: its initializer found 3 retries"},
+		},
+	},
+	{
+		id: "R54", from: "#168", what: "a resumed run begins every later transition at the retries of the one it was resumed in",
+		edits: []edit{{
+			file: "fsm.go",
+			old:  `			if t.name != ri.retried {`,
+			new:  `			if t.name != ri.retried && false {`,
+		}},
+		caught: []witness{
+			{"TestPolicyOfTheNextTransitionStartsAfresh/bolt", `Wait = out of attempts`},
+			{"TestPolicyOfTheNextTransitionStartsAfresh/object", `Wait = out of attempts`},
+		},
+	},
+	{
+		id: "R55", from: "#168", what: "the record keeps the retries of an iteration that has completed",
+		edits: []edit{{
+			file: "interceptor.go",
+			old: `fsmv1.EventType_EVENT_TYPE_CANCEL:
+		*count, *of = 0, ""
+`,
+			new: `fsmv1.EventType_EVENT_TYPE_CANCEL:
+		_ = of
+`,
+		}},
+		caught: []witness{
+			{"TestRetriesAreTheTransitionsOwn/in_the_iteration_after_it/bolt", `found ["initializer 3" "repeated 2 3"`},
+			{"TestRetriesAreTheTransitionsOwn/in_the_iteration_after_it/object", `found ["initializer 3" "repeated 2 3"`},
+		},
+	},
+	{
+		id: "R56", from: "#168", what: "a resumed run counts one failed attempt too few",
+		edits: []edit{{
+			file: "interceptor.go",
+			old:  `		*count, *of = event.GetRetryCount()+1, event.GetState()`,
+			new:  `		*count, *of = event.GetRetryCount(), event.GetState()`,
+		}},
+		caught: []witness{
+			{"TestRetriesAreTheTransitionsOwn/in_the_transition_that_failed/bolt", `found ["initializer 2" "first 2"`},
+			{"TestRetriesAreTheTransitionsOwn/in_the_transition_that_failed/object", `found ["initializer 2" "first 2"`},
 		},
 	},
 }
@@ -939,4 +979,7 @@ R50 #159
 R51 #159
 R52 #159
 R53 #167
+R54 #168
+R55 #168
+R56 #168
 `
