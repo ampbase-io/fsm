@@ -334,7 +334,9 @@ backend's distributed-execution design is the active work.
   the transition's own. An initializer may return a context that does not derive from the run's: `rejoin`
   (context.go) gives it the run's end and the values the library reads back, so a new one goes there. The context
   that comes of it, and a finalizer's, is a child of the run's with the values of another (`joined`): nothing a step
-  decides by may follow the run through a goroutine, or a step begins after `Cancel` has returned. A run's outcome is persisted as the `error` /
+  decides by may follow the run through a goroutine, or a step begins after `Cancel` has returned. A context that any
+  other code of a caller's makes under a run goes through `holdTo` (each `next` of an interceptor's, the tracer's for a
+  transition's span): a child of what was given, which follows the run, and is asked with `endOf` before anything begins. A run's outcome is persisted as the `error` /
   `halt_kind` / `error_state` triple on the CANCEL and FINISH events and the manifest, through
   one writer and one reader: `RunErr.stamp` puts it on an event (`recordOutcome` projects the
   event onto the manifest), `recordedRunErr` rebuilds the typed halt from either (fsm.go), with

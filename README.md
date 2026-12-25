@@ -71,6 +71,11 @@ End("done", fsm.InterceptAll[Req, Resp](audit)).
   returns is retried like the handler's.
 - **FSM-wide interceptors run outside a transition's own.** In the example, `audit` sees
   `create_flag`'s request before `timing` does.
+- **They cannot take the run's end away.** An interceptor may give `next` a context with more values,
+  a deadline or a cancellation. Whatever it gives, `context.WithoutCancel` included, the handler still
+  hears of a cancel, a shutdown and a lost lease, and nothing begins after one. A context whose end it
+  changed also ends when `next` returns. Keep the request or the context's values: with a request of its
+  own making and a context made from neither, `next` is not held to the run.
 - **The finisher runs none of them,** and neither does a `RepeatDone`.
 
 ## Repeating a transition

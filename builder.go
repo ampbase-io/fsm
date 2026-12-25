@@ -183,6 +183,21 @@ func WithInitializers[R, W any](i ...Initializer[R, W]) StartOption[R, W] {
 	return initializerOption[R, W](i)
 }
 
+// TransitionInterceptorFunc wraps what comes after it in a transition, next: the interceptors further in, and the
+// handler.
+//
+// It may give next another context than its own, with more values, a deadline or a cancellation. One that derives
+// from its own works as any derived context does. It cannot take the run's end away with one that does not, or
+// with context.WithoutCancel: once the run is canceled or stopped, or that context has ended, next returns the
+// error and runs nothing, and what runs already hears of it, with the cause. A handler under a context that does
+// not derive from the interceptor's own hears of the run's end from Err at once, and from Done and the contexts
+// it derived a moment later.
+//
+// A context that ends otherwise than the interceptor's own does also ends when next returns.
+//
+// This holds for the request the interceptor was given, or for one of its own with a context that has the values of
+// the one it was given. With neither, the library cannot tell which run next is called for, and next runs under
+// the given context alone.
 type TransitionInterceptorFunc func(TransitionFunc) TransitionFunc
 
 type interceptorOption[R, W any] []TransitionInterceptorFunc
@@ -308,8 +323,7 @@ func (s *fsmTransition[R, W]) build(d declaration[R, W], every []TransitionInter
 		},
 		signalAttempts(s.f.signals),
 		repeatGate(d.cfg.repeat),
-		every,
-		d.cfg.interceptors,
+		callers(slices.Concat(every, d.cfg.interceptors)),
 	)
 	return newTransition(d.name, d.body, d.cfg)
 }

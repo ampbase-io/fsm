@@ -736,13 +736,8 @@ func (e *UnrecordableError) Error() string {`,
 		id: "R47", from: "#160", what: "a stop goes through the context a tracer returned, whose code may wait",
 		edits: []edit{{
 			file: "fsm.go",
-			old: `	ctx = context.WithoutCancel(ctx)
-
-	logger := m.logger.With(runAttr(run))
-`,
-			new: `
-	logger := m.logger.With(runAttr(run))
-`,
+			old:  "	ctx = callersValues{context.WithoutCancel(ctx)}\n",
+			new:  "",
 		}},
 		caught: []witness{
 			{"TestStopRunsNoTracerCode/shutdown/AfterFunc=false", "ending the run called Done"},
@@ -837,6 +832,50 @@ func (e *UnrecordableError) Error() string {`,
 			{"TestNoStepBeginsWhileTheEndIsTold", "times after the deadline"},
 		},
 	},
+	{
+		id: "R53", from: "#159", what: "an interceptor gives next a context that does not end with the run, and the handler hears of no cancel, stop or lost lease",
+		edits: []edit{{
+			file: "interceptor.go",
+			old: `		ctx, release := holdTo(stepOf(given, req), given)
+		defer release()
+`,
+			new: `		_ = stepOf
+		ctx := given
+`,
+		}},
+		caught: []witness{
+			{"TestTakeoverMeetsASeveredContext/WithInterceptors/processors=1", "the peer executes the run while the first handler has yet to be told"},
+			{"TestTakeoverMeetsASeveredContext/WithInterceptors/processors=2", "the peer executes the run while the first handler has yet to be told"},
+			{"TestTakeoverMeetsASeveredContext/InterceptAll/processors=1", "the peer executes the run while the first handler has yet to be told"},
+			{"TestTakeoverMeetsASeveredContext/WithoutCancel/processors=1", "the peer executes the run while the first handler has yet to be told"},
+			{"TestSeveredContextEndsWithTheRun/bolt/cancel/WithInterceptors", "the handler's context goes on"},
+			{"TestSeveredContextEndsWithTheRun/object/cancel/WithInterceptors", "the handler's context goes on"},
+			{"TestSeveredContextEndsWithTheRun/bolt/shutdown/InterceptAll", "the handler's context goes on"},
+			{"TestSeveredContextEndsWithTheRun/object/lost_lease/WithoutCancel", "the handler's context goes on"},
+			{"TestCanceledRunBeginsNoHandler/one_processor/bolt", "Wait: expected *CancelError, got <nil>"},
+			{"TestCanceledRunBeginsNoHandler/one_processor/object", "Wait: expected *CancelError, got <nil>"},
+		},
+	},
+	{
+		id: "R54", from: "#159", what: "a tracer returns a context that does not end with the run for a transition's span, and what runs under it hears of no end",
+		edits: []edit{{
+			file: "interceptor.go",
+			old: `	spanCtx, release = holdTo(ctx, spanCtx)
+`,
+			new: `	release = func() {}
+`,
+		}},
+		caught: []witness{
+			{"TestTakeoverMeetsASeveredContext/the_tracer/processors=1", "the peer executes the run while the first handler has yet to be told"},
+			{"TestTakeoverMeetsASeveredContext/the_tracer/processors=2", "the peer executes the run while the first handler has yet to be told"},
+			{"TestTracerSeversNoPredicateOrFinalizer/bolt/work", "its context ended with <nil>"},
+			{"TestTracerSeversNoPredicateOrFinalizer/object/work", "its context ended with <nil>"},
+			{"TestTracerSeversNoPredicateOrFinalizer/bolt/done", "its context ended with <nil>"},
+			{"TestTracerSeversNoPredicateOrFinalizer/object/done", "its context ended with <nil>"},
+			{"TestCanceledRunBeginsNoHandler/one_processor/bolt", "Wait: expected *CancelError, got <nil>"},
+			{"TestCanceledRunBeginsNoHandler/one_processor/object", "Wait: expected *CancelError, got <nil>"},
+		},
+	},
 }
 
 // passSeparators has a walk over a run's events yield whatever shares their prefix, which with an id
@@ -926,4 +965,6 @@ R49 #148
 R50 #159
 R51 #159
 R52 #159
+R53 #159
+R54 #159
 `
