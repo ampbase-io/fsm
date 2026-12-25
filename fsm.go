@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	fsmv1 "github.com/ampbase-io/fsm/gen/fsm/v1"
@@ -46,6 +47,9 @@ type Request[R, W any] struct {
 
 	// drained is what the report of a run late to return knows of this one; nil if no run loop drives it.
 	drained *drain
+
+	// attempt is the context step answers.
+	attempt atomic.Pointer[context.Context]
 }
 
 func (r *Request[_, _]) Any() any {
@@ -145,6 +149,17 @@ func (r *Request[_, _]) runContext() context.Context {
 
 func (r *Request[_, _]) withRunContext(runCtx context.Context) { r.stops = runCtx }
 
+// step is the context that the current attempt gave the caller's interceptors. One of them may call next when
+// that attempt is over, and finds the latest: each ends with the run.
+func (r *Request[_, _]) step() context.Context {
+	if ctx := r.attempt.Load(); ctx != nil {
+		return *ctx
+	}
+	return nil
+}
+
+func (r *Request[_, _]) withStep(ctx context.Context) { r.attempt.Store(&ctx) }
+
 func (r *Request[_, _]) draining() *drain { return r.drained }
 
 func (r *Request[_, _]) withDrain(d *drain) { r.drained = d }
@@ -179,6 +194,10 @@ type AnyRequest interface {
 	runContext() context.Context
 
 	withRunContext(context.Context)
+
+	step() context.Context
+
+	withStep(context.Context)
 
 	draining() *drain
 
@@ -947,7 +966,7 @@ func run(ctx context.Context, request AnyRequest, m *Manager, r runner, ri *runI
 	ctx, span := m.tracer.Start(ctx, fmt.Sprintf("%s.%s", alias, action), startOpts...)
 	// The tracer may have returned a context of its own type. Ending a context calls its parent's methods, and
 	// what ends a run must not wait for somebody else's code.
-	ctx = context.WithoutCancel(ctx)
+	ctx = callersValues{context.WithoutCancel(ctx)}
 
 	logger := m.logger.With(runAttr(run))
 

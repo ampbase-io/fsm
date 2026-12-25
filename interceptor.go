@@ -208,7 +208,8 @@ func retry(tracer trace.Tracer, instruments *instruments, store appender) Transi
 			}, ctx)
 			boff.Reset()
 
-			transitionCtx, transitionSpan := newTransitionSpan(ctx, tracer, run)
+			transitionCtx, transitionSpan, release := newTransitionSpan(ctx, tracer, run)
+			defer func() { release() }()
 
 			var (
 				retryCount = RetryFromContext(ctx)
@@ -316,7 +317,8 @@ func retry(tracer trace.Tracer, instruments *instruments, store appender) Transi
 
 						lastErr = err
 
-						transitionCtx, transitionSpan = newTransitionSpan(ctx, tracer, run)
+						release()
+						transitionCtx, transitionSpan, release = newTransitionSpan(ctx, tracer, run)
 					default:
 						logger.DebugContext(transitionCtx, "retrying without recording error")
 					}
@@ -364,7 +366,57 @@ func haltOnCancel(ctx context.Context, err error) error {
 	return halt(cerr)
 }
 
-func newTransitionSpan(ctx context.Context, tracer trace.Tracer, run Run) (context.Context, trace.Span) {
+// callers is the chain's place for the caller's interceptors. What each gives next is held to the step's context,
+// which this notes on the way in.
+func callers(interceptors []TransitionInterceptorFunc) []TransitionInterceptorFunc {
+	if len(interceptors) == 0 {
+		return nil
+	}
+	chain := []TransitionInterceptorFunc{func(next TransitionFunc) TransitionFunc {
+		return func(ctx context.Context, req AnyRequest) (AnyResponse, error) {
+			if err := endOf(ctx); err != nil {
+				return nil, err
+			}
+			ctx = withStep(ctx)
+			req.withStep(ctx)
+			return next(ctx, req)
+		}
+	}}
+	for _, interceptor := range interceptors {
+		chain = append(chain, func(next TransitionFunc) TransitionFunc { return interceptor(heldToStep(next)) })
+	}
+	return chain
+}
+
+// heldToStep runs next under the context an interceptor gave it, held to the step's (holdTo), unless either has
+// ended.
+func heldToStep(next TransitionFunc) TransitionFunc {
+	return func(given context.Context, req AnyRequest) (AnyResponse, error) {
+		ctx, release := holdTo(stepOf(given, req), given)
+		defer release()
+		// Asked last: the run may have ended while the given context was, whose code may take its time.
+		if err := endOf(ctx); err != nil {
+			return nil, err
+		}
+		return next(ctx, req)
+	}
+}
+
+// stepOf is the context of the step that an interceptor calls next in. It is noted on the request, and is found
+// in the context if the interceptor made a request of its own. If it made both, there is none but given.
+func stepOf(given context.Context, req AnyRequest) context.Context {
+	if step := req.step(); step != nil {
+		return step
+	}
+	if mark := markOf(given); mark != nil {
+		return *mark.step
+	}
+	return given
+}
+
+// newTransitionSpan starts the span of an attempt at the transition. The tracer may have returned a context of
+// its own making, which release lets go.
+func newTransitionSpan(ctx context.Context, tracer trace.Tracer, run Run) (spanCtx context.Context, span trace.Span, release func()) {
 	attrs := []attribute.KeyValue{
 		attribute.String("fsm.action", run.Action),
 		attribute.String("fsm.state", run.CurrentState),
@@ -375,5 +427,7 @@ func newTransitionSpan(ctx context.Context, tracer trace.Tracer, run Run) (conte
 	if run.iterated {
 		attrs = append(attrs, attribute.Int("fsm.iteration", run.Iteration))
 	}
-	return tracer.Start(ctx, fmt.Sprintf("%s.%s", run.ResourceName, run.CurrentState), trace.WithSpanKind(trace.SpanKindInternal), trace.WithAttributes(attrs...))
+	spanCtx, span = tracer.Start(ctx, fmt.Sprintf("%s.%s", run.ResourceName, run.CurrentState), trace.WithSpanKind(trace.SpanKindInternal), trace.WithAttributes(attrs...))
+	spanCtx, release = holdTo(ctx, spanCtx)
+	return spanCtx, span, release
 }
