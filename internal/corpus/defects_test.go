@@ -760,10 +760,10 @@ func (e *UnrecordableError) Error() string {`,
 		id: "R49", from: "#168", what: "the record keeps the retries of a transition that has completed",
 		edits: []edit{{
 			file: "interceptor.go",
-			old:  `fsmv1.EventType_EVENT_TYPE_CANCEL:
+			old: `fsmv1.EventType_EVENT_TYPE_CANCEL:
 		return 0
 `,
-			new:  `fsmv1.EventType_EVENT_TYPE_CANCEL:
+			new: `fsmv1.EventType_EVENT_TYPE_CANCEL:
 		return count
 `,
 		}},

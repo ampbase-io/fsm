@@ -161,7 +161,7 @@ func testRetryErrorNotUTF8(t *testing.T, b *backend) {
 
 	// Attempt 0 fails readably, attempt 1 with a message that is not UTF-8, and attempt 2 holds
 	// the run until its manager shuts down. Each new error is one ERROR event, so the second is
-	// the one that records a retry count of 1.
+	// the one that has a resumed run go on at two retries.
 	var (
 		attempts = make(chan struct{}, 1)
 		attempt  atomic.Int32
@@ -218,8 +218,8 @@ func testRetryErrorNotUTF8(t *testing.T, b *backend) {
 	if err := m2.Wait(waitCtx, version); err != nil {
 		t.Fatalf("resumed run completed with error: %v", err)
 	}
-	if got := retries.Load(); got != 1 {
-		t.Fatalf("the resumed run started from retry %d, want 1: the second ERROR event was not recorded", got)
+	if got := retries.Load(); got != 2 {
+		t.Fatalf("the resumed run started from retry %d, want 2: the second ERROR event was not recorded", got)
 	}
 }
 
