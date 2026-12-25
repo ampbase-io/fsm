@@ -420,7 +420,7 @@ func TestArchivePassResumes(t *testing.T) {
 		Client:          h.s3.Client(),
 		ArchiveDisabled: true,            // the test runs the passes
 		ArchiveInterval: time.Nanosecond, // spent by the end of its first page
-	}, "node-a", nil, nil)
+	}, "node-a", nil, nil, defaultDrainTimeout)
 	if err != nil {
 		t.Fatal(err)
 	}

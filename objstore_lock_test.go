@@ -29,7 +29,7 @@ func (h *leaseHarness) countedStore(nodeID string) (*objectStore, *formatWire, *
 	wire := newFormatWire(h.s3)
 	cfg := wire.config()
 	cfg.LeaseTimeout = 10 * time.Second
-	s, err := newObjectStore(context.Background(), slog.New(slog.DiscardHandler), instruments, cfg, nodeID, nil, map[string]int{"jobs": 4})
+	s, err := newObjectStore(context.Background(), slog.New(slog.DiscardHandler), instruments, cfg, nodeID, nil, map[string]int{"jobs": 4}, defaultDrainTimeout)
 	if err != nil {
 		h.t.Fatalf("failed to create object store: %v", err)
 	}
@@ -370,7 +370,7 @@ func TestNewRefusesAQueueItCannotStore(t *testing.T) {
 	h := newLeaseHarness(t)
 	open := func(name string) (int, error) {
 		wire := newFormatWire(h.s3)
-		s, err := newObjectStore(context.Background(), slog.New(slog.DiscardHandler), testInstruments(t), wire.config(), "node-a", nil, map[string]int{"jobs": 1, name: 1})
+		s, err := newObjectStore(context.Background(), slog.New(slog.DiscardHandler), testInstruments(t), wire.config(), "node-a", nil, map[string]int{"jobs": 1, name: 1}, defaultDrainTimeout)
 		if err == nil {
 			t.Cleanup(func() { s.Close() })
 		}
@@ -430,7 +430,7 @@ func TestStartChecksEveryKeyOfTheRun(t *testing.T) {
 				short := len(tc.longest(&objectStore{cfg: cfg}, run))
 				cfg.Prefix = strings.Repeat("p", 1+maxKeyBytes-short+over)
 				// A node that has not configured the queue may still be asked to start a run on it.
-				s, err := newObjectStore(context.Background(), slog.New(slog.DiscardHandler), testInstruments(t), cfg, "node-a", nil, nil)
+				s, err := newObjectStore(context.Background(), slog.New(slog.DiscardHandler), testInstruments(t), cfg, "node-a", nil, nil, defaultDrainTimeout)
 				if err != nil {
 					t.Fatal(err)
 				}
