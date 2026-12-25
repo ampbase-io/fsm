@@ -170,7 +170,7 @@ another way:
 ## Keeping it in step
 
 **Last compared with the Go code at `73e1fd058cb1fcd529b4be124621e93a5ab95fa9`** (24 December 2026, storage
-generation 1016), and with #148 (generation 1017). What had changed since the runs above was which function ends a
+generation 1016), and with #148 (generation 1017) and #168 (generation 1018). What had changed since the runs above was which function ends a
 registration, refusals in the archive pass, that a run is held to its lock (`checkLock`) again as it is claimed, settled
 and archived, and what a START, a renewal and a mid-run event make of an answer. No action or property of the model
 changed, so its results stand:
@@ -190,6 +190,8 @@ changed, so its results stand:
   it registers again, for queued runs that are still returning (`draining`), which is one more guard on `Register`. A
   node that closes sets the expiry of its fenced record to 0 (`fenceSelf`, `clearExpiry`), and the model has no expiry.
   A lost record is put back before that wait (`awaitRuns`), and the model loses none.
+- Generation 1018 (#168) has a COMPLETE and a CANCEL set the manifest's `retry_count` to zero, in the write they made
+  before. The model has no transition between START and FINISH and no retries, and nothing it has goes by that field.
 - What follows a mid-run event that storage did not confirm (#143) is `resume.tla`'s, in a pull request on top of this.
 
 - Each action names the function it is of. A change to one of those is compared with the action, and the commit

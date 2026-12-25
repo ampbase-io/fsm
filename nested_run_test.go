@@ -20,7 +20,7 @@ type inherited struct {
 // TestNestedRunHasItsOwnRetries verifies a run that is started with the context of another run begins at no
 // retries and not as a restart, wherever in that run it is started and however it comes to execute. Its retry
 // policy, which goes by RetryFromContext, runs its body. The other run is a resumed one that has retried, so
-// that its initializers and finalizers have a count to hand on too.
+// that its initializers have a count to hand on too.
 func TestNestedRunHasItsOwnRetries(t *testing.T) {
 	runBackends(t, func(t *testing.T, b *backend) {
 		var (
@@ -52,7 +52,7 @@ func TestNestedRunHasItsOwnRetries(t *testing.T) {
 				if !resumed {
 					return
 				}
-				if got := RetryFromContext(ctx); got == 0 {
+				if got := RetryFromContext(ctx); got == 0 && from != "finalizer" {
 					t.Errorf("the %s has no retries to hand on", from)
 				}
 				for how, opts := range map[string][]StartOptionsFn{
@@ -196,8 +196,7 @@ func TestResumeGoesByTheRecordedRetries(t *testing.T) {
 				if err := resume(asRun(context.Background(), false, 99)); err != nil {
 					t.Fatal(err)
 				}
-				// The last failure recorded is that of the attempt at two retries.
-				if got, want := within(t, went, 10*time.Second, "the resumed run"), (inherited{2, true}); got != want {
+				if got, want := within(t, went, 10*time.Second, "the resumed run"), (inherited{3, true}); got != want {
 					t.Errorf("resumed at %+v, want %+v", got, want)
 				}
 			})

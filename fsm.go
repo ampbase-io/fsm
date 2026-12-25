@@ -1008,6 +1008,9 @@ func run(ctx context.Context, request AnyRequest, m *Manager, r runner, ri *runI
 			stop(err)
 			return
 		}
+		// The retries in ctx are of the step the run is in, and no other: a cancel recorded since takes the run
+		// from there to its finisher.
+		retried := stepToTake(ri.transitions, request.Run().fsmErr.Err != nil)
 		if !ri.atOnce {
 			m.applyRecordedCancel(ctx, request, ri.transitions)
 		}
@@ -1039,6 +1042,9 @@ func run(ctx context.Context, request AnyRequest, m *Manager, r runner, ri *runI
 			transitionCtx := ctx
 			if t.finishes {
 				transitionCtx = finalizerCtx
+			}
+			if t != retried {
+				transitionCtx = withRetry(transitionCtx, 0)
 			}
 			last := i+1 < ri.transitions.Len() && ri.transitions.Get(i+1).finishes
 			if !iterate(runCtx, own, transitionCtx, request, t, int(ri.iterations[t.name]), last) {
@@ -1156,6 +1162,7 @@ func (m *Manager) applyRecordedCancel(ctx context.Context, request AnyRequest, l
 // iterate runs a transition's iterations from first until the run moves on, and reports whether
 // it does: false when the run stopped. last says that only the finisher comes after t.
 func iterate(runCtx, own, ctx context.Context, req AnyRequest, t *transition, first int, last bool) bool {
+	next := withRetry(ctx, 0) // the retries in ctx are the first iteration's
 	for iteration := first; ; iteration++ {
 		switch execute(runCtx, own, ctx, req, t, iteration, last) {
 		case stepStop:
@@ -1163,7 +1170,18 @@ func iterate(runCtx, own, ctx context.Context, req AnyRequest, t *transition, fi
 		case stepNext:
 			return true
 		}
+		ctx = next
 	}
+}
+
+// stepToTake is the transition that a run with these left executes next: the finisher once it has halted.
+func stepToTake(left *immutable.List[*transition], halted bool) *transition {
+	for i := range left.Len() {
+		if t := left.Get(i); t.finishes || !halted {
+			return t
+		}
+	}
+	return nil
 }
 
 // execute runs one iteration of a transition (the only one unless it repeats) under ctx and

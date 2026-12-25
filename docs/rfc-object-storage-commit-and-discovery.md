@@ -237,7 +237,7 @@ release its format record carries a development generation, counted from 1001 an
 change to what is stored, so two builds with different layouts refuse each other's buckets. JP's rule:
 "Assign generations in merge order, never reusing a generation previously assigned to a different
 storage layout, including unmerged branches."
-`main` is at 1017, and the next unused number is 1018. 2 is reserved for the release. A development
+`main` is at 1018, and the next unused number is 1019. 2 is reserved for the release. A development
 bucket is thrown away, never converted.
 
 **The two lines never share a prefix.** `main` refuses a v0.1.x store. v0.1.0 does not read the

@@ -757,9 +757,8 @@ func (s *objectStore) appendMidRun(ctx context.Context, run Run, event *fsmv1.St
 		case fsmv1.EventType_EVENT_TYPE_CANCEL:
 			m.CompletedStates = appendUniqueState(m.CompletedStates, event.GetState())
 			recordOutcome(m, event)
-		case fsmv1.EventType_EVENT_TYPE_ERROR:
-			m.RetryCount = event.GetRetryCount()
 		}
+		m.RetryCount = recordRetries(m.RetryCount, event)
 		return nil
 	})
 	// What this node gives back is given back though the run's context has ended by now.

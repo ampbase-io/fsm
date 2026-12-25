@@ -744,6 +744,46 @@ func (e *UnrecordableError) Error() string {`,
 			{"TestNestedRunHasItsOwnRetries/object", "handler, at once: Wait = out of attempts"},
 		},
 	},
+	{
+		id: "R48", from: "#168", what: "a resumed run begins every later transition at the retries of the one it was resumed in",
+		edits: []edit{{
+			file: "fsm.go",
+			old:  `			if t != retried {`,
+			new:  `			if t != retried && false {`,
+		}},
+		caught: []witness{
+			{"TestPolicyOfTheNextTransitionStartsAfresh/bolt", `Wait = out of attempts`},
+			{"TestPolicyOfTheNextTransitionStartsAfresh/object", `Wait = out of attempts`},
+		},
+	},
+	{
+		id: "R49", from: "#168", what: "the record keeps the retries of a transition that has completed",
+		edits: []edit{{
+			file: "interceptor.go",
+			old:  `fsmv1.EventType_EVENT_TYPE_CANCEL:
+		return 0
+`,
+			new:  `fsmv1.EventType_EVENT_TYPE_CANCEL:
+		return count
+`,
+		}},
+		caught: []witness{
+			{"TestRetriesAreTheTransitionsOwn/in_the_transition_after_it/bolt", `found ["initializer 3" "second 3"`},
+			{"TestRetriesAreTheTransitionsOwn/in_the_transition_after_it/object", `found ["initializer 3" "second 3"`},
+		},
+	},
+	{
+		id: "R50", from: "#168", what: "a resumed run counts one failed attempt too few",
+		edits: []edit{{
+			file: "interceptor.go",
+			old:  `		return event.GetRetryCount() + 1`,
+			new:  `		return event.GetRetryCount()`,
+		}},
+		caught: []witness{
+			{"TestRetriesAreTheTransitionsOwn/in_the_transition_that_failed/bolt", `found ["initializer 2" "first 2"`},
+			{"TestRetriesAreTheTransitionsOwn/in_the_transition_that_failed/object", `found ["initializer 2" "first 2"`},
+		},
+	},
 }
 
 // passSeparators has a walk over a run's events yield whatever shares their prefix, which with an id
@@ -828,4 +868,7 @@ R44 #143
 R45 #118
 R46 #148
 R47 #167
+R48 #168
+R49 #168
+R50 #168
 `

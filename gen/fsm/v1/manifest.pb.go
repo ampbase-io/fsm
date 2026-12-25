@@ -104,9 +104,11 @@ type RunManifest struct {
 	TraceContext   map[string]string `protobuf:"bytes,16,rep,name=trace_context,json=traceContext,proto3" json:"trace_context,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
 	DelayUntil     int64             `protobuf:"varint,17,opt,name=delay_until,json=delayUntil,proto3" json:"delay_until,omitempty"`
 	RunAfter       []byte            `protobuf:"bytes,18,opt,name=run_after,json=runAfter,proto3" json:"run_after,omitempty"`
-	RetryCount     uint64            `protobuf:"varint,19,opt,name=retry_count,json=retryCount,proto3" json:"retry_count,omitempty"`
-	Error          string            `protobuf:"bytes,20,opt,name=error,proto3" json:"error,omitempty"`
-	ErrorState     string            `protobuf:"bytes,21,opt,name=error_state,json=errorState,proto3" json:"error_state,omitempty"`
+	// retry_count is how many attempts have failed at the step the run is in, as far as they were recorded: an
+	// ERROR sets it, a COMPLETE or a CANCEL sets it to zero, and a claim leaves it.
+	RetryCount uint64 `protobuf:"varint,19,opt,name=retry_count,json=retryCount,proto3" json:"retry_count,omitempty"`
+	Error      string `protobuf:"bytes,20,opt,name=error,proto3" json:"error,omitempty"`
+	ErrorState string `protobuf:"bytes,21,opt,name=error_state,json=errorState,proto3" json:"error_state,omitempty"`
 	// Cluster coordination. owner_node and owner_epoch are one value: both set for a run some
 	// registration of a node owns, both zero for one nobody does. Any other pair is a protocol
 	// violation, and no claim takes the run. owner_node is a node identity, never an address.
