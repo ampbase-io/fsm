@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
-# Checks the specs with TLC. README.md says what each name covers, and queue.md those that begin with queue.
+# Checks the specs with TLC. README.md says what each name covers, queue.md those that begin with queue, and
+# resume.md those that begin with resume.
 #
 #   check.sh              what a pull request runs: the small configurations, and every broken rule
-#   check.sh fsm          the same of one model, fsm or queue
+#   check.sh fsm          the same of one model: fsm, queue or resume
 #   check.sh ownership    one configuration: the others are too long for a pull request
 #   check.sh second-claim one broken rule, with the steps that show it
 #
@@ -49,8 +50,17 @@ queue_live='
 queue-progress-node 2 1 1 2 1 1 - false 0 false 0
 queue-progress-runs 1 2 1 2 0 1 - false 0 false 0'
 
+# repeats is the transition that is repeated, or - for none.
+#
+# name        transitions repeats iterations leases unanswered halts
+resume_holds='
+resume-run    2           2       2          3      2          true
+resume-long   3           2       2          3      2          true
+'
+
 pull_request='ownership resource
-  queue-node queue-pair queue-exclusive queue-limit queue-handlers queue-progress-node queue-progress-runs'
+  queue-node queue-pair queue-exclusive queue-limit queue-handlers queue-progress-node queue-progress-runs
+  resume-run resume-long'
 
 # Each has to be found by the steps that controls.md gives, and no others.
 #
@@ -112,6 +122,31 @@ cancel-takes-started     2 1 0 2 0 1 - true  0 false 0 StartedRunIsNotSettled
 generation-ignored       1 1 0 1 0 1 - false 0 true  0 OtherGenerationIsLeft
 '
 
+# rule                    the columns of resume_holds  property
+resume_broken='
+complete-without-if-match 2 - 1 2 1 false RecordOnlyGrows
+unfenced-complete         1 - 1 2 0 false RecordOnlyGrows
+unfenced-complete         1 - 1 2 0 false RecordedOnce
+manifest-first            1 - 1 1 0 false RecordedEventExists
+resume-from-earlier-read  2 - 1 2 0 false NoneRunAgain
+resume-past-iterations    2 1 2 2 0 false NoneSkipped
+resume-past-iterations    1 1 2 2 0 false FinishedAfterLast
+append-tried-again        1 - 1 1 1 false OncePerExecution
+refusal-ignored           2 - 1 2 0 false RefusalStops
+outcome-ignored           2 - 1 2 0 true  HaltIsFinal
+outcome-ignored           2 - 1 2 0 true  OutcomeIsTheFinishers
+wins-by-status            1 - 1 2 0 false FinishedOnce
+unconfirmed-is-lost       1 - 1 2 1 false WinnerIsTold
+'
+
+# What the protocol does not keep, with no rule broken. The steps are held to controls.md as those above are, so
+# that a change which comes to keep one of them is seen.
+resume_open='
+unconfirmed-complete      1 - 1 1 1 false EveryCompleteIsRecorded
+orphan-event              1 - 1 2 0 false OneEventEach
+loser-wins                1 - 1 1 2 false NoLoserWins
+'
+
 invariants='TypeOK LiveRunHoldsLock OneRunAtATime FinishedRunHasEntry FinishedRunHasMarker OutcomeIsKept
   StartToldTheTruth FinishedByItsOwner OwnerHoldsItsRun OneLiveHolder NoLateWrite'
 properties='VersionsAreFinal EpochsAreFinal EpochsAdvance'
@@ -123,6 +158,10 @@ queue_invariants='QTypeOK RosterWithinLimit OneEntryPerRun ExecutingIsAdmitted L
   FinishedByItsOwner OwnerHoldsItsRun OneLiveHolder NoLateWrite'
 queue_properties='EpochsAreFinal EpochsAdvance'
 queue_liveness='NoneIsStarved'
+
+resume_invariants='TypeOK RecordedOnce RecordedEventExists NoneSkipped NoneRunAgain OncePerExecution RefusalStops
+  HaltIsFinal FinishedOnce WinnerIsTold FinishedAfterLast OutcomeIsTheFinishers'
+resume_properties='RecordOnlyGrows'
 
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
@@ -204,6 +243,22 @@ live_config() {
     must "" "${13}"; } >"$work/tlc.cfg"
 }
 
+# resume_config rule <the columns of resume_holds> invariants properties
+resume_config() {
+  model=resume
+  { echo "SPECIFICATION Spec"
+    echo "CONSTANTS"
+    echo "  Transitions = $2"
+    echo "  Repeats = {${3#-}}"
+    echo "  Iterations = $4"
+    echo "  MaxLease = $5"
+    echo "  MaxUnanswered = $6"
+    echo "  Halts = ${7^^}"
+    echo "  Broken = {${1:+\"$1\"}}"
+    echo "VIEW State"
+    must "$8" "$9"; } >"$work/tlc.cfg"
+}
+
 # tlc name workers runs what the last config said, and leaves TLC's own words in the log of that name and its exit
 # status in $ended.
 tlc() {
@@ -276,7 +331,7 @@ check_broken() {
 
 wanted=${1:-}
 steps=$wanted
-[[ $wanted != fsm && $wanted != queue ]] || steps=
+[[ $wanted != fsm && $wanted != queue && $wanted != resume ]] || steps=
 status=0
 found=
 
@@ -312,6 +367,14 @@ while read -r name columns; do
   check_holds "$name" || status=1
 done <<<"$queue_live"
 
+while read -r name columns; do
+  asked "$name" resume || continue
+  found=yes
+  # shellcheck disable=SC2086
+  resume_config "" $columns "$resume_invariants" "$resume_properties"
+  check_holds "$name" || status=1
+done <<<"$resume_holds"
+
 while read -r rule nodes versions restarts leases unanswered property; do
   [[ -n $rule ]] && { all_of fsm || [[ $wanted == "$rule" ]]; } || continue
   found=yes
@@ -334,6 +397,29 @@ while read -r rule columns; do
   fi
   check_broken "$rule" "$property" || status=1
 done <<<"$queue_broken"
+
+# check_resume rule <the columns of resume_holds and the property> [open], where open has no rule broken.
+check_resume() {
+  local rule=$1 property=$8 invariant="" action="" break=$1
+  [[ ${9:-} != open ]] || break=""
+  if [[ " $resume_properties " == *" $property "* ]]; then action=$property; else invariant=$property; fi
+  resume_config "$break" "${@:2:6}" "$invariant" "$action"
+  check_broken "$rule" "$property"
+}
+
+while read -r rule columns; do
+  [[ -n $rule ]] && { all_of resume || [[ $wanted == "$rule" ]]; } || continue
+  found=yes
+  # shellcheck disable=SC2086
+  check_resume "$rule" $columns || status=1
+done <<<"$resume_broken"
+
+while read -r rule columns; do
+  [[ -n $rule ]] && { all_of resume || [[ $wanted == "$rule" ]]; } || continue
+  found=yes
+  # shellcheck disable=SC2086
+  check_resume "$rule" $columns open || status=1
+done <<<"$resume_open"
 
 [[ -n $found ]] || { echo "check.sh: there is no $wanted" >&2; exit 2; }
 exit "$status"
