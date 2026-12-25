@@ -443,3 +443,84 @@ func TestSettleAndStartUnderOneLease(t *testing.T) {
 		}
 	})
 }
+
+// TestHistoryDuringTheArchivePass: History and RunResult answer the same of a finished run before,
+// between any two requests of the pass that archives it, and after, and so when the whole pass comes
+// between two requests of theirs. The run's finisher crashed before it wrote the history record, so until
+// the pass they have the manifest and the FINISH event to go by.
+func TestHistoryDuringTheArchivePass(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	finished := func(t *testing.T, h *leaseHarness) (Run, *objectStore, *formatWire, *fsmv1.HistoryEvent, []byte) {
+		t.Helper()
+		s, wire := h.wiredStore("node-a")
+		run := startChild(t, s, "read", ulid.Make())
+		run.fsmErr = RunErr{Err: halt(Abort(errors.New("boom"))), State: "created"}
+		event := finishEvent(run, "done")
+		event.Response = []byte("last")
+		if _, err := s.Append(ctx, run, event); err != nil {
+			t.Fatal(err)
+		}
+		deleteHistory(t, s, run.StartVersion)
+		ageRun(t, s, run.StartVersion, pastRetention)
+		history, err := s.History(ctx, run.StartVersion)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return run, s, wire, history, event.Response
+	}
+	check := func(t *testing.T, s *objectStore, run Run, when string, want *fsmv1.HistoryEvent, response []byte) {
+		t.Helper()
+		if got, err := s.History(ctx, run.StartVersion); err != nil || !proto.Equal(got, want) {
+			t.Errorf("%s: History = %v, %v, want %v", when, got, err, want)
+		}
+		if got, err := s.RunResult(ctx, run.StartVersion); err != nil || !sameResponse(got, response) {
+			t.Errorf("%s: RunResult = %q, %v, want %q", when, got, err, response)
+		}
+	}
+
+	t.Run("a read between two requests of the pass", func(t *testing.T) {
+		t.Parallel()
+		h := newLeaseHarness(t)
+		run, s, wire, want, response := finished(t, h)
+		peer := h.store("node-b", time.Minute)
+		between := 0
+		wire.each(func(name string) {
+			between++
+			check(t, peer, run, "before "+name, want, response)
+		})
+		result, err := visit(s, markerOf(t, peer, run.StartVersion))
+		wire.each(nil)
+		if result != archiveCompacted || between < 10 {
+			t.Fatalf("the pass made %q of the run (%v) in %d requests", result, err, between)
+		}
+		check(t, peer, run, "after the pass", want, response)
+	})
+
+	t.Run("the pass between two requests of a read", func(t *testing.T) {
+		t.Parallel()
+		for before := 1; before <= 3; before++ {
+			h := newLeaseHarness(t)
+			run, s, wire, want, response := finished(t, h)
+			peer := h.store("node-b", time.Minute)
+			n := 0
+			wire.each(func(string) {
+				if n++; n != before {
+					return
+				}
+				if result, err := visit(peer, markerOf(t, peer, run.StartVersion)); result != archiveCompacted {
+					t.Errorf("the pass made %q of the run (%v)", result, err)
+				}
+			})
+			got, err := s.History(ctx, run.StartVersion)
+			wire.each(nil)
+			if err != nil || !proto.Equal(got, want) {
+				t.Errorf("archived before request %d: History = %v, %v, want %v", before, got, err, want)
+			}
+			if n < before {
+				t.Errorf("History sent %d requests, so the pass never ran", n)
+			}
+			check(t, peer, run, "after the pass", want, response)
+		}
+	})
+}

@@ -39,12 +39,8 @@ model, the layouts or the migration's conversion changes.
 | What JP decided on 2026-12-22 and 23 | *Decisions* |
 | Cross-region LIST is no longer listed as unmeasured, which contradicted *What storage must provide* | *Open* |
 
-**Not covered by this revision.** One passage is behind what has been decided. It is updated by the
-pull request that changes the code:
-
-| Passage | Updated by |
-|---|---|
-| *Lifecycle* and the cost tables: FINISH writes the history record | the pull request that trims a run's requests, not started |
+*Lifecycle* and the cost tables were brought up to date later, by the pull request that trims a run's
+requests: an owner reads neither its manifest nor its lock before it writes.
 
 ## Changes in revision 7
 
@@ -1679,7 +1675,7 @@ decision is written down, or built.
 | A cancel accepted while transitions are left | Survives a takeover: the next owner reads the sentinel once, when it dispatches the run. Decided on 2026-12-23 | #151, a draft |
 | The same on BoltDB | A durable cancel marker on the ACTIVE entry. Decided on 2026-12-23 | Here; not started |
 | Queue capacity | An entry is tied to its owner's node registration and the roster has no heartbeat (option F). `DrainTimeout` says how long a stopped run may take to return, and one that takes longer is reported. Decided on 2026-12-23 | #147, the report; #148, the entries |
-| Fewer requests for a run | FINISH stops writing the history record, which the archive pass writes, and the owner keeps the ETags of its manifest and lock in memory. Removing the FINISH event separately, and a single child link, were considered and dropped. Decided on 2026-12-23 | Here; one pull request after those in review, not started |
+| Fewer requests for a run | The owner keeps the ETags of its manifest and lock in memory. Removing the FINISH event separately, and a single child link, were considered and dropped. Decided on 2026-12-23. That the archive pass writes the history record in place of FINISH was decided with it, built, measured, and dropped on 2026-12-25: a run sent two requests more over its life, and a finished manifest lost its second witness, for 20 to 30 ms before a queue's slot was free | #169 |
 | The list of signals a run left unread | Stays best effort: a signal accepted as the run finishes may be missing from it | #127, open; the wording in #131, open |
 | The same, when the listing itself fails | Documented, not changed: once the listing's own attempts have failed, the FINISH is recorded with an empty list and a warning | #131, open |
 | A format 1 lock that lands after activation | The legacy-lock rule is not built. Row 11's runbook has an operator find and remove such a lock. "Runbook is good here and it's very unlikely for this to happen during the migration IMO." Decided on 2026-12-23 | Here; the step is owed by row 11 |
