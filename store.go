@@ -603,9 +603,10 @@ type activeResource struct {
 // resumedState is the state a resumed run's row starts in: running once it has progressed, as the
 // object backend's manifest records it, so a cancel leaves it to its own context and finalizers
 // instead of settling it as never started. BoltDB does not record a start durably, so a run that
-// crashed in its first transition before recording anything resumes pending.
+// crashed in its first transition before recording anything resumes pending, unless it was canceled
+// there: only a run that has started carries a requested halt (requestCancel).
 func resumedState(r *activeResource) fsmv1.RunState {
-	if r.progressed {
+	if r.progressed || r.active.GetRequestedHalt() != fsmv1.HaltKind_HALT_KIND_UNSPECIFIED {
 		return fsmv1.RunState_RUN_STATE_RUNNING
 	}
 	return fsmv1.RunState_RUN_STATE_PENDING
@@ -946,7 +947,7 @@ func (s *boltStore) SetRunning(ctx context.Context, run Run) error {
 		return errDispatchStale
 	}
 
-	if err := txn.Insert(fsmTable, runSnapshot{Run: run, State: fsmv1.RunState_RUN_STATE_RUNNING}); err != nil {
+	if err := txn.Insert(fsmTable, runSnapshot{Run: run, State: fsmv1.RunState_RUN_STATE_RUNNING, begun: true}); err != nil {
 		return err
 	}
 	txn.Commit()
@@ -974,6 +975,60 @@ func runRow(txn *memdb.Txn, version ulid.ULID) (runSnapshot, error) {
 	return rs, nil
 }
 
+// requestCancel settles a run that never started, whose FINISH is then the record, and otherwise records
+// the cancel on the run's ACTIVE entry, which goes when the run finishes. A never-started run carries no
+// such record: after a crash it would wait out its delay, and then run finalizers it is not to have. A run
+// no Resume has found since a restart is unknown here, as it is to every query of this store.
+func (s *boltStore) requestCancel(ctx context.Context, version ulid.ULID, cause error) (*CancelError, error) {
+	standing := &CancelError{Reason: errorText(cause)}
+	if err := s.cancelPending(ctx, version, cause); !errors.Is(err, ErrFsmNotFound) {
+		return standing, err
+	}
+	rs, err := runRow(s.memDB.Txn(false), version)
+	if err != nil {
+		return nil, err
+	}
+	if rs.State == fsmv1.RunState_RUN_STATE_COMPLETE {
+		return standing, s.resettle(ctx, rs.Run)
+	}
+	return standing, s.db.Update(func(tx *bbolt.Tx) error {
+		ae, err := activeEntry(tx, rs.Run)
+		switch {
+		case err != nil:
+			return err
+		case ae == nil:
+			return ErrFsmNotFound
+		case ae.GetRequestedHalt() != fsmv1.HaltKind_HALT_KIND_UNSPECIFIED:
+			standing.Reason = ae.GetRequestedHaltReason()
+			return nil
+		}
+		ae.RequestedHalt, ae.RequestedHaltReason = fsmv1.HaltKind_HALT_KIND_CANCELED, standing.Reason
+		value, err := proto.Marshal(ae)
+		if err != nil {
+			return err
+		}
+		key, err := activeKey(rs.Run)
+		if err != nil {
+			return err
+		}
+		return tx.Bucket(activeBucket).Put(key, value)
+	})
+}
+
+// recordedCancel reads the cancel off the run's ACTIVE entry. A run its own Start dispatches at once is not
+// asked about: until SetRunning takes its row a cancel settles it, and from there on finds it registered. A
+// resumed one that started before has a row that says so while it waits, so a cancel then is on the entry alone.
+func (s *boltStore) recordedCancel(_ context.Context, run Run) (canceled *CancelError, err error) {
+	err = s.db.View(func(tx *bbolt.Tx) error {
+		ae, err := activeEntry(tx, run)
+		if ae.GetRequestedHalt() == fsmv1.HaltKind_HALT_KIND_CANCELED {
+			canceled = &CancelError{Reason: ae.GetRequestedHaltReason()}
+		}
+		return err
+	})
+	return canceled, err
+}
+
 // cancelPending settles a run this node has not started executing — queued behind a full queue, or
 // waiting out a delay — so its waiters resolve and its resource frees instead of the cancel waiting
 // for a slot that may never come. takePending takes the run first, which is what makes this and a
@@ -985,11 +1040,29 @@ func (s *boltStore) cancelPending(ctx context.Context, version ulid.ULID, cause 
 		return err
 	}
 
+	return s.settle(ctx, run)
+}
+
+// resettle records the settle of a run whose row was settled and whose FINISH was then not recorded: its
+// entry is still there. Reports ErrFsmNotFound for one that has finished.
+func (s *boltStore) resettle(ctx context.Context, run Run) error {
+	switch live, err := s.active(run); {
+	case err != nil:
+		return err
+	case !live:
+		return ErrFsmNotFound
+	}
+	return s.settle(ctx, run)
+}
+
+// settle records the FINISH of a run takePending took.
+func (s *boltStore) settle(ctx context.Context, run Run) error {
 	event := finishEvent(run, cancelBeforeExecState)
+	var err error
 	// A run canceled before it ran read nothing, so every signal sent to it is discarded.
-	event.DiscardedSignals, err = s.unreadSignalIDs(ctx, version)
+	event.DiscardedSignals, err = s.unreadSignalIDs(ctx, run.StartVersion)
 	if err != nil {
-		s.logger.WarnContext(ctx, "failed to list unread signals at cancel", "error", err, versionAttr(version))
+		s.logger.WarnContext(ctx, "failed to list unread signals at cancel", "error", err, versionAttr(run.StartVersion))
 	}
 	if _, err := s.Append(ctx, run, event); !errors.Is(err, errRunSettled) {
 		return err
@@ -1027,6 +1100,11 @@ func (s *boltStore) ForgetRun(run Run) error {
 	txn := s.memDB.Txn(true)
 	defer txn.Abort()
 
+	// A run that began here is known to its waiters and to Cancel by its row, whatever a second Resume
+	// made of it.
+	if rs, err := runRow(txn, run.StartVersion); err != nil || rs.begun {
+		return err
+	}
 	if err := txn.Delete(fsmTable, runSnapshot{Run: run}); err != nil {
 		return err
 	}
