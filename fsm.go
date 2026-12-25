@@ -9,11 +9,13 @@ import (
 	"fmt"
 	"log/slog"
 	"strings"
+	"sync"
 	"time"
 
 	fsmv1 "github.com/ampbase-io/fsm/gen/fsm/v1"
 
 	"github.com/benbjohnson/immutable"
+	"github.com/cenkalti/backoff/v4"
 	"github.com/oklog/ulid/v2"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/propagation"
@@ -593,7 +595,7 @@ func (m *Manager) resumeOne[R, W any](f *fsm) func(ctx context.Context, resource
 
 		ctx = (propagation.TraceContext{}).Extract(ctx, propagation.MapCarrier(resource.active.TraceContext))
 
-		runner := runnerFromOpts(&startOpt, m)
+		runner, _ := runnerFromOpts(&startOpt, m) // a run that is resumed or claimed has waited, whatever its runner
 
 		request := NewRequest(&req, &w)
 		request.run = r
@@ -782,7 +784,7 @@ func (m *Manager) start[R, W any](f *fsm) func(ctx context.Context, id string, r
 
 		ctx = withRestart(ctx, false)
 
-		r := runnerFromOpts(&startOpt, m)
+		r, atOnce := runnerFromOpts(&startOpt, m)
 
 		transitions := immutable.NewList[*transition]()
 		iter := f.transitions.Iterator()
@@ -805,6 +807,7 @@ func (m *Manager) start[R, W any](f *fsm) func(ctx context.Context, id string, r
 			transitions:  transitions,
 			signals:      f.signals,
 			admitted:     m.takesSlot(&startOpt),
+			atOnce:       atOnce,
 		})
 
 		return runVersion, nil
@@ -889,6 +892,9 @@ type runInstance struct {
 
 	// admitted is whether the run executes in a slot of its queue (admissionControlled).
 	admitted bool
+
+	// atOnce is whether the Start that made the run dispatches it, through a runner that waits for nothing (runnerFromOpts).
+	atOnce bool
 }
 
 func run(ctx context.Context, request AnyRequest, m *Manager, r runner, ri *runInstance) {
@@ -946,6 +952,8 @@ func run(ctx context.Context, request AnyRequest, m *Manager, r runner, ri *runI
 	logger := m.logger.With(runAttr(run))
 
 	began := false // set by runFn, which has returned by the time Run has
+	reachable := make(chan struct{})
+	reached := sync.OnceFunc(func() { close(reachable) })
 	runFn := func() {
 		if !m.beginExecution(run) {
 			logger.WarnContext(ctx, "run lease lost before dispatch")
@@ -978,6 +986,7 @@ func run(ctx context.Context, request AnyRequest, m *Manager, r runner, ri *runI
 			cleanup()
 			return
 		}
+		reached()
 		defer m.deregister(runVersion)
 		defer cleanup()
 		if closed(m.done) {
@@ -999,6 +1008,9 @@ func run(ctx context.Context, request AnyRequest, m *Manager, r runner, ri *runI
 		if err := m.beginRun(runCtx, request); err != nil {
 			stop(err)
 			return
+		}
+		if !ri.atOnce {
+			m.applyRecordedCancel(ctx, request, ri.transitions)
 		}
 
 		logger.InfoContext(ctx, "starting fsm")
@@ -1048,6 +1060,7 @@ func run(ctx context.Context, request AnyRequest, m *Manager, r runner, ri *runI
 	go func() {
 		defer m.wg.Done()
 		r.Run(ctx, logger, ack, runFn)
+		reached() // whatever became of the run, nobody waits for it past this
 		if !began {
 			// The runner gave the run up, or its lease was gone. runFn ends the span of any other, before it
 			// gives the run's slot up.
@@ -1063,7 +1076,10 @@ func run(ctx context.Context, request AnyRequest, m *Manager, r runner, ri *runI
 	}()
 
 	<-ack
-	return
+	if ri.atOnce {
+		// The caller of Start is told the version next, and a cancel it sends here has to find the run.
+		<-reachable
+	}
 }
 
 // beginRun settles whether the run may execute on this node and records that it has. A
@@ -1094,6 +1110,48 @@ func (m *Manager) beginRun(ctx context.Context, request AnyRequest) error {
 		m.logger.ErrorContext(ctx, "failed to record run started", "error", err, runAttr(run))
 	}
 	return nil
+}
+
+// cancelReader is a backend that keeps a cancel until the run finishes.
+type cancelReader interface {
+	// recordedCancel returns the cancel recorded for the run, nil if there is none.
+	recordedCancel(ctx context.Context, run Run) (*CancelError, error)
+}
+
+// errCancelUnread has applyRecordedCancel's backoff try again. It carries nothing of what the store said.
+var errCancelUnread = errors.New("recorded cancel unread")
+
+// applyRecordedCancel halts a run that was canceled before this execution, so that it goes straight to
+// its finisher. A run with no transition left is past canceling, and is not asked about, and neither
+// is one its Start dispatches at once (runInstance.atOnce): a cancel recorded before that dispatch reaches the
+// run as one recorded just after does, by the sweep or the bus. Every other run has waited or moved. The read
+// follows the registration, so a cancel sent here is read or finds the run there.
+//
+// Storage that fails has not said there is no cancel: it is asked until it answers, or ctx ends. That is a
+// cancel that reached this execution meanwhile, or a stop, which the first transition then finds. ctx is the
+// run's own, and no initializer has run: the end of a context that one returned is not the run's.
+func (m *Manager) applyRecordedCancel(ctx context.Context, request AnyRequest, left *immutable.List[*transition]) {
+	reader, ok := m.store.(cancelReader)
+	if !ok || left.Len() == 0 || left.Get(0).finishes || request.Run().fsmErr.Err != nil {
+		return
+	}
+	run := request.Run()
+	var canceled *CancelError
+	backoff.Retry(func() (err error) {
+		if canceled, err = reader.recordedCancel(ctx, run); err != nil {
+			m.logger.WarnContext(ctx, "failed to read whether the run was canceled, holding it until that is known", "error", err, runAttr(run))
+			return errCancelUnread
+		}
+		return nil
+	}, backoff.WithContext(expBackoff(100*time.Millisecond, 5*time.Second), ctx))
+	if canceled == nil {
+		canceled, _ = errors.AsType[*CancelError](context.Cause(ctx))
+	}
+	if canceled == nil {
+		return
+	}
+	m.logger.InfoContext(ctx, "run was canceled before it went on here", "reason", canceled.Reason, runAttr(run))
+	request.withError(RunErr{Err: halt(canceled), State: left.Get(0).name})
 }
 
 // iterate runs a transition's iterations from first until the run moves on, and reports whether
