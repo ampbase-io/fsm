@@ -26,6 +26,7 @@ func TestNestedRunHasItsOwnRetries(t *testing.T) {
 		var (
 			mu   sync.Mutex
 			saw  = map[string]inherited{}
+			init = map[string]uint64{} // the retries that each child's initializer finds
 			runs = map[string]ulid.ULID{}
 		)
 		bounded := WithInterceptors[orderReq, orderResp](func(next TransitionFunc) TransitionFunc {
@@ -43,7 +44,12 @@ func TestNestedRunHasItsOwnRetries(t *testing.T) {
 					defer mu.Unlock()
 					saw[req.Run().ID] = inherited{RetryFromContext(ctx), IsRestartFromContext(ctx)}
 					return nil, nil
-				}, bounded).End("done").Build(context.Background())
+				}, bounded, WithInitializers(func(ctx context.Context, req *Request[orderReq, orderResp]) context.Context {
+					mu.Lock()
+					defer mu.Unlock()
+					init[req.Run().ID] = RetryFromContext(ctx)
+					return ctx
+				})).End("done").Build(context.Background())
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -133,8 +139,11 @@ func TestNestedRunHasItsOwnRetries(t *testing.T) {
 				continue
 			}
 			mu.Lock()
-			got := saw[id]
+			got, first := saw[id], init[id]
 			mu.Unlock()
+			if first != 0 {
+				t.Errorf("%s: its initializer found %d retries, want 0", id, first)
+			}
 			if got.retries != 0 {
 				t.Errorf("%s: began at retry %d, want 0", id, got.retries)
 			}

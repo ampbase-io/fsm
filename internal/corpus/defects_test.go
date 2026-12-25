@@ -740,8 +740,8 @@ func (e *UnrecordableError) Error() string {`,
 			new:  `		ctx = withRestart(ctx, false)`,
 		}},
 		caught: []witness{
-			{"TestNestedRunHasItsOwnRetries/bolt", "handler, at once: Wait = out of attempts"},
-			{"TestNestedRunHasItsOwnRetries/object", "handler, at once: Wait = out of attempts"},
+			{"TestNestedRunHasItsOwnRetries/bolt", "handler, at once: its initializer found 3 retries"},
+			{"TestNestedRunHasItsOwnRetries/object", "handler, at once: its initializer found 3 retries"},
 		},
 	},
 	{
