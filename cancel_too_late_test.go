@@ -282,7 +282,8 @@ func TestCancelWhileTheStartIsRecorded(t *testing.T) {
 }
 
 // TestCancelMeetsARemovedTransition verifies a run whose next transition the definition no longer has keeps the
-// operator's reason when a cancel ends it there.
+// operator's reason when a cancel ends it there. The cancel comes from an initializer, so after the dispatch
+// has asked for a recorded one and before the transition.
 func TestCancelMeetsARemovedTransition(t *testing.T) {
 	runBackends(t, func(t *testing.T, b *backend) {
 		entered, finalized := make(chan struct{}, 1), make(chan RunErr, 1)
@@ -306,9 +307,14 @@ func TestCancelMeetsARemovedTransition(t *testing.T) {
 
 		after, stop := b.newManager(nil)
 		t.Cleanup(stop)
-		cancelAtStart(t, after)
+		cancel := func(ctx context.Context, req *Request[orderReq, orderResp]) context.Context {
+			if err := after.Cancel(context.Background(), req.Run().StartVersion, "operator"); err != nil {
+				t.Errorf("Cancel = %v", err)
+			}
+			return ctx
+		}
 		_, resume, err := after.Register[orderReq, orderResp]("reshaped").
-			Start("first", noOp[orderReq, orderResp]).End("done", finalizer).Build(context.Background())
+			Start("first", noOp[orderReq, orderResp], WithInitializers(cancel)).End("done", finalizer).Build(context.Background())
 		if err != nil {
 			t.Fatal(err)
 		}
