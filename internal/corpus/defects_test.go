@@ -732,6 +732,18 @@ func (e *UnrecordableError) Error() string {`,
 			{"TestShutdownStopsRunsAsItEndsTheWatchers/object", "20 of 20 runs had yet to be stopped when their watcher was gone"},
 		},
 	},
+	{
+		id: "R47", from: "#167", what: "a run started from a step of another run begins at that run's retries",
+		edits: []edit{{
+			file: "fsm.go",
+			old:  `		ctx = asRun(ctx, false, 0)`,
+			new:  `		ctx = withRestart(ctx, false)`,
+		}},
+		caught: []witness{
+			{"TestNestedRunHasItsOwnRetries/bolt", "handler, at once: Wait = out of attempts"},
+			{"TestNestedRunHasItsOwnRetries/object", "handler, at once: Wait = out of attempts"},
+		},
+	},
 }
 
 // passSeparators has a walk over a run's events yield whatever shares their prefix, which with an id
@@ -815,4 +827,5 @@ R43 #143
 R44 #143
 R45 #118
 R46 #148
+R47 #167
 `

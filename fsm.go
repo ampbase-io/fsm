@@ -590,8 +590,7 @@ func (m *Manager) resumeOne[R, W any](f *fsm) func(ctx context.Context, resource
 
 		remainingTransitions := m.remaining[R, W](ctx, f, resource)
 
-		ctx = withRetry(ctx, resource.retryCount)
-		ctx = withRestart(ctx, true)
+		ctx = asRun(ctx, true, resource.retryCount)
 
 		ctx = (propagation.TraceContext{}).Extract(ctx, propagation.MapCarrier(resource.active.TraceContext))
 
@@ -782,7 +781,7 @@ func (m *Manager) start[R, W any](f *fsm) func(ctx context.Context, id string, r
 			return runVersion, nil
 		}
 
-		ctx = withRestart(ctx, false)
+		ctx = asRun(ctx, false, 0)
 
 		r, atOnce := runnerFromOpts(&startOpt, m)
 
