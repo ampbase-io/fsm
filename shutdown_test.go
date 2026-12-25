@@ -156,7 +156,8 @@ func (f *foreignTracer) Start(ctx context.Context, name string, opts ...trace.Sp
 	return ctx, span
 }
 
-// foreignContext can end, as far as anyone can tell, and tells called of each use a cancellation makes of it.
+// foreignContext can end, as far as anyone can tell, which is when its test closes done, and none does. It tells
+// called of each use a cancellation makes of it.
 type foreignContext struct {
 	context.Context
 	done   chan struct{}
@@ -168,7 +169,17 @@ func (c *foreignContext) Done() <-chan struct{} {
 	return c.done
 }
 
-// hookedContext is a foreignContext that the context package registers with, and not the other way round.
+func (c *foreignContext) Err() error {
+	select {
+	case <-c.done:
+		return context.Canceled
+	default:
+		return nil
+	}
+}
+
+// hookedContext is a foreignContext that the context package registers with, and not the other way round. It does
+// not end, so nothing registered is ever run.
 type hookedContext struct{ *foreignContext }
 
 func (c hookedContext) AfterFunc(func()) (stop func() bool) {
@@ -180,10 +191,14 @@ func (c hookedContext) AfterFunc(func()) (stop func() bool) {
 
 // TestStopRunsNoTracerCode: whatever ends a run does not go through the context its tracer returned, which is
 // somebody else's code: it may wait, for the manager's lock too.
+//
+// Each end is made here and has returned before the calls are read. Go wakes the handler first and goes to the
+// context's parent after, so a run that has returned does not say that its end is over: the lease is not lost to
+// the watcher, which makes the same call in a goroutine of its own.
 func TestStopRunsNoTracerCode(t *testing.T) {
 	for name, end := range map[string]func(h *drainHarness, version ulid.ULID){
 		"shutdown":        func(h *drainHarness, _ ulid.ULID) { h.stop() },
-		"lost lease":      func(h *drainHarness, _ ulid.ULID) { loseRegistration(h.store.(*objectStore)) },
+		"lost lease":      func(h *drainHarness, _ ulid.ULID) { h.cancelUnleased(fakeCoordinator{}) },
 		"operator cancel": func(h *drainHarness, version ulid.ULID) { h.cancelRunning(version, &CancelError{}) },
 	} {
 		for _, hooks := range []bool{false, true} {
@@ -229,7 +244,8 @@ func (h *drainHarness) unlocked() bool {
 	return true
 }
 
-// stuckContext is a handler's own context type, whose methods wait once stuck is set.
+// stuckContext is a caller's own context type, whose methods wait once stuck is set, and then answer as they
+// should. context.Context asks no more of them than the answer.
 type stuckContext struct {
 	context.Context
 	stuck   *atomic.Bool
