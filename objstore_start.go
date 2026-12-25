@@ -28,6 +28,10 @@ type startAttempt struct {
 	// r is the lease slot of an owned START, and nil for an unowned one.
 	r *acquisition
 
+	// lockETag and manifest are what storage acknowledged of the START's own lock and manifest.
+	lockETag string
+	manifest storedObject
+
 	// loose is set when a write was sent whose object may exist, or come to, with this version in it.
 	loose bool
 
@@ -71,9 +75,13 @@ func (s *objectStore) appendStart(ctx context.Context, run Run, event *fsmv1.Sta
 			return err
 		}
 	} else {
+		if a.r != nil {
+			a.r.knowManifest(a.manifest)
+		}
 		s.leaseStarted(ctx, a.r, startLeaseEpoch, "")
 	}
 	if a.r != nil { // the token is an interface, and has to be nil itself
+		a.r.knowLock(a.lockKey, a.lockETag)
 		start.token = a.r
 	}
 	return nil
@@ -105,7 +113,9 @@ func (s *objectStore) writeStart(ctx context.Context, a *startAttempt, eventByte
 	// 3. Create the manifest, leased to this node if the START is an owned one: the run exists from
 	// here.
 	a.committing = true
-	return s.putIfAbsent(ctx, s.manifestKey(a.run.StartVersion), manifestBytes)
+	etag, err := s.createObject(ctx, s.manifestKey(a.run.StartVersion), manifestBytes)
+	a.manifest = storedObject{body: manifestBytes, etag: etag}
+	return err
 }
 
 // settleStart decides a START that failed with cause, and returns nil for one that committed. One

@@ -39,12 +39,9 @@ model, the layouts or the migration's conversion changes.
 | What JP decided on 2026-12-22 and 23 | *Decisions* |
 | Cross-region LIST is no longer listed as unmeasured, which contradicted *What storage must provide* | *Open* |
 
-**Not covered by this revision.** One passage is behind what has been decided. It is updated by the
-pull request that changes the code:
-
-| Passage | Updated by |
-|---|---|
-| *Lifecycle* and the cost tables: FINISH writes the history record | the pull request that trims a run's requests, not started |
+*Lifecycle* and the cost tables were brought up to date later, by the pull request that trims a run's
+requests: the archive pass writes the history record, and an owner reads neither its manifest nor its lock
+before it writes.
 
 ## Changes in revision 7
 
@@ -424,8 +421,14 @@ its due marker; deletes the lock under the ETag it read.
    together.
 2. CAS the manifest terminal, naming the event, `completion_stamp` the stamp. **The commit.**
 3. Establish the winner, publish done.
-4. Cleanup: release the lock; write history from the winning event; for a child, write the
-   completion entry and then delete the link; delete a cancel sentinel; free the queue slot.
+4. Cleanup: release the lock; delete a cancel sentinel; for a child, write the completion entry and
+   then delete the link; free the queue slot. History is the archive pass's to write. Only a
+   finisher whose manifest contradicts the parent or queue options of the run writes it, with the
+   run's own, so that the pass finds the contradiction.
+
+**What an owner knows.** The owner keeps the body and ETag of its run's manifest, and the ETag of its lock, as storage
+last acknowledged them, and conditions its next write on them without a read. It reads after a refusal,
+after a write that was not answered, and whenever what it knows would have it write nothing.
 
 **Archive.** A pass walks `archive-due/` in key order up to the retention cutoff and reads each
 named key once:
@@ -444,7 +447,7 @@ named key once:
 | lock of a finished run | finisher stopped after the flip | any claim scan or start that reads it |
 | lock of an abandoned START | starter stopped before the commit | abort, then delete |
 | an abort's due marker | aborter stopped after the record | the next reader of that lock, before it deletes the lock |
-| history, completion entry, a finished child's link | finisher stopped after the flip | the run's archive pass |
+| completion entry, a finished child's link | finisher stopped after the flip | the run's archive pass |
 | redundant due marker | a FINISH attempt that did not win | the pass that reaches it |
 | events and link of an aborted START | — | the aborting starter; else the abort's archive pass |
 
@@ -1142,13 +1145,13 @@ fixtures are still owed, with row 11.
 |---|---|---|---|
 | START | 4 cPUT, 4 RT | 4 cPUT, 3 RT | **3 cPUT, 3 RT** |
 | START of a child | 5 cPUT, 5 RT | 5 cPUT, 3 RT | **4 cPUT, 3 RT** |
-| Transition | 2 cPUT, 1 GET | same | same |
-| FINISH | 3 cPUT, 1 cDEL, 2 GET | same | **5 cPUT, 1 cDEL, 2 GET**; same RT |
+| Transition | 2 cPUT, 1 GET | same | **2 cPUT** |
+| FINISH | 3 cPUT, 1 cDEL, 2 GET | same | **4 cPUT, 1 cDEL**; waiters released after 2 RT |
 | FINISH of a child | same | same | +1 cPUT, +1 DELETE |
 | Idle run, per minute | 6 writes | 6 | **0** |
 | Idle node, per minute | — | — | 6 writes |
-| Whole run of one transition, writes | 9 | 9 | **10** |
-| A run that waits an hour | 9 + 360 | same | **10** |
+| Whole run of one transition, writes | 9 | 9 | **9**, and the history record when it is archived |
+| A run that waits an hour | 9 + 360 | same | **9** |
 | `Wait(version)` | 1 or 2 GET | same | **1 GET** |
 | `Runs`, 1,000 finished runs | 1 LIST | 1 LIST, ~2,000 GET | 2 LIST per type |
 | `ActiveChildren`, 10,000 children, 100 unfinished | 10,000 GET | same | **1 LIST, 100 GET** |
@@ -1163,9 +1166,9 @@ fixtures are still owed, with row 11.
 
 ### Archive
 
-Per archived run of one transition: 2 GET, 2 LIST and about 5 DELETE, 1 CAS, 1 DELETE of the
-marker. **About 11 requests.** A child adds a create and a delete; a missing history record adds
-a GET and a create; each further transition adds two DELETEs.
+Per archived run of one transition: 5 GET (the manifest, the history record that is not there, the
+FINISH event, the lock under both its keys), 1 create of the record, 2 LIST, 1 CAS and 5 DELETE, the
+marker's included. **14 requests.** A child adds 2 GET, a create and a delete; each further transition adds two DELETEs.
 
 | Completed runs a day | Due per ten-minute pass | Manifests read per pass: `main` | **format 2** | Requests a day, one node: `main` | **format 2** |
 |---|---|---|---|---|---|
@@ -1675,7 +1678,7 @@ decision is written down, or built.
 | A cancel accepted while transitions are left | Survives a takeover: the next owner reads the sentinel once, when it dispatches the run. Decided on 2026-12-23 | #151, a draft |
 | The same on BoltDB | A durable cancel marker on the ACTIVE entry. Decided on 2026-12-23 | Here; not started |
 | Queue capacity | An entry is tied to its owner's node registration and the roster has no heartbeat (option F). `DrainTimeout` says how long a stopped run may take to return, and one that takes longer is reported. Decided on 2026-12-23 | #147, the report; #148, the entries |
-| Fewer requests for a run | FINISH stops writing the history record, which the archive pass writes, and the owner keeps the ETags of its manifest and lock in memory. Removing the FINISH event separately, and a single child link, were considered and dropped. Decided on 2026-12-23 | Here; one pull request after those in review, not started |
+| Fewer requests for a run | FINISH stops writing the history record, which the archive pass writes, and the owner keeps the ETags of its manifest and lock in memory. Removing the FINISH event separately, and a single child link, were considered and dropped. Decided on 2026-12-23 | Here; built in the pull request that trims a run's requests |
 | The list of signals a run left unread | Stays best effort: a signal accepted as the run finishes may be missing from it | #127, open; the wording in #131, open |
 | The same, when the listing itself fails | Documented, not changed: once the listing's own attempts have failed, the FINISH is recorded with an empty list and a warning | #131, open |
 | A format 1 lock that lands after activation | The legacy-lock rule is not built. Row 11's runbook has an operator find and remove such a lock. "Runbook is good here and it's very unlikely for this to happen during the migration IMO." Decided on 2026-12-23 | Here; the step is owed by row 11 |

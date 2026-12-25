@@ -28,7 +28,7 @@ func loseFinish(t *testing.T, s *objectStore, run Run) {
 }
 
 // TestReconstructedHistoryIsTheRecordLost: rebuilt from the manifest alone, a run's history is the
-// record its FINISH wrote, but for being marked and for the signals the run left unread.
+// record made from its FINISH event, but for being marked and for the signals the run left unread.
 func TestReconstructedHistoryIsTheRecordLost(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
@@ -43,10 +43,7 @@ func TestReconstructedHistoryIsTheRecordLost(t *testing.T) {
 
 	check := func(t *testing.T, s *objectStore, run Run) {
 		t.Helper()
-		want, err := s.readHistory(ctx, run.StartVersion)
-		if err != nil {
-			t.Fatal(err)
-		}
+		want := recordHistory(t, s, run.StartVersion)
 		loseFinish(t, s, run)
 		ageRun(t, s, run.StartVersion, pastRetention)
 		if result, err := visit(s, markerOf(t, s, run.StartVersion)); result != archiveCompacted || err != nil {
@@ -89,9 +86,8 @@ func TestReconstructedHistoryIsTheRecordLost(t *testing.T) {
 			_ = m.Wait(ctx, version)
 			s := m.store.(*objectStore)
 			eventually(t, 5*time.Second, func() bool {
-				_, err := s.readHistory(ctx, version)
-				return err == nil && !executing(m, version)
-			}, "the run was not recorded")
+				return !executing(m, version)
+			}, "the run's goroutine did not return")
 			check(t, s, lockedRun(version, mustManifest(t, s, version)))
 		})
 	}
@@ -390,10 +386,7 @@ func TestReconstructionYieldsToAPassUnderWay(t *testing.T) {
 	s, wire := newLeaseHarness(t).wiredStore("node-a")
 	run := startRun(t, s, "raced")
 	finishRun(t, s, run)
-	history, err := s.readHistory(ctx, run.StartVersion)
-	if err != nil {
-		t.Fatal(err)
-	}
+	history := recordHistory(t, s, run.StartVersion)
 	loseFinish(t, s, run)
 	ageRun(t, s, run.StartVersion, pastRetention)
 	lost := reconstructedFinish(mustManifest(t, s, run.StartVersion))
@@ -405,7 +398,8 @@ func TestReconstructionYieldsToAPassUnderWay(t *testing.T) {
 	if err := s.putIfAbsent(ctx, s.eventKey(run.ID, run.Action, run.StartVersion, ulid.Make()), body); err != nil {
 		t.Fatal(err)
 	}
-	wire.on("GET "+string(mustManifest(t, s, run.StartVersion).GetEndEventKey()), 1, after(func() {
+	end := "GET " + string(mustManifest(t, s, run.StartVersion).GetEndEventKey())
+	wire.on(end, count(wire.requests(), end)+1, after(func() {
 		if err := s.createHistory(ctx, run.StartVersion, history); err != nil {
 			t.Error(err)
 		}
@@ -432,10 +426,7 @@ func TestArchiveRefusesARecordOfAnotherOrigin(t *testing.T) {
 			t.Parallel()
 			s := newLeaseHarness(t).store("node-a", time.Minute)
 			run := dueRun(t, s, "due", time.Hour)
-			history, err := s.readHistory(context.Background(), run.StartVersion)
-			if err != nil {
-				t.Fatal(err)
-			}
+			history := recordHistory(t, s, run.StartVersion)
 			history.Origin = origin
 			storeHistory(t, s, run.StartVersion, history)
 
@@ -451,10 +442,7 @@ func TestReconstructionYieldsToNoOtherRunsRecord(t *testing.T) {
 	ctx := context.Background()
 	s, wire := newLeaseHarness(t).wiredStore("node-a")
 	run, other := dueRun(t, s, "run-a", 0), dueRun(t, s, "run-b", 0)
-	record, err := s.readHistory(ctx, other.StartVersion)
-	if err != nil {
-		t.Fatal(err)
-	}
+	record := recordHistory(t, s, other.StartVersion)
 	loseFinish(t, s, run)
 	marker := markerOf(t, s, run.StartVersion)
 	wire.on("GET "+string(mustManifest(t, s, run.StartVersion).GetEndEventKey()), 1, after(func() {

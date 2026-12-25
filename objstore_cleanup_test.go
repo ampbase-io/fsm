@@ -17,22 +17,18 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-// failHistoryWrites fails every history PUT until the returned restore is called, and counts
-// them.
-func failHistoryWrites(s3 *fake.S3) (attempts *atomic.Int32, restore func()) {
+// failLockDeletes fails every delete of a resource lock, and counts them.
+func failLockDeletes(s3 *fake.S3) (attempts *atomic.Int32) {
 	attempts = &atomic.Int32{}
-	s3.SetPrePut(func(key string) {
-		if !strings.Contains(key, "/history/") {
-			s3.SetFailPut("")
+	s3.SetPreDelete(func(key string) {
+		if !strings.Contains(key, "/locks/") {
+			s3.SetFailDelete("")
 			return
 		}
 		attempts.Add(1)
-		s3.SetFailPut(key)
+		s3.SetFailDelete(key)
 	})
-	return attempts, func() {
-		s3.SetPrePut(nil)
-		s3.SetFailPut("")
-	}
+	return attempts
 }
 
 // finishEvents counts the FINISH events stored for run.
@@ -62,8 +58,8 @@ func finishEvents(t *testing.T, s *objectStore, run Run) int {
 }
 
 // TestFailedCleanupDoesNotRepeatFinalizers verifies a run whose FINISH is committed is finished
-// for its finisher too, whatever becomes of the cleanup after it: a history record that cannot be
-// written is logged and counted, not returned to a retry that would run the finalizers again on
+// for its finisher too, whatever becomes of the cleanup after it: a lock that cannot be deleted
+// is logged and counted, not returned to a retry that would run the finalizers again on
 // a run that already has its outcome.
 func TestFailedCleanupDoesNotRepeatFinalizers(t *testing.T) {
 	halt := Abort(errors.New("stop here"))
@@ -87,7 +83,7 @@ func TestFailedCleanupDoesNotRepeatFinalizers(t *testing.T) {
 				WaitPollMaxInterval: 10 * time.Millisecond,
 			}
 			// A heartbeat that sweeps the run between its FINISH and its last step stops it before
-			// it observes its outcome, and one's PUT would clear the fault armed for the record.
+			// it observes its outcome.
 			quietLeases(cfg)
 			m, err := New(Config{
 				ObjectStorage: cfg,
@@ -119,8 +115,7 @@ func TestFailedCleanupDoesNotRepeatFinalizers(t *testing.T) {
 				t.Fatalf("failed to build FSM: %v", err)
 			}
 
-			historyWrites, restore := failHistoryWrites(s3)
-			defer restore()
+			lockDeletes := failLockDeletes(s3)
 			version, err := start(ctx, "cleanup-1", NewRequest(&orderReq{}, &orderResp{}))
 			if err != nil {
 				t.Fatalf("failed to start FSM: %v", err)
@@ -139,8 +134,8 @@ func TestFailedCleanupDoesNotRepeatFinalizers(t *testing.T) {
 			if got := finalized.Load(); got != 1 {
 				t.Errorf("finalizers ran %d times, want exactly 1", got)
 			}
-			if got := historyWrites.Load(); got != 1 {
-				t.Errorf("the history record was attempted %d times, want 1", got)
+			if got := lockDeletes.Load(); got != 1 {
+				t.Errorf("the lock's delete was attempted %d times, want 1", got)
 			}
 			if got := finishEvents(t, s, *run.Load()); got != 1 {
 				t.Errorf("%d FINISH events are stored, want 1", got)
@@ -153,18 +148,18 @@ func TestFailedCleanupDoesNotRepeatFinalizers(t *testing.T) {
 			}
 
 			metrics := collect(t, reader)
-			if got := counterValue(t, metrics, "fsm.run.cleanup.failures", attrCleanupStep, cleanupHistory); got != 1 {
-				t.Errorf("fsm.run.cleanup.failures{history} = %d, want 1", got)
+			if got := counterValue(t, metrics, "fsm.run.cleanup.failures", attrCleanupStep, cleanupLock); got != 1 {
+				t.Errorf("fsm.run.cleanup.failures{lock} = %d, want 1", got)
 			}
 			if got := counterValue(t, metrics, "fsm.run.completed", attrStatus, tc.status); got != 1 {
 				t.Errorf("the run's outcome was observed %d times, want 1", got)
 			}
-			if !strings.Contains(strings.Join(logs.lines(), "\n"), "failed to write history record") {
-				t.Error("the failed history write was not logged")
+			if !strings.Contains(strings.Join(logs.lines(), "\n"), "failed to delete resource lock") {
+				t.Error("the failed delete was not logged")
 			}
 
-			// The record is missing, and what reads it is not: History answers from the terminal
-			// manifest until the archive loop's verify step writes the record.
+			// The record is the archive pass's to write: History answers from the terminal manifest until
+			// it has.
 			if _, err := s.readHistory(ctx, version); !errors.Is(err, ErrFsmNotFound) {
 				t.Fatalf("readHistory = %v, want the record missing", err)
 			}
@@ -172,12 +167,11 @@ func TestFailedCleanupDoesNotRepeatFinalizers(t *testing.T) {
 			if err != nil || he.GetLastEvent().GetType() != fsmv1.EventType_EVENT_TYPE_FINISH {
 				t.Fatalf("History = %v, %v; want the run's record from its manifest", he, err)
 			}
-			restore()
 			if err := s.ensureHistory(ctx, version, mustManifest(t, s, version)); err != nil {
-				t.Fatalf("the archive loop's history repair: %v", err)
+				t.Fatalf("the archive pass over the lock that is left: %v", err)
 			}
 			if _, err := s.readHistory(ctx, version); err != nil {
-				t.Errorf("the history record was not repaired: %v", err)
+				t.Errorf("the archive pass wrote no history record: %v", err)
 			}
 		})
 	}
@@ -237,6 +231,7 @@ func testFailedCleanupSteps(t *testing.T, childStep string) {
 	})
 
 	run.fsmErr = RunErr{Err: halt(&CancelError{}), State: "created"}
+	run.Exclusive = true // not what the manifest says, so there is a history record to write
 	if _, err := s.Append(ctx, run, finishEvent(run, "done")); err != nil {
 		t.Fatalf("the FINISH committed and its append returned %v", err)
 	}

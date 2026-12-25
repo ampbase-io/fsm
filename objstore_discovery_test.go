@@ -1051,8 +1051,8 @@ func TestStartAndFinishRequests(t *testing.T) {
 		parent        ulid.ULID
 		start, finish requests
 	}{
-		{name: "a run", start: requests{puts: 3}, finish: requests{puts: 5, gets: 2, deletes: 1}},
-		{name: "a child", parent: ulid.Make(), start: requests{puts: 4}, finish: requests{puts: 6, gets: 2, deletes: 2}},
+		{name: "a run", start: requests{puts: 3}, finish: requests{puts: 4, deletes: 1}},
+		{name: "a child", parent: ulid.Make(), start: requests{puts: 4}, finish: requests{puts: 5, deletes: 2}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()

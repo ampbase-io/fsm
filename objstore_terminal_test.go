@@ -217,7 +217,7 @@ func TestLostFinishResponse(t *testing.T) {
 	if !published(bus, doneSubject(r.StartVersion)) || owns(s, r.StartVersion) {
 		t.Error("finish did not publish done and retire its lease")
 	}
-	if _, err := s.readHistory(t.Context(), r.StartVersion); err != nil {
+	if _, err := s.History(t.Context(), r.StartVersion); err != nil {
 		t.Errorf("history: %v", err)
 	}
 	if _, _, err := s.getObject(t.Context(), s.lockKey(r)); !errors.Is(err, ErrFsmNotFound) {

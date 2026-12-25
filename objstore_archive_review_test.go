@@ -35,10 +35,7 @@ func TestReview111ContradictoryHistory(t *testing.T) {
 			s := newLeaseHarness(t).store("node-a", time.Minute)
 			run := dueRun(t, s, "due", time.Hour)
 			v := run.StartVersion
-			history, err := s.History(ctx, v)
-			if err != nil {
-				t.Fatal(err)
-			}
+			history := recordHistory(t, s, v)
 			switch what {
 			case "start":
 				history.ActiveEvent.StartEvent = []byte(s.eventKey("other", "deploy", ulid.Make(), ulid.Make()))

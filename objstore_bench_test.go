@@ -45,8 +45,6 @@ func (r requests) minus(o requests) requests {
 
 func (r requests) writes() int64 { return r.puts + r.deletes }
 
-func (r requests) reads() int64 { return r.gets + r.lists }
-
 // requestCounter counts every request an S3 client sends, the SDK's resent attempts included.
 type requestCounter struct {
 	next http.RoundTripper
@@ -167,11 +165,11 @@ func milliseconds(d time.Duration) float64 {
 	return float64(d) / float64(time.Millisecond)
 }
 
-// reportLatency reports the median and 90th percentile of took, in milliseconds.
+// reportLatency reports the median and 95th percentile of took, in milliseconds.
 func reportLatency(b *testing.B, name string, took []time.Duration) {
 	slices.Sort(took)
 	b.ReportMetric(milliseconds(took[len(took)/2]), name+"-p50-ms")
-	b.ReportMetric(milliseconds(took[len(took)*9/10]), name+"-p90-ms")
+	b.ReportMetric(milliseconds(took[len(took)*95/100]), name+"-p95-ms")
 }
 
 // phase is one store operation of a run's life, measured across a benchmark's iterations.
@@ -195,8 +193,10 @@ func (p *phase) measure(counter *requestCounter, run *Run) error {
 func (p *phase) report(b *testing.B) {
 	reportLatency(b, p.name, p.took)
 	n := float64(len(p.took))
-	b.ReportMetric(float64(p.sent.writes())/n, p.name+"-writes/op")
-	b.ReportMetric(float64(p.sent.reads())/n, p.name+"-reads/op")
+	b.ReportMetric(float64(p.sent.puts)/n, p.name+"-puts/op")
+	b.ReportMetric(float64(p.sent.gets)/n, p.name+"-gets/op")
+	b.ReportMetric(float64(p.sent.lists)/n, p.name+"-lists/op")
+	b.ReportMetric(float64(p.sent.deletes)/n, p.name+"-deletes/op")
 }
 
 // BenchmarkObjectStoreRun times each store operation of an unqueued run's life against a real

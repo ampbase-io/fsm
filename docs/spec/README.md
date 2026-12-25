@@ -192,6 +192,10 @@ changed, so its results stand:
   A lost record is put back before that wait (`awaitRuns`), and the model loses none.
 - What follows a mid-run event that storage did not confirm (#143) is `resume.tla`'s, in a pull request on top of this.
 
+- The owner of a run writes its manifest from what it remembers of it (`knownObjects`), and reads it once refused. That
+  is the same compare-and-swap: `Flip` and `ClearOwner` compare the manifest's value as they write. And the archive
+  pass alone writes a run's history, but for a run whose manifest contradicts it, which `WriteHistory` always was.
+
 - Each action names the function it is of. A change to one of those is compared with the action, and the commit
   above is moved on.
 - `StorageGeneration` is the generation the model was last compared with, and `TestSpecIsOfThisGeneration` fails

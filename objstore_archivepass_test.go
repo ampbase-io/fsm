@@ -466,13 +466,15 @@ func TestArchiveRequests(t *testing.T) {
 		want requests
 	}{
 		{"nothing due", func(*testing.T, *objectStore) {}, requests{lists: 1}},
-		// The events are the START's, the COMPLETE's and the FINISH's; then the sentinel and the marker.
-		{"a run", func(t *testing.T, s *objectStore) { dueRun(t, s, "due", 0) }, requests{gets: 3, lists: 3, puts: 1, deletes: 5}},
+		// Reads the manifest, the record that is not there, the event and the run's lock under both its
+		// keys, and for a child its link and its completion entry. Writes the record. The events are the
+		// START's, the COMPLETE's and the FINISH's; then the sentinel and the marker.
+		{"a run", func(t *testing.T, s *objectStore) { dueRun(t, s, "due", 0) }, requests{gets: 5, lists: 3, puts: 2, deletes: 5}},
 		{"a child", func(t *testing.T, s *objectStore) {
 			run := startChild(t, s, "due", ulid.Make())
 			finishRun(t, s, run)
 			ageRun(t, s, run.StartVersion, pastRetention)
-		}, requests{gets: 3, lists: 3, puts: 2, deletes: 6}},
+		}, requests{gets: 7, lists: 3, puts: 3, deletes: 6}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -738,17 +740,14 @@ func TestArchiveChecksTheRecordThatWonTheRace(t *testing.T) {
 			if name == others {
 				from = other
 			}
-			record, err := s.readHistory(ctx, from.StartVersion)
-			if err != nil {
-				t.Fatal(err)
-			}
+			record := recordHistory(t, s, from.StartVersion)
 			if name == contradictory {
 				// Of all a FINISH says, the signals it discarded are the event's alone to tell.
 				record.LastEvent.DiscardedSignals = []string{"other"}
 			}
 			deleteHistory(t, s, run.StartVersion)
 			endKey := string(mustManifest(t, s, run.StartVersion).GetEndEventKey())
-			wire.on("GET "+endKey, 1, after(func() {
+			wire.on("GET "+endKey, count(wire.requests(), "GET "+endKey)+1, after(func() {
 				if err := s.createHistory(ctx, run.StartVersion, record); err != nil {
 					t.Error(err)
 				}
@@ -789,14 +788,7 @@ func TestNoRunIsAnsweredWithAnothers(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	own, err := s.readHistory(ctx, run.StartVersion)
-	if err != nil {
-		t.Fatal(err)
-	}
-	others, err := s.readHistory(ctx, other.StartVersion)
-	if err != nil {
-		t.Fatal(err)
-	}
+	own, others := recordHistory(t, s, run.StartVersion), recordHistory(t, s, other.StartVersion)
 
 	swap(others)
 	if he, err := s.History(ctx, run.StartVersion); !errors.Is(err, errRecordMismatch) || errors.Is(err, ErrFsmNotFound) {
@@ -855,10 +847,7 @@ func TestRPCReportsARecordOfAnotherRun(t *testing.T) {
 	if got, err := visit(s, markerOf(t, s, run.StartVersion)); got != archiveCompacted || err != nil {
 		t.Fatalf("the pass made %q of the marker, %v", got, err)
 	}
-	record, err := s.readHistory(ctx, other.StartVersion)
-	if err != nil {
-		t.Fatal(err)
-	}
+	record := recordHistory(t, s, other.StartVersion)
 	deleteHistory(t, s, run.StartVersion)
 	if err := s.createHistory(ctx, run.StartVersion, record); err != nil {
 		t.Fatal(err)
@@ -881,8 +870,8 @@ func TestRPCReportsARecordOfAnotherRun(t *testing.T) {
 	check("without it,")
 }
 
-// TestArchiveLeavesLocksAlone archives a finished run that a contradictory lock names. The pass reads
-// no lock and deletes none. The compact record still says which lock was the run's, so a claim scan
+// TestArchiveLeavesLocksAlone archives a finished run that a contradictory lock names. The run has its
+// history record, so the pass reads no lock, and it deletes none. The compact record still says which lock was the run's, so a claim scan
 // goes on reporting the contradictory one, and a START of the resource it holds goes on failing.
 func TestArchiveLeavesLocksAlone(t *testing.T) {
 	t.Parallel()
@@ -894,6 +883,7 @@ func TestArchiveLeavesLocksAlone(t *testing.T) {
 			run := dueRun(t, s, "locked", 0)
 			lock := tc.lock(s, run)
 			putLock(t, s, lock, run.StartVersion)
+			recordHistory(t, s, run.StartVersion)
 
 			sent := len(wire.requests())
 			s.runArchive(ctx)

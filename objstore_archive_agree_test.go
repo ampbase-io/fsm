@@ -117,9 +117,15 @@ func TestArchiveHoldsEveryFieldOfTheRecord(t *testing.T) {
 }
 
 // TestArchiveHoldsEveryFieldItKeeps: no field that the compact record is made from can change in the
-// manifest without the pass keeping the run. The fields left out here are those it does not keep.
+// manifest without the pass keeping the run, once the run has a history record. The fields left out here
+// are those it does not keep.
+//
+// A finished run has none until the pass writes it, from the manifest and the FINISH event. So of a
+// manifest changed after its FINISH, by something outside the library, the fields that no other object
+// tells of (unwitnessed) go into the record as they are.
 func TestArchiveHoldsEveryFieldItKeeps(t *testing.T) {
 	t.Parallel()
+	unwitnessed := []protoreflect.Name{"resource", "queue", "exclusive", "delay_until", "run_after", "trace_context", "transitions"}
 	notKept := []protoreflect.Name{
 		"event_count", "completed_states", "retry_count", "owner_node", "owner_epoch", "lease_epoch",
 		"created_at", "updated_at", "iterations", "consumed_signals",
@@ -134,11 +140,14 @@ func TestArchiveHoldsEveryFieldItKeeps(t *testing.T) {
 		if slices.Contains(notKept, field.Name()) {
 			continue
 		}
-		t.Run(string(field.Name()), func(t *testing.T) {
+		hold := func(t *testing.T, recorded, kept bool) {
 			t.Parallel()
 			s := newLeaseHarness(t).store("node-a", time.Minute)
 			run := dueRun(t, s, "due", time.Hour)
 			ctx, version := context.Background(), run.StartVersion
+			if recorded {
+				recordHistory(t, s, version)
+			}
 			marker := markerOf(t, s, version)
 
 			// Not through casManifest, which would refuse one that names another run.
@@ -154,8 +163,16 @@ func TestArchiveHoldsEveryFieldItKeeps(t *testing.T) {
 			if err := s.putIfMatch(ctx, s.manifestKey(version), body, etag); err != nil {
 				t.Fatal(err)
 			}
-			assertWhole(t, s, run, marker, 3)
-		})
+			if kept {
+				assertWhole(t, s, run, marker, 3)
+				return
+			}
+			if result, err := visit(s, marker); result != archiveCompacted {
+				t.Errorf("the pass made %q of the marker (%v): something witnesses this field now, so take it off the list", result, err)
+			}
+		}
+		t.Run(string(field.Name()), func(t *testing.T) { hold(t, true, true) })
+		t.Run(string(field.Name())+", no record yet", func(t *testing.T) { hold(t, false, !slices.Contains(unwitnessed, field.Name())) })
 	}
 }
 

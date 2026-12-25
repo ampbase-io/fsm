@@ -34,6 +34,22 @@ func compactRun(t *testing.T, s *objectStore, version ulid.ULID) {
 	}
 }
 
+// recordHistory writes a finished run's history record, as the archive pass does before it deletes
+// anything, for a test of what comes after that or of a record that says something else.
+func recordHistory(t *testing.T, s *objectStore, version ulid.ULID) *fsmv1.HistoryEvent {
+	t.Helper()
+	manifest := mustManifest(t, s, version)
+	finish, err := s.finishEventFromManifest(context.Background(), manifest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	history := historyFromManifest(manifest, finish)
+	if err := s.createHistory(context.Background(), version, history); err != nil {
+		t.Fatal(err)
+	}
+	return history
+}
+
 func deleteHistory(t *testing.T, s *objectStore, version ulid.ULID) {
 	t.Helper()
 	date := ulid.Time(version.Time()).Format(time.DateOnly)
@@ -58,6 +74,7 @@ func archivedRun(t *testing.T, s *objectStore, parent ulid.ULID, outcome RunErr)
 	if _, err := s.Append(ctx, run, event); err != nil {
 		t.Fatal(err)
 	}
+	recordHistory(t, s, run.StartVersion)
 	if err := s.deletePrefix(ctx, s.eventPrefix(run.ID, run.Action, run.StartVersion)); err != nil {
 		t.Fatal(err)
 	}
@@ -239,12 +256,12 @@ func finishElsewhere(t *testing.T, s *objectStore, version ulid.ULID) {
 func TestCompactRecord_IsNoWinToConfirm(t *testing.T) {
 	for _, tc := range []struct {
 		name string
-		// archiveAt is the manifest read the archival comes before; each one between the flip's
-		// own and it is refused.
+		// archiveAt is the manifest read the archival comes before, all of them after the flip; each one
+		// before it is refused.
 		archiveAt int
 	}{
-		{"read by the CAS", 2},
-		{"read by the reconcile", 3},
+		{"read by the CAS", 1},
+		{"read by the reconcile", 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h := newLeaseHarness(t)
@@ -253,15 +270,18 @@ func TestCompactRecord_IsNoWinToConfirm(t *testing.T) {
 			run := startRun(t, s, "confirmed-late")
 			archived := false
 
-			reads.arm(func(n int) bool {
-				switch {
-				case n == 1:
+			h.s3.SetPrePut(func(key string) {
+				if key == s.manifestKey(run.StartVersion) {
+					h.s3.SetPrePut(nil)
 					h.s3.ErroredPuts = 1 // the flip, whose event is already written
-				case n == tc.archiveAt:
+				}
+			})
+			reads.arm(func(n int) bool {
+				if n == tc.archiveAt {
 					compactRun(t, peer, run.StartVersion)
 					archived = true
 				}
-				return n > 1 && n < tc.archiveAt
+				return n < tc.archiveAt
 			})
 			err := appendFinished(s, run)
 			reads.armed.Store(false)

@@ -55,6 +55,9 @@ type formatWire struct {
 	plain []string
 	// refused is the starts of the names of requests answered 403 however often they are sent.
 	refused []string
+	// before is called ahead of each request, but not of those it sends itself.
+	before func(name string)
+	inside bool
 	faults  map[string]func(*http.Request, sender) (*http.Response, error)
 }
 
@@ -76,6 +79,29 @@ func (w *formatWire) on(name string, nth int, fault func(*http.Request, sender) 
 	w.faults[nthSend(name, nth)] = fault
 }
 
+// each has do called with the name of every request before it is delivered, until it is called with nil.
+// What do sends is not reported to it.
+func (w *formatWire) each(do func(name string)) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.before = do
+}
+
+func (w *formatWire) announce(name string) {
+	w.mu.Lock()
+	do := w.before
+	if do == nil || w.inside {
+		w.mu.Unlock()
+		return
+	}
+	w.inside = true
+	w.mu.Unlock()
+	do(name)
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.inside = false
+}
+
 func nthSend(name string, nth int) string { return fmt.Sprintf("%s #%d", name, nth) }
 
 func requestName(req *http.Request, bucket string) string {
@@ -91,6 +117,7 @@ func requestName(req *http.Request, bucket string) string {
 
 func (w *formatWire) do(req *http.Request) (*http.Response, error) {
 	name := requestName(req, w.fake.Bucket())
+	w.announce(name)
 	w.mu.Lock()
 	w.sent = append(w.sent, name)
 	w.sends[name]++

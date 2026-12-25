@@ -31,10 +31,10 @@ func TestOperatorClearsALock(t *testing.T) {
 			if err := s.putIfAbsent(ctx, s.lockKey(run), body); err != nil {
 				t.Fatal(err)
 			}
-			setManifest(t, s, run.StartVersion, func(m *fsmv1.RunManifest) { m.Parent = nil })
-			if !recorded {
-				deleteHistory(t, s, run.StartVersion)
+			if recorded {
+				recordHistory(t, s, run.StartVersion)
 			}
+			setManifest(t, s, run.StartVersion, func(m *fsmv1.RunManifest) { m.Parent = nil })
 
 			next := Run{ID: run.ID, StartVersion: ulid.Make(), Action: run.Action, TypeName: run.TypeName}
 			if err := appendStarted(s, &next); !errors.Is(err, errLockMismatch) {

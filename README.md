@@ -555,7 +555,7 @@ runs from submission through its finalizers, whether it succeeded or halted. A r
 crash is counted by the node that resumes it, not the one that stopped.
 
 On the object backend a run is finished once its manifest says so. What follows — deleting its
-lock and cancel sentinel, writing its history record, freeing its queue slot — cannot fail the
+lock and cancel sentinel, recording it under its parent, freeing its queue slot — cannot fail the
 run: a step that fails is logged, counted in `fsm.run.cleanup.failures`, and repaired later by the
 same passes that repair a crash at that point.
 
@@ -565,6 +565,11 @@ leftovers were deleted; `redundant` a marker that was no longer needed. The rest
 themselves, and `missing`, `unknown` and `failed` are logged as errors. `fsm.archive.oldest_due` is how long the
 oldest marker has been due; one that keeps growing means the pass is behind, or cannot process it. A pass
 that ends before it reaches the oldest marker leaves the gauge as it was.
+
+A finished run's history record is written by the archive pass, once the run is past `ArchiveRetention`. Until
+then `History` answers the same from the run's manifest and its FINISH event. A finisher writes the record itself
+only when the manifest has come to contradict the parent or the queue options its run was started with, which the
+pass then reports as a `run_record` violation (`history` in `fsm.run.cleanup.failures` is that write failing).
 
 A finished run that lost both its history record and its FINISH event answers `History` with
 `fsm.ErrHistoryUnavailable` (`FailedPrecondition` over the RPC); `Wait` and `RunResult` still answer.
@@ -605,8 +610,8 @@ if any of them is not finished. A version whose record is `ABORTED` never was a 
 - *The run is finished* (`status` is `COMPLETE` or `ARCHIVED`), and the lock was left by a finisher that
   crashed. Its resource is blocked until the lock goes. If `history/<date>/<version>` exists, delete the
   lock, on the ETag you read: the resource is free, and the archive pass still holds the manifest to the
-  history. If there is no history, deleting the lock lets the pass archive the run as its manifest has it,
-  for good, so do that only if the manifest is right or the loss is acceptable.
+  history. If there is none, as is usual before the run is archived, deleting the lock lets the pass archive the
+  run as its manifest has it, for good, so do that only if the manifest is right or the loss is acceptable.
 - *The run is not finished.* No node will run it or cancel it. Leave the lock: without it another run can
   start on the resource beside this one. The library has no tool that repairs a manifest.
 

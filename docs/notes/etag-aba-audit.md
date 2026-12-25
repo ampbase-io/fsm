@@ -41,6 +41,12 @@ is a **late write**: a request whose caller gave up, and which storage applies a
 | **Epoch counter**, PUT, `issueEpoch` (the same) | The highest epoch issued | No. Every write is higher than what it read | Safe |
 | **Resource lock**, DELETE, `deleteUnchanged` from `releaseLock`, `reapTerminalLock` (`objstore_store.go:511`, `:1323`) and `finishAbort` (`objstore_abort.go:168`) | The holder's run version, and its parent | **Yes, for the same run.** A START's create that is sent again lands after its lock was deleted | Safe. Each deletes only for a run that has finished or whose version is aborted, and neither is ever undone. The bytes name that run, so no other run's lock can match |
 
+**Since then** a run's owner conditions its writes on the ETag it remembers from its last one, and the delete of
+its lock on that of the lock's create or of the scan that read it (`objstore_known.go`). The verdicts stand, for the
+same reasons over a longer time between the two: a manifest never comes back, and the owner keeps the body with the
+ETag, so what matches is what the write was worked out from; a lock's bytes name one run, and it is deleted only
+once that run has finished.
+
 ### The manifest's writers
 
 Status, `lease_epoch`, `event_count` and "has an owner" order every manifest of a run. Each write
