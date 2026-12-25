@@ -156,7 +156,8 @@ func (f *foreignTracer) Start(ctx context.Context, name string, opts ...trace.Sp
 	return ctx, span
 }
 
-// foreignContext can end, as far as anyone can tell, and tells called of each use a cancellation makes of it.
+// foreignContext can end, as far as anyone can tell, which is when its test closes done, and none does. It tells
+// called of each use a cancellation makes of it.
 type foreignContext struct {
 	context.Context
 	done   chan struct{}
@@ -168,7 +169,17 @@ func (c *foreignContext) Done() <-chan struct{} {
 	return c.done
 }
 
-// hookedContext is a foreignContext that the context package registers with, and not the other way round.
+func (c *foreignContext) Err() error {
+	select {
+	case <-c.done:
+		return context.Canceled
+	default:
+		return nil
+	}
+}
+
+// hookedContext is a foreignContext that the context package registers with, and not the other way round. It does
+// not end, so nothing registered is ever run.
 type hookedContext struct{ *foreignContext }
 
 func (c hookedContext) AfterFunc(func()) (stop func() bool) {
@@ -229,7 +240,8 @@ func (h *drainHarness) unlocked() bool {
 	return true
 }
 
-// stuckContext is a handler's own context type, whose methods wait once stuck is set.
+// stuckContext is a caller's own context type, whose methods wait once stuck is set, and then answer as they
+// should. context.Context asks no more of them than the answer.
 type stuckContext struct {
 	context.Context
 	stuck   *atomic.Bool

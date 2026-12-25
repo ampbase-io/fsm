@@ -227,7 +227,7 @@ func TestNextBeginsNothingAfterTheEnd(t *testing.T) {
 		}},
 		"an initializer's deadline, a foreign context": {err: context.DeadlineExceeded, make: func() (context.Context, func(context.Context) context.Context, func()) {
 			returned := dueNow()
-			return rejoin(context.Background(), returned), foreign, returned.wait
+			return rejoin(context.Background(), returned), foreign, returned.pass
 		}},
 		"the given one's cancel": {err: context.Canceled, make: func() (context.Context, func(context.Context) context.Context, func()) {
 			given, end := context.WithCancelCause(context.Background())
@@ -235,7 +235,7 @@ func TestNextBeginsNothingAfterTheEnd(t *testing.T) {
 		}},
 		"the given one's deadline": {err: context.DeadlineExceeded, make: func() (context.Context, func(context.Context) context.Context, func()) {
 			given := dueNow()
-			return context.Background(), func(context.Context) context.Context { return given }, given.wait
+			return context.Background(), func(context.Context) context.Context { return given }, given.pass
 		}},
 	} {
 		const times = 50
@@ -262,39 +262,36 @@ func TestNextBeginsNothingAfterTheEnd(t *testing.T) {
 	}
 }
 
-// dueContext ends at its deadline to the instant, with no timer of its own. On one processor whoever waits for
-// that without leaving it comes before any timer.
+// dueContext ends when pass says that its deadline has passed: no timer of its own tells it.
 type dueContext struct {
 	context.Context
 	deadline time.Time
-	open     chan struct{}
+	done     chan struct{}
 }
 
 func dueNow() dueContext {
 	return dueContext{context.Background(), time.Now().Add(200 * time.Microsecond), make(chan struct{})}
 }
 
-func (c dueContext) wait() {
-	for c.Err() == nil {
+// pass waits for the deadline without leaving the processor, and ends the context. Call it once. Whoever waits on
+// Done is told then. On one processor neither they nor a timer come before what the caller does next.
+func (c dueContext) pass() {
+	for time.Now().Before(c.deadline) {
 	}
+	close(c.done)
 }
 
 func (c dueContext) Deadline() (time.Time, bool) { return c.deadline, true }
 
+func (c dueContext) Done() <-chan struct{} { return c.done }
+
 func (c dueContext) Err() error {
-	if time.Now().Before(c.deadline) {
+	select {
+	case <-c.done:
+		return context.DeadlineExceeded
+	default:
 		return nil
 	}
-	return context.DeadlineExceeded
-}
-
-func (c dueContext) Done() <-chan struct{} {
-	if c.Err() == nil {
-		return c.open
-	}
-	over := make(chan struct{})
-	close(over)
-	return over
 }
 
 // TestNextWaitsUntilTheEndIsTold: a deadline that an interceptor set is told to those derived from it one after
@@ -555,9 +552,19 @@ type registeredContext struct {
 	n *atomic.Int32
 }
 
-func (c registeredContext) AfterFunc(func()) func() bool {
+func (c registeredContext) AfterFunc(f func()) (stop func() bool) {
 	c.n.Add(1)
-	return func() bool { c.n.Add(-1); return true }
+	unregister := context.AfterFunc(c.Context, func() {
+		c.n.Add(-1)
+		f()
+	})
+	return func() bool {
+		if !unregister() {
+			return false
+		}
+		c.n.Add(-1)
+		return true
+	}
 }
 
 func (registeredContext) Value(any) any { return nil }
@@ -713,7 +720,7 @@ func TestNoHandlerBeginsAfterItsDeadline(t *testing.T) {
 		detached := func(ctx context.Context) (context.Context, func()) { return expires(context.WithoutCancel(ctx)) }
 		due := func(context.Context) (context.Context, func()) {
 			c := dueNow()
-			c.wait()
+			c.pass()
 			return c, func() {}
 		}
 		for name, of := range map[string]func(context.Context) (context.Context, func()){"derived": expires, "detached": detached, "a type of its own": due} {
@@ -827,7 +834,7 @@ func TestSeveredContextSaysHowItEnded(t *testing.T) {
 	for range 50 {
 		given := dueNow()
 		_, _ = intercepted(context.Background(), func(ctx context.Context, _ *Request[orderReq, orderResp]) (*Response[orderResp], error) {
-			given.wait()
+			given.pass()
 			if ctx.Err() != context.DeadlineExceeded {
 				t.Errorf("a type of its own, past its deadline: err %v", ctx.Err())
 			}
@@ -836,7 +843,7 @@ func TestSeveredContextSaysHowItEnded(t *testing.T) {
 
 		returned := dueNow()
 		_, _ = intercepted(rejoin(context.Background(), returned), func(ctx context.Context, _ *Request[orderReq, orderResp]) (*Response[orderResp], error) {
-			returned.wait()
+			returned.pass()
 			if ctx.Err() != context.DeadlineExceeded {
 				t.Errorf("past an initializer's deadline: err %v", ctx.Err())
 			}
@@ -860,14 +867,15 @@ func (c slowContext) Deadline() (time.Time, bool) { c.asked(); return c.Context.
 // time that it is, and nothing begins.
 func TestNextAsksTheRunLast(t *testing.T) {
 	oneP(t)
-	for at := 1; ; at++ {
+	for at := int32(1); ; at++ {
 		step, cancel := canceledRun(context.Background())
-		asked, canceled := 0, false
+		var asked atomic.Int32
+		var canceled atomic.Bool
 		began := false
 		further := func(next TransitionFunc) TransitionFunc {
 			return func(ctx context.Context, req AnyRequest) (AnyResponse, error) {
-				began = !canceled
-				if canceled {
+				began = !canceled.Load()
+				if !began {
 					t.Errorf("canceled as the given context was asked for the %d. time, and an interceptor began", at)
 				}
 				return nil, nil
@@ -875,8 +883,8 @@ func TestNextAsksTheRunLast(t *testing.T) {
 		}
 		_, _ = intercepted(step, noStep, hands(func(context.Context) context.Context {
 			return slowContext{context.Background(), func() {
-				if asked++; asked == at {
-					canceled = true
+				if asked.Add(1) == at {
+					canceled.Store(true)
 					cancel()
 				}
 			}}
