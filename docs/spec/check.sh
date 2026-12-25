@@ -8,6 +8,7 @@
 # What TLC said is kept in out/<name>.log, which git ignores.
 #
 # TLA2TOOLS names a tla2tools.jar to use in place of downloading one. Its checksum is checked either way.
+# TLC_FLAGS is more options for TLC, such as "-gzip -checkpoint 0".
 set -euo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
@@ -92,7 +93,8 @@ config() {
 tlc() {
   log=$logs/$1.log
   ended=0
-  (cd "$here" && java -XX:+UseParallelGC -cp "$jar" tlc2.TLC -workers "$2" -metadir "$work/states" \
+  # shellcheck disable=SC2086
+  (cd "$here" && java -XX:+UseParallelGC -cp "$jar" tlc2.TLC ${TLC_FLAGS:-} -workers "$2" -metadir "$work/states" \
     -config "$work/fsm.cfg" fsm.tla) >"$log" 2>&1 || ended=$?
 }
 

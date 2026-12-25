@@ -1,0 +1,19 @@
+# The configurations of docs/spec that are too long for a pull request. Builds are nightly, or by hand.
+#
+# A build that passes says that no violation was found within the bounds of each configuration. It does not say that
+# there is none: TLC knows a state by a 64-bit hash, and does not look at one that shares its hash with another. It
+# puts the chance of that at about 3% for wide. Each run picks its hash function anew, so two that pass are worth more
+# than one.
+agents:
+  queue: fly-linux-large
+
+steps:
+  - label: ":mag: {{matrix}}"
+    command: ".buildkite/tlc.sh {{matrix}}"
+    matrix: [two-writes, wide]
+    timeout_in_minutes: 150 # wide took 51 on 16 cores
+    artifact_paths: "docs/spec/out/*.log"
+    retry:
+      automatic:
+        - exit_status: -1 # the machine was lost
+          limit: 1

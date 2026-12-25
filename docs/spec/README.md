@@ -14,7 +14,7 @@ have, which is checked too.
 
 ```
 docs/spec/check.sh               # what a pull request runs: ownership, resource and every broken rule
-docs/spec/check.sh two-writes    # one configuration; so for one-restart and wide, which no job runs yet
+docs/spec/check.sh two-writes    # one configuration; so for one-restart and wide
 docs/spec/check.sh second-claim  # one broken rule, and the states that show it
 ```
 
@@ -43,6 +43,7 @@ holds as well. Its use is that it needs no large machine.
 **The model holds for these bounds, and this says nothing beyond them.** A defect that needs a third node, or a
 third unanswered write, is not found. TLC tells states apart by a 64-bit fingerprint: its own estimate of the
 chance that it took two for one, and so left some unchecked, is about 3% for `wide`, and far less for the others.
+Every run picks its hash function anew, so two runs of `wide` that find nothing are worth more than one.
 
 **An earlier form of the model held for the same bounds, and those results are withdrawn.** It let a node claim
 a run it was still starting, which the code refuses, so two of the broken rules were found by steps the code
@@ -55,15 +56,9 @@ shows how little a run without a violation says by itself.
 the five has one. With two it is still found, as a run without its lock. `wide` contains `resource` and
 `one-restart`. `two-writes` is in none of the others.
 
-**For a nightly run**: `two-writes` and `wide`. On the machine above `wide` had 14 GB of heap and 14 GB for
-fingerprints outside it, used at least 23 GB of disk, and was given:
-
-```
-JAVA_TOOL_OPTIONS="-Xmx14g -XX:MaxDirectMemorySize=14g -Dtlc2.tool.fp.FPSet.impl=tlc2.tool.fp.OffHeapDiskFPSet"
-```
-
-The job has to create the machine, put the spec and the jar on it, bring the log back and destroy it, with a
-time limit that the machine keeps itself.
+**A nightly build runs `two-writes` and `wide`**, by `.buildkite/pipeline.yml`, on 16 cores and 32 GB. `one-restart` is
+in `wide`. For `wide` on another machine: it had 14 GB of heap and 14 GB for fingerprints outside it, and used at least
+23 GB of disk without the options in `TLC_FLAGS`. `.buildkite/tlc.sh` has what it is given.
 
 ## What is checked
 
