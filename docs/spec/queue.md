@@ -68,8 +68,9 @@ one place.
 *Superseded* lets another process register a node's id. *Generation* lets a manifest become one of another storage
 generation, which is here the way that a live node loses one lease and not its registration.
 
-A pull request runs the first seven, and the 28 controls, in about 12 min. They were run to their end on 24 December
-2026, on 4 cores, and none found a violation:
+A pull request runs the first seven, and the 28 controls. That took 12 min here, and from 10 to 18 min on GitHub's
+runners, where the job has a limit of 30. The seven were run to their end on 24 December 2026, on 4 cores, and
+none found a violation:
 
 | Configuration | Distinct states | Depth | Time |
 |---|---|---|---|
