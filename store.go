@@ -1015,8 +1015,9 @@ func (s *boltStore) requestCancel(ctx context.Context, version ulid.ULID, cause 
 	})
 }
 
-// recordedCancel is asked at every dispatch, a fresh start's included: a cancel that found the run neither
-// executing nor waiting any longer is on its entry alone.
+// recordedCancel reads the cancel off the run's ACTIVE entry. A run its own Start dispatches at once is not
+// asked about: until SetRunning takes its row a cancel settles it, and from there on finds it registered. A
+// resumed one that started before has a row that says so while it waits, so a cancel then is on the entry alone.
 func (s *boltStore) recordedCancel(_ context.Context, run Run) (canceled *CancelError, err error) {
 	err = s.db.View(func(tx *bbolt.Tx) error {
 		ae, err := activeEntry(tx, run)
