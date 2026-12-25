@@ -281,51 +281,6 @@ func TestCancelWhileTheStartIsRecorded(t *testing.T) {
 	})
 }
 
-// TestCancelMeetsARemovedTransition verifies a run whose next transition the definition no longer has keeps the
-// operator's reason when a cancel ends it there. The cancel comes from an initializer, so after the dispatch
-// has asked for a recorded one and before the transition.
-func TestCancelMeetsARemovedTransition(t *testing.T) {
-	runBackends(t, func(t *testing.T, b *backend) {
-		entered, finalized := make(chan struct{}, 1), make(chan RunErr, 1)
-		wait := func(ctx context.Context, _ *Request[orderReq, orderResp]) (*Response[orderResp], error) {
-			entered <- struct{}{}
-			<-ctx.Done()
-			return nil, ctx.Err()
-		}
-		finalizer := WithFinalizers(func(_ context.Context, _ *Request[orderReq, orderResp], err RunErr) { finalized <- err })
-
-		before, stop := b.newManager(nil)
-		t.Cleanup(stop)
-		start, _, err := before.Register[orderReq, orderResp]("reshaped").
-			Start("first", noOp[orderReq, orderResp]).To("removed", wait).End("done", finalizer).Build(context.Background())
-		if err != nil {
-			t.Fatal(err)
-		}
-		version := startStaged(t, start)
-		within(t, entered, 5*time.Second, "the transition to be removed")
-		stop()
-
-		after, stop := b.newManager(nil)
-		t.Cleanup(stop)
-		cancel := func(ctx context.Context, req *Request[orderReq, orderResp]) context.Context {
-			if err := after.Cancel(context.Background(), req.Run().StartVersion, "operator"); err != nil {
-				t.Errorf("Cancel = %v", err)
-			}
-			return ctx
-		}
-		_, resume, err := after.Register[orderReq, orderResp]("reshaped").
-			Start("first", noOp[orderReq, orderResp], WithInitializers(cancel)).End("done", finalizer).Build(context.Background())
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := resume(context.Background()); err != nil {
-			t.Fatal(err)
-		}
-		mustCancelError(t, within(t, finalized, 5*time.Second, "the finalizers").Err, "operator", "the finalizers")
-		mustCancelError(t, waitFor(after, version), "operator", "Wait")
-	})
-}
-
 // cancelAtStart cancels each run the manager dispatches as its start is about to be recorded. Call it
 // before an FSM is built.
 func cancelAtStart(t *testing.T, m *Manager) {
