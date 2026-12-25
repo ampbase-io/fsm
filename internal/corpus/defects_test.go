@@ -733,7 +733,112 @@ func (e *UnrecordableError) Error() string {`,
 		},
 	},
 	{
-		id: "R47", from: "#167", what: "a run started from a step of another run begins at that run's retries",
+		id: "R47", from: "#160", what: "a stop goes through the context a tracer returned, whose code may wait",
+		edits: []edit{{
+			file: "fsm.go",
+			old: `	ctx = context.WithoutCancel(ctx)
+
+	logger := m.logger.With(runAttr(run))
+`,
+			new: `
+	logger := m.logger.With(runAttr(run))
+`,
+		}},
+		caught: []witness{
+			{"TestStopRunsNoTracerCode/shutdown/AfterFunc=false", "ending the run called Done"},
+			{"TestStopRunsNoTracerCode/shutdown/AfterFunc=true", "ending the run called the stop function"},
+			{"TestStopRunsNoTracerCode/lost_lease/AfterFunc=false", "ending the run called Done"},
+			{"TestStopRunsNoTracerCode/lost_lease/AfterFunc=true", "ending the run called the stop function"},
+			{"TestStopRunsNoTracerCode/operator_cancel/AfterFunc=false", "ending the run called Done"},
+			{"TestStopRunsNoTracerCode/operator_cancel/AfterFunc=true", "ending the run called the stop function"},
+		},
+	},
+	{
+		id: "R48", from: "#160", what: "an FSM's registration, which runs the caller's code, holds the lock that stopping a run needs",
+		edits: []edit{{
+			file: "builder.go",
+			old:  `	if _, ok := s.m.registeredFSM(fk); ok {`,
+			new: `	s.m.mu.Lock()
+	defer s.m.mu.Unlock()
+	if _, ok := s.m.fsms[fk]; ok {`,
+		}, {
+			file: "builder.go",
+			old: `	s.m.mu.Lock()
+	s.m.fsms[fk] = s.f
+	s.m.mu.Unlock()
+`,
+			new: `	s.m.fsms[fk] = s.f
+`,
+		}},
+		caught: []witness{
+			{"TestRegistrationHoldsNoRunUp/lost_lease", "the run waits for the registration to be stopped"},
+			{"TestRegistrationHoldsNoRunUp/shutdown", "the run waits for the registration to be stopped"},
+		},
+	},
+	{
+		id: "R49", from: "#148", what: "a run whose initializer returned a context of its own hears of no cancel, stop or lost lease",
+		edits: []edit{{
+			file: "fsm.go",
+			old:  `			ctx = rejoin(own, init(ctx, request))`,
+			new:  `			ctx = init(ctx, request)`,
+		}},
+		caught: []witness{
+			{"TestReview148ReplacedContext", "peer started while first handler was still waiting for cancellation"},
+			{"TestReplacedContextIsCanceled/bolt", "the cause: expected *CancelError, got <nil>"},
+			{"TestReplacedContextIsCanceled/object", "the cause: expected *CancelError, got <nil>"},
+			{"TestReplacedContextEndsWithTheRun/bolt/shutdown,_waiting", "the step's context ended with <nil>"},
+			{"TestReplacedContextEndsWithTheRun/object/shutdown,_waiting", "the step's context ended with <nil>"},
+			{"TestReplacedContextEndsWithTheRun/object/lost_lease,_waiting", "the step's context ended with <nil>"},
+		},
+	},
+	{
+		id: "R50", from: "#159", what: "a run is canceled, and a handler begins under an initializer's context that has yet to hear of it",
+		edits: []edit{{
+			file: "context.go",
+			old: `	ends, cancel := context.WithCancelCause(own)
+`,
+			new: `	ends, cancel := context.WithCancelCause(context.Background())
+	context.AfterFunc(own, func() { cancel(context.Cause(own)) })
+`,
+		}},
+		caught: []witness{
+			{"TestReview159CancelBeforeBody/bolt", "Cancel returned before next: handler calls=1"},
+			{"TestReview159CancelBeforeBody/object", "Cancel returned before next: handler calls=1"},
+			{"TestStepsHearOfACancelAtOnce/a_repeat_predicate_is_not_asked", "the predicate was asked"},
+		},
+	},
+	{
+		id: "R51", from: "#159", what: "a handler begins after its initializer's deadline, for which another timer has yet to fire",
+		edits: []edit{{
+			file: "context.go",
+			old: `			select {
+			case <-ends.Done():
+				told()
+				return
+			case <-time.After(timerSkew):
+			}
+`,
+			new: `			_ = timerSkew
+			return
+`,
+		}},
+		caught: []witness{
+			{"TestNoStepBeginsBeforeTheTimer", "times with the timer yet to fire"},
+		},
+	},
+	{
+		id: "R52", from: "#159", what: "a handler begins under a context derived from one that has ended and is still telling those derived from it",
+		edits: []edit{{
+			file: "context.go",
+			old:  `	told := func() { _ = context.Cause(ends) }`,
+			new:  `	told := func() {}`,
+		}},
+		caught: []witness{
+			{"TestNoStepBeginsWhileTheEndIsTold", "times after the deadline"},
+		},
+	},
+	{
+		id: "R53", from: "#167", what: "a run started from a step of another run begins at that run's retries",
 		edits: []edit{{
 			file: "fsm.go",
 			old:  `		ctx = asRun(ctx, false, 0)`,
@@ -745,7 +850,7 @@ func (e *UnrecordableError) Error() string {`,
 		},
 	},
 	{
-		id: "R48", from: "#168", what: "a resumed run begins every later transition at the retries of the one it was resumed in",
+		id: "R54", from: "#168", what: "a resumed run begins every later transition at the retries of the one it was resumed in",
 		edits: []edit{{
 			file: "fsm.go",
 			old:  `			if t.name != ri.retried {`,
@@ -757,7 +862,7 @@ func (e *UnrecordableError) Error() string {`,
 		},
 	},
 	{
-		id: "R49", from: "#168", what: "the record keeps the retries of an iteration that has completed",
+		id: "R55", from: "#168", what: "the record keeps the retries of an iteration that has completed",
 		edits: []edit{{
 			file: "interceptor.go",
 			old: `fsmv1.EventType_EVENT_TYPE_CANCEL:
@@ -773,7 +878,7 @@ func (e *UnrecordableError) Error() string {`,
 		},
 	},
 	{
-		id: "R50", from: "#168", what: "a resumed run counts one failed attempt too few",
+		id: "R56", from: "#168", what: "a resumed run counts one failed attempt too few",
 		edits: []edit{{
 			file: "interceptor.go",
 			old:  `		*count, *of = event.GetRetryCount()+1, event.GetState()`,
@@ -867,8 +972,14 @@ R43 #143
 R44 #143
 R45 #118
 R46 #148
-R47 #167
-R48 #168
-R49 #168
-R50 #168
+R47 #160
+R48 #160
+R49 #148
+R50 #159
+R51 #159
+R52 #159
+R53 #167
+R54 #168
+R55 #168
+R56 #168
 `
