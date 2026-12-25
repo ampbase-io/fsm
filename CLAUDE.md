@@ -158,6 +158,12 @@ backend's distributed-execution design is the active work.
   completion stamp and `generation`. The archive pass writes it (`compactRecord`), and it is kept for good: it is
   terminal, `checkFence` answers it `errRunSettled` before looking for an owner, it is nobody's win to
   confirm (`reconcileFinish`), and what it leaves out is in history or nowhere.
+- `objstore_known.go` — what an acquisition knows of its run's manifest and lock (`knownObjects`), which spares
+  the owner the read before a write. **It is only ever written over**: `casKnown` takes from it a write and
+  never an answer, so whatever the mutator says but "write" is asked of storage again. It is taken before the write is sent and
+  known again only once storage acknowledged it. The body is kept with its ETag, so a match says the bytes are
+  those the write was worked out from. It goes with the acquisition: a claim starts with none. The lock's delete
+  (`releaseKnownLock`) reads the lock once it is refused.
 - `objstore_archive.go` — the archive pass. It never lists `runs/`: FINISH writes an empty marker,
   `archive-due/<stamp>/<version>`, beside its event and before the flip, and the CAS records the
   same `completion_stamp`, so a finished run names its marker. The stamp is taken once per FINISH,

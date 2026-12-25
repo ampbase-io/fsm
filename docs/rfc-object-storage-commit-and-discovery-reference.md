@@ -427,6 +427,10 @@ its due marker; deletes the lock under the ETag it read.
 4. Cleanup: release the lock; write history from the winning event; for a child, write the
    completion entry and then delete the link; delete a cancel sentinel; free the queue slot.
 
+**What an owner knows.** The owner keeps the body and ETag of its run's manifest, and the ETag of its lock, as storage
+last acknowledged them, and conditions its next write on them without a read. It reads after a refusal,
+after a write that was not answered, and whenever what it knows would have it write nothing.
+
 **Archive.** A pass walks `archive-due/` in key order up to the retention cutoff and reads each
 named key once:
 
@@ -1142,8 +1146,8 @@ fixtures are still owed, with row 11.
 |---|---|---|---|
 | START | 4 cPUT, 4 RT | 4 cPUT, 3 RT | **3 cPUT, 3 RT** |
 | START of a child | 5 cPUT, 5 RT | 5 cPUT, 3 RT | **4 cPUT, 3 RT** |
-| Transition | 2 cPUT, 1 GET | same | same |
-| FINISH | 3 cPUT, 1 cDEL, 2 GET | same | **5 cPUT, 1 cDEL, 2 GET**; same RT |
+| Transition | 2 cPUT, 1 GET | same | **2 cPUT** |
+| FINISH | 3 cPUT, 1 cDEL, 2 GET | same | **5 cPUT, 1 cDEL**; waiters released after 2 RT |
 | FINISH of a child | same | same | +1 cPUT, +1 DELETE |
 | Idle run, per minute | 6 writes | 6 | **0** |
 | Idle node, per minute | — | — | 6 writes |

@@ -142,6 +142,8 @@ type acquisition struct {
 	// and no write that would add one can still land. It is recorded before that write is sent
 	// (leaseMu).
 	admission []byte
+
+	knownObjects
 }
 
 func (a *acquisition) fence() FencingToken {
@@ -534,6 +536,7 @@ func (s *objectStore) claimManifest(ctx context.Context, e lockEntry, seen verdi
 		return nil, errClaimLost
 	}
 	defer s.advance(r, claimAbandoned)
+	r.knowLock(e.key, e.etag)
 	m, err := s.claimReserved(ctx, r, "", s.underLock(ctx, e), seen)
 	if err != nil {
 		return nil, err
@@ -597,7 +600,7 @@ func (s *objectStore) claimReserved(ctx context.Context, r *acquisition, queue s
 		refused bool  // that write landed, and the run is not to be taken as the manifest is now
 	)
 	claim := func() (*fsmv1.RunManifest, error) {
-		return s.casManifest(ctx, r.version, func(m *fsmv1.RunManifest) error {
+		return s.casKnown(ctx, r, func(m *fsmv1.RunManifest) error {
 			if !s.reserved(r) {
 				return errClaimLost
 			}
@@ -840,6 +843,7 @@ func (s *objectStore) claimQueued(ctx context.Context, key fsmKey, e lockEntry, 
 	// Keep the slot reserved through compensation so a local successor does not
 	// ask for an admission the entry being released would refuse it.
 	defer s.advance(r, claimAbandoned)
+	r.knowLock(e.key, e.etag)
 	switch verdict, err := s.admitQueued(ctx, queue, r, seen); {
 	case errors.Is(err, ErrLeaseLost):
 		return claimedRun{}, false // the slot went with the node's registration, and no entry was added
@@ -911,7 +915,7 @@ func (s *objectStore) releaseManifest(ctx context.Context, token *acquisition) r
 // finished one. The lease epoch stays: the next claim raises it, and it is what refuses this owner
 // from then on.
 func (s *objectStore) clearOwner(ctx context.Context, token *acquisition) release {
-	manifest, err := s.casManifest(ctx, token.version, func(m *fsmv1.RunManifest) error {
+	manifest, err := s.casKnown(ctx, token, func(m *fsmv1.RunManifest) error {
 		if manifestTerminal(m) {
 			return errManifestNoChange
 		}

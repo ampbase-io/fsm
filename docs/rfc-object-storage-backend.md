@@ -204,13 +204,12 @@ For queued runs, the lock key includes the run version (`locks/<type>/<id>/<acti
 1. Write event:
    PUT fsm/events/<id>/<action>/<run_ver>/<evt_ver>  [If-None-Match: *]
 
-2. Update manifest (CAS):
-   GET fsm/runs/<run_ver>        [X-Tigris-Consistent: true]
-   → read current ETag
+2. Update manifest (CAS), from the body and ETag the owner's last write left:
    Modify: bump latest_event_key, event_count, append to completed_states
            (and, for a repeated transition, count the iteration in iterations)
    PUT fsm/runs/<run_ver>        [If-Match: <etag>]
-   → 412 means concurrent modification → re-read and retry
+   → 412 means concurrent modification → GET fsm/runs/<run_ver> [X-Tigris-Consistent: true] and retry.
+     A write that was not answered is followed by a GET as well
 ```
 
 The retry loop on the manifest CAS is bounded (e.g., 10 attempts). In practice, contention on a single run's manifest is near-zero because a single goroutine drives the run sequentially.

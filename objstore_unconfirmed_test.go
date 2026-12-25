@@ -80,6 +80,10 @@ func (h *leaseHarness) faultyStore(nodeID string, bus EventBus, queues map[strin
 	return store
 }
 
+// forgetManifest has the run's next write read the manifest first, as one does that comes after a write
+// storage did not answer.
+func forgetManifest(run Run) { acquisitionFor(run).takeManifest() }
+
 // slot is the state of version's lease slot on s.
 func slot(s *objectStore, version ulid.ULID) leaseState {
 	s.leaseMu.Lock()
@@ -154,15 +158,10 @@ func TestUnconfirmedFinishRelinquishes(t *testing.T) {
 func committedFinish(h *leaseHarness, s *objectStore, reads *manifestReads, run Run, at func(n int) (refuse bool)) (cause, err error) {
 	cause = Abort(errors.New("the original outcome"))
 	// The event, the resource entry, the marker and the manifest CAS all land and lose their
-	// responses. The CAS reads the manifest once before its PUT; every read after that comes after
-	// the commit.
+	// responses. The run's owner knows its manifest and reads none before the CAS, so every read comes
+	// after the commit.
 	h.s3.LostPuts = 4
-	reads.arm(func(n int) bool {
-		if n == 1 {
-			return false
-		}
-		return at(n - 1)
-	})
+	reads.arm(at)
 	err = finishWith(s, run, cause)
 	reads.armed.Store(false)
 	return cause, err
@@ -597,8 +596,15 @@ func TestFailedSettleKeepsExecutionsLease(t *testing.T) {
 			},
 		},
 		{
+			name: "the manifest PUT fails",
+			fail: func(h *leaseHarness, s *objectStore, reads *manifestReads, run Run) {
+				failManifestPut(h.s3)
+			},
+		},
+		{
 			name: "the manifest GET fails",
 			fail: func(h *leaseHarness, s *objectStore, reads *manifestReads, run Run) {
+				forgetManifest(run)
 				reads.arm(func(n int) bool { return n == 1 })
 			},
 		},
