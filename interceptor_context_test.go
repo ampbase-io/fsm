@@ -262,38 +262,6 @@ func TestNextBeginsNothingAfterTheEnd(t *testing.T) {
 	}
 }
 
-// dueContext ends when pass says that its deadline has passed: no timer of its own tells it.
-type dueContext struct {
-	context.Context
-	deadline time.Time
-	done     chan struct{}
-}
-
-func dueNow() dueContext {
-	return dueContext{context.Background(), time.Now().Add(200 * time.Microsecond), make(chan struct{})}
-}
-
-// pass waits for the deadline without leaving the processor, and ends the context. Call it once. Whoever waits on
-// Done is told then. On one processor neither they nor a timer come before what the caller does next.
-func (c dueContext) pass() {
-	for time.Now().Before(c.deadline) {
-	}
-	close(c.done)
-}
-
-func (c dueContext) Deadline() (time.Time, bool) { return c.deadline, true }
-
-func (c dueContext) Done() <-chan struct{} { return c.done }
-
-func (c dueContext) Err() error {
-	select {
-	case <-c.done:
-		return context.DeadlineExceeded
-	default:
-		return nil
-	}
-}
-
 // TestNextWaitsUntilTheEndIsTold: a deadline that an interceptor set is told to those derived from it one after
 // another, and no handler begins under one that is yet to be told. It takes two processors, and many tries.
 func TestNextWaitsUntilTheEndIsTold(t *testing.T) {

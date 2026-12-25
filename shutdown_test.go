@@ -191,10 +191,14 @@ func (c hookedContext) AfterFunc(func()) (stop func() bool) {
 
 // TestStopRunsNoTracerCode: whatever ends a run does not go through the context its tracer returned, which is
 // somebody else's code: it may wait, for the manager's lock too.
+//
+// Each end is made here and has returned before the calls are read. Go wakes the handler first and goes to the
+// context's parent after, so a run that has returned does not say that its end is over: the lease is not lost to
+// the watcher, which makes the same call in a goroutine of its own.
 func TestStopRunsNoTracerCode(t *testing.T) {
 	for name, end := range map[string]func(h *drainHarness, version ulid.ULID){
 		"shutdown":        func(h *drainHarness, _ ulid.ULID) { h.stop() },
-		"lost lease":      func(h *drainHarness, _ ulid.ULID) { loseRegistration(h.store.(*objectStore)) },
+		"lost lease":      func(h *drainHarness, _ ulid.ULID) { h.cancelUnleased(fakeCoordinator{}) },
 		"operator cancel": func(h *drainHarness, version ulid.ULID) { h.cancelRunning(version, &CancelError{}) },
 	} {
 		for _, hooks := range []bool{false, true} {
