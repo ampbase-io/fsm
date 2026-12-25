@@ -84,8 +84,8 @@ none found a violation:
 
 `queue-progress-runs` was also run with one unanswered write, once: 1,897,617 distinct states, and nothing found.
 
-The next four are for a nightly run. They were run to their end once, on the same day and machine, and none found a
-violation:
+A nightly build runs the next four (`.buildkite/pipeline.yml`). They were run to their end once, on the same day and
+machine, and none found a violation:
 
 | Configuration | Distinct states | Depth | Time |
 |---|---|---|---|
@@ -94,7 +94,13 @@ violation:
 | `queue-takeover` | 343,401 | 41 | 15 s |
 | `queue-places` | 45,161,541 | 45 | 37 min 28 s |
 
-`queue-wide` has not been run to its end, so nothing is claimed from it.
+`queue-wide` has not been run to its end, so nothing is claimed from it. The same pipeline runs it, by hand and with
+`QUEUE_WIDE=yes`. From smaller runs it is expected to have 0.5 to 1.3 billion states.
+
+**A run that finds nothing may have missed a state**, as TLC tells them apart by a 64-bit fingerprint. Its own estimates
+of the chance were 0.2% for `queue-places` and less than 0.1% for the others that were run. By the same formula it is
+roughly 10 to 50% for a `queue-wide` of the expected size. So one run of that which finds nothing is weak evidence, and
+two are better: each picks its hash function anew.
 
 ## What is checked
 
