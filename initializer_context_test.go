@@ -420,10 +420,16 @@ func TestReturnedContextKeepsItsOwn(t *testing.T) {
 	}
 }
 
-// earlyContext ends as if its deadline had passed, when it has not.
-type earlyContext struct{ context.Context }
+// earlyContext ends as if its deadline had passed, when it has not. That is not what context.Context says of
+// DeadlineExceeded, and is the point: a caller's type may do it.
+type earlyContext struct {
+	context.Context
+	deadline time.Time
+}
 
-func (earlyContext) Deadline() (time.Time, bool) { return time.Now().Add(time.Hour), true }
+func early(ctx context.Context) earlyContext { return earlyContext{ctx, time.Now().Add(time.Hour)} }
+
+func (c earlyContext) Deadline() (time.Time, bool) { return c.deadline, true }
 func (c earlyContext) Err() error {
 	if c.Context.Err() != nil {
 		return context.DeadlineExceeded
@@ -446,8 +452,8 @@ func TestReturnedContextEndsForItsOwnReason(t *testing.T) {
 		t.Errorf("ended before: err %v, cause %v", child.Err(), context.Cause(child))
 	}
 
-	early, expire := context.WithCancelCause(context.Background())
-	ctx = rejoin(context.Background(), earlyContext{early})
+	returned, expire := context.WithCancelCause(context.Background())
+	ctx = rejoin(context.Background(), early(returned))
 	expire(reason)
 	within(t, ctx.Done(), time.Second, "the end before the deadline")
 
@@ -483,7 +489,7 @@ func TestNoStepBeginsAfterTheEnd(t *testing.T) {
 		}},
 		"an end before its deadline": {err: context.Canceled, make: func() (context.Context, func()) {
 			returned, end := context.WithCancel(context.Background())
-			return rejoin(context.Background(), earlyContext{returned}), end
+			return rejoin(context.Background(), early(returned)), end
 		}},
 		"the end of an earlier initializer's": {err: context.Canceled, make: func() (context.Context, func()) {
 			returned, end := context.WithCancel(context.Background())
@@ -585,34 +591,41 @@ func TestNoStepBeginsWhileTheEndIsTold(t *testing.T) {
 	}
 }
 
-// dueContext ends at its deadline to the instant, with no timer of its own.
+// dueContext ends when pass says that its deadline has passed: no timer of its own tells it.
 type dueContext struct {
 	context.Context
 	deadline time.Time
-	open     chan struct{}
+	done     chan struct{}
+}
+
+func dueNow() dueContext {
+	return dueContext{context.Background(), time.Now().Add(200 * time.Microsecond), make(chan struct{})}
+}
+
+// pass waits for the deadline without leaving the processor, and ends the context. Call it once. Whoever waits on
+// Done is told then. On one processor neither they nor a timer come before what the caller does next.
+func (c dueContext) pass() {
+	for time.Now().Before(c.deadline) {
+	}
+	close(c.done)
 }
 
 func (c dueContext) Deadline() (time.Time, bool) { return c.deadline, true }
 
+func (c dueContext) Done() <-chan struct{} { return c.done }
+
 func (c dueContext) Err() error {
-	if time.Now().Before(c.deadline) {
+	select {
+	case <-c.done:
+		return context.DeadlineExceeded
+	default:
 		return nil
 	}
-	return context.DeadlineExceeded
-}
-
-func (c dueContext) Done() <-chan struct{} {
-	if c.Err() == nil {
-		return c.open
-	}
-	over := make(chan struct{})
-	close(over)
-	return over
 }
 
 // TestNoStepBeginsBeforeTheTimer: the returned context's deadline has passed, and the timer that a step's context
-// has for it has yet to fire. A step waits for that. The timer cannot be first here: the one processor there is
-// does not leave this goroutine for it.
+// has for it has yet to fire. A step waits for that. The timer cannot be first here, nor the goroutine that waits on
+// the returned context's Done: the one processor there is does not leave this goroutine for either.
 func TestNoStepBeginsBeforeTheTimer(t *testing.T) {
 	oneP(t)
 	began := 0
@@ -624,10 +637,9 @@ func TestNoStepBeginsBeforeTheTimer(t *testing.T) {
 	const times = 50
 	for range times {
 		own, stop := context.WithCancel(context.Background())
-		returned := dueContext{Context: context.Background(), deadline: time.Now().Add(200 * time.Microsecond), open: make(chan struct{})}
+		returned := dueNow()
 		ctx := rejoin(own, returned)
-		for returned.Err() == nil {
-		}
+		returned.pass()
 		if _, err := step(ctx, req); err != nil && err != context.DeadlineExceeded {
 			t.Errorf("past the deadline: err %v", err)
 		}
