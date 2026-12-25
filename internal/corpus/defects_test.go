@@ -182,19 +182,17 @@ var defects = []defect{
 		edits: []edit{
 			{
 				file: "objstore_cancel.go",
-				old: `version ulid.ULID, cause error) error {
-	if err := s.begin(); err != nil {
-		return err
-	}
-	defer s.end()
-
-	if _, err := s.liveRun(ctx, version); err != nil {`,
-				new: `version ulid.ULID, cause error) error {
-	if err := s.begin(); err == nil {
+				old: `		if err := s.begin(); err != nil {
+			return backoff.Permanent(err)
+		}
 		defer s.end()
-	}
 
-	if _, err := s.liveRun(ctx, version); err != nil {`,
+		if !recorded {`,
+				new: `		if err := s.begin(); err == nil {
+			defer s.end()
+		}
+
+		if !recorded {`,
 			},
 			{
 				file: "objstore_signal.go",
