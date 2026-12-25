@@ -609,6 +609,7 @@ func (m *Manager) resumeOne[R, W any](f *fsm) func(ctx context.Context, resource
 			signals:         f.signals,
 			consumedSignals: resource.consumedSignals,
 			admitted:        m.takesSlot(&startOpt),
+			retried:         resource.retried,
 		})
 		return nil
 	}
@@ -894,6 +895,9 @@ type runInstance struct {
 
 	// atOnce is whether the Start that made the run dispatches it, through a runner that waits for nothing (runnerFromOpts).
 	atOnce bool
+
+	// retried is the transition that the retries in a resumed run's context are of (recordRetries), empty if none.
+	retried string
 }
 
 func run(ctx context.Context, request AnyRequest, m *Manager, r runner, ri *runInstance) {
@@ -1008,9 +1012,6 @@ func run(ctx context.Context, request AnyRequest, m *Manager, r runner, ri *runI
 			stop(err)
 			return
 		}
-		// The retries in ctx are of the step the run is in, and no other: a cancel recorded since takes the run
-		// from there to its finisher.
-		retried := stepToTake(ri.transitions, request.Run().fsmErr.Err != nil)
 		if !ri.atOnce {
 			m.applyRecordedCancel(ctx, request, ri.transitions)
 		}
@@ -1043,7 +1044,7 @@ func run(ctx context.Context, request AnyRequest, m *Manager, r runner, ri *runI
 			if t.finishes {
 				transitionCtx = finalizerCtx
 			}
-			if t != retried {
+			if t.name != ri.retried {
 				transitionCtx = withRetry(transitionCtx, 0)
 			}
 			last := i+1 < ri.transitions.Len() && ri.transitions.Get(i+1).finishes
@@ -1172,16 +1173,6 @@ func iterate(runCtx, own, ctx context.Context, req AnyRequest, t *transition, fi
 		}
 		ctx = next
 	}
-}
-
-// stepToTake is the transition that a run with these left executes next: the finisher once it has halted.
-func stepToTake(left *immutable.List[*transition], halted bool) *transition {
-	for i := range left.Len() {
-		if t := left.Get(i); t.finishes || !halted {
-			return t
-		}
-	}
-	return nil
 }
 
 // execute runs one iteration of a transition (the only one unless it repeats) under ctx and

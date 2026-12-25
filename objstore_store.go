@@ -758,7 +758,7 @@ func (s *objectStore) appendMidRun(ctx context.Context, run Run, event *fsmv1.St
 			m.CompletedStates = appendUniqueState(m.CompletedStates, event.GetState())
 			recordOutcome(m, event)
 		}
-		m.RetryCount = recordRetries(m.RetryCount, event)
+		recordRetries(&m.RetryCount, &m.RetriedState, event)
 		return nil
 	})
 	// What this node gives back is given back though the run's context has ended by now.
@@ -1350,6 +1350,7 @@ func manifestResource(version ulid.ULID, m *fsmv1.RunManifest) *activeResource {
 		iterations:           m.GetIterations(),
 		response:             m.GetLatestResponse(),
 		retryCount:           m.GetRetryCount(),
+		retried:              m.GetRetriedState(),
 		fsmError:             recordedRunErr(m),
 	}
 }

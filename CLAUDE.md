@@ -334,8 +334,9 @@ backend's distributed-execution design is the active work.
   the transition's own. **A context given to Start or Resume may be that of another run's step**: `asRun`
   (context.go) replaces what the library put in it for that run (retries, restart), where every run begins, so a new such
   value goes there. **A retry count is of the step a run is in** (a transition, an iteration of a repeated one, the
-  finisher) and no other: `recordRetries` alone says what an event makes of the recorded one, on both backends, and the run
-  loop gives the recorded count to the first step it takes and none to the rest (`stepToTake`, `iterate`). An initializer may return a context that does not derive from the run's: `rejoin`
+  finisher) and no other: `recordRetries` alone says what an event makes of the recorded one, with the step's name, on
+  both backends, and the run loop gives it to the step of that name and none to the rest (`runInstance.retried`, `iterate`).
+  Never work out from the run's position whose it is: a recorded cancel moves a run to its finisher without an event. An initializer may return a context that does not derive from the run's: `rejoin`
   (context.go) gives it the run's end and the values the library reads back, so a new one goes there. The context
   that comes of it, and a finalizer's, is a child of the run's with the values of another (`joined`): nothing a step
   decides by may follow the run through a goroutine, or a step begins after `Cancel` has returned. A run's outcome is persisted as the `error` /

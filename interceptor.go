@@ -339,16 +339,16 @@ func retry(tracer trace.Tracer, instruments *instruments, store appender) Transi
 	})
 }
 
-// recordRetries is how many attempts have failed at the step a run is in, once event is recorded: the next step
-// has none. An ERROR says how many had failed before the attempt that it is of.
-func recordRetries(count uint64, event *fsmv1.StateEvent) uint64 {
+// recordRetries makes of the recorded retries what event does: count attempts have failed at the transition named
+// of, an iteration of a repeated one, or the finisher. The next step has none. An ERROR says how many had failed
+// before the attempt that it is of.
+func recordRetries(count *uint64, of *string, event *fsmv1.StateEvent) {
 	switch event.GetType() {
 	case fsmv1.EventType_EVENT_TYPE_ERROR:
-		return event.GetRetryCount() + 1
+		*count, *of = event.GetRetryCount()+1, event.GetState()
 	case fsmv1.EventType_EVENT_TYPE_COMPLETE, fsmv1.EventType_EVENT_TYPE_CANCEL:
-		return 0
+		*count, *of = 0, ""
 	}
-	return count
 }
 
 // endedByContext reports whether the transition's context, not an attempt, ended the retries:

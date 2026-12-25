@@ -190,8 +190,8 @@ changed, so its results stand:
   it registers again, for queued runs that are still returning (`draining`), which is one more guard on `Register`. A
   node that closes sets the expiry of its fenced record to 0 (`fenceSelf`, `clearExpiry`), and the model has no expiry.
   A lost record is put back before that wait (`awaitRuns`), and the model loses none.
-- Generation 1018 (#168) has a COMPLETE and a CANCEL set the manifest's `retry_count` to zero, in the write they made
-  before. The model has no transition between START and FINISH and no retries, and nothing it has goes by that field.
+- Generation 1018 (#168) has a COMPLETE and a CANCEL unset the manifest's `retry_count`, and an ERROR name the step
+  it is of (`retried_state`), in the writes they made before. The model has no transition between START and FINISH and no retries, and nothing it has goes by that field.
 - What follows a mid-run event that storage did not confirm (#143) is `resume.tla`'s, in a pull request on top of this.
 
 - Each action names the function it is of. A change to one of those is compared with the action, and the commit

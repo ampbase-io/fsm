@@ -121,7 +121,7 @@ func TestArchiveHoldsEveryFieldOfTheRecord(t *testing.T) {
 func TestArchiveHoldsEveryFieldItKeeps(t *testing.T) {
 	t.Parallel()
 	notKept := []protoreflect.Name{
-		"event_count", "completed_states", "retry_count", "owner_node", "owner_epoch", "lease_epoch",
+		"event_count", "completed_states", "retry_count", "retried_state", "owner_node", "owner_epoch", "lease_epoch",
 		"created_at", "updated_at", "iterations", "consumed_signals",
 		// Set on an abort record and on no run.
 		"abort_cause",

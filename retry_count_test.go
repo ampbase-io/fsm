@@ -226,3 +226,71 @@ func TestPolicyOfTheNextTransitionStartsAfresh(t *testing.T) {
 		}
 	})
 }
+
+// TestRetriesOfACanceledRunsFinisher verifies the retries of a finisher are its own after the crash of a run
+// that was sent to it by a cancel it found recorded: nothing in the run's record says that it left its transition.
+func TestRetriesOfACanceledRunsFinisher(t *testing.T) {
+	b := newObjectBackend(t)
+	life, found := 1, make(chan uint64, 1)
+	entered, failed := make(chan struct{}), make(chan struct{})
+	build := func(m *Manager) (Start[orderReq, orderResp], Resume) {
+		start, resume, err := m.Register[orderReq, orderResp]("canceled-finisher").
+			Start("first", func(ctx context.Context, _ *Request[orderReq, orderResp]) (*Response[orderResp], error) {
+				close(entered)
+				<-ctx.Done()
+				return nil, ctx.Err()
+			}).
+			End("done", WithFinalizers(func(ctx context.Context, _ *Request[orderReq, orderResp], _ RunErr) {
+				switch n := RetryFromContext(ctx); {
+				case life == 3:
+					found <- n
+				case n == 3:
+					close(failed)
+					<-ctx.Done()
+				}
+			})).Build(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return start, resume
+	}
+	first, stop := b.newManager(nil)
+	start, _ := build(first)
+	version, err := start(context.Background(), "order-1", NewRequest(&orderReq{}, &orderResp{}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	within(t, entered, 5*time.Second, "the transition")
+	stop()
+
+	life = 2
+	second, stop := b.newManager(nil)
+	if err := second.Cancel(context.Background(), version, "operator"); err != nil {
+		t.Fatal(err)
+	}
+	refused := 0
+	faultAppends(second).set(func(event *fsmv1.StateEvent) error {
+		if event.GetType() != fsmv1.EventType_EVENT_TYPE_FINISH {
+			return nil
+		}
+		refused++
+		return fmt.Errorf("refused %d", refused)
+	}, nil)
+	_, resume := build(second)
+	if err := resume(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	within(t, failed, 10*time.Second, "three failed attempts at the finish")
+	stop()
+
+	life = 3
+	third, _ := b.newManager(nil)
+	_, resume = build(third)
+	if err := resume(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if got := within(t, found, 10*time.Second, "the finalizers"); got != 3 {
+		t.Errorf("the finalizers found %d retries, want the 3 of their own", got)
+	}
+	mustCancelError(t, waitFor(third, version), "operator", "Wait")
+}

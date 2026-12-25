@@ -748,8 +748,8 @@ func (e *UnrecordableError) Error() string {`,
 		id: "R48", from: "#168", what: "a resumed run begins every later transition at the retries of the one it was resumed in",
 		edits: []edit{{
 			file: "fsm.go",
-			old:  `			if t != retried {`,
-			new:  `			if t != retried && false {`,
+			old:  `			if t.name != ri.retried {`,
+			new:  `			if t.name != ri.retried && false {`,
 		}},
 		caught: []witness{
 			{"TestPolicyOfTheNextTransitionStartsAfresh/bolt", `Wait = out of attempts`},
@@ -757,27 +757,27 @@ func (e *UnrecordableError) Error() string {`,
 		},
 	},
 	{
-		id: "R49", from: "#168", what: "the record keeps the retries of a transition that has completed",
+		id: "R49", from: "#168", what: "the record keeps the retries of an iteration that has completed",
 		edits: []edit{{
 			file: "interceptor.go",
 			old: `fsmv1.EventType_EVENT_TYPE_CANCEL:
-		return 0
+		*count, *of = 0, ""
 `,
 			new: `fsmv1.EventType_EVENT_TYPE_CANCEL:
-		return count
+		_ = of
 `,
 		}},
 		caught: []witness{
-			{"TestRetriesAreTheTransitionsOwn/in_the_transition_after_it/bolt", `found ["initializer 3" "second 3"`},
-			{"TestRetriesAreTheTransitionsOwn/in_the_transition_after_it/object", `found ["initializer 3" "second 3"`},
+			{"TestRetriesAreTheTransitionsOwn/in_the_iteration_after_it/bolt", `found ["initializer 3" "repeated 2 3"`},
+			{"TestRetriesAreTheTransitionsOwn/in_the_iteration_after_it/object", `found ["initializer 3" "repeated 2 3"`},
 		},
 	},
 	{
 		id: "R50", from: "#168", what: "a resumed run counts one failed attempt too few",
 		edits: []edit{{
 			file: "interceptor.go",
-			old:  `		return event.GetRetryCount() + 1`,
-			new:  `		return event.GetRetryCount()`,
+			old:  `		*count, *of = event.GetRetryCount()+1, event.GetState()`,
+			new:  `		*count, *of = event.GetRetryCount(), event.GetState()`,
 		}},
 		caught: []witness{
 			{"TestRetriesAreTheTransitionsOwn/in_the_transition_that_failed/bolt", `found ["initializer 2" "first 2"`},
