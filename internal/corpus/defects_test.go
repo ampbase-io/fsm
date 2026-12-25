@@ -76,8 +76,8 @@ var defects = []defect{
 		id: "R4", from: "#57", what: "a 409 on the lock's delete fails the START",
 		edits: []edit{{
 			file: "objstore.go",
-			old:  `isPreconditionFailed(err), isConditionalConflict(err), isNoSuchKey(err):`,
-			new:  `isPreconditionFailed(err), isNoSuchKey(err):`,
+			old:  `case isPreconditionFailed(err), isConditionalConflict(err):`,
+			new:  `case isPreconditionFailed(err):`,
 		}},
 		caught: []witness{
 			{"TestStartRetriesALockDeleteRefusedByAConflict", "after a refused reap, got failed to delete orphaned lock"},
@@ -452,8 +452,8 @@ var defects = []defect{
 		id: "R29", from: "#111", what: "a cancel settles a run from a manifest that its lock contradicts",
 		edits: []edit{{
 			file: "objstore_cancel.go",
-			old:  `switch err := s.checkOwnLock(ctx, version, manifest); {`,
-			new:  `switch err := error(nil); {`,
+			old:  `lock, err := s.checkOwnLock(ctx, version, manifest)`,
+			new:  `lock := lockHold{}`,
 		}},
 		caught: []witness{
 			{"TestReview111CancelParent/cleared", "archived=true after cleared parent"},
@@ -692,8 +692,8 @@ func (e *UnrecordableError) Error() string {`,
 		id: "R45", from: "#118", what: "a conditional delete that a missing bucket refuses counts as done",
 		edits: []edit{{
 			file: "objstore.go",
-			old:  `isConditionalConflict(err), isNoSuchKey(err):`,
-			new:  `isConditionalConflict(err), isNotFound(err):`,
+			old:  `case err == nil, isNoSuchKey(err):`,
+			new:  `case err == nil, isNotFound(err):`,
 		}},
 		caught: []witness{
 			{"TestConditionalWriteOnMissingKey", "<nil>, want the storage error"},

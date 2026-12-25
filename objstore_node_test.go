@@ -1776,6 +1776,7 @@ func TestReleaseLeavesAnUnusableManifest(t *testing.T) {
 	h.self.cfg.HeartbeatPeriod = 20 * time.Millisecond
 	run := startRun(t, h.self, "misread")
 	before := mustManifest(t, h.peer, run.StartVersion)
+	forgetManifest(run)
 	h.next(getRun(run), readsEmpty)
 	// The release is sent again on a timer, which may fire before the manifest is looked at here.
 	looked := make(chan struct{})
