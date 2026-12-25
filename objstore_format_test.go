@@ -58,7 +58,7 @@ type formatWire struct {
 	// before is called ahead of each request, but not of those it sends itself.
 	before func(name string)
 	inside bool
-	faults  map[string]func(*http.Request, sender) (*http.Response, error)
+	faults map[string]func(*http.Request, sender) (*http.Response, error)
 }
 
 // sender delivers a request to the fake.
