@@ -12,7 +12,7 @@ permissions:
 jobs:
   spec:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 30 # the queue took 10 to 18 on one day
     strategy:
       fail-fast: false
       matrix:
