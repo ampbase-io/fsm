@@ -260,8 +260,11 @@ func TestStopWaitsForNoContextOfAnInitializer(t *testing.T) {
 
 // oneP has the test run on one processor, so a goroutine that something starts does not run before the test
 // waits: what a call left to one has not happened when it returns.
-func oneP(t *testing.T) {
-	before := runtime.GOMAXPROCS(1)
+func oneP(t *testing.T) { processors(t, 1) }
+
+// processors has the test run on n, whatever it was started with.
+func processors(t *testing.T, n int) {
+	before := runtime.GOMAXPROCS(n)
 	t.Cleanup(func() { runtime.GOMAXPROCS(before) })
 }
 
@@ -553,8 +556,10 @@ func TestNoStepBeginsAfterTheEnd(t *testing.T) {
 }
 
 // TestNoStepBeginsWhileTheEndIsTold: a context that has ended tells those derived from it one after another. A
-// step under one that is yet to be told does not begin. This needs more than one processor.
+// step under one that is yet to be told does not begin. Nothing of a test's runs between the two, which are one call
+// of the context package's, so this tries many times, and has the two processors that takes.
 func TestNoStepBeginsWhileTheEndIsTold(t *testing.T) {
+	processors(t, max(2, runtime.GOMAXPROCS(0)))
 	began := 0
 	step := newTransition("work", func(context.Context, *Request[orderReq, orderResp]) (*Response[orderResp], error) {
 		began++
@@ -577,6 +582,59 @@ func TestNoStepBeginsWhileTheEndIsTold(t *testing.T) {
 	}
 	if began != 0 {
 		t.Errorf("the handler began %d of %d times after the deadline", began, times)
+	}
+}
+
+// dueContext ends at its deadline to the instant, with no timer of its own.
+type dueContext struct {
+	context.Context
+	deadline time.Time
+	open     chan struct{}
+}
+
+func (c dueContext) Deadline() (time.Time, bool) { return c.deadline, true }
+
+func (c dueContext) Err() error {
+	if time.Now().Before(c.deadline) {
+		return nil
+	}
+	return context.DeadlineExceeded
+}
+
+func (c dueContext) Done() <-chan struct{} {
+	if c.Err() == nil {
+		return c.open
+	}
+	over := make(chan struct{})
+	close(over)
+	return over
+}
+
+// TestNoStepBeginsBeforeTheTimer: the returned context's deadline has passed, and the timer that a step's context
+// has for it has yet to fire. A step waits for that. The timer cannot be first here: the one processor there is
+// does not leave this goroutine for it.
+func TestNoStepBeginsBeforeTheTimer(t *testing.T) {
+	oneP(t)
+	began := 0
+	step := newTransition("work", func(context.Context, *Request[orderReq, orderResp]) (*Response[orderResp], error) {
+		began++
+		return nil, nil
+	}, TransitionConfig[orderReq, orderResp]{}).impl
+	req := NewRequest(&orderReq{}, &orderResp{})
+	const times = 50
+	for range times {
+		own, stop := context.WithCancel(context.Background())
+		returned := dueContext{Context: context.Background(), deadline: time.Now().Add(200 * time.Microsecond), open: make(chan struct{})}
+		ctx := rejoin(own, returned)
+		for returned.Err() == nil {
+		}
+		if _, err := step(ctx, req); err != nil && err != context.DeadlineExceeded {
+			t.Errorf("past the deadline: err %v", err)
+		}
+		stop()
+	}
+	if began != 0 {
+		t.Errorf("the handler began %d of %d times with the timer yet to fire", began, times)
 	}
 }
 
