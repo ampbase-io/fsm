@@ -161,7 +161,7 @@ func (s *objectStore) recordedCancel(ctx context.Context, run Run) (*CancelError
 // cancelOwnedRun drives a run this node owns but is not executing — pending, delayed, or queued
 // when the cancel arrived — to a terminal canceled state, so its waiters resolve instead of
 // polling to their deadline. It reuses the finish path: a single FINISH append records the
-// cause, deletes the lock, writes history, drops the lease, and publishes done; no transitions
+// cause, deletes the lock, drops the lease, and publishes done; no transitions
 // run and no finalizers fire, because nothing has happened that needs finalizing. A run that has
 // started — a takeover not yet dispatched — or gone terminal, or that this node no longer owns,
 // is left alone.

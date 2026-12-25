@@ -179,16 +179,18 @@ backend's distributed-execution design is the active work.
   record only through these. A missing record is written from the manifest and the FINISH event it names;
   only when storage answers `NoSuchKey` for that event (`ErrFsmNotFound` from `getObject`, which no other 404 is, for any key) is it
   built from the manifest alone, with the origin `HISTORY_ORIGIN_MANIFEST` (`reconstructHistory`), and it never replaces
-  a record. Until the pass gets there `History` answers `ErrHistoryUnavailable`, never not-found. The
+  a record. Until the pass gets there `History` answers from the manifest and the event, and without the event
+  `ErrHistoryUnavailable`, never not-found. The
   manifest is held first to the run's resource entry (`checkResourceEntry`) and to every FINISH and CANCEL event left of the run (`checkLeftEvents`): one that tells another
   end is never discounted, though it may be a fenced owner's stray, so a healthy run can wait for an operator. A manifest field is either copied by `compactRecord` or listed as dropped in its test: a new one
   takes a decision. Field 27, format 1's `completed_at`, is reserved: a format 1
   archive loop must find nothing due.
   **No permanent record is made from a manifest alone where another record can contradict it**: a
   parent is held to the run's lock, if it is still there (`checkLockLeft`), and to the link or entry under
-  it before a lost history is rebuilt (`checkParent`), and the finisher records the run's own parent and queue options in
-  history, never the manifest's (`checkRunParent`). A manifest that lost its parent, of a run whose lock
-  went and whose history was never written, has nothing to contradict it. A test changes every field the archive keeps, by
+  it before a lost history is rebuilt (`checkParent`). **The history record is the pass's to write (`ensureHistory`), not the
+  finisher's**, with one exception: a finisher whose manifest contradicts the run's own parent or queue options
+  (`ownOptions`, `checkRunParent`) writes it with the run's, so that the pass finds the contradiction. A FINISHED manifest
+  that something outside changed in a field no other object tells of (`unwitnessed`, in the test) is archived as it is. A test changes every field the archive keeps, by
   descriptor, so a new manifest field is checked or listed there as not kept.
   A pass reports `fsm.archive.oldest_due` only if it reached the oldest marker or ended its round.
   **Archiving a run must not change what `RunResult` or `History` answers for it.** That

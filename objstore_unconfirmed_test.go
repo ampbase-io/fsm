@@ -187,7 +187,7 @@ func checkWon(t *testing.T, s *objectStore, bus *fake.Bus, run Run, cause error)
 	if dones != 1 {
 		t.Errorf("done was published %d times, want once", dones)
 	}
-	he, err := s.readHistory(ctx, run.StartVersion)
+	he, err := s.History(ctx, run.StartVersion)
 	if err != nil {
 		t.Fatalf("history: %v", err)
 	}
@@ -287,7 +287,7 @@ func checkRosterFreed(t *testing.T, s *objectStore, queue string, version ulid.U
 
 // TestReconciledFinishCompletesBeforeRoster verifies a FINISH that learns it won from the
 // reconciling read releases its waiters before it frees its queue slot, as one confirmed by its
-// CAS does. The roster write is the cleanup's, after the lock and the history record, and the
+// CAS does. The roster write is the cleanup's, after the lock's delete, and the
 // only one: the release that did the reading leaves the roster alone.
 func TestReconciledFinishCompletesBeforeRoster(t *testing.T) {
 	h := newLeaseHarness(t)
@@ -313,8 +313,8 @@ func TestReconciledFinishCompletesBeforeRoster(t *testing.T) {
 	waitCtx, cancel := context.WithTimeout(ctx, leaseReleaseTimeout/5)
 	defer cancel()
 	waited := s.WaitRun(waitCtx, run.StartVersion)
-	if _, err := s.readHistory(ctx, run.StartVersion); err != nil {
-		t.Errorf("the roster write came before the cleanup wrote history: %v", err)
+	if !objectGone(t, s, s.lockKey(run)) {
+		t.Error("the roster write came before the cleanup deleted the lock")
 	}
 
 	held.Release()
@@ -422,17 +422,17 @@ func TestDecidedFinishFreesRoster(t *testing.T) {
 	}
 }
 
-// TestReconciledFinishSurvivesFailedHistory verifies a FINISH that learns it won from the
-// reconciling read is finished for its finisher as one confirmed by its CAS is: a history record
-// it then cannot write is not an error for the finisher's retry to run the finalizers on.
-func TestReconciledFinishSurvivesFailedHistory(t *testing.T) {
+// TestReconciledFinishSurvivesFailedCleanup verifies a FINISH that learns it won from the
+// reconciling read is finished for its finisher as one confirmed by its CAS is: a lock it then cannot
+// delete is not an error for the finisher's retry to run the finalizers on.
+func TestReconciledFinishSurvivesFailedCleanup(t *testing.T) {
 	h := newLeaseHarness(t)
 	reads := &manifestReads{}
 	s := h.faultyStore("worker", fake.NewBus(), nil, reads)
 
 	run := executingRun(t, s, "reconciled-1")
-	historyWrites, restore := failHistoryWrites(h.s3)
-	defer restore()
+	h.s3.SetFailDelete(s.lockKey(run))
+	defer h.s3.SetFailDelete("")
 
 	var refused bool
 	cause, err := committedFinish(h, s, reads, run, func(n int) bool {
@@ -445,8 +445,8 @@ func TestReconciledFinishSurvivesFailedHistory(t *testing.T) {
 	if !refused {
 		t.Fatal("the confirming read was not refused, so nothing was reconciled")
 	}
-	if got := historyWrites.Load(); got != 1 {
-		t.Errorf("the history record was attempted %d times, want 1", got)
+	if objectGone(t, s, s.lockKey(run)) {
+		t.Error("the lock was deleted, so no step of the cleanup failed")
 	}
 	switch finish, state := s.localFinish(run.StartVersion); {
 	case state != finishDone:

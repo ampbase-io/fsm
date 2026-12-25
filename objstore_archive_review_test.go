@@ -35,10 +35,7 @@ func TestReview111ContradictoryHistory(t *testing.T) {
 			s := newLeaseHarness(t).store("node-a", time.Minute)
 			run := dueRun(t, s, "due", time.Hour)
 			v := run.StartVersion
-			history, err := s.History(ctx, v)
-			if err != nil {
-				t.Fatal(err)
-			}
+			history := recordHistory(t, s, v)
 			switch what {
 			case "start":
 				history.ActiveEvent.StartEvent = []byte(s.eventKey("other", "deploy", ulid.Make(), ulid.Make()))
@@ -70,6 +67,7 @@ func TestReview111ContradictoryHistory(t *testing.T) {
 func TestReview111WrongParent(t *testing.T) {
 	s := newLeaseHarness(t).store("node-a", time.Minute)
 	run := dueRun(t, s, "due", time.Hour)
+	recordHistory(t, s, run.StartVersion)
 	foreign := ulid.Make()
 	setManifest(t, s, run.StartVersion, func(m *fsmv1.RunManifest) { m.Parent = versionBytes(foreign) })
 	result, err := visit(s, markerOf(t, s, run.StartVersion))

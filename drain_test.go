@@ -243,7 +243,7 @@ func TestFinishedRunIsNoOverrun(t *testing.T) {
 
 func testFinishedRunIsNoOverrun(t *testing.T, opts ...StartOption[orderReq, orderResp]) {
 	lease := newLeaseHarness(t)
-	inCleanup, release := lease.holdHistoryWrite()
+	inCleanup, release := lease.holdCleanup()
 	defer release()
 	h := newDrainHarness(t, &backend{name: "object", t: t, config: func(queues map[string]int) Config {
 		return Config{

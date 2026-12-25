@@ -229,10 +229,7 @@ The retry loop on the manifest CAS is bounded (e.g., 10 attempts). In practice, 
 3. Delete resource lock:
    DELETE fsm/locks/<type>/<id>/<action>
 
-4. Write history:
-   PUT fsm/history/<date>/<run_ver>            [If-None-Match: *]
-
-5. For a child, record it under its parent for good, then drop its link:
+4. For a child, record it under its parent for good, then drop its link:
    PUT fsm/runs-by-parent/<parent_ver>/<run_ver>     [If-None-Match: *]
    DELETE fsm/children/<parent_ver>/<run_ver>
 ```
@@ -386,7 +383,7 @@ func (n *node) runDelayed(ctx context.Context, manifest *RunManifest, fn func())
 
 ### Archive and History
 
-The background archive loop is simplified compared to the BoltDB version. There is no separate history database; history objects are written at FINISH time. The archive loop becomes a cleanup process:
+The background archive loop is simplified compared to the BoltDB version. There is no separate history database; the archive loop writes a run's history object before it deletes anything of the run:
 
 1. List `archive-due/` in key order, which is the order runs fall due in, up to the retention
    threshold, and read the manifest each marker names. The steps below are for a finished run that
@@ -395,7 +392,7 @@ The background archive loop is simplified compared to the BoltDB version. There 
    exactly the one its stamp and version give.
 1. Verify the history object exists and is this run's: how the run was started and which event ended it
    are the manifest's, field for field, and its last event is the FINISH event, field for field. If they
-   are not, stop, and leave the run whole. If there is none, write it from the manifest and the FINISH event it names, or, only when that event definitively does not exist, from
+   are not, stop, and leave the run whole. If there is none, which is the usual case, write it from the manifest and the FINISH event it names, or, only when that event definitively does not exist, from
    the manifest alone, with the origin `HISTORY_ORIGIN_MANIFEST`, unless another FINISH event left of the run says it ended
    differently. For a child, first verify the parent the manifest names by the link or completion entry
    there. A record that already exists is never replaced.
@@ -414,7 +411,7 @@ The background archive loop is simplified compared to the BoltDB version. There 
 A pass stops at its interval or after 10,000 markers. Each node keeps the last marker it handled in
 memory, goes on from there, and wraps round at the threshold.
 
-**History is readable from the manifest flip.** The history object is the last write of a finish, after the manifest turns terminal and the lock is deleted — and a waiter on another node is released at the flip. `History` therefore answers a run that has a terminal manifest but no history object from that manifest and the FINISH event it points at: the same record the finish is about to write, and the one the archive loop's verify step repairs after a crashed finish. The read writes nothing. If that event is gone too, the answer is a distinct *history unavailable* error until the archive loop has rebuilt the record. Without the fallback, a caller that reads "no history" as "no such run" can start a run that has just finished a second time, since its lock is already free.
+**History is readable from the manifest flip.** The history object is written by the archive loop, once the run is past the retention threshold — and a waiter is released at the flip. `History` therefore answers a run that has a terminal manifest but no history object from that manifest and the FINISH event it points at: the same record the archive loop will write. The read writes nothing. If that event is gone too, the answer is a distinct *history unavailable* error until the archive loop has rebuilt the record. Without the fallback, a caller that reads "no history" as "no such run" can start a run that has just finished a second time, since its lock is already free.
 
 No S3 lifecycle rule may cover `events/`, `archive-due/` or `runs/`: the archive loop alone knows when an event is no longer needed to rebuild a history record. A rule on `history/` must outlast the retention threshold.
 

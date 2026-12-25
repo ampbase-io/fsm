@@ -219,9 +219,10 @@ func TestArchiveRepairsMissingHistory(t *testing.T) {
 }
 
 // TestHistoryReadableInFinishWindow verifies a peer can read a run's history the moment it can
-// observe the run terminal. The owner flips the manifest before it writes history, and a peer's
-// WaitRun returns at the flip — so a History that needed the history object would call a run that
-// just finished unknown, and a caller deciding whether a child exists would start it again.
+// observe the run terminal. The history object is the archive pass's to write, and a peer's WaitRun
+// returns at the flip — so a History that needed the object would call a finished run unknown, and a
+// caller deciding whether a child exists would start it again. What it answers does not change once the
+// object is there.
 func TestHistoryReadableInFinishWindow(t *testing.T) {
 	h := newLeaseHarness(t)
 	a := h.store("node-a", 10*time.Second)
@@ -231,19 +232,9 @@ func TestHistoryReadableInFinishWindow(t *testing.T) {
 	run := startRun(t, a, "finish-window")
 	run.fsmErr = RunErr{Err: errors.New("boom"), State: "exploding"}
 
-	// Hold node-a inside its finish: the manifest is terminal, the history write has not landed.
-	// The held write is released on every path, or a failure here would wedge the fake's shutdown.
-	inWindow, held := make(chan struct{}), make(chan struct{})
-	release := sync.OnceFunc(func() { close(held) })
+	// Hold node-a inside its finish: the manifest is terminal, and nothing is cleaned up.
+	inWindow, release := h.holdCleanup()
 	defer release()
-	h.s3.SetPrePut(func(key string) {
-		if !strings.Contains(key, "/history/") {
-			return
-		}
-		h.s3.SetPrePut(nil)
-		close(inWindow)
-		<-held
-	})
 	finished := make(chan error, 1)
 	go func() {
 		_, err := a.Append(ctx, run, finishEvent(run, "exploding"))
@@ -266,6 +257,11 @@ func TestHistoryReadableInFinishWindow(t *testing.T) {
 	if err := <-finished; err != nil {
 		t.Fatalf("failed to finish run: %v", err)
 	}
+	if _, err := b.readHistory(ctx, run.StartVersion); !errors.Is(err, ErrFsmNotFound) {
+		t.Errorf("readHistory = %v, want no record before the archive pass", err)
+	}
+	ageRun(t, a, run.StartVersion, pastRetention)
+	a.runArchive(ctx)
 	durable, err := b.readHistory(ctx, run.StartVersion)
 	if err != nil {
 		t.Fatalf("failed to read the durable history: %v", err)

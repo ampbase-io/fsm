@@ -32,15 +32,16 @@ func (h *leaseHarness) busStore(nodeID string, bus EventBus) *objectStore {
 	return store
 }
 
-// holdHistoryWrite stops the next history PUT on its way in, closing inWindow when it arrives and
-// holding it until release is called. Defer release: a held PUT wedges the fake's shutdown.
-func (h *leaseHarness) holdHistoryWrite() (inWindow <-chan struct{}, release func()) {
+// holdCleanup stops the next delete of a resource lock on its way in, the first request of a finished
+// run's cleanup, closing inWindow when it arrives and holding it until release is called. Defer release: a
+// held request wedges the fake's shutdown.
+func (h *leaseHarness) holdCleanup() (inWindow <-chan struct{}, release func()) {
 	arrived, held := make(chan struct{}), make(chan struct{})
-	h.s3.SetPrePut(func(key string) {
-		if !strings.Contains(key, "/history/") {
+	h.s3.SetPreDelete(func(key string) {
+		if !strings.Contains(key, "/locks/") {
 			return
 		}
-		h.s3.SetPrePut(nil)
+		h.s3.SetPreDelete(nil)
 		close(arrived)
 		<-held
 	})
@@ -56,7 +57,7 @@ func published(bus *fake.Bus, subject string) bool {
 	return false
 }
 
-// TestDonePublishedAtManifestFlip holds a finish between its manifest flip and its history write:
+// TestDonePublishedAtManifestFlip holds a finish between its manifest flip and its cleanup:
 // done is already published, a waiter in the finishing process already has the typed outcome, and
 // the result and history are readable, all while the lock is still held.
 func TestDonePublishedAtManifestFlip(t *testing.T) {
@@ -72,7 +73,7 @@ func TestDonePublishedAtManifestFlip(t *testing.T) {
 	boom := errors.New("boom")
 	run.fsmErr = RunErr{Err: boom, State: "exploding"}
 
-	inWindow, release := h.holdHistoryWrite()
+	inWindow, release := h.holdCleanup()
 	defer release()
 	finished := make(chan error, 1)
 	go func() {
@@ -90,7 +91,7 @@ func TestDonePublishedAtManifestFlip(t *testing.T) {
 		t.Fatalf("expected a local waiter released with the run's own error before the cleanup, got %v", err)
 	}
 	if _, err := s.RunResult(ctx, run.StartVersion); err != nil {
-		t.Fatalf("expected the result readable before the history write, got %v", err)
+		t.Fatalf("expected the result readable before the cleanup, got %v", err)
 	}
 	history, err := s.History(ctx, run.StartVersion)
 	if err != nil {
@@ -104,8 +105,8 @@ func TestDonePublishedAtManifestFlip(t *testing.T) {
 	if err := <-finished; err != nil {
 		t.Fatalf("failed to finish run: %v", err)
 	}
-	if _, err := s.readHistory(ctx, run.StartVersion); err != nil {
-		t.Fatalf("expected the history object once the finish returned, got %v", err)
+	if !objectGone(t, s, s.lockKey(run)) {
+		t.Fatal("expected the lock deleted once the finish returned")
 	}
 }
 
