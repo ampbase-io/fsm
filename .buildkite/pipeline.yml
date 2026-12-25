@@ -2,18 +2,28 @@
 #
 # A build that passes says that no violation was found within the bounds of each configuration. It does not say that
 # there is none: TLC knows a state by a 64-bit hash, and does not look at one that shares its hash with another. It
-# puts the chance of that at about 3% for wide. Each run picks its hash function anew, so two that pass are worth more
-# than one.
+# puts the chance of that at about 3% for wide, 0.2% for queue-places and less than 0.1% for the others of the nightly
+# build. For queue-wide it is expected to be roughly 10 to 50%. Each run picks its hash function anew, so two that pass
+# are worth more than one.
 agents:
   queue: fly-linux-large
 
 steps:
   - label: ":mag: {{matrix}}"
     command: ".buildkite/tlc.sh {{matrix}}"
-    matrix: [two-writes, wide]
+    matrix: [two-writes, queue-takeover, queue-loose, queue-shared, queue-places, wide]
     timeout_in_minutes: 150 # wide took 51 on 16 cores
     artifact_paths: "docs/spec/out/*.log"
-    retry:
+    retry: &lost
       automatic:
         - exit_status: -1 # the machine was lost
           limit: 1
+
+  # By hand, with QUEUE_WIDE=yes in the build's environment. It has not been run to its end yet.
+  - label: ":mag: queue-wide"
+    command: ".buildkite/tlc.sh queue-wide"
+    if: build.env("QUEUE_WIDE") == "yes"
+    priority: -1 # after the others, which take less than two hours together
+    timeout_in_minutes: 720
+    artifact_paths: "docs/spec/out/*.log"
+    retry: *lost
