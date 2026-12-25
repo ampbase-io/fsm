@@ -13,6 +13,10 @@ backend's distributed-execution design is the active work.
   subject-addressed cancel.
 - `docs/rfc-addendum-signals.md` — signals: typed handles, at-least-once delivery consumed at
   COMPLETE, the `signals/` markers, and the sender-never-writes-the-manifest rule.
+- `docs/spec/` — the TLA+ model of START, claims, fencing, FINISH and the archive pass on the object
+  backend, checked by `docs/spec/check.sh` (needs Java). Each action names the function it is of: compare a
+  change to one of those with it. A raised `storageGeneration` fails `TestSpecIsOfThisGeneration` until the
+  model has been looked at and says the same.
 
 ## Hard constraints
 - **Object storage is the only required dependency.** No broker/queue/DB in `go.mod`. The
@@ -202,34 +206,29 @@ backend's distributed-execution design is the active work.
   START's events and link (`archiveAbort`); the record stays. `claimable` names the states a claim
   takes a run in (`runnable`): never write that as the states it does not.
 - `objstore_queue.go` — queue rosters. **An entry belongs to one admission**, an identity recorded
-  on the acquisition before the write that adds it; `owner_node` there is for operators, and nothing
-  matches on it. Admit, release and heartbeat each go by identity, so a late one never touches a
-  successor's entry, the same node's included. A heartbeat adds nothing: a held run whose entry is
-  gone is counted and asks for a new admission (`readmit`), within capacity, and executes without one
-  meanwhile. **Every write raises the roster's `revision`**, since an ETag may be a hash of the body:
-  a drained queue must not come back to the ETag an abandoned admission was sent under. And
-  **whoever gives an admission up, or finds it gone, writes the roster even with no entry to change**,
-  which has a write still on its way refused; only then is the identity forgotten. **What lets a
-  re-admission add an entry is asked on every attempt after the roster is read** (`admit`'s `may`,
-  `stillOurs`). That leaves a peer that takes the run with no roster write in between: a cancel, or a
-  claim whose admission was itself reclaimed as stale. Each has fenced this node, so **the node's own
-  record is read once the entry may be on the roster, and a fenced node gives it back** and ends its
-  registration (`checkRegistration`); one
-  fenced later leaves it as any lost lease does. An identity is recorded as its write is sent, and only for an
-  acquisition that has its slot (`recordAdmission`); it is an admission once its entry was seen on the
-  roster (`admitted`), which is what the gauge and the lost counter go by. What a roster read showed is recorded even if the
-  write after it fails (`renewAdmissions`, a refusal in `admit`, the depth); only the identity waits
-  for a write. `readmit` asks for the lease
-  again after its write; one gone by then leaves
-  the entry to the run's goroutine if that has yet to return. Every queue is renewed before any run is
-  admitted again. A lost lease keeps its entry until the run's goroutine returns (`leaveLost`). A
-  reclaim spares the entries of runs this node holds. The entries of a crashed process stand until
-  they are stale, for the same node id's next process too.
+  on the acquisition before the write that adds it, and only for one that has its slot
+  (`recordAdmission`). Admit and release go by it, so a late one never touches a successor's entry, the
+  same node's included. **Every write raises the roster's `revision`**, since an ETag may be a hash of
+  the body: a drained queue must not come back to the ETag an abandoned admission was sent under. And
+  **whoever gives an admission up writes the roster even with no entry to change**, which has a write
+  still on its way refused; only then is the identity forgotten.
+  **An entry stands for as long as its owner's registration does**, `(owner_node, owner_epoch)`; there is no
+  roster heartbeat. `vacated` alone says when another node may drop one: at a later epoch at once, at a fence
+  once `drain` (the owner's `DrainTimeout`) is over past the record's expiry, never otherwise. Three
+  rules it rests on. A node with an admitted run still returning puts its next registration off
+  (`draining`, objstore_node.go). While a registration stands only its own node removes its entries, so **every
+  path that gives a slot back goes through `releaseQueued`**, which sends an unanswered removal again
+  (`leaveLater`) until it is answered or the registration ends. And a roster's mutator sends no request: `admit`
+  returns the owners it needs judged, and only a full queue or an entry for the run itself asks. The
+  verdict is the pass's (`verdicts`), and is the record itself, for its expiry. A lost lease keeps its entry
+  until the run's goroutine returns (`leaveLost`), however long that is.
 - `objstore_node.go` — the node's registration: `register`, the timer that ends one gone unrenewed
   (`lapse`: at `registration.until`, a tenth of the lease before peers may fence it, on the monotonic
   clock from the sending of the last acknowledged renewal; the next registration then waits, tick by
-  tick, while a run is still returning and the record still keeps peers off, `errRunsReturning`: a
-  later epoch is a death, so peers would take the run at once), the renewal goroutine (`maintain`,
+  tick, while a run is still returning and the record still keeps peers off, or for one admitted to a
+  queue until its drain time is over whatever the record says (a missing one is restored meanwhile,
+  `awaitRuns`), `errRunsReturning`, and the last run to return wakes it: a
+  later epoch is a death, so peers would take the run, or its slot, at once), the renewal goroutine (`maintain`,
   apart from the coordination loop, which a claim pass can hold up), `fence`/`judge` for a peer's
   death, and `handOver` at Close. `registration` and `retired` live under `leaseMu` with the slots:
   `reserve` pins the current registration on the acquisition, and `loseRegistration` ends it and
@@ -240,10 +239,9 @@ backend's distributed-execution design is the active work.
   successor alone, and it tells a fenced node, which registers again, from a superseded one, which
   retires. A lapse is ended there too (`errNodeLapsed`), and refused if the registration was renewed
   as its timer fired. A renewal answered once `until` has passed extends nothing (`extendRegistration`), whether or not
-  the timer has ended the registration yet. Apart from that only the node's own record says that a registration is over. A manifest or a roster entry
+  the timer has ended the registration yet. Apart from that only the node's own record says that a registration is over. A manifest
   that names another holder of this node's run (`heedOwner`), or a later epoch of this node, is
-  evidence: it wakes the renewal (`renewSoon`), which asks the record, and nothing waits for that. A
-  re-admission reads the record itself (`checkRegistration`) and acts on it at once. In a test that
+  evidence: it wakes the renewal (`renewSoon`), which asks the record, and nothing waits for that. In a test that
   calls `maintain`, the renewal goroutine must be stopped (`driveRenewal`). **A write storage did not answer is settled by reading the
   record**: `(epoch, registrant)` says whether it is this process's. A claim's mutator sends no
   request (`errOwnerUnjudged` asks its caller to), and a pass reads each foreign owner once
@@ -253,7 +251,7 @@ backend's distributed-execution design is the active work.
   earlier write stops there, and a manifest at any other epoch is given back, since a write still on
   its way would raise the epoch above the lease's. Every store entry
   point that can write run state, a cancel's sentinel and a signal's marker included, is bracketed by `begin`/`end`: Close refuses new ones, waits for
-  those in flight, and fences the node only if no run's goroutine is left (`quiet`); otherwise its
+  those in flight, and fences the node, with expiry 0, only if no run's goroutine is left (`quiet`); otherwise its
   runs wait out the lease. A new such entry point needs the bracket. A START's is `beginStart`, which
   also refuses it with no registration, owned or not: the one place that rule is asked of a start,
   so no start path checks it for itself. **A START that finds its run's manifest there has succeeded,
@@ -306,7 +304,7 @@ backend's distributed-execution design is the active work.
   failed to read is none of these, and fails the scan of its resource type: that ends the pass,
   because a pass holds up the coordination loop, and the next one begins with the type after it (`failedScan`).
 - `coordinate.go` — the lease-coordinated background loop (`leaseCoordinator`): heartbeat
-  (refresh queue rosters, sweep for lost leases and cancels), jittered claim pass, event-driven wakeups.
+  (sweep for lost leases and cancels), jittered claim pass, event-driven wakeups.
   The sweep (`cancelUnleased`) stops a run whose own FINISH ended its lease too, being unable to
   tell it from a lost one; `execute` disregards any stop once the finisher (`transition.finishes`)
   returned without error, or the run's outcome would never be observed. So **a FINISH append
@@ -323,7 +321,10 @@ backend's distributed-execution design is the active work.
   context derived from one that a caller returned starts behind `context.WithoutCancel`), and transition
   interceptors (retry, cancel, finish). `Start`/`To` only record declarations; `End` builds every
   chain in one place (`build`): canceller, retry, the repeat gate, `InterceptAll`'s interceptors,
-  the transition's own. A run's outcome is persisted as the `error` /
+  the transition's own. An initializer may return a context that does not derive from the run's: `rejoin`
+  (context.go) gives it the run's end and the values the library reads back, so a new one goes there. The context
+  that comes of it, and a finalizer's, is a child of the run's with the values of another (`joined`): nothing a step
+  decides by may follow the run through a goroutine, or a step begins after `Cancel` has returned. A run's outcome is persisted as the `error` /
   `halt_kind` / `error_state` triple on the CANCEL and FINISH events and the manifest, through
   one writer and one reader: `RunErr.stamp` puts it on an event (`recordOutcome` projects the
   event onto the manifest), `recordedRunErr` rebuilds the typed halt from either (fsm.go), with

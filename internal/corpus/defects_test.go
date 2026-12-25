@@ -228,16 +228,19 @@ var defects = []defect{
 		},
 	},
 	{
-		id: "R14", from: "#110", what: "a run whose lease is lost during a re-admission gives its slot away while it executes",
+		id: "R14", from: "#110", what: "a run whose lease is lost gives its slot away while it executes",
+		// Found in a re-admission, which is gone. The slot now goes with a later registration of the node.
 		edits: []edit{{
-			file: "objstore_queue.go",
-			old:  `		if s.executing(token) {`,
-			new:  `		if s.holds(token) {`,
+			file: "objstore_node.go",
+			old:  `	case s.draining(held):`,
+			new:  `	case false:`,
 		}},
 		caught: []witness{
-			{"TestReadmissionMeetsLostLease/before_the_write_lands", "while the run may still be executing, want its entry"},
-			{"TestReadmissionMeetsLostLease/its_answer_lost_as_well", "while the run may still be executing, want its entry"},
-			{"TestReadmissionMeetsLostLease/once_it_has_landed", "while the run may still be executing, want its entry"},
+			{"TestRegistrationWaitsForQueuedRuns/record_expired", "registered again=true, want false"},
+			{"TestRegistrationWaitsForQueuedRuns/record_fenced", "registered again=true, want false"},
+			{"TestRegistrationWaitsForQueuedRuns/record_deleted", "registered again=true, want false"},
+			{"TestTakeoverOfAQueuedRun/returns=true", "the node registered again meanwhile"},
+			{"TestTakeoverOfAQueuedRun/returns=false", "the node registered again meanwhile"},
 		},
 	},
 	{
@@ -249,7 +252,6 @@ var defects = []defect{
 		}},
 		caught: []witness{
 			{"TestLateAdmissionCannotLand/a_drained_roster/content=true", "the late admission was answered 200"},
-			{"TestLateAdmissionCannotLand/a_re-admission/content=true", "the late admission was answered 200"},
 			{"TestLateAdmissionCannotLand/run_by_a_peer_meanwhile/content=true", "the late admission was answered 200"},
 			{"TestLateAdmissionMeetsADrainedQueue/the_body's_MD5", "the finished run is on the roster"},
 			{"TestRosterNeverRepeats", "the drained roster is"},
@@ -660,8 +662,8 @@ var defects = []defect{
 		id: "R43", from: "#143", what: "a predicate is asked once the run is canceled",
 		edits: []edit{{
 			file: "repeat.go",
-			old: `	if ctx.Err() != nil {
-		return nil, ctx.Err() // as for a body (newTransition)
+			old: `	if err := endOf(ctx); err != nil {
+		return nil, err // as for a body (newTransition)
 	}
 `,
 			new: ``,
@@ -701,6 +703,35 @@ func (e *UnrecordableError) Error() string {`,
 			{"TestLockNotDeletedByOtherNotFound/a_bare_404/start_over_a_finished_run's_lock", "START = <nil>, want the failed delete"},
 			{"TestLockNotDeletedByOtherNotFound/no_such_bucket/finish", "0 failed lock deletes are counted"},
 			{"TestLockNotDeletedByOtherNotFound/no_such_bucket/start_over_a_finished_run's_lock", "START = <nil>, want the failed delete"},
+		},
+	},
+	{
+		id: "R46", from: "#148", what: "a shutdown ends the lease-loss watcher and is then held up before it stops a run, which a peer takes",
+		edits: []edit{{
+			file: "coordinate.go",
+			old:  `		case <-m.runsStopped:`,
+			new:  `		case <-m.done:`,
+		}, {
+			file: "manager.go",
+			old: `	for _, run := range running {
+		run.stop(ErrShutdown)
+`,
+			new: `	for id, run := range running {
+		m.logger.Info("shutting down fsm", versionAttr(id))
+		run.stop(ErrShutdown)
+`,
+		}, {
+			file: "manager.go",
+			old: `	for id := range running {
+		m.logger.Info("shutting down fsm", versionAttr(id))
+`,
+			new: `	for range running {
+`,
+		}},
+		caught: []witness{
+			{"TestReview148ShutdownBeforeCancel", "two handlers active before first cancellation"},
+			{"TestShutdownStopsRunsAsItEndsTheWatchers/bolt", "20 of 20 runs had yet to be stopped when their watcher was gone"},
+			{"TestShutdownStopsRunsAsItEndsTheWatchers/object", "20 of 20 runs had yet to be stopped when their watcher was gone"},
 		},
 	},
 }
@@ -785,4 +816,5 @@ R42 #143
 R43 #143
 R44 #143
 R45 #118
+R46 #148
 `

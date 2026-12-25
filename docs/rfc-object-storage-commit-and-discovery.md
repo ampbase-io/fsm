@@ -197,9 +197,9 @@ Risks that remain and are accepted or need a decision:
   delete.
 - **Two live runs on one resource** left by defect 4 stop the migration until an operator ends
   one by name. The tool never chooses.
-- **Queue capacity limits admissions, not running work.** A paused worker can lose its queue
-  slot to another run and keep executing its own. Format 2 stops a stale worker from damaging
-  the roster; it does not stop the overlap. Accepted, as today, and counted in a metric.
+- **Queue capacity limits running work only under conditions.** A handler that takes longer than
+  `DrainTimeout` to return, or a process paused past it, can still be running when its slot goes to
+  another run. The first is counted in a metric.
 - **One run can execute in two processes.** A node cut off from storage stops its runs before its
   registration expires. What is left is a clock too far ahead, a handler that does not return when it
   is stopped, which has no bound, and a suspended machine. Every write to the run's record is refused for the stale one; what a transition does outside
@@ -237,7 +237,7 @@ release its format record carries a development generation, counted from 1001 an
 change to what is stored, so two builds with different layouts refuse each other's buckets. JP's rule:
 "Assign generations in merge order, never reusing a generation previously assigned to a different
 storage layout, including unmerged branches."
-`main` is at 1016, #148 holds 1017, and the next unused number is 1018. 2 is reserved for the release. A development
+`main` is at 1017, and the next unused number is 1018. 2 is reserved for the release. A development
 bucket is thrown away, never converted.
 
 **The two lines never share a prefix.** `main` refuses a v0.1.x store. v0.1.0 does not read the
@@ -259,7 +259,7 @@ withholds approval.
 
 Accepted on 2026-12-21, from revision 7: fencing tokens preserved through conversion and
 incremented only by an acquisition; a durable queue admission identity as its own row, with
-execution capacity a soft limit and unadmitted execution measured; an independent source
+what it takes for execution to stay within capacity stated; an independent source
 inventory required for verification, checked in both directions; a narrow recovery rule for late
 format 1 locks (replaced on 2026-12-23, below); the shared lock, manifest and roster schema reviewed jointly before START
 arbitration; joint approval of activation.

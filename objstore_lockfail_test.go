@@ -75,7 +75,7 @@ func TestFinishFreesTheQueueSlotWhenHistoryFails(t *testing.T) {
 		Bucket:       h.s3.Bucket(),
 		Client:       h.s3.Client(),
 		LeaseTimeout: time.Minute,
-	}, "node-a", bus, map[string]int{"q": 1})
+	}, "node-a", bus, map[string]int{"q": 1}, defaultDrainTimeout)
 	if err != nil {
 		t.Fatalf("building the store: %v", err)
 	}

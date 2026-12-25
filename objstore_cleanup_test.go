@@ -208,7 +208,7 @@ func testFailedCleanupSteps(t *testing.T, childStep string) {
 		Bucket:       s3.Bucket(),
 		Client:       s3.ClientAs(key),
 		LeaseTimeout: time.Minute,
-	}, "node-a", nil, map[string]int{"q": 1})
+	}, "node-a", nil, map[string]int{"q": 1}, defaultDrainTimeout)
 	if err != nil {
 		t.Fatalf("building the store: %v", err)
 	}
