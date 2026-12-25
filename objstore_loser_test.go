@@ -27,7 +27,7 @@ func sameNodeStore(t *testing.T, s *objectStore, bus EventBus, version ulid.ULID
 		Bucket:       s.cfg.Bucket,
 		Client:       s.client,
 		LeaseTimeout: s.cfg.LeaseTimeout,
-	}, s.node, bus, s.queues)
+	}, s.node, bus, s.queues, defaultDrainTimeout)
 	if err != nil {
 		t.Fatalf("failed to create the second store: %v", err)
 	}
@@ -163,12 +163,6 @@ func TestLosingFinishEndsLease(t *testing.T) {
 	}
 	if got := he.GetLastEvent().GetError(); got != winner.Error() {
 		t.Errorf("history's last event carries %q, want the winner's %q", got, winner.Error())
-	}
-
-	puts := h.s3.Puts()
-	twin.heartbeatQueues(ctx)
-	if got := h.s3.Puts() - puts; got != 0 {
-		t.Errorf("a heartbeat pass after the losing FINISH made %d PUTs", got)
 	}
 
 	// The loser's process has no winning attempt of its own: a waiter there gets the outcome

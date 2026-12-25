@@ -406,24 +406,16 @@ under it: the run is persisted immediately and the claim loop admits it when the
 **Capacity limits how many runs are admitted at once, and that limit is exact. A queue is not a
 mutex.** What it says of handlers executing depends on the backend.
 
-On the object storage backend an admitted run's node refreshes its place in the queue at every
-heartbeat, and a place not refreshed for `LeaseTimeout` goes to another run. No more handlers than
-the capacity execute at once as long as every node refreshes in time, the nodes' clocks agree and
-their `LeaseTimeout` is the same, and a handler returns promptly once its context has ended. A run
-can execute beside the one admitted in its place when:
-
-- its node is cut off from storage, paused, or held up by a slow claim pass for that long, though
-  its handler does nothing wrong;
-- its node has lost it and its handler has not returned: nothing refreshes its place from then on;
-- another node has a shorter `LeaseTimeout`, or a clock that runs ahead, and so gives the place away
-  early.
+On the object storage backend an admitted run's place is its node's to give back, and goes to another run
+without that only once the node is dead and `DrainTimeout` has passed, or once a process under the same
+`NodeID` has started. No more handlers than the capacity execute at once as long as each returns within
+`DrainTimeout` of its context ending, under the conditions given below for the clocks and `NodeID`. A run can execute
+beside the one admitted in its place when its handler takes longer than that, or its process was paused.
 
 So use a queue to limit load, not to protect data, and return on `ctx.Done()`. For one run at a time
 on a resource, use `WithExclusiveQueue` (below). That does not stop a replaced node's handler either,
 so pass `req.FencingToken()` to whatever the handler writes to and have it refuse a token with a lower
-`LeaseEpoch` for the same run. The token orders the executors of one run, not two different runs. A
-node that finds a run of its own without a place goes on executing it and asks for a new one:
-`fsm.queue.admissions.lost` and `fsm.queue.unadmitted` count these.
+`LeaseEpoch` for the same run. The token orders the executors of one run, not two different runs.
 
 On BoltDB, which one process owns, a run keeps its place until its handlers have returned, so capacity
 does limit how many execute.
@@ -467,16 +459,26 @@ version, err := start(ctx, orgID, req, fsm.WithExclusiveQueue("tofu"))
 **A queued run has to return when it is stopped.** A shutdown and a lost lease end its context, and one
 that has not returned `Config.DrainTimeout` later (10 seconds by default) is reported: an Error line, once,
 with the run, its queue and what stopped it; `fsm.run.overruns`, which counts such runs; and
-`fsm.run.overrunning`, how many of them have still not returned. Alert on the last. On the object storage
-backend the queue may by then have admitted another run in the place of one that lost its lease, so more
-handlers execute than its capacity. The report changes nothing: the run is not ended, and neither is the
-process. An operator's cancel does not start the clock, since finalizers go on after one. A process that
+`fsm.run.overrunning`, how many of them have still not returned. Alert on the last. The report changes
+nothing: the run is not ended, and neither is the process. An operator's cancel does not start the clock, since finalizers go on after one. A process that
 exits before `DrainTimeout` is over reports nothing, so give `Shutdown` more than that to see it. `Shutdown`
 returns once every handler has, or its timeout is over; a run still waiting for its queue, its delay or another run is left for the next start. A run
 with no queue, or whose delay or run-after lets it skip its queue, is not reported, and nor is one whose
 finalizers have returned. The write that records a finished transition ends with the run's context, a
 second later on a shutdown, so storage that does not answer makes such a run late only under a shorter
 `DrainTimeout` than that. One held in the write that records a failed attempt is reported.
+
+**On the object storage backend, no more than the queue's capacity of handlers execute at once as long as
+each returns within `DrainTimeout` of its context ending**, and nodes' clocks agree to within a tenth of
+`LeaseTimeout`. A paused or suspended process can still exceed it, and so can two live processes under one
+`NodeID`, a `Manager` opened again under its id while a handler of the last one is still running included.
+
+- A crashed node's slots are given to others `DrainTimeout` after its lease has expired, or as soon as a
+  process under the same `NodeID` starts.
+- A handler that lost its lease and never returns keeps its slot for as long as its node runs. Only
+  `fsm.run.overrunning` shows it, and restarting the process frees it.
+- A node that lost its registration takes no new work until its stopped queued runs have returned, or their
+  `DrainTimeout` is over.
 
 To hold the resource however a run is started, declare it on the FSM instead of at each call site:
 
@@ -546,9 +548,6 @@ come from the global tracer provider.
 | `fsm.archive.markers` | counter | `fsm.archive.result` (`compacted`, `aborted`, `redundant`, `live`, `contended`, `missing`, `unknown`, `failed`) |
 | `fsm.archive.oldest_due` (s) | gauge | |
 | `fsm.archive.reconstructed` | counter | |
-| `fsm.queue.unadmitted` | gauge | `fsm.queue` |
-| `fsm.queue.admissions.lost` | counter | `fsm.queue` |
-| `fsm.queue.readmissions.refused` | counter | `fsm.queue` |
 | `fsm.run.cleanup.failures` | counter | `fsm.cleanup.step` (`lock`, `cancel_sentinel`, `history`, `completion_entry`, `child_link`, `queue_slot`) |
 
 A run is recorded once, when its finisher returns, by the node that finishes it. Its duration

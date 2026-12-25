@@ -117,7 +117,7 @@ func (h *leaseHarness) storeWith(nodeID string, leaseTimeout time.Duration, clie
 		LeaseTimeout: leaseTimeout,
 		// So that a short lease runs out under its holder.
 		HeartbeatPeriod: 10 * time.Second,
-	}, nodeID, nil, nil)
+	}, nodeID, nil, nil, defaultDrainTimeout)
 	if err != nil {
 		h.t.Fatalf("failed to create object store: %v", err)
 	}
@@ -209,9 +209,9 @@ func releaseAll(ctx context.Context, s *objectStore) {
 func declareDead(t *testing.T, s *objectStore) {
 	t.Helper()
 	self := owner{node: s.node, epoch: s.currentRegistration().epoch}
-	dead, err := s.fence(context.Background(), self, nodeRecord{}, func(*fsmv1.NodeLiveness) bool { return true })
-	if err != nil || !dead {
-		t.Errorf("failed to fence %v: dead=%v err=%v", self, dead, err)
+	death, err := s.fence(context.Background(), self, nodeRecord{}, func(*fsmv1.NodeLiveness) bool { return true })
+	if err != nil || death == nil {
+		t.Errorf("failed to fence %v: death=%v err=%v", self, death, err)
 	}
 }
 
@@ -219,12 +219,18 @@ func declareDead(t *testing.T, s *objectStore) {
 // still counts on it. No test then depends on how much a node gets done within a short lease.
 func expireRecord(t *testing.T, s *objectStore) {
 	t.Helper()
+	ageRecord(t, s, time.Millisecond)
+}
+
+// ageRecord is expireRecord with how long ago the registration expired.
+func ageRecord(t *testing.T, s *objectStore, by time.Duration) {
+	t.Helper()
 	ctx := context.Background()
 	record, err := s.readNode(ctx, s.node)
 	if err != nil {
 		t.Fatalf("failed to read node %s: %v", s.node, err)
 	}
-	record.live.Expiry = time.Now().Add(-time.Millisecond).UnixMilli()
+	record.live.Expiry = time.Now().Add(-by).UnixMilli()
 	if _, err := s.writeNode(ctx, s.node, record.live, record.etag); err != nil {
 		t.Fatalf("failed to expire node %s: %v", s.node, err)
 	}

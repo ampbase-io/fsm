@@ -319,22 +319,3 @@ func TestCompactRecord_IsACommittedStart(t *testing.T) {
 		})
 	}
 }
-
-// TestCompactRecord_IsNotAdmittedAgain: a node that holds a run in its own eyes only, and finds the
-// run's roster entry gone, does not put it back once the run has been archived elsewhere.
-func TestCompactRecord_IsNotAdmittedAgain(t *testing.T) {
-	t.Parallel()
-	h := newNodeHarness(t)
-	run := h.admitted("stalled")
-	finishElsewhere(t, h.peer, run.StartVersion)
-	compactRun(t, h.peer, run.StartVersion)
-	h.rewriteRoster(evict)
-
-	h.self.heartbeatQueues(context.Background())
-	if jobs := h.roster(); len(jobs) != 0 {
-		t.Errorf("the roster has %v, want no entry of an archived run", jobs)
-	}
-	if m := mustManifest(t, h.peer, run.StartVersion); !manifestArchived(m) {
-		t.Errorf("manifest is %s, want the compact record", m.GetStatus())
-	}
-}

@@ -226,16 +226,19 @@ var defects = []defect{
 		},
 	},
 	{
-		id: "R14", from: "#110", what: "a run whose lease is lost during a re-admission gives its slot away while it executes",
+		id: "R14", from: "#110", what: "a run whose lease is lost gives its slot away while it executes",
+		// Found in a re-admission, which is gone. The slot now goes with a later registration of the node.
 		edits: []edit{{
-			file: "objstore_queue.go",
-			old:  `		if s.executing(token) {`,
-			new:  `		if s.holds(token) {`,
+			file: "objstore_node.go",
+			old:  `	case s.draining(held):`,
+			new:  `	case false:`,
 		}},
 		caught: []witness{
-			{"TestReadmissionMeetsLostLease/before_the_write_lands", "while the run may still be executing, want its entry"},
-			{"TestReadmissionMeetsLostLease/its_answer_lost_as_well", "while the run may still be executing, want its entry"},
-			{"TestReadmissionMeetsLostLease/once_it_has_landed", "while the run may still be executing, want its entry"},
+			{"TestRegistrationWaitsForQueuedRuns/record_expired", "registered again=true, want false"},
+			{"TestRegistrationWaitsForQueuedRuns/record_fenced", "registered again=true, want false"},
+			{"TestRegistrationWaitsForQueuedRuns/record_deleted", "registered again=true, want false"},
+			{"TestTakeoverOfAQueuedRun/returns=true", "the node registered again meanwhile"},
+			{"TestTakeoverOfAQueuedRun/returns=false", "the node registered again meanwhile"},
 		},
 	},
 	{
@@ -247,7 +250,6 @@ var defects = []defect{
 		}},
 		caught: []witness{
 			{"TestLateAdmissionCannotLand/a_drained_roster/content=true", "the late admission was answered 200"},
-			{"TestLateAdmissionCannotLand/a_re-admission/content=true", "the late admission was answered 200"},
 			{"TestLateAdmissionCannotLand/run_by_a_peer_meanwhile/content=true", "the late admission was answered 200"},
 			{"TestLateAdmissionMeetsADrainedQueue/the_body's_MD5", "the finished run is on the roster"},
 			{"TestRosterNeverRepeats", "the drained roster is"},

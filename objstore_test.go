@@ -23,7 +23,7 @@ func newTestObjectStore(t *testing.T) (*objectStore, *fake.S3) {
 	store, err := newObjectStore(context.Background(), slog.Default(), testInstruments(t), &ObjectStorageConfig{
 		Bucket: s3.Bucket(),
 		Client: s3.Client(),
-	}, "node-test", nil, nil)
+	}, "node-test", nil, nil, defaultDrainTimeout)
 	if err != nil {
 		t.Fatalf("failed to create object store: %v", err)
 	}
@@ -42,7 +42,7 @@ func testULID(t *testing.T, ms uint64) ulid.ULID {
 }
 
 func TestObjectStoreRequiresBucket(t *testing.T) {
-	if _, err := newObjectStore(context.Background(), slog.Default(), testInstruments(t), &ObjectStorageConfig{}, "node-test", nil, nil); err == nil {
+	if _, err := newObjectStore(context.Background(), slog.Default(), testInstruments(t), &ObjectStorageConfig{}, "node-test", nil, nil, defaultDrainTimeout); err == nil {
 		t.Fatal("expected error for missing bucket")
 	}
 }
@@ -77,7 +77,7 @@ func TestObjectStoreBuildsClientFromEndpoint(t *testing.T) {
 		Bucket:   s3.Bucket(),
 		Endpoint: s3.URL(),
 		Region:   "auto",
-	}, "node-test", nil, nil)
+	}, "node-test", nil, nil, defaultDrainTimeout)
 	if err != nil {
 		t.Fatalf("failed to create object store: %v", err)
 	}
