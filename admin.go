@@ -184,6 +184,9 @@ func (s *adminServer) Cancel(ctx context.Context, req *connect.Request[fsmv1.Can
 	case refusedByNode(err) != nil:
 		// Nothing was written: another worker can take the same request.
 		return nil, connect.NewError(connect.CodeUnavailable, refusedByNode(err))
+	case errors.Is(err, errCanceledBefore):
+		s.m.logger.WarnContext(ctx, "canceled a run again, whose first cancel could not be read", "error", err, versionAttr(version))
+		return nil, connect.NewError(connect.CodeUnavailable, errCanceledBefore)
 	case err != nil:
 		return nil, s.internalError(ctx, "cancel the run", err)
 	}

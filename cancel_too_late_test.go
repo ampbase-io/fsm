@@ -127,8 +127,9 @@ func TestLateCancelOfARepeatedLastTransition(t *testing.T) {
 func TestCancelTheLastStepIgnores(t *testing.T) { runBackends(t, testCancelTheLastStepIgnores) }
 
 func testCancelTheLastStepIgnores(t *testing.T, b *backend) {
+	heartbeat := 20 * time.Millisecond
 	if b.name == "object" {
-		b = newObjectBackendWith(t, func(cfg *ObjectStorageConfig) { cfg.HeartbeatPeriod = 20 * time.Millisecond })
+		b = newObjectBackendWith(t, func(cfg *ObjectStorageConfig) { cfg.HeartbeatPeriod = heartbeat })
 	}
 	const done = "COMPLETE stage" // the predicate said the repetition is over
 	for name, tc := range map[string]struct {
@@ -137,18 +138,19 @@ func testCancelTheLastStepIgnores(t *testing.T, b *backend) {
 		crash    bool // the owner stops once that is recorded, and the run is resumed
 		canceled bool
 	}{
-		"the last, ignored":                    {at: "COMPLETE last"},
-		"the last, ignored, the owner stops":   {at: "COMPLETE last", crash: true},
-		"the last, heeded":                     {at: "COMPLETE last", heeds: true, canceled: true},
-		"an earlier one, ignored":              {at: "COMPLETE first", canceled: true},
-		"a repeated last, in its last body":    {at: "COMPLETE stage 1", canceled: true},
-		"a repeated last, over":                {at: done},
-		"a repeated last, over, owner stops":   {at: done, crash: true},
-		"a repeated last, the predicate heeds": {at: done, heeds: true, canceled: true},
+		"the last, ignored":                              {at: "COMPLETE last"},
+		"the last, ignored, the owner stops":             {at: "COMPLETE last", crash: true},
+		"the last, heeded":                               {at: "COMPLETE last", heeds: true, canceled: true},
+		"an earlier one, ignored":                        {at: "COMPLETE first", canceled: true},
+		"a repeated last, in its last body":              {at: "COMPLETE stage 1", canceled: true},
+		"a repeated last, in its last body, owner stops": {at: "COMPLETE stage 1", crash: true, canceled: true},
+		"a repeated last, over":                          {at: done},
+		"a repeated last, over, owner stops":             {at: done, crash: true},
+		"a repeated last, the predicate heeds":           {at: done, heeds: true, canceled: true},
 	} {
 		for _, peer := range []bool{false, true} {
-			if peer && b.name != "object" {
-				continue
+			if b.name != "object" && (peer || tc.crash && tc.canceled) {
+				continue // BoltDB has no peers, and forgets a cancel in a crash
 			}
 			t.Run(fmt.Sprintf("%s, by a peer: %v", name, peer), func(t *testing.T) {
 				entered, leave := make(chan context.Context, 1), make(chan struct{})
@@ -191,6 +193,7 @@ func testCancelTheLastStepIgnores(t *testing.T, b *backend) {
 					return start, resume
 				}
 
+				heartbeat = 20 * time.Millisecond
 				owner, stop := b.newManager(nil)
 				t.Cleanup(stop)
 				var landed <-chan struct{}
@@ -220,6 +223,7 @@ func testCancelTheLastStepIgnores(t *testing.T, b *backend) {
 					run.stop(ErrShutdown)
 					release()
 					stop()
+					heartbeat = time.Hour // so no sweep finds the cancel for the resume
 					waiter, stop = b.newManager(nil)
 					t.Cleanup(stop)
 					_, resume := build(waiter)
