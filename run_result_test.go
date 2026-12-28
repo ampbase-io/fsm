@@ -327,10 +327,8 @@ func TestRunResultBeforeTheFinish(t *testing.T) {
 		}
 	}
 
-	// Nor is one a restart, or a resume that failed, left out of the index.
-	if err := s.ForgetRun(run); err != nil {
-		t.Fatal(err)
-	}
+	// Nor is one a restart left out of the index.
+	dropRow(t, s, run)
 	if result, err := s.RunResult(ctx, run.StartVersion); err != nil || result != nil {
 		t.Errorf("with no row RunResult = %q, %v; want none and no error", result, err)
 	}
