@@ -501,9 +501,7 @@ func TestBoltHistory_IsNotAnotherRuns(t *testing.T) {
 		}
 	}
 	check("with the run's row")
-	if err := s.ForgetRun(run); err != nil {
-		t.Fatal(err)
-	}
+	dropRow(t, s, run)
 	check("without it")
 }
 
