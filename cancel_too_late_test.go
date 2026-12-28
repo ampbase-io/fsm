@@ -149,8 +149,8 @@ func testCancelTheLastStepIgnores(t *testing.T, b *backend) {
 		"a repeated last, the predicate heeds":           {at: done, heeds: true, canceled: true},
 	} {
 		for _, peer := range []bool{false, true} {
-			if b.name != "object" && (peer || tc.crash && tc.canceled) {
-				continue // BoltDB has no peers, and forgets a cancel in a crash
+			if peer && b.name != "object" {
+				continue
 			}
 			t.Run(fmt.Sprintf("%s, by a peer: %v", name, peer), func(t *testing.T) {
 				entered, leave := make(chan context.Context, 1), make(chan struct{})
@@ -244,22 +244,23 @@ func testCancelTheLastStepIgnores(t *testing.T, b *backend) {
 
 // TestCancelWhileTheStartIsRecorded verifies a cancel that lands while a dispatch records that the run
 // started ends the run there: it must not cut that write off, which hands the run back to whichever node
-// claims next.
+// claims next. BoltDB settles one that never started instead, and nothing of it runs.
 func TestCancelWhileTheStartIsRecorded(t *testing.T) {
 	runBackends(t, func(t *testing.T, b *backend) {
-		for _, takenOver := range []bool{false, true} {
-			t.Run(fmt.Sprintf("taken over: %v", takenOver), func(t *testing.T) {
-				second, finalized := make(chan struct{}, 1), make(chan RunErr, 1)
+		for _, tc := range []struct{ takenOver, recorded bool }{{false, false}, {false, true}, {true, false}, {true, true}} {
+			takenOver := tc.takenOver
+			t.Run(fmt.Sprintf("taken over: %v, start recorded: %v", takenOver, tc.recorded), func(t *testing.T) {
+				first, second, finalized := make(chan struct{}, 2), make(chan struct{}, 1), make(chan RunErr, 1)
 				build := func(m *Manager) (Start[orderReq, orderResp], Resume) {
-					return startedFSM(t, m, "canceled-at-start", make(chan struct{}, 2), second, finalized)
+					return startedFSM(t, m, "canceled-at-start", first, second, finalized)
 				}
 				m, stop := b.newManager(nil)
 				t.Cleanup(stop)
 				if !takenOver {
-					cancelAtStart(t, m)
+					cancelAtStart(t, m, tc.recorded)
 				}
 				start, _ := build(m)
-				version, err := start(context.Background(), fmt.Sprintf("order-%v", takenOver), NewRequest(&orderReq{}, &orderResp{}))
+				version, err := start(context.Background(), fmt.Sprintf("order-%v-%v", takenOver, tc.recorded), NewRequest(&orderReq{}, &orderResp{}))
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -268,23 +269,36 @@ func TestCancelWhileTheStartIsRecorded(t *testing.T) {
 					stop()
 					m, stop = b.newManager(nil)
 					t.Cleanup(stop)
-					cancelAtStart(t, m)
+					cancelAtStart(t, m, tc.recorded)
 					_, resume := build(m)
 					if err := resume(context.Background()); err != nil {
 						t.Fatal(err)
 					}
 				}
-				mustCancelError(t, within(t, finalized, 5*time.Second, "the finalizers").Err, "operator", "the finalizers")
 				mustCancelError(t, waitFor(m, version), "operator", "Wait")
+				if b.name == "bolt" && !takenOver && !tc.recorded {
+					eventually(t, 5*time.Second, func() bool {
+						_, executing := m.executing(version)
+						return !executing
+					}, "the dispatch to return")
+					if len(first) != 0 || len(finalized) != 0 {
+						t.Errorf("a run settled before it started ran %d transitions and %d finalizers", len(first), len(finalized))
+					}
+					return
+				}
+				mustCancelError(t, within(t, finalized, 5*time.Second, "the finalizers").Err, "operator", "the finalizers")
 			})
 		}
 	})
 }
 
-// cancelAtStart cancels each run the manager dispatches as its start is about to be recorded. Call it
+// cancelAtStart cancels each run the manager dispatches just before its start is recorded, or just after. Call it
 // before an FSM is built.
-func cancelAtStart(t *testing.T, m *Manager) {
-	cancel := func(run Run) {
+func cancelAtStart(t *testing.T, m *Manager, recorded bool) {
+	cancel := func(run Run, startRecorded bool) {
+		if startRecorded != recorded {
+			return
+		}
 		if err := m.Cancel(context.Background(), run.StartVersion, "operator"); err != nil {
 			t.Errorf("Cancel = %v", err)
 		}
@@ -299,21 +313,23 @@ func cancelAtStart(t *testing.T, m *Manager) {
 
 type hookedBolt struct {
 	*boltStore
-	starting func(Run)
+	starting func(run Run, startRecorded bool)
 }
 
 func (s *hookedBolt) SetRunning(ctx context.Context, run Run) error {
-	s.starting(run)
+	s.starting(run, false)
+	defer s.starting(run, true)
 	return s.boltStore.SetRunning(ctx, run)
 }
 
 type hookedObject struct {
 	*objectStore
-	starting func(Run)
+	starting func(run Run, startRecorded bool)
 }
 
 func (s *hookedObject) SetRunning(ctx context.Context, run Run) error {
-	s.starting(run)
+	s.starting(run, false)
+	defer s.starting(run, true)
 	return s.objectStore.SetRunning(ctx, run)
 }
 

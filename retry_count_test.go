@@ -10,6 +10,8 @@ import (
 	"time"
 
 	fsmv1 "github.com/ampbase-io/fsm/gen/fsm/v1"
+
+	"github.com/oklog/ulid/v2"
 )
 
 // TestRetriesAreTheTransitionsOwn verifies what RetryFromContext answers in a run that goes on after a crash:
@@ -23,7 +25,7 @@ func TestRetriesAreTheTransitionsOwn(t *testing.T) {
 		fails   string // three times, before it succeeds or, if it is the one the run crashes in, blocks
 		aborts  string // instead of succeeding
 		crashes string
-		cancel  bool     // recorded after the crash
+		cancel  bool     // recorded as it crashes
 		after   []string // each step's first attempt, and the retries it finds
 	}{
 		"in the transition that failed": {
@@ -65,9 +67,6 @@ func TestRetriesAreTheTransitionsOwn(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			runBackends(t, func(t *testing.T, b *backend) {
-				if tc.cancel && b.name == "bolt" {
-					t.Skip("BoltDB keeps no cancel of a run that has started")
-				}
 				var (
 					mu      sync.Mutex
 					found   []string
@@ -137,13 +136,10 @@ func TestRetriesAreTheTransitionsOwn(t *testing.T) {
 					t.Fatal(err)
 				}
 				within(t, crashing, 10*time.Second, tc.crashes)
-				stop()
 				if tc.cancel {
-					canceler, stopCanceler := b.newManager(nil)
-					if err := canceler.Cancel(context.Background(), version, "operator"); err != nil {
-						t.Fatal(err)
-					}
-					stopCanceler()
+					stopCanceled(t, b, before, stop, version)
+				} else {
+					stop()
 				}
 
 				resumed = true
@@ -230,7 +226,10 @@ func TestPolicyOfTheNextTransitionStartsAfresh(t *testing.T) {
 // TestRetriesOfACanceledRunsFinisher verifies the retries of a finisher are its own after the crash of a run
 // that was sent to it by a cancel it found recorded: nothing in the run's record says that it left its transition.
 func TestRetriesOfACanceledRunsFinisher(t *testing.T) {
-	b := newObjectBackend(t)
+	runBackends(t, testRetriesOfACanceledRunsFinisher)
+}
+
+func testRetriesOfACanceledRunsFinisher(t *testing.T, b *backend) {
 	life, found := 1, make(chan uint64, 1)
 	entered, failed := make(chan struct{}), make(chan struct{})
 	build := func(m *Manager) (Start[orderReq, orderResp], Resume) {
@@ -261,13 +260,10 @@ func TestRetriesOfACanceledRunsFinisher(t *testing.T) {
 		t.Fatal(err)
 	}
 	within(t, entered, 5*time.Second, "the transition")
-	stop()
+	stopCanceled(t, b, first, stop, version)
 
 	life = 2
 	second, stop := b.newManager(nil)
-	if err := second.Cancel(context.Background(), version, "operator"); err != nil {
-		t.Fatal(err)
-	}
 	refused := 0
 	faultAppends(second).set(func(event *fsmv1.StateEvent) error {
 		if event.GetType() != fsmv1.EventType_EVENT_TYPE_FINISH {
@@ -293,4 +289,24 @@ func TestRetriesOfACanceledRunsFinisher(t *testing.T) {
 		t.Errorf("the finalizers found %d retries, want the 3 of their own", got)
 	}
 	mustCancelError(t, waitFor(third, version), "operator", "Wait")
+}
+
+// stopCanceled stops m with a cancel recorded of a run that it executes, and leaves that to the next dispatch to
+// apply. On the object backend another node records it once m has stopped, since m's sweep would apply it. BoltDB
+// has one process, which records it before it stops.
+func stopCanceled(t *testing.T, b *backend, m *Manager, stop func(), version ulid.ULID) {
+	t.Helper()
+	if b.name == "bolt" {
+		if _, err := m.store.requestCancel(context.Background(), version, &CancelError{Reason: "operator"}); err != nil {
+			t.Fatal(err)
+		}
+		stop()
+		return
+	}
+	stop()
+	canceler, stopCanceler := b.newManager(nil)
+	defer stopCanceler()
+	if err := canceler.Cancel(context.Background(), version, "operator"); err != nil {
+		t.Fatal(err)
+	}
 }

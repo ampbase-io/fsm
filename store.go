@@ -605,9 +605,10 @@ type activeResource struct {
 // resumedState is the state a resumed run's row starts in: running once it has progressed, as the
 // object backend's manifest records it, so a cancel leaves it to its own context and finalizers
 // instead of settling it as never started. BoltDB does not record a start durably, so a run that
-// crashed in its first transition before recording anything resumes pending.
+// crashed in its first transition before recording anything resumes pending, unless it was canceled
+// there: only a run that has started carries a requested halt (requestCancel).
 func resumedState(r *activeResource) fsmv1.RunState {
-	if r.progressed {
+	if r.progressed || r.active.GetRequestedHalt() != fsmv1.HaltKind_HALT_KIND_UNSPECIFIED {
 		return fsmv1.RunState_RUN_STATE_RUNNING
 	}
 	return fsmv1.RunState_RUN_STATE_PENDING
@@ -671,20 +672,24 @@ func (s *boltStore) Active(ctx context.Context, key fsmKey) ([]*activeResource, 
 	}
 
 	for _, ae := range activeEvents {
-		// A run whose row already records an outcome was settled while the scan above was reading
-		// its still-live entry — takePending records the outcome before the FINISH that deletes the
-		// entry — so seeding the row PENDING here would undo the settle and let the resume run a
-		// canceled run. The row stands, and SetRunning refuses the resume that follows.
+		// A row that is there stands, since it knows more than the entry. One that records an outcome is of a
+		// run that was settled — takePending records the outcome before the FINISH that deletes the
+		// entry — so seeding it PENDING here would undo the settle and let the resume run a
+		// canceled run. SetRunning refuses the resume that follows.
 		//
-		// A RUNNING row stands too. A run executing here is still incomplete, so a second Resume
-		// reads it again, and a record with no progress would seed it PENDING: the Manager
+		// A RUNNING one is of a run executing here, which a second Resume reads again, and a record
+		// with no progress would seed it PENDING: the Manager
 		// refuses that dispatch, nothing would put the row back, and a cancel that found the run
 		// no longer registered would settle a started run as one that never ran.
 		row, err := runRow(txn, ae.version)
 		if err != nil {
 			return nil, err
 		}
-		if row.State == fsmv1.RunState_RUN_STATE_COMPLETE || row.State == fsmv1.RunState_RUN_STATE_RUNNING {
+		if row.StartVersion == ae.version {
+			row.holders++
+			if err := txn.Insert(fsmTable, row); err != nil {
+				return nil, err
+			}
 			continue
 		}
 
@@ -709,7 +714,8 @@ func (s *boltStore) Active(ctx context.Context, key fsmKey) ([]*activeResource, 
 				Parent:       parent,
 				fsmErr:       ae.fsmError,
 			},
-			State: resumedState(ae),
+			State:   resumedState(ae),
+			holders: 1,
 		}
 		if err := txn.Insert(fsmTable, rs); err != nil {
 			return nil, err
@@ -917,11 +923,10 @@ var errDispatchStale = errors.New("run went on since it was dispatched")
 //
 // A dispatch can also be stale: a Resume's scan can outlive the run, whose row a later start of
 // its id then evicts. So the run must still be the one its ACTIVE entry names, or executing it
-// would repeat a finished run's side effects. The row cannot say so — a missing one is also what
-// a failed resume leaves (ForgetRun) of a run whose own start is still to dispatch it — and the
-// entry is read under the index writer, as record writes it, so no FINISH lands in between. An
-// entry that cannot be read refuses the run too (errRunUnverified); a failure after that, to
-// record a start the entry allowed, is an ordinary error the run loop carries on past.
+// would repeat a finished run's side effects. A missing row is no evidence of that. The entry is
+// read under the index writer, as record writes it, so no FINISH lands in between. An entry that
+// cannot be read refuses the run too (errRunUnverified); a failure after that, to record a start
+// the entry allowed, is an ordinary error the run loop carries on past.
 func (s *boltStore) SetRunning(ctx context.Context, run Run) error {
 	txn := s.memDB.Txn(true)
 	defer txn.Abort()
@@ -948,7 +953,7 @@ func (s *boltStore) SetRunning(ctx context.Context, run Run) error {
 		return errDispatchStale
 	}
 
-	if err := txn.Insert(fsmTable, runSnapshot{Run: run, State: fsmv1.RunState_RUN_STATE_RUNNING}); err != nil {
+	if err := txn.Insert(fsmTable, runSnapshot{Run: run, State: fsmv1.RunState_RUN_STATE_RUNNING, holders: max(rs.holders, 1)}); err != nil {
 		return err
 	}
 	txn.Commit()
@@ -976,6 +981,60 @@ func runRow(txn *memdb.Txn, version ulid.ULID) (runSnapshot, error) {
 	return rs, nil
 }
 
+// requestCancel settles a run that never started, whose FINISH is then the record, and otherwise records
+// the cancel on the run's ACTIVE entry, which goes when the run finishes. A never-started run carries no
+// such record: after a crash it would wait out its delay, and then run finalizers it is not to have. A run
+// no Resume has found since a restart is unknown here, as it is to every query of this store.
+func (s *boltStore) requestCancel(ctx context.Context, version ulid.ULID, cause error) (*CancelError, error) {
+	standing := &CancelError{Reason: errorText(cause)}
+	if err := s.cancelPending(ctx, version, cause); !errors.Is(err, ErrFsmNotFound) {
+		return standing, err
+	}
+	rs, err := runRow(s.memDB.Txn(false), version)
+	if err != nil {
+		return nil, err
+	}
+	if rs.State == fsmv1.RunState_RUN_STATE_COMPLETE {
+		return standing, s.resettle(ctx, rs.Run)
+	}
+	return standing, s.db.Update(func(tx *bbolt.Tx) error {
+		ae, err := activeEntry(tx, rs.Run)
+		switch {
+		case err != nil:
+			return err
+		case ae == nil:
+			return ErrFsmNotFound
+		case ae.GetRequestedHalt() != fsmv1.HaltKind_HALT_KIND_UNSPECIFIED:
+			standing.Reason = ae.GetRequestedHaltReason()
+			return nil
+		}
+		ae.RequestedHalt, ae.RequestedHaltReason = fsmv1.HaltKind_HALT_KIND_CANCELED, standing.Reason
+		value, err := proto.Marshal(ae)
+		if err != nil {
+			return err
+		}
+		key, err := activeKey(rs.Run)
+		if err != nil {
+			return err
+		}
+		return tx.Bucket(activeBucket).Put(key, value)
+	})
+}
+
+// recordedCancel reads the cancel off the run's ACTIVE entry. A run its own Start dispatches at once is not
+// asked about: until SetRunning takes its row a cancel settles it, and from there on finds it registered. A
+// resumed one that started before has a row that says so while it waits, so a cancel then is on the entry alone.
+func (s *boltStore) recordedCancel(_ context.Context, run Run) (canceled *CancelError, err error) {
+	err = s.db.View(func(tx *bbolt.Tx) error {
+		ae, err := activeEntry(tx, run)
+		if ae.GetRequestedHalt() == fsmv1.HaltKind_HALT_KIND_CANCELED {
+			canceled = &CancelError{Reason: ae.GetRequestedHaltReason()}
+		}
+		return err
+	})
+	return canceled, err
+}
+
 // cancelPending settles a run this node has not started executing — queued behind a full queue, or
 // waiting out a delay — so its waiters resolve and its resource frees instead of the cancel waiting
 // for a slot that may never come. takePending takes the run first, which is what makes this and a
@@ -987,11 +1046,29 @@ func (s *boltStore) cancelPending(ctx context.Context, version ulid.ULID, cause 
 		return err
 	}
 
+	return s.settle(ctx, run)
+}
+
+// resettle records the settle of a run whose row was settled and whose FINISH was then not recorded: its
+// entry is still there. Reports ErrFsmNotFound for one that has finished.
+func (s *boltStore) resettle(ctx context.Context, run Run) error {
+	switch live, err := s.active(run); {
+	case err != nil:
+		return err
+	case !live:
+		return ErrFsmNotFound
+	}
+	return s.settle(ctx, run)
+}
+
+// settle records the FINISH of a run takePending took.
+func (s *boltStore) settle(ctx context.Context, run Run) error {
 	event := finishEvent(run, cancelBeforeExecState)
+	var err error
 	// A run canceled before it ran read nothing, so every signal sent to it is discarded.
-	event.DiscardedSignals, err = s.unreadSignalIDs(ctx, version)
+	event.DiscardedSignals, err = s.unreadSignalIDs(ctx, run.StartVersion)
 	if err != nil {
-		s.logger.WarnContext(ctx, "failed to list unread signals at cancel", "error", err, versionAttr(version))
+		s.logger.WarnContext(ctx, "failed to list unread signals at cancel", "error", err, versionAttr(run.StartVersion))
 	}
 	if _, err := s.Append(ctx, run, event); !errors.Is(err, errRunSettled) {
 		return err
@@ -1025,11 +1102,23 @@ func (s *boltStore) takePending(version ulid.ULID, outcome RunErr) (Run, error) 
 	return rs.Run, nil
 }
 
+// ForgetRun gives up the hold of a Resume that could not dispatch the run, and drops the row if no other dispatch
+// goes by it: by it Wait and Cancel know a run that is executing here or that a dispatch still waits with. The
+// row of a settled run stands whoever held it, since it is what has SetRunning refuse the run.
 func (s *boltStore) ForgetRun(run Run) error {
 	txn := s.memDB.Txn(true)
 	defer txn.Abort()
-
-	if err := txn.Delete(fsmTable, runSnapshot{Run: run}); err != nil {
+	rs, err := runRow(txn, run.StartVersion)
+	if err != nil || rs.StartVersion != run.StartVersion || rs.State == fsmv1.RunState_RUN_STATE_COMPLETE {
+		return err
+	}
+	rs.holders--
+	if rs.holders > 0 {
+		err = txn.Insert(fsmTable, rs)
+	} else {
+		err = txn.Delete(fsmTable, rs)
+	}
+	if err != nil {
 		return err
 	}
 	txn.Commit()
@@ -1211,10 +1300,11 @@ func (s *boltStore) record(ctx context.Context, run Run, event *fsmv1.StateEvent
 				}
 			}
 
-			// Clear out completed runs for this resource id so stale rows don't accumulate.
+			// Clear out finished runs for this resource id so stale rows don't accumulate.
 			// Runs that are still in flight are left alone: the same id may be actively running
 			// under a different action, and deleting its row would make waiters believe it
-			// finished.
+			// finished. So are runs that were settled and whose FINISH is not recorded, though their
+			// rows are complete: without the row a dispatch that waits would execute a canceled run.
 			switch iter, err := txn.Get(fsmTable, runIndex, run.ID); {
 			case err != nil:
 				return err
@@ -1223,6 +1313,10 @@ func (s *boltStore) record(ctx context.Context, run Run, event *fsmv1.StateEvent
 				for next := iter.Next(); next != nil; next = iter.Next() {
 					rs := next.(runSnapshot)
 					if rs.State != fsmv1.RunState_RUN_STATE_COMPLETE {
+						continue
+					}
+					// An entry that cannot be read does not say that the run finished.
+					if live, err := activeIn(tx, rs.Run); err != nil || live {
 						continue
 					}
 					if err := txn.Delete(fsmTable, rs); err != nil {
@@ -1235,7 +1329,7 @@ func (s *boltStore) record(ctx context.Context, run Run, event *fsmv1.StateEvent
 				}
 			}
 
-			rs.State = fsmv1.RunState_RUN_STATE_PENDING
+			rs.State, rs.holders = fsmv1.RunState_RUN_STATE_PENDING, 1
 			if err := txn.Insert(fsmTable, rs); err != nil {
 				return fmt.Errorf("failed to update state: %w", err)
 			}

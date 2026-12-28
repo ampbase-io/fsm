@@ -20,6 +20,14 @@ message ActiveEvent {
   EventOptions options = 8;
 
   map<string, string> trace_context = 9;
+
+  // requested_halt is the halt an operator asked of the run: HALT_KIND_CANCELED once Cancel accepted
+  // one, HALT_KIND_UNSPECIFIED if none was asked. It says nothing about how the run ended. BoltDB only;
+  // the object backend keeps the request in an object of its own.
+  HaltKind requested_halt = 10;
+
+  // requested_halt_reason is the cause given with it.
+  string requested_halt_reason = 11;
 }
 
 message EventOptions {
