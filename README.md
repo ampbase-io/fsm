@@ -79,8 +79,11 @@ End("done", fsm.InterceptAll[Req, Resp](audit)).
   the values of the one you were given: a call with neither halts the run, since nobody could tell which
   run it is for. Once the attempt has returned, `next` runs nothing. Do not keep a request or a context
   for a later attempt: `next` refuses it, and the attempt fails.
-- **Each attempt has a request of its own.** `Msg` and `W` go on to the next transition. Key anything
-  you keep for a run by `req.Run().StartVersion`, not by the request.
+- **Each call of `next` hands on a copy of the request.** What is changed in its `Msg` and `W` comes back
+  as `next` returns, and goes on to the next transition. Key anything you keep for a run by
+  `req.Run().StartVersion`, not by the request. An interceptor may call `next` several times at once: the
+  handlers have their own `Msg` and `W` fields, but share what these point to, so set `req.Msg` to a new
+  value there. The run goes on with what the call left whose response the interceptor returns.
 - **The finisher runs none of them,** and neither does a `RepeatDone`.
 
 ## Repeating a transition

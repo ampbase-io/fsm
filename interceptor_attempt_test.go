@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -703,47 +704,423 @@ func TestCopiedRequest(t *testing.T) {
 	}
 }
 
-// TestCallsShareARequest: an interceptor makes one request and calls next with it several times at once, as one
-// that hedges does. For the race detector, and what a handler answered is not undone by one that did not.
-func TestCallsShareARequest(t *testing.T) {
-	want := &orderResp{}
-	for range 200 {
-		var calls atomic.Int32
-		answered, both := make(chan struct{}), make(chan struct{})
-		if _, err := intercepted(context.Background(), func(context.Context, *Request[orderReq, orderResp]) (*Response[orderResp], error) {
-			if calls.Add(1) == 2 {
-				close(both)
-				<-answered
-				return nil, nil
-			}
-			<-both
-			return NewResponse(want), nil
-		}, func(next TransitionFunc) TransitionFunc {
-			return func(ctx context.Context, req AnyRequest) (AnyResponse, error) {
-				own := MockRequest(NewRequest(&orderReq{}, &orderResp{}), req.Log(), req.Run())
-				results := make(chan AnyResponse, 2)
-				for range 2 {
-					go func() {
-						resp, err := next(ctx, own)
-						if err != nil {
-							t.Error(err)
+// TestConcurrentCallsOfNext: an interceptor calls next several times at once in one attempt, with one request, and
+// the handlers read and write all that a handler may of theirs, and answer. For the race detector: they have
+// nothing in common that the library writes. Each finds the request as the interceptor gave it.
+func TestConcurrentCallsOfNext(t *testing.T) {
+	type R = Request[orderReq, orderResp]
+	advance := NewSignal[orderReq]("advance")
+	unwraps := givesRequest(func(req AnyRequest) AnyRequest {
+		if w, ok := req.(wrappedRequest); ok {
+			return w.AnyRequest
+		}
+		return req
+	})
+	wraps := func(of func(AnyRequest) AnyRequest) func(AnyRequest) AnyRequest {
+		return func(req AnyRequest) AnyRequest { return wrappedRequest{of(req)} }
+	}
+	for name, of := range map[string]func(AnyRequest) AnyRequest{
+		"its own":            givenRequests["kept"],
+		"MockRequest":        givenRequests["MockRequest"],
+		"NewRequest":         givenRequests["NewRequest"],
+		"wrapped, its own":   wraps(givenRequests["kept"]),
+		"wrapped, a new one": wraps(givenRequests["MockRequest"]),
+		"nil":                func(AnyRequest) AnyRequest { return nil },
+	} {
+		for _, callers := range []int{2, 8} {
+			t.Run(fmt.Sprintf("%s/%d", name, callers), func(t *testing.T) {
+				msg, before := &orderReq{}, &orderResp{}
+				var began, wrote sync.WaitGroup
+				began.Add(callers)
+				wrote.Add(callers)
+				handler := func(ctx context.Context, req *R) (*Response[orderResp], error) {
+					if req.Msg != msg || req.W.Msg != before {
+						t.Error("a handler does not find the request as it was given")
+					}
+					began.Done()
+					began.Wait()
+					mine, answer := &orderReq{}, &orderResp{}
+					req.Msg, req.W.Msg = mine, answer
+					wrote.Done()
+					wrote.Wait()
+					if req.Msg != mine || req.W.Msg != answer {
+						t.Error("a handler finds what another left")
+					}
+					_, _, _, _ = req.Run(), req.Log(), ctx.Err(), context.Cause(ctx)
+					if req.mailbox() != nil {
+						_ = advance.Take(req)
+						select {
+						case <-advance.Receive(req):
+						default:
 						}
-						if r, ok := resp.(*Response[orderResp]); ok && r != nil {
-							close(answered)
+					}
+					_ = *req
+					return NewResponse(&orderResp{}), nil
+				}
+				_, err := intercepted(context.Background(), handler, func(next TransitionFunc) TransitionFunc {
+					return func(ctx context.Context, req AnyRequest) (AnyResponse, error) {
+						MockSignals(req, advance)
+						given := of(req)
+						switch typed := given.(type) {
+						case *R:
+							typed.Msg, typed.W.Msg = msg, before
+						case wrappedRequest:
+							inner := typed.AnyRequest.(*R)
+							inner.Msg, inner.W.Msg = msg, before
 						}
-						results <- resp
-					}()
+						var wg sync.WaitGroup
+						for range callers {
+							wg.Go(func() {
+								if _, err := next(ctx, given); (err != nil) != (given == nil) {
+									t.Errorf("next = %v", err)
+								}
+							})
+						}
+						wg.Wait()
+						return nil, nil
+					}
+				}, unwraps)
+				if err != nil {
+					t.Fatal(err)
 				}
-				<-results
-				<-results
-				if own.W.Msg != want {
-					t.Error("the answer is gone")
+			})
+		}
+	}
+}
+
+// TestWhichAnswerStays: several handlers of one attempt answer, or fail, and return in either order. What stays, W
+// and Msg alike, is what the call left whose response is returned, which is the one recorded; if none of theirs is,
+// what the last call that did not fail left; and what the interceptor itself put there over both. That holds for
+// the run and in the request of an interceptor further out.
+func TestWhichAnswerStays(t *testing.T) {
+	type R = Request[orderReq, orderResp]
+	const first, second, neither = 0, 1, -1
+	msgs := []*orderReq{{Name: "first"}, {Name: "second"}}
+	answers := []*orderResp{{Status: "first"}, {Status: "second"}}
+	own := &orderResp{Status: "the interceptor's"}
+	for name, tc := range map[string]struct {
+		returns, fails int
+		sets           bool // the interceptor puts own into its request
+		msg            *orderReq
+		w              *orderResp
+	}{
+		"the first is returned":               {returns: first, fails: neither, msg: msgs[0], w: answers[0]},
+		"the second is returned":              {returns: second, fails: neither, msg: msgs[1], w: answers[1]},
+		"another response is returned":        {returns: neither, fails: neither, msg: msgs[1], w: answers[1]},
+		"the second fails":                    {returns: first, fails: second, msg: msgs[0], w: answers[0]},
+		"the second fails, another returned":  {returns: neither, fails: second, msg: msgs[0], w: answers[0]},
+		"the first fails, another returned":   {returns: neither, fails: first, msg: msgs[1], w: answers[1]},
+		"the interceptor has the last word":   {returns: second, fails: neither, sets: true, msg: msgs[1], w: own},
+		"the interceptor's and the first one": {returns: first, fails: neither, sets: true, msg: msgs[0], w: own},
+	} {
+		for _, order := range [][]int{{first, second}, {second, first}} {
+			t.Run(fmt.Sprintf("%s/%v", name, order), func(t *testing.T) {
+				entered, goOn := make(chan struct{}, 2), []chan struct{}{make(chan struct{}), make(chan struct{})}
+				var calls atomic.Int32
+				check := func(whose string, req *R) {
+					t.Helper()
+					if req.Msg != tc.msg || req.W.Msg != tc.w {
+						t.Errorf("%s has %v and %v, want %v and %v", whose, req.Msg, req.W.Msg, tc.msg, tc.w)
+					}
 				}
-				return nil, nil
+				step := newTransition("work", func(_ context.Context, req *R) (*Response[orderResp], error) {
+					n := int(calls.Add(1)) - 1
+					entered <- struct{}{}
+					<-goOn[n]
+					req.Msg = msgs[n]
+					if n == tc.fails {
+						return NewResponse(answers[n]), errOdd
+					}
+					return NewResponse(answers[n]), nil
+				}, TransitionConfig[orderReq, orderResp]{interceptors: callers([]TransitionInterceptorFunc{
+					func(next TransitionFunc) TransitionFunc {
+						return func(ctx context.Context, req AnyRequest) (AnyResponse, error) {
+							resp, err := next(ctx, req)
+							check("the request of an interceptor further out", req.(*R))
+							return resp, err
+						}
+					},
+					func(next TransitionFunc) TransitionFunc {
+						return func(ctx context.Context, req AnyRequest) (AnyResponse, error) {
+							var got [2]AnyResponse
+							var done [2]chan struct{}
+							for n := range 2 {
+								done[n] = make(chan struct{})
+								go func() {
+									defer close(done[n])
+									got[n], _ = next(ctx, req)
+								}()
+								<-entered
+							}
+							for _, n := range order {
+								close(goOn[n])
+								<-done[n]
+							}
+							if tc.sets {
+								req.(*R).W = *NewResponse(own)
+							}
+							if tc.returns == neither {
+								return NewResponse(&orderResp{}), nil
+							}
+							return got[tc.returns], nil
+						}
+					},
+				})})
+				req := NewRequest(&orderReq{}, &orderResp{})
+				if _, err := step.impl(context.Background(), req); err != nil {
+					t.Fatal(err)
+				}
+				check("the run", req)
+			})
+		}
+	}
+}
+
+// TestSequentialCallsOfNext: an interceptor calls next until it likes the answer. Each handler finds what the one
+// before left, as it always has, and so does the next transition.
+func TestSequentialCallsOfNext(t *testing.T) {
+	type R = Request[orderReq, orderResp]
+	var left []*orderResp
+	step := newTransition("work", func(_ context.Context, req *R) (*Response[orderResp], error) {
+		if n := len(left); n != 0 && req.W.Msg != left[n-1] {
+			t.Errorf("call %d does not find the answer of the one before", n+1)
+		}
+		left = append(left, &orderResp{})
+		return NewResponse(left[len(left)-1]), nil
+	}, TransitionConfig[orderReq, orderResp]{interceptors: callers([]TransitionInterceptorFunc{func(next TransitionFunc) TransitionFunc {
+		return func(ctx context.Context, req AnyRequest) (resp AnyResponse, err error) {
+			for range 3 {
+				resp, err = next(ctx, req)
+				if req.(*R).W.Msg != left[len(left)-1] {
+					t.Error("the interceptor does not find the answer in its request")
+				}
 			}
-		}); err != nil {
+			return resp, err
+		}
+	}})})
+	req := NewRequest(&orderReq{}, &orderResp{})
+	if _, err := step.impl(context.Background(), req); err != nil {
+		t.Fatal(err)
+	}
+	if req.W.Msg != left[2] {
+		t.Error("the run does not go on with the last answer")
+	}
+}
+
+// TestWhatCallsLeave: what is in the request after calls that one interceptor made in turn, or at once and returned
+// in the order made, is Msg and W of one call and never a mix, whatever they returned.
+func TestWhatCallsLeave(t *testing.T) {
+	type R = Request[orderReq, orderResp]
+	type call struct {
+		msg    *orderReq // what the handler sets, if anything
+		resp   *Response[orderResp]
+		fails  bool
+		panics bool
+	}
+	started, startedW := &orderReq{Name: "start"}, &orderResp{Status: "start"}
+	m1, m2 := &orderReq{Name: "1"}, &orderReq{Name: "2"}
+	r1, r2 := NewResponse(&orderResp{Status: "1"}), NewResponse(&orderResp{Status: "2"})
+	other := NewResponse(&orderResp{Status: "merged"})
+	for name, tc := range map[string]struct {
+		calls   [2]call
+		atOnce  bool
+		returns *Response[orderResp]
+		msg     *orderReq
+		w       *orderResp
+	}{
+		"one response for both, the first failed": {calls: [2]call{{msg: m1, resp: r1, fails: true}, {msg: m2, resp: r1}}, returns: r1, msg: m2, w: r1.Msg},
+		"one response for both":                   {calls: [2]call{{msg: m1, resp: r1}, {msg: m2, resp: r1}}, returns: r1, msg: m2, w: r1.Msg},
+		"the last left Msg alone":                 {calls: [2]call{{msg: m1, resp: r1}, {resp: r2}}, atOnce: true, returns: other, msg: started, w: r2.Msg},
+		"the last left Msg alone, in turn":        {calls: [2]call{{msg: m1, resp: r1}, {resp: r2}}, returns: other, msg: m1, w: r2.Msg},
+		"the last has no answer, in turn":         {calls: [2]call{{msg: m1, resp: r1}, {msg: m2}}, returns: other, msg: m2, w: r1.Msg},
+		"the last failed, the first set nothing":  {calls: [2]call{{resp: r1}, {msg: m2, resp: r2, fails: true}}, returns: other, msg: started, w: r1.Msg},
+		"the last panicked":                       {calls: [2]call{{msg: m1, resp: r1}, {msg: m2, panics: true}}, returns: other, msg: m1, w: r1.Msg},
+		"both failed":                             {calls: [2]call{{msg: m1, fails: true}, {msg: m2, fails: true}}, returns: other, msg: m2, w: startedW},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var calls atomic.Int32
+			entered, goOn := make(chan struct{}, 2), []chan struct{}{make(chan struct{}), make(chan struct{})}
+			step := newTransition("work", func(_ context.Context, req *R) (*Response[orderResp], error) {
+				n := calls.Add(1) - 1
+				entered <- struct{}{}
+				<-goOn[n]
+				c := tc.calls[n]
+				if c.msg != nil {
+					req.Msg = c.msg
+				}
+				if c.panics {
+					panic("odd")
+				}
+				if c.fails {
+					return c.resp, errOdd
+				}
+				return c.resp, nil
+			}, TransitionConfig[orderReq, orderResp]{interceptors: callers([]TransitionInterceptorFunc{func(next TransitionFunc) TransitionFunc {
+				return func(ctx context.Context, req AnyRequest) (AnyResponse, error) {
+					var done [2]chan struct{}
+					finish := func(n int) { close(goOn[n]); <-done[n] }
+					for n := range 2 {
+						done[n] = make(chan struct{})
+						go func() {
+							defer close(done[n])
+							defer func() { _ = recover() }()
+							_, _ = next(ctx, req)
+						}()
+						<-entered
+						if !tc.atOnce {
+							finish(n)
+						}
+					}
+					if tc.atOnce {
+						finish(0)
+						finish(1)
+					}
+					return tc.returns, nil
+				}
+			}})})
+			req := NewRequest(started, startedW)
+			if _, err := step.impl(context.Background(), req); err != nil {
+				t.Fatal(err)
+			}
+			if req.Msg != tc.msg || req.W.Msg != tc.w {
+				t.Errorf("the run has %v and %v, want %v and %v", req.Msg, req.W.Msg, tc.msg, tc.w)
+			}
+		})
+	}
+}
+
+// TestPollingKeepsNoResponses: an interceptor that calls next in a loop does not hold every response of the attempt.
+func TestPollingKeepsNoResponses(t *testing.T) {
+	const times = 200
+	var freed atomic.Int32
+	if _, err := intercepted(context.Background(), func(context.Context, *Request[orderReq, orderResp]) (*Response[orderResp], error) {
+		w := &orderResp{Status: "waiting"}
+		runtime.AddCleanup(w, func(int) { freed.Add(1) }, 0)
+		return NewResponse(w), nil
+	}, func(next TransitionFunc) TransitionFunc {
+		return func(ctx context.Context, req AnyRequest) (resp AnyResponse, err error) {
+			for range times {
+				if resp, err = next(ctx, req); err != nil {
+					return nil, err
+				}
+			}
+			for wait := time.Now().Add(10 * time.Second); freed.Load() < times/2 && time.Now().Before(wait); {
+				runtime.GC()
+				if resp, err = next(ctx, req); err != nil {
+					return nil, err
+				}
+			}
+			if freed.Load() < times/2 {
+				t.Errorf("%d of %d responses let go while the attempt runs", freed.Load(), times)
+			}
+			return resp, nil
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestRequestKeptAcrossAttempts: an interceptor has one request of its own for all attempts of a run, and a call of
+// an attempt that it gave up on is still going at the next. For the race detector.
+func TestRequestKeptAcrossAttempts(t *testing.T) {
+	before, answer := &orderResp{}, &orderResp{}
+	own := NewRequest(&orderReq{}, before)
+	var tries atomic.Int32
+	began, again, over := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	step := newTransition("work", func(context.Context, *Request[orderReq, orderResp]) (*Response[orderResp], error) {
+		if tries.Load() == 1 {
+			close(began)
+			<-again
+			return NewResponse(&orderResp{}), nil
+		}
+		close(again)
+		<-over
+		if own.W.Msg != before {
+			t.Error("the call that was given up on answered in the request after its attempt")
+		}
+		return NewResponse(answer), nil
+	}, TransitionConfig[orderReq, orderResp]{interceptors: callers([]TransitionInterceptorFunc{func(next TransitionFunc) TransitionFunc {
+		return func(ctx context.Context, _ AnyRequest) (AnyResponse, error) {
+			if tries.Add(1) == 1 {
+				go func() {
+					defer close(over)
+					_, _ = next(ctx, own)
+				}()
+				<-began
+				return nil, errOdd
+			}
+			return next(ctx, own)
+		}
+	}})})
+	req := NewRequest(&orderReq{}, &orderResp{})
+	if _, err := step.impl(context.Background(), req); !errors.Is(err, errOdd) {
+		t.Fatal(err)
+	}
+	if _, err := step.impl(context.Background(), req); err != nil {
+		t.Fatal(err)
+	}
+	if own.W.Msg != answer {
+		t.Error("the answer of the attempt that succeeded is not in the interceptor's request")
+	}
+}
+
+// TestCallsCountForOneAttempt: an attempt with fewer calls than the one before has its answer in a request that the
+// interceptor kept.
+func TestCallsCountForOneAttempt(t *testing.T) {
+	own := NewRequest(&orderReq{}, &orderResp{})
+	var last *orderResp
+	step := newTransition("work", func(context.Context, *Request[orderReq, orderResp]) (*Response[orderResp], error) {
+		last = &orderResp{}
+		return NewResponse(last), nil
+	}, TransitionConfig[orderReq, orderResp]{interceptors: callers([]TransitionInterceptorFunc{func(next TransitionFunc) TransitionFunc {
+		calls := 3
+		return func(ctx context.Context, _ AnyRequest) (resp AnyResponse, err error) {
+			for range calls {
+				resp, err = next(ctx, own)
+			}
+			calls--
+			return resp, err
+		}
+	}})})
+	req := NewRequest(&orderReq{}, &orderResp{})
+	for try := range 3 {
+		if _, err := step.impl(context.Background(), req); err != nil {
 			t.Fatal(err)
 		}
+		if own.W.Msg != last {
+			t.Errorf("attempt %d: the answer is not in the interceptor's request", try+1)
+		}
+	}
+}
+
+// TestAnswerReturnedWithAnError: an interceptor returns the response of one of its calls with an error, and one further
+// out drops the error. The run goes on with what that call left.
+func TestAnswerReturnedWithAnError(t *testing.T) {
+	var answers []*orderResp
+	step := newTransition("work", func(context.Context, *Request[orderReq, orderResp]) (*Response[orderResp], error) {
+		answers = append(answers, &orderResp{})
+		return NewResponse(answers[len(answers)-1]), nil
+	}, TransitionConfig[orderReq, orderResp]{interceptors: callers([]TransitionInterceptorFunc{
+		func(next TransitionFunc) TransitionFunc {
+			return func(ctx context.Context, req AnyRequest) (AnyResponse, error) {
+				resp, _ := next(ctx, req)
+				return resp, nil
+			}
+		},
+		func(next TransitionFunc) TransitionFunc {
+			return func(ctx context.Context, req AnyRequest) (AnyResponse, error) {
+				first, _ := next(ctx, req)
+				_, _ = next(ctx, req)
+				return first, errOdd
+			}
+		},
+	})})
+	req := NewRequest(&orderReq{}, &orderResp{})
+	if _, err := step.impl(context.Background(), req); err != nil {
+		t.Fatal(err)
+	}
+	if req.W.Msg != answers[0] {
+		t.Error("the run does not go on with the answer returned")
 	}
 }
 

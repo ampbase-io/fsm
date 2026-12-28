@@ -8,9 +8,11 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"strings"
 	"sync"
 	"time"
+	"weak"
 
 	fsmv1 "github.com/ampbase-io/fsm/gen/fsm/v1"
 
@@ -47,13 +49,12 @@ type Request[R, W any] struct {
 	// drained is what the report of a run late to return knows of this one; nil if no run loop drives it.
 	drained *drain
 
-	// attempt is what this copy was made for (issue), and nil on the one a run is started with and on those that
-	// interceptors make. It never changes.
-	attempt *attempt
-
-	// lent is what the library notes about this copy, and nil with attempt. Copied with the struct it is still that
-	// of the one that was issued.
+	// lent says what this copy was made for (issue), and is nil on the request a run is started with and on those
+	// that interceptors make. It never changes.
 	lent *lent[R, W]
+
+	// calls is what calls of next that were made with this request left in it (takeBack), and nil before the first.
+	calls *callsLeft[R, W]
 }
 
 func (r *Request[_, _]) Any() any {
@@ -155,83 +156,119 @@ func (r *Request[_, _]) withRunContext(runCtx context.Context) { r.stops = runCt
 
 // issuedFor is the attempt that the request was issued for, or nil.
 func (r *Request[_, _]) issuedFor() *attempt {
-	if r == nil {
+	if r == nil || r.lent == nil {
 		return nil
 	}
-	return r.attempt
+	return r.lent.to
 }
 
-// lent is the state of a request issued for an attempt, guarded by the attempt's mu.
+// lent is what is known of a copy of a request.
 type lent[R, W any] struct {
-	to *Request[R, W]
+	to *attempt
 
-	// msg and w are Msg and W as the copy was made.
-	msg *R
-	w   *W
-
-	// using is how many calls of next have it now, and answer the last response that a handler gave in one.
-	using  int
-	answer *Response[W]
+	// call is which call of next of the attempt the copy is for, the first being 1, and 0 for the attempt itself.
+	call int
 }
 
-// issue returns a copy of r that is a's for good. What is left in the copy goes back into r by takeBack.
-func (r *Request[R, W]) issue(a *attempt) AnyRequest {
+// callsLeft is what the calls of next that one attempt made with one request left in their copies of it.
+type callsLeft[R, W any] struct {
+	of   *attempt
+	with *Request[R, W]
+
+	// rank is that of the call whose Msg and W the request got last, and msg and w are those.
+	rank int
+	msg  *R
+	w    *W
+
+	answered []answeredCall[R, W]
+}
+
+// answeredCall is a call that returned resp. It does not keep the response: an interceptor may call next in a loop.
+type answeredCall[R, W any] struct {
+	resp weak.Pointer[Response[W]]
+	rank int
+	msg  *R
+	w    Response[W]
+}
+
+// callsOf returns what is noted of a's calls of next with r. The caller holds a.mu.
+func (r *Request[R, W]) callsOf(a *attempt) *callsLeft[R, W] {
+	if r.calls == nil || r.calls.of != a || r.calls.with != r {
+		r.calls = &callsLeft[R, W]{of: a, with: r}
+	}
+	return r.calls
+}
+
+// issue returns a copy of r for one call of next, or for the whole attempt a. Nobody else has it, so handlers that
+// run at once in one attempt have no field in common. What Msg and W point to is not copied.
+func (r *Request[R, W]) issue(a *attempt, call int) AnyRequest {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	issued := &Request[R, W]{
+	return &Request[R, W]{
 		Msg: r.Msg, W: r.W, base: r.base, logger: r.logger, run: r.run,
 		response: r.response, signals: r.signals, stops: r.stops, drained: r.drained,
-		attempt: a,
+		lent: &lent[R, W]{to: a, call: call},
 	}
-	issued.lent = &lent[R, W]{to: issued, msg: r.Msg, w: r.W.Msg}
-	return issued
 }
 
-// takeBack puts into r what a handler or an interceptor changed in issued, a copy that r issued. If a call of next
-// still has it, an interceptor gave up on that one's handler, which may be writing to it: then it is not read, and
-// r gets the last answer that a handler gave.
-func (r *Request[R, W]) takeBack(issued AnyRequest) {
+// takeBack puts Msg and W of issued into r, its copy for a call of next that returned resp and err, or for the
+// attempt, which ends with that. Once it has, nothing more is taken.
+//
+// Of several calls with r, the one made last has the word, whichever returns last, and one that failed has it only
+// if all did. When r's own holder then returns the response of one of them, it is that one's (choose).
+func (r *Request[R, W]) takeBack(issued AnyRequest, resp AnyResponse, err error) {
 	copied := issued.(*Request[R, W])
-	copied.attempt.mu.Lock()
-	defer copied.attempt.mu.Unlock()
-	if copied.lent.using != 0 {
-		if copied.lent.answer != nil {
-			r.W = *copied.lent.answer
+	a := copied.lent.to
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.over.Load() {
+		return
+	}
+	a.over.Store(copied.lent.call == 0)
+	copied.choose(a, resp)
+	rank := copied.lent.call
+	if err == nil {
+		rank += rankSucceeded
+	}
+
+	calls := r.callsOf(a)
+	if answer, ok := resp.(*Response[W]); ok && answer != nil {
+		calls.answered = slices.DeleteFunc(calls.answered, func(c answeredCall[R, W]) bool { return c.resp.Value() == nil })
+		calls.answered = append(calls.answered, answeredCall[R, W]{resp: weak.Make(answer), rank: rank, msg: copied.Msg, w: copied.W})
+	}
+	if rank < calls.rank {
+		return
+	}
+	r.Msg, r.W = copied.Msg, copied.W
+	calls.rank, calls.msg, calls.w = rank, r.Msg, r.W.Msg
+}
+
+// rankSucceeded puts every call of next that did not fail above all that did.
+const rankSucceeded = 1 << 30
+
+// choose has r hold what the call of next left that returned resp, the last one if several did, except where an
+// interceptor has put something else since. The caller holds a.mu.
+func (r *Request[R, W]) choose(a *attempt, resp AnyResponse) {
+	answer, ok := resp.(*Response[W])
+	if !ok || answer == nil {
+		return
+	}
+	calls := r.callsOf(a)
+	var chosen *answeredCall[R, W]
+	for i, c := range calls.answered {
+		if c.resp.Value() == answer && (chosen == nil || c.rank > chosen.rank) {
+			chosen = &calls.answered[i]
 		}
+	}
+	if chosen == nil {
 		return
 	}
-	if copied.Msg != copied.lent.msg {
-		r.Msg = copied.Msg
+	if r.Msg == calls.msg {
+		r.Msg = chosen.msg
 	}
-	if copied.W.Msg != copied.lent.w {
-		r.W = copied.W
+	if r.W.Msg == calls.w {
+		r.W = chosen.w
 	}
-}
-
-// use says that a call of next has the request, until done is called. One that has a copy of the struct does not
-// have this one.
-func (r *Request[_, _]) use() (done func()) {
-	if r.lent.to != r {
-		return func() {}
-	}
-	add := func(n int) {
-		r.attempt.mu.Lock()
-		defer r.attempt.mu.Unlock()
-		r.lent.using += n
-	}
-	add(1)
-	return func() { add(-1) }
-}
-
-// respond puts a handler's response into r.
-func (r *Request[R, W]) respond(res Response[W]) {
-	r.W = res
-	if r.lent == nil || r.lent.to != r {
-		return
-	}
-	r.attempt.mu.Lock()
-	defer r.attempt.mu.Unlock()
-	r.lent.answer = &res
 }
 
 // itself is r also when an interceptor's own type embeds it, which issue would lose.
@@ -279,11 +316,9 @@ type AnyRequest interface {
 
 	issuedFor() *attempt
 
-	issue(*attempt) AnyRequest
+	issue(a *attempt, call int) AnyRequest
 
-	takeBack(issued AnyRequest)
-
-	use() (done func())
+	takeBack(issued AnyRequest, resp AnyResponse, err error)
 
 	itself() AnyRequest
 
@@ -561,7 +596,7 @@ func newTransition[R, W any](name string, transitionFn func(context.Context, *Re
 		}
 		res, err := transitionFn(ctx, typed)
 		if res != nil {
-			typed.respond(*res)
+			typed.W = *res
 		}
 		return res, err
 	})

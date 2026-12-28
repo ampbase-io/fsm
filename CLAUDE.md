@@ -343,8 +343,9 @@ backend's distributed-execution design is the active work.
   other code of a caller's makes under a run goes through `holdTo` (each `next` of an interceptor's, the tracer's for a
   transition's span): a child of what was given, which follows the run, and is asked with `endOf` before anything begins.
   **Which attempt a `next` is for is on its request and on its context, and never changes there**: a caller may replace
-  either, so `heldToAttempt` gives both on with the attempt on them again. A request is copied for each attempt (`issue`),
-  since the run's own is reused, and a call that names no attempt is refused, never guessed. A run's outcome is persisted as the `error` /
+  either, so `heldToAttempt` gives both on with the attempt on them again. A request is copied for each attempt and
+  each call of `next` (`issue`), since the run's own is reused and calls may be made at once: never write to one that
+  a handler has, and a call that names no attempt is refused, never guessed. A run's outcome is persisted as the `error` /
   `halt_kind` / `error_state` triple on the CANCEL and FINISH events and the manifest, through
   one writer and one reader: `RunErr.stamp` puts it on an event (`recordOutcome` projects the
   event onto the manifest), `recordedRunErr` rebuilds the typed halt from either (fsm.go), with

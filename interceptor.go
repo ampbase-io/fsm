@@ -381,9 +381,20 @@ type attempt struct {
 	// over is set once the attempt has returned. Later calls of next begin nothing.
 	over atomic.Bool
 
-	// mu guards Msg and W of the requests that are copied for the attempt, as they are copied and taken back, and
-	// what is noted about the copies (lent). An interceptor may call next with one request several times at once.
+	// mu guards what follows, and Msg and W of a request as copies of it are made and taken back: an interceptor may
+	// call next with one several times at once.
 	mu sync.Mutex
+
+	// calls counts the calls of next.
+	calls int
+}
+
+// nextCall numbers a call of next.
+func (a *attempt) nextCall() int {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.calls++
+	return a.calls
 }
 
 // callerChain is what the calls of next of one transition have in common.
@@ -403,15 +414,14 @@ func callers(interceptors []TransitionInterceptorFunc) []TransitionInterceptorFu
 	}
 	at := &callerChain{}
 	chain := []TransitionInterceptorFunc{func(next TransitionFunc) TransitionFunc {
-		return func(ctx context.Context, req AnyRequest) (AnyResponse, error) {
+		return func(ctx context.Context, req AnyRequest) (resp AnyResponse, err error) {
 			if err := endOf(ctx); err != nil {
 				return nil, err
 			}
 			a := newAttempt(ctx, at)
-			issued := req.issue(a)
-			defer req.takeBack(issued)
-			defer a.over.Store(true)
-			resp, err := next(a.ctx, issued)
+			issued := req.issue(a, 0)
+			defer func() { req.takeBack(issued, resp, err) }()
+			resp, err = next(a.ctx, issued)
 			return resp, a.misused(err)
 		}
 	}}
@@ -425,7 +435,7 @@ func callers(interceptors []TransitionInterceptorFunc) []TransitionInterceptorFu
 // the step's (holdTo), and with a request that is the attempt's. It runs nothing if either context has ended or the
 // attempt has returned.
 func (at *callerChain) heldToAttempt(next TransitionFunc) TransitionFunc {
-	return func(given context.Context, req AnyRequest) (AnyResponse, error) {
+	return func(given context.Context, req AnyRequest) (resp AnyResponse, err error) {
 		a, err := at.attemptOf(given, req)
 		if err != nil {
 			return nil, err
@@ -439,22 +449,21 @@ func (at *callerChain) heldToAttempt(next TransitionFunc) TransitionFunc {
 		if a.over.Load() {
 			return nil, errAttemptOver
 		}
-		if req == nil {
-			return next(ctx, req)
-		}
-		if req.issuedFor() == nil && req.itself() == req {
+		// One wrapped in an interceptor's own type is given on as it is, for one further in to take out again.
+		if req != nil && req.itself() == req {
 			own := req
-			req = own.issue(a)
-			defer own.takeBack(req)
-		}
-		if req.issuedFor() != nil {
-			defer req.use()()
+			req = own.issue(a, a.nextCall())
+			defer func() { own.takeBack(req, resp, err) }()
+			err = errNotReturned
 		}
 		return next(ctx, req)
 	}
 }
 
 var (
+	// errNotReturned stands for the error of a call of next whose handler panics.
+	errNotReturned = errors.New("next did not return")
+
 	errNoAttempt = errors.New("an interceptor called next with a request of its own and a context that has none of the values of its own context: the library cannot tell which run that is for")
 
 	errOtherTransition = errors.New("an interceptor called next with the request or the context of another transition")

@@ -200,15 +200,32 @@ func WithInitializers[R, W any](i ...Initializer[R, W]) StartOption[R, W] {
 // the two, or both in different interceptors. For a call that replaces the request and also gives a context
 // without the values of the interceptor's own, next runs nothing, since nobody can tell which run it is for, and
 // returns an error that halts the run. A request that an interceptor makes and wraps in a type of its own says
-// nothing of the attempt either: give it on with the values of the context. Several calls of next in one attempt
-// may share a request. Runs may not share one: a handler's response is written to it.
+// nothing of the attempt either: give it on with the values of the context.
 //
 // Once the attempt has returned, a later call of next runs nothing and returns an error that is context.Canceled.
 // So do not keep a context or a request for a later attempt: next refuses it each time, and the run goes on trying.
 //
-// Each attempt has a request of its own. What an interceptor or the handler leaves in its Msg and W, the next
-// transition finds in its own. If the interceptor returned while next was running, that is only the last response
-// that a handler returned. Key what you keep for a run by Run().StartVersion, and not by the request.
+// Each call of next gives what is further in a request of its own, a copy of the one it is given. As next returns,
+// what was changed in the copy's Msg and W is put into that one, and as the attempt returns, into the run's, where
+// the next transition finds it. Key what you keep for a run by Run().StartVersion, and not by the request.
+//
+// An interceptor may call next several times in one attempt, at once too, and with one request:
+//
+//   - Of the request, the handlers have their own Msg and W fields, and not what these point to. A handler that may
+//     run beside another sets req.Msg to a new value, and does not write through it.
+//   - Leave a request that you gave to next alone until every call with it has returned. That goes for the request
+//     inside a wrapper of your own too, for each interceptor that takes it out.
+//   - The request you called next with has the Msg and W of the last call made that did not fail, or if all did, of
+//     the last. If you return the response of another one, which is then recorded, the run goes on with the Msg and
+//     W of that one. What you put into the request after the calls stands over both.
+//   - The run goes on with nothing from a request of your own. What the calls left is in that one: put into the one
+//     you were given what the run needs.
+//   - A request wrapped in a type of your own is not copied: the calls that count are those that an interceptor
+//     further in makes with the request it takes out, and what they returned to that one.
+//   - A call that is still running as the attempt returns leaves nothing in the run's Msg and W fields. Signals are
+//     the attempt's: one that any of the handlers received is consumed with it.
+//
+// A request of your own may not be given to next by two runs at once.
 type TransitionInterceptorFunc func(TransitionFunc) TransitionFunc
 
 type interceptorOption[R, W any] []TransitionInterceptorFunc

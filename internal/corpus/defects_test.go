@@ -927,8 +927,9 @@ func (e *UnrecordableError) Error() string {`,
 		id: "R58", from: "#165", what: "two interceptors, one replacing the request and one the context, lose the run between them, and the handler its end",
 		edits: []edit{{
 			file: "interceptor.go",
-			old: `			req = own.issue(a)
-			defer own.takeBack(req)
+			old: `			req = own.issue(a, a.nextCall())
+			defer func() { own.takeBack(req, resp, err) }()
+			err = errNotReturned
 `,
 			new: `			req = own
 `,
@@ -950,19 +951,21 @@ func (e *UnrecordableError) Error() string {`,
 		id: "R59", from: "#165", what: "a next called when its run is over runs the handler for a later run that has the same request",
 		edits: []edit{{
 			file: "fsm.go",
-			old:  `	issued := &Request[R, W]{`,
-			new: `	r.lent = &lent[R, W]{to: r, msg: r.Msg, w: r.W.Msg}
-	if r.attempt = a; r != nil {
+			old: `	return &Request[R, W]{
+		Msg: r.Msg, W: r.W, base`,
+			new: `	if call == 0 {
+		r.lent = &lent[R, W]{to: a}
 		return r
 	}
-	issued := &Request[R, W]{`,
+	return &Request[R, W]{
+		Msg: r.Msg, W: r.W, base`,
 		}, {
 			file: "fsm.go",
-			old: `	copied := issued.(*Request[R, W])
+			old: `	a.over.Store(copied.lent.call == 0)
 `,
-			new: `	copied := issued.(*Request[R, W])
+			new: `	a.over.Store(copied.lent.call == 0)
 	if copied == r {
-		r.attempt = nil
+		r.lent = nil
 		return
 	}
 `,
@@ -972,6 +975,19 @@ func (e *UnrecordableError) Error() string {`,
 			{"TestReview165LateNextAfterReuse/object", "first run's late next entered handler as second"},
 			{"TestLateNextBeginsNothing/later_run=false/kept/Background/same_goroutine", "the late next ran the handler"},
 			{"TestLateNextBeginsNothing/later_run=true/kept/Background/another", "the late next ran the handler"},
+		},
+	},
+	{
+		id: "R60", from: "#165", what: "handlers that one attempt runs at once share a request, which each response is written to",
+		edits: []edit{{
+			file: "interceptor.go",
+			old:  `		if req != nil && req.itself() == req {`,
+			new:  `		if req != nil && req.issuedFor() == nil && req.itself() == req {`,
+		}},
+		caught: []witness{
+			{"TestConcurrentCallsOfNext/its_own/2", "a handler finds what another left"},
+			{"TestConcurrentCallsOfNext/wrapped,_its_own/8", "a handler finds what another left"},
+			{"TestWhichAnswerStays/another_response_is_returned/[1_0]", "the run has"},
 		},
 	},
 }
@@ -1070,4 +1086,5 @@ R56 #159
 R57 #159
 R58 #165
 R59 #165
+R60 #165
 `
