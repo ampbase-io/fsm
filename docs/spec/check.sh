@@ -51,17 +51,27 @@ queue_live='
 queue-progress-node 2 1 1 2 1 1 - false 0 false 0
 queue-progress-runs 1 2 1 2 0 1 - false 0 false 0'
 
-# repeats is the transition that is repeated, or - for none.
+# repeats is the transitions that are repeated, and iterations how often each of those is. halts is whether a body may
+# halt the run. refused is the transitions whose COMPLETE storage refuses for good, or late for a refusal of a COMPLETE
+# that is sent again.
 #
-# name        transitions repeats iterations leases unanswered halts
+# name        transitions repeats iterations leases unanswered halts refused
 resume_holds='
-resume-run    2           2       2          3      2          true
-resume-long   3           2       2          3      2          true
+resume-run      2         2       2          3      2          true  -
+resume-long     3         2       2          3      2          true  -
+resume-refused  2         2       2          3      1          true  1
+resume-late     2         2       2          3      2          true  late
 '
+
+# The columns of resume_holds. An operator may cancel the run, with the rules of #151 and #152.
+resume_cancels='
+resume-cancel      2      2       2          3      2          false -
+resume-cancel-late 2      2       2          3      1          false late'
 
 pull_request='ownership resource
   queue-node queue-pair queue-exclusive queue-limit queue-handlers queue-progress-node queue-progress-runs
-  resume-run resume-long'
+  resume-run resume-long resume-refused resume-late
+  resume-cancel resume-cancel-late'
 
 # Each has to be found by the steps that controls.md gives, and no others.
 #
@@ -123,7 +133,7 @@ cancel-takes-started     2 1 0 2 0 1 - true  0 false 0 StartedRunIsNotSettled
 generation-ignored       1 1 0 1 0 1 - false 0 true  0 OtherGenerationIsLeft
 '
 
-# rule                    the columns of resume_holds  property
+# rule                    the columns of resume_holds but the last, the property, and that column if it is not -
 resume_broken='
 complete-without-if-match 2 - 1 2 1 false RecordOnlyGrows
 unfenced-complete         1 - 1 2 0 false RecordOnlyGrows
@@ -138,12 +148,33 @@ outcome-ignored           2 - 1 2 0 true  HaltIsFinal
 outcome-ignored           2 - 1 2 0 true  OutcomeIsTheFinishers
 wins-by-status            1 - 1 2 0 false FinishedOnce
 unconfirmed-is-lost       1 - 1 2 1 false WinnerIsTold
+goes-on-unrecorded        1 - 1 1 1 false EveryCompleteIsRecorded
+goes-on-unrecorded        1 - 1 1 1 false FinalizersAwaitTheRecord
+goes-on-unrecorded        2 - 1 2 1 false OneRunAgain
+records-again             1 - 1 1 1 false RecordedOnce
+refusal-is-final          1 - 1 1 1 false RecordedOnce late
+asks-only-once            1 - 1 1 1 false RecordedOnce late
+stale-dispatch            2 - 1 2 0 false NoneRunAgain 2
+iterations-uncounted      2 1 2 2 0 false NoneRunAgain 2
+'
+
+# The same, of a cancel that is accepted and does not become the outcome. That is the contract.
+resume_cancels_open='
+cancel-unheard            1 - 1 1 0 false AcceptedIsKept
+cancel-while-finishing    1 - 1 2 0 false KeptWhenOnlyFinishing
+cancel-ignored            1 - 1 1 0 false HeardIsKept
+'
+
+# Rules about an accepted cancel, broken.
+resume_cancels_broken='
+takes-over-unasked        1 - 1 2 0 false KeptByTheNextOwner
+unread-is-none            1 - 1 2 0 false KeptByTheNextOwner
+cancel-after-the-end      1 - 1 1 0 false RecordDecides
 '
 
 # What the protocol does not keep, with no rule broken. The steps are held to controls.md as those above are, so
 # that a change which comes to keep one of them is seen.
 resume_open='
-unconfirmed-complete      1 - 1 1 1 false EveryCompleteIsRecorded
 orphan-event              1 - 1 2 0 false OneEventEach
 loser-wins                1 - 1 1 2 false NoLoserWins
 '
@@ -161,8 +192,10 @@ queue_properties='EpochsAreFinal EpochsAdvance'
 queue_liveness='NoneIsStarved'
 
 resume_invariants='TypeOK RecordedOnce RecordedEventExists NoneSkipped NoneRunAgain OncePerExecution RefusalStops
-  HaltIsFinal FinishedOnce WinnerIsTold FinishedAfterLast OutcomeIsTheFinishers'
+  HaltIsFinal FinishedOnce WinnerIsTold FinishedAfterLast OutcomeIsTheFinishers EveryCompleteIsRecorded
+  FinalizersAwaitTheRecord OneRunAgain RecordDecides'
 resume_properties='RecordOnlyGrows'
+cancel_invariants='KeptByTheNextOwner'
 
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
@@ -244,7 +277,8 @@ live_config() {
     must "" "${13}"; } >"$work/tlc.cfg"
 }
 
-# resume_config rule <the columns of resume_holds> invariants properties
+# resume_config rule <the columns of resume_holds but the last> invariants properties refused [cancels]. cancels is not
+# empty if an operator may cancel the run.
 resume_config() {
   model=resume
   { echo "SPECIFICATION Spec"
@@ -255,6 +289,11 @@ resume_config() {
     echo "  MaxLease = $5"
     echo "  MaxUnanswered = $6"
     echo "  Halts = ${7^^}"
+    local refused=${10}
+    [[ $refused == late ]] && echo "  RetryRefused = TRUE" || echo "  RetryRefused = FALSE"
+    [[ $refused != late ]] || refused=
+    echo "  TooLarge = {${refused#-}}"
+    [[ -n ${11:-} ]] && echo "  Cancels = TRUE" || echo "  Cancels = FALSE"
     echo "  Broken = {${1:+\"$1\"}}"
     echo "VIEW State"
     must "$8" "$9"; } >"$work/tlc.cfg"
@@ -373,9 +412,17 @@ while read -r name columns; do
   asked "$name" resume || continue
   found=yes
   # shellcheck disable=SC2086
-  resume_config "" $columns "$resume_invariants" "$resume_properties"
+  resume_config "" ${columns% *} "$resume_invariants" "$resume_properties" "${columns##* }"
   check_holds "$name" || status=1
 done <<<"$resume_holds"
+
+while read -r name columns; do
+  asked "$name" resume || continue
+  found=yes
+  # shellcheck disable=SC2086
+  resume_config "" ${columns% *} "$resume_invariants $cancel_invariants" "$resume_properties" "${columns##* }" cancels
+  check_holds "$name" || status=1
+done <<<"$resume_cancels"
 
 while read -r rule nodes versions restarts leases unanswered property; do
   [[ -n $rule ]] && { all_of fsm || [[ $wanted == "$rule" ]]; } || continue
@@ -400,12 +447,14 @@ while read -r rule columns; do
   check_broken "$rule" "$property" || status=1
 done <<<"$queue_broken"
 
-# check_resume rule <the columns of resume_holds and the property> [open], where open has no rule broken.
+# check_resume rule <the columns of resume_holds but the last> property [refused|open [cancels|open]], where open has no
+# rule broken. With a last one an operator may cancel the run.
 check_resume() {
-  local rule=$1 property=$8 invariant="" action="" break=$1
-  [[ ${9:-} != open ]] || break=""
+  local rule=$1 property=$8 invariant="" action="" break=$1 refused=${9:--}
+  [[ ${9:-} != open && ${10:-} != open ]] || break=""
+  [[ $refused != open ]] || refused=-
   if [[ " $resume_properties " == *" $property "* ]]; then action=$property; else invariant=$property; fi
-  resume_config "$break" "${@:2:6}" "$invariant" "$action"
+  resume_config "$break" "${@:2:6}" "$invariant" "$action" "$refused" "${10:-}"
   check_broken "$rule" "$property"
 }
 
@@ -415,6 +464,20 @@ while read -r rule columns; do
   # shellcheck disable=SC2086
   check_resume "$rule" $columns || status=1
 done <<<"$resume_broken"
+
+while read -r rule columns; do
+  [[ -n $rule ]] && { all_of resume || [[ $wanted == "$rule" ]]; } || continue
+  found=yes
+  # shellcheck disable=SC2086
+  check_resume "$rule" $columns - open || status=1
+done <<<"$resume_cancels_open"
+
+while read -r rule columns; do
+  [[ -n $rule ]] && { all_of resume || [[ $wanted == "$rule" ]]; } || continue
+  found=yes
+  # shellcheck disable=SC2086
+  check_resume "$rule" $columns - cancels || status=1
+done <<<"$resume_cancels_broken"
 
 while read -r rule columns; do
   [[ -n $rule ]] && { all_of resume || [[ $wanted == "$rule" ]]; } || continue
