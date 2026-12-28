@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"runtime/debug"
+	"sync/atomic"
 	"time"
 
 	fsmv1 "github.com/ampbase-io/fsm/gen/fsm/v1"
@@ -366,52 +367,141 @@ func haltOnCancel(ctx context.Context, err error) error {
 	return halt(cerr)
 }
 
-// callers is the chain's place for the caller's interceptors. What each gives next is held to the step's context,
-// which this notes on the way in.
+// attempt is one try at a transition, as the caller's interceptors see it. Each call of next is for one: the
+// request says which, or the context if the request is an interceptor's own. An interceptor may replace either, so
+// next is given both with the attempt on them again (heldToAttempt), and no two interceptors lose it between them.
+type attempt struct {
+	// ctx is the context of the step, which what an interceptor gives next is held to (holdTo).
+	ctx context.Context
+
+	// at is the transition's own, so next of one is not called for another.
+	at *callerChain
+
+	// over is set once the attempt has returned. Later calls of next begin nothing.
+	over atomic.Bool
+}
+
+// callerChain is what the calls of next of one transition have in common.
+type callerChain struct{ _ byte }
+
+func newAttempt(ctx context.Context, at *callerChain) *attempt {
+	a := &attempt{at: at}
+	a.ctx = context.WithValue(ctx, stepKey{}, &stepMark{of: a, done: ctx.Done()})
+	return a
+}
+
+// callers is the chain's place for the caller's interceptors: they run in an attempt of their own, with a request
+// of its own.
 func callers(interceptors []TransitionInterceptorFunc) []TransitionInterceptorFunc {
 	if len(interceptors) == 0 {
 		return nil
 	}
+	at := &callerChain{}
 	chain := []TransitionInterceptorFunc{func(next TransitionFunc) TransitionFunc {
 		return func(ctx context.Context, req AnyRequest) (AnyResponse, error) {
 			if err := endOf(ctx); err != nil {
 				return nil, err
 			}
-			ctx = withStep(ctx)
-			req.withStep(ctx)
-			return next(ctx, req)
+			a := newAttempt(ctx, at)
+			issued := req.issue(a)
+			defer req.takeBack(issued)
+			defer a.over.Store(true)
+			resp, err := next(a.ctx, issued)
+			return resp, a.misused(err)
 		}
 	}}
 	for _, interceptor := range interceptors {
-		chain = append(chain, func(next TransitionFunc) TransitionFunc { return interceptor(heldToStep(next)) })
+		chain = append(chain, func(next TransitionFunc) TransitionFunc { return interceptor(at.heldToAttempt(next)) })
 	}
 	return chain
 }
 
-// heldToStep runs next under the context an interceptor gave it, held to the step's (holdTo), unless either has
-// ended.
-func heldToStep(next TransitionFunc) TransitionFunc {
+// heldToAttempt runs next for the attempt that it is called for: under the context an interceptor gave it, held to
+// the step's (holdTo), and with a request that is the attempt's. It runs nothing if either context has ended or the
+// attempt has returned.
+func (at *callerChain) heldToAttempt(next TransitionFunc) TransitionFunc {
 	return func(given context.Context, req AnyRequest) (AnyResponse, error) {
-		ctx, release := holdTo(stepOf(given, req), given)
+		a, err := at.attemptOf(given, req)
+		if err != nil {
+			return nil, err
+		}
+		ctx, release := holdTo(a.ctx, given)
 		defer release()
 		// Asked last: the run may have ended while the given context was, whose code may take its time.
 		if err := endOf(ctx); err != nil {
 			return nil, err
 		}
+		if a.over.Load() {
+			return nil, errAttemptOver
+		}
+		if req == nil {
+			return next(ctx, req)
+		}
+		if req.issuedFor() == nil && req.itself() == req {
+			own := req
+			req = own.issue(a)
+			defer own.takeBack(req)
+		}
+		if req.issuedFor() != nil {
+			defer req.use()()
+		}
 		return next(ctx, req)
 	}
 }
 
-// stepOf is the context of the step that an interceptor calls next in. It is noted on the request, and is found
-// in the context if the interceptor made a request of its own. If it made both, there is none but given.
-func stepOf(given context.Context, req AnyRequest) context.Context {
-	if step := req.step(); step != nil {
-		return step
+var (
+	errNoAttempt = errors.New("an interceptor called next with a request of its own and a context that has none of the values of its own context: the library cannot tell which run that is for")
+
+	errOtherTransition = errors.New("an interceptor called next with the request or the context of another transition")
+
+	// errAttemptOver is a cancellation to whoever calls late. An attempt may return it because the interceptor kept
+	// a request or a context, or because a goroutine of an earlier attempt left it the error: it fails like any other.
+	errAttemptOver = fmt.Errorf("next was called for an attempt that has returned: %w", context.Canceled)
+)
+
+// misused is err as the outcome of the attempt, if that is what next said to a call that is for no attempt of the
+// transition. Tried again the interceptor would do the same, so it halts the run, unless that has ended: then the
+// end is the outcome, as for any other step.
+func (a *attempt) misused(err error) error {
+	if !errors.Is(err, errNoAttempt) && !errors.Is(err, errOtherTransition) {
+		return err
 	}
-	if mark := markOf(given); mark != nil {
-		return *mark.step
+	if ended := endOf(a.ctx); ended != nil {
+		return ended
 	}
-	return given
+	return NewUnrecoverableSystemError(err)
+}
+
+// isOver is errAttemptOver once the attempt that the request was issued for has returned.
+func isOver(req AnyRequest) error {
+	if req == nil {
+		return nil
+	}
+	if a := req.issuedFor(); a != nil && a.over.Load() {
+		return errAttemptOver
+	}
+	return nil
+}
+
+// attemptOf is the attempt that next is called for: the one the request was issued for, or that of the context if
+// the request is an interceptor's own. A call that names none, or one of another transition, runs nothing (misused).
+func (at *callerChain) attemptOf(given context.Context, req AnyRequest) (*attempt, error) {
+	var a *attempt
+	if req != nil {
+		a = req.issuedFor()
+	}
+	if mark := markOf(given); a == nil && mark != nil {
+		a = mark.of
+	}
+	switch {
+	case a == nil:
+		return nil, errNoAttempt
+	case a.over.Load():
+		return nil, errAttemptOver
+	case a.at != at:
+		return nil, errOtherTransition
+	}
+	return a, nil
 }
 
 // newTransitionSpan starts the span of an attempt at the transition. The tracer may have returned a context of

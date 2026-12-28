@@ -10,7 +10,6 @@ import (
 	"log/slog"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	fsmv1 "github.com/ampbase-io/fsm/gen/fsm/v1"
@@ -48,8 +47,13 @@ type Request[R, W any] struct {
 	// drained is what the report of a run late to return knows of this one; nil if no run loop drives it.
 	drained *drain
 
-	// attempt is the context step answers.
-	attempt atomic.Pointer[context.Context]
+	// attempt is what this copy was made for (issue), and nil on the one a run is started with and on those that
+	// interceptors make. It never changes.
+	attempt *attempt
+
+	// lent is what the library notes about this copy, and nil with attempt. Copied with the struct it is still that
+	// of the one that was issued.
+	lent *lent[R, W]
 }
 
 func (r *Request[_, _]) Any() any {
@@ -149,16 +153,98 @@ func (r *Request[_, _]) runContext() context.Context {
 
 func (r *Request[_, _]) withRunContext(runCtx context.Context) { r.stops = runCtx }
 
-// step is the context that the current attempt gave the caller's interceptors. One of them may call next when
-// that attempt is over, and finds the latest: each ends with the run.
-func (r *Request[_, _]) step() context.Context {
-	if ctx := r.attempt.Load(); ctx != nil {
-		return *ctx
+// issuedFor is the attempt that the request was issued for, or nil.
+func (r *Request[_, _]) issuedFor() *attempt {
+	if r == nil {
+		return nil
 	}
-	return nil
+	return r.attempt
 }
 
-func (r *Request[_, _]) withStep(ctx context.Context) { r.attempt.Store(&ctx) }
+// lent is the state of a request issued for an attempt, guarded by handover.
+type lent[R, W any] struct {
+	to *Request[R, W]
+
+	// msg and w are Msg and W as the copy was made.
+	msg *R
+	w   *W
+
+	// using is how many calls of next have it now, and answer the last response that a handler gave in one.
+	using  int
+	answer *Response[W]
+}
+
+// handover guards Msg and W of a request as they are copied and taken back, and lent. An interceptor may call
+// next with one request several times at once.
+var handover sync.Mutex
+
+// issue returns a copy of r that is a's for good. What is left in the copy goes back into r by takeBack.
+func (r *Request[R, W]) issue(a *attempt) AnyRequest {
+	handover.Lock()
+	defer handover.Unlock()
+	issued := &Request[R, W]{
+		Msg: r.Msg, W: r.W, base: r.base, logger: r.logger, run: r.run,
+		response: r.response, signals: r.signals, stops: r.stops, drained: r.drained,
+		attempt: a,
+	}
+	issued.lent = &lent[R, W]{to: issued, msg: r.Msg, w: r.W.Msg}
+	return issued
+}
+
+// takeBack puts into r what a handler or an interceptor changed in issued, a copy that r issued. If a call of next
+// still has it, an interceptor gave up on that one's handler, which may be writing to it: then it is not read, and
+// r gets the last answer that a handler gave.
+func (r *Request[R, W]) takeBack(issued AnyRequest) {
+	handover.Lock()
+	defer handover.Unlock()
+	copied := issued.(*Request[R, W])
+	if copied.lent.using != 0 {
+		if copied.lent.answer != nil {
+			r.W = *copied.lent.answer
+		}
+		return
+	}
+	if copied.Msg != copied.lent.msg {
+		r.Msg = copied.Msg
+	}
+	if copied.W.Msg != copied.lent.w {
+		r.W = copied.W
+	}
+}
+
+// use says that a call of next has the request, until done is called. One that has a copy of the struct does not
+// have this one.
+func (r *Request[_, _]) use() (done func()) {
+	if r.lent.to != r {
+		return func() {}
+	}
+	add := func(n int) {
+		handover.Lock()
+		defer handover.Unlock()
+		r.lent.using += n
+	}
+	add(1)
+	return func() { add(-1) }
+}
+
+// respond puts a handler's response into r.
+func (r *Request[R, W]) respond(res Response[W]) {
+	r.W = res
+	if r.lent == nil || r.lent.to != r {
+		return
+	}
+	handover.Lock()
+	defer handover.Unlock()
+	r.lent.answer = &res
+}
+
+// itself is r also when an interceptor's own type embeds it, which issue would lose.
+func (r *Request[_, _]) itself() AnyRequest {
+	if r == nil {
+		return nil
+	}
+	return r
+}
 
 func (r *Request[_, _]) draining() *drain { return r.drained }
 
@@ -195,9 +281,15 @@ type AnyRequest interface {
 
 	withRunContext(context.Context)
 
-	step() context.Context
+	issuedFor() *attempt
 
-	withStep(context.Context)
+	issue(*attempt) AnyRequest
+
+	takeBack(issued AnyRequest)
+
+	use() (done func())
+
+	itself() AnyRequest
 
 	draining() *drain
 
@@ -463,13 +555,17 @@ func newTransition[R, W any](name string, transitionFn func(context.Context, *Re
 		if err := endOf(ctx); err != nil {
 			return nil, err
 		}
+		// After ctx, which may be of a caller's type that takes its time to answer.
+		if err := isOver(request); err != nil {
+			return nil, err
+		}
 		typed, ok := request.(*Request[R, W])
 		if !ok {
 			return nil, fmt.Errorf("unexpected handler request type %T", request)
 		}
 		res, err := transitionFn(ctx, typed)
 		if res != nil {
-			typed.W = *res
+			typed.respond(*res)
 		}
 		return res, err
 	})

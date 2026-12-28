@@ -74,8 +74,13 @@ End("done", fsm.InterceptAll[Req, Resp](audit)).
 - **They cannot take the run's end away.** An interceptor may give `next` a context with more values,
   a deadline or a cancellation. Whatever it gives, `context.WithoutCancel` included, the handler still
   hears of a cancel, a shutdown and a lost lease, and nothing begins after one. A context whose end it
-  changed also ends when `next` returns. Keep the request or the context's values: with a request of its
-  own making and a context made from neither, `next` is not held to the run.
+  changed also ends when `next` returns.
+- **`next` is for the attempt it is called in.** Give it the request you were given, or a context with
+  the values of the one you were given: a call with neither halts the run, since nobody could tell which
+  run it is for. Once the attempt has returned, `next` runs nothing. Do not keep a request or a context
+  for a later attempt: `next` refuses it, and the attempt fails.
+- **Each attempt has a request of its own.** `Msg` and `W` go on to the next transition. Key anything
+  you keep for a run by `req.Run().StartVersion`, not by the request.
 - **The finisher runs none of them,** and neither does a `RepeatDone`.
 
 ## Repeating a transition

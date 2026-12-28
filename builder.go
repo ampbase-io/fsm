@@ -195,9 +195,19 @@ func WithInitializers[R, W any](i ...Initializer[R, W]) StartOption[R, W] {
 //
 // A context that ends otherwise than the interceptor's own does also ends when next returns.
 //
-// This holds for the request the interceptor was given, or for one of its own with a context that has the values of
-// the one it was given. With neither, the library cannot tell which run next is called for, and next runs under
-// the given context alone.
+// next is called for the attempt that the interceptor was called for. It goes by the request, which is that
+// attempt's alone, or by the values of the context if the interceptor makes a request of its own. Replace one of
+// the two, or both in different interceptors. For a call that replaces the request and also gives a context
+// without the values of the interceptor's own, next runs nothing, since nobody can tell which run it is for, and
+// returns an error that halts the run. A request that an interceptor makes and wraps in a type of its own says
+// nothing of the attempt either: give it on with the values of the context.
+//
+// Once the attempt has returned, a later call of next runs nothing and returns an error that is context.Canceled.
+// So do not keep a context or a request for a later attempt: next refuses it each time, and the run goes on trying.
+//
+// Each attempt has a request of its own. What an interceptor or the handler leaves in its Msg and W, the next
+// transition finds in its own. If the interceptor returned while next was running, that is only the last response
+// that a handler returned. Key what you keep for a run by Run().StartVersion, and not by the request.
 type TransitionInterceptorFunc func(TransitionFunc) TransitionFunc
 
 type interceptorOption[R, W any] []TransitionInterceptorFunc

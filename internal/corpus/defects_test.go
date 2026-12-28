@@ -884,11 +884,10 @@ func (e *UnrecordableError) Error() string {`,
 		id: "R56", from: "#159", what: "an interceptor gives next a context that does not end with the run, and the handler hears of no cancel, stop or lost lease",
 		edits: []edit{{
 			file: "interceptor.go",
-			old: `		ctx, release := holdTo(stepOf(given, req), given)
+			old: `		ctx, release := holdTo(a.ctx, given)
 		defer release()
 `,
-			new: `		_ = stepOf
-		ctx := given
+			new: `		ctx := given
 `,
 		}},
 		caught: []witness{
@@ -922,6 +921,57 @@ func (e *UnrecordableError) Error() string {`,
 			{"TestTracerSeversNoPredicateOrFinalizer/object/done", "its context ended with <nil>"},
 			{"TestCanceledRunBeginsNoHandler/one_processor/bolt", "Wait: expected *CancelError, got <nil>"},
 			{"TestCanceledRunBeginsNoHandler/one_processor/object", "Wait: expected *CancelError, got <nil>"},
+		},
+	},
+	{
+		id: "R58", from: "#165", what: "two interceptors, one replacing the request and one the context, lose the run between them, and the handler its end",
+		edits: []edit{{
+			file: "interceptor.go",
+			old: `			req = own.issue(a)
+			defer own.takeBack(req)
+`,
+			new: `			req = own
+`,
+		}, {
+			file: "interceptor.go",
+			old: `		return nil, errNoAttempt
+`,
+			new: `		return newAttempt(given, at), nil
+`,
+		}},
+		caught: []witness{
+			{"TestReview165SplitReplacement", "handler began after cancellation"},
+			{"TestReview165SplitCancel/bolt", "handler began after Cancel returned"},
+			{"TestReview165SplitCancel/object", "handler began after Cancel returned"},
+			{"TestReview165SplitTakeover", "the peer executes the run while the first handler has yet to be told"},
+		},
+	},
+	{
+		id: "R59", from: "#165", what: "a next called when its run is over runs the handler for a later run that has the same request",
+		edits: []edit{{
+			file: "fsm.go",
+			old:  `	issued := &Request[R, W]{`,
+			new: `	r.lent = &lent[R, W]{to: r, msg: r.Msg, w: r.W.Msg}
+	if r.attempt = a; r != nil {
+		return r
+	}
+	issued := &Request[R, W]{`,
+		}, {
+			file: "fsm.go",
+			old: `	copied := issued.(*Request[R, W])
+`,
+			new: `	copied := issued.(*Request[R, W])
+	if copied == r {
+		r.attempt = nil
+		return
+	}
+`,
+		}},
+		caught: []witness{
+			{"TestReview165LateNextAfterReuse/bolt", "first run's late next entered handler as second"},
+			{"TestReview165LateNextAfterReuse/object", "first run's late next entered handler as second"},
+			{"TestLateNextBeginsNothing/later_run=false/kept/Background/same_goroutine", "the late next ran the handler"},
+			{"TestLateNextBeginsNothing/later_run=true/kept/Background/another", "the late next ran the handler"},
 		},
 	},
 }
@@ -1018,4 +1068,6 @@ R54 #152
 R55 #167
 R56 #159
 R57 #159
+R58 #165
+R59 #165
 `

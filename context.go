@@ -213,24 +213,16 @@ func withRunsOwn(ctx, own context.Context) context.Context {
 // stepKey is the key under which a stepMark is found.
 type stepKey struct{}
 
-// stepMark marks the context of a step, and what is held to it (holdTo). All that is made of either with its values
-// carries the mark of the nearest.
+// stepMark marks the context of an attempt, and what is held to it (holdTo). All that is made of either with its
+// values carries the mark of the nearest.
 type stepMark struct {
-	step *context.Context
+	of *attempt
 
 	// done is Done of the context that the mark is on: what has another ends otherwise.
 	done <-chan struct{}
 
-	// settle is that of a heldContext, and nil on the step's own.
+	// settle is that of a heldContext, and nil on the attempt's own.
 	settle func()
-}
-
-// withStep is ctx as the context of a step: what a caller's code makes of it is held to it (holdTo).
-func withStep(ctx context.Context) context.Context {
-	mark := &stepMark{step: new(context.Context), done: ctx.Done()}
-	ctx = context.WithValue(ctx, stepKey{}, mark)
-	*mark.step = ctx
-	return ctx
 }
 
 // markOf is the mark that ctx carries, or nil.
@@ -280,12 +272,17 @@ func (c heldContext) Value(key any) any {
 // for Err, or by endOf. Which of the two it is cannot be seen before the step ends.
 func holdTo(step, given context.Context) (ctx context.Context, release func()) {
 	of, outer := markOf(step), markOf(given)
-	known := of != nil && outer != nil && outer.step == of.step // given has the step's values
+	known := of != nil && outer != nil && outer.of == of.of // given has the step's values
 	switch {
 	case known && given.Done() == outer.done, of == nil && given.Done() == step.Done():
 		return given, func() {}
 	}
-	ends, cancel := context.WithCancelCause(given)
+	parent := given
+	if !known && given.Done() == step.Done() {
+		// It ends as the step does and hides that it is the step's, so nor would it say what the step ended with.
+		parent = joined{step, given}
+	}
+	ends, cancel := context.WithCancelCause(parent)
 	because := &atomic.Pointer[error]{}
 	askGiven := func() error { return endOf(given) }
 	nested := known && outer.settle != nil
@@ -321,7 +318,7 @@ func holdTo(step, given context.Context) (ctx context.Context, release func()) {
 	unfollow := context.AfterFunc(step, settle)
 	var mark *stepMark
 	if of != nil {
-		mark = &stepMark{step: of.step, done: ends.Done(), settle: settle}
+		mark = &stepMark{of: of.of, done: ends.Done(), settle: settle}
 	}
 	ctx = heldContext{ends, settle, mark, because}
 	if !known {

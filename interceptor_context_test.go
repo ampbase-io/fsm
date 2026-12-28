@@ -268,7 +268,7 @@ func TestNextWaitsUntilTheEndIsTold(t *testing.T) {
 	before := runtime.GOMAXPROCS(max(2, runtime.GOMAXPROCS(0)))
 	t.Cleanup(func() { runtime.GOMAXPROCS(before) })
 	began := 0
-	const times = 1500
+	const times = 150
 	for range times {
 		var outer context.Context
 		var stops []context.CancelFunc
@@ -279,7 +279,7 @@ func TestNextWaitsUntilTheEndIsTold(t *testing.T) {
 		})
 		derives := hands(func(ctx context.Context) context.Context {
 			var first context.Context
-			for i := range 100 {
+			for i := range 3000 { // telling so many takes a while
 				child, stop := context.WithCancel(ctx)
 				stops = append(stops, stop)
 				if i == 0 {
@@ -573,8 +573,11 @@ func TestNextLeavesNothingBehind(t *testing.T) {
 			if n := registered.Load(); n != 0 {
 				t.Errorf("%d calls are registered with the context they were handed", n)
 			}
-			if (*last.Load()).Err() == nil {
+			// None at all if every late call came when its attempt was over.
+			if ctx := last.Load(); ctx != nil && (*ctx).Err() == nil {
 				t.Error("the last call's context goes on after its return")
+			} else if ctx == nil && !late {
+				t.Error("the handler never ran")
 			}
 			// While the run goes on: what followed it for a call has ended with that.
 			eventually(t, 5*time.Second, func() bool { return runtime.NumGoroutine() <= before+2 }, "goroutines were left behind")
@@ -1020,7 +1023,7 @@ func testRunStartedInAHandler(t *testing.T, b *backend) {
 // contexts of its own run live until that ends.
 func TestInitializerReturnsAnotherStep(t *testing.T) {
 	m, _ := newBoltBackend(t).newManager(nil)
-	other := withStep(context.Background())
+	other := newAttempt(context.Background(), &callerChain{}).ctx
 	var first context.Context
 	start, _, err := m.Register[orderReq, orderResp]("borrows").
 		Start("first", func(ctx context.Context, _ *Request[orderReq, orderResp]) (*Response[orderResp], error) {

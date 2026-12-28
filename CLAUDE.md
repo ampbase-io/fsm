@@ -341,7 +341,10 @@ backend's distributed-execution design is the active work.
   that comes of it, and a finalizer's, is a child of the run's with the values of another (`joined`): nothing a step
   decides by may follow the run through a goroutine, or a step begins after `Cancel` has returned. A context that any
   other code of a caller's makes under a run goes through `holdTo` (each `next` of an interceptor's, the tracer's for a
-  transition's span): a child of what was given, which follows the run, and is asked with `endOf` before anything begins. A run's outcome is persisted as the `error` /
+  transition's span): a child of what was given, which follows the run, and is asked with `endOf` before anything begins.
+  **Which attempt a `next` is for is on its request and on its context, and never changes there**: a caller may replace
+  either, so `heldToAttempt` gives both on with the attempt on them again. A request is copied for each attempt (`issue`),
+  since the run's own is reused, and a call that names no attempt is refused, never guessed. A run's outcome is persisted as the `error` /
   `halt_kind` / `error_state` triple on the CANCEL and FINISH events and the manifest, through
   one writer and one reader: `RunErr.stamp` puts it on an event (`recordOutcome` projects the
   event onto the manifest), `recordedRunErr` rebuilds the typed halt from either (fsm.go), with
