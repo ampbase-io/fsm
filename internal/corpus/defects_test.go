@@ -856,15 +856,21 @@ func (e *UnrecordableError) Error() string {`,
 		id: "R54", from: "#152", what: "a resume that cannot decode a run drops its row though a dispatch waits with it, and a canceled run executes or a waiting one cannot be canceled",
 		edits: []edit{{
 			file: "store.go",
-			old:  `	if rs, err := runRow(txn, run.StartVersion); err != nil || rs.known {`,
-			new:  `	if rs, err := runRow(txn, run.StartVersion); err != nil || rs.known && false {`,
+			old: `|| rs.State == fsmv1.RunState_RUN_STATE_COMPLETE {
+		return err
+	}
+	rs.holders--`,
+			new: `{
+		return err
+	}
+	rs.holders = 0`,
 		}},
 		caught: []witness{
 			{"TestSettledRunStaysSettled/a_resume_that_cannot_decode_it,_before_the_FINISH", "the canceled run executed"},
 			{"TestSettledRunStaysSettled/a_resume_that_cannot_decode_it,_after_a_refused_FINISH", "the canceled run executed"},
 			{"TestFailedResumeLeavesTheWaitingRun", "Cancel = FSM not found"},
 			{"TestFailedResumeForgetsItsOwnRow", "the settled run was forgotten"},
-			{"TestFailedResumeLeavesAnotherOnesRun", "executing true: the run of the other Resume was forgotten"},
+			{"TestFailedResumeLeavesAnotherOnesRun", "the other Resume executes: its run was forgotten"},
 		},
 	},
 }

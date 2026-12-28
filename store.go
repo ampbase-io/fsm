@@ -684,7 +684,7 @@ func (s *boltStore) Active(ctx context.Context, key fsmKey) ([]*activeResource, 
 			return nil, err
 		}
 		if row.StartVersion == ae.version {
-			row.known = true
+			row.holders++
 			if err := txn.Insert(fsmTable, row); err != nil {
 				return nil, err
 			}
@@ -712,7 +712,8 @@ func (s *boltStore) Active(ctx context.Context, key fsmKey) ([]*activeResource, 
 				Parent:       parent,
 				fsmErr:       ae.fsmError,
 			},
-			State: resumedState(ae),
+			State:   resumedState(ae),
+			holders: 1,
 		}
 		if err := txn.Insert(fsmTable, rs); err != nil {
 			return nil, err
@@ -950,7 +951,7 @@ func (s *boltStore) SetRunning(ctx context.Context, run Run) error {
 		return errDispatchStale
 	}
 
-	if err := txn.Insert(fsmTable, runSnapshot{Run: run, State: fsmv1.RunState_RUN_STATE_RUNNING, known: true}); err != nil {
+	if err := txn.Insert(fsmTable, runSnapshot{Run: run, State: fsmv1.RunState_RUN_STATE_RUNNING, holders: max(rs.holders, 1)}); err != nil {
 		return err
 	}
 	txn.Commit()
@@ -1092,7 +1093,6 @@ func (s *boltStore) takePending(version ulid.ULID, outcome RunErr) (Run, error) 
 	rs.State = fsmv1.RunState_RUN_STATE_COMPLETE
 	rs.Error = outcome
 	rs.Run.fsmErr = outcome
-	rs.known = true
 	if err := txn.Insert(fsmTable, rs); err != nil {
 		return Run{}, err
 	}
@@ -1100,16 +1100,23 @@ func (s *boltStore) takePending(version ulid.ULID, outcome RunErr) (Run, error) 
 	return rs.Run, nil
 }
 
-// ForgetRun drops the row that a Resume gave a run which it then could not dispatch. One that more goes by
-// stands (runSnapshot.known): by it Wait and Cancel know a run that is executing here or that a dispatch still
-// waits with, and SetRunning one that was settled.
+// ForgetRun gives up the hold of a Resume that could not dispatch the run, and drops the row if no other dispatch
+// goes by it: by it Wait and Cancel know a run that is executing here or that a dispatch still waits with. The
+// row of a settled run stands whoever held it, since it is what has SetRunning refuse the run.
 func (s *boltStore) ForgetRun(run Run) error {
 	txn := s.memDB.Txn(true)
 	defer txn.Abort()
-	if rs, err := runRow(txn, run.StartVersion); err != nil || rs.known {
+	rs, err := runRow(txn, run.StartVersion)
+	if err != nil || rs.StartVersion != run.StartVersion || rs.State == fsmv1.RunState_RUN_STATE_COMPLETE {
 		return err
 	}
-	if err := txn.Delete(fsmTable, runSnapshot{Run: run}); err != nil {
+	rs.holders--
+	if rs.holders > 0 {
+		err = txn.Insert(fsmTable, rs)
+	} else {
+		err = txn.Delete(fsmTable, rs)
+	}
+	if err != nil {
 		return err
 	}
 	txn.Commit()
@@ -1320,7 +1327,7 @@ func (s *boltStore) record(ctx context.Context, run Run, event *fsmv1.StateEvent
 				}
 			}
 
-			rs.State = fsmv1.RunState_RUN_STATE_PENDING
+			rs.State, rs.holders = fsmv1.RunState_RUN_STATE_PENDING, 1
 			if err := txn.Insert(fsmTable, rs); err != nil {
 				return fmt.Errorf("failed to update state: %w", err)
 			}

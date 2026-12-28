@@ -501,9 +501,9 @@ type runSnapshot struct {
 
 	Error RunErr
 
-	// known is set on BoltDB once more goes by this row than the Resume that seeded it: another Resume, which
-	// marks any row it finds, the run's execution or its settle. A Resume that fails leaves it (ForgetRun).
-	known bool
+	// holders is how many dispatches go by this row on BoltDB: the run's own start and each Resume that was handed
+	// the run. Only a Resume that fails gives its hold up, and the last one takes the row with it (ForgetRun).
+	holders int
 }
 
 // nodeIdentified is a backend with a node identity; one without is single-process and has no

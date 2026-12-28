@@ -160,10 +160,11 @@ func TestFailedResumeForgetsItsOwnRow(t *testing.T) {
 	}
 }
 
-// TestFailedResumeLeavesAnotherOnesRun verifies a Resume that fails to decode a run leaves the row it gave the
-// run once another Resume has been handed the run by it, whether that one's dispatch waits or executes.
+// TestFailedResumeLeavesAnotherOnesRun verifies a Resume that fails to decode a run leaves its row while another
+// Resume has been handed the run by it, whether that one's dispatch waits or executes, and that the last of them
+// to fail takes the row with it.
 func TestFailedResumeLeavesAnotherOnesRun(t *testing.T) {
-	for _, executing := range []bool{false, true} {
+	for goes, stands := range map[string]bool{"waits": true, "executes": true, "fails": false, "fails, and one after them": false} {
 		b := newBoltBackend(t)
 		before, stop := b.newManager(map[string]int{"never": 0})
 		start, _ := startedFSM(t, before, "waiting", nil, nil, nil)
@@ -184,7 +185,7 @@ func TestFailedResumeLeavesAnotherOnesRun(t *testing.T) {
 			return Run{ID: "order-1", Action: "waiting", TypeName: "orderReq", Queue: "never", StartVersion: version}
 		}
 		fails, goesOn := scan(), scan()
-		if executing {
+		if goes == "executes" {
 			if err := s.SetRunning(context.Background(), goesOn); err != nil {
 				t.Fatal(err)
 			}
@@ -193,7 +194,20 @@ func TestFailedResumeLeavesAnotherOnesRun(t *testing.T) {
 			t.Fatal(err)
 		}
 		if !s.hasRow(t, version) {
-			t.Errorf("executing %v: the run of the other Resume was forgotten", executing)
+			t.Errorf("the other Resume %s: its run was forgotten", goes)
+		}
+		if !stands {
+			if err := s.ForgetRun(goesOn); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if goes == "fails, and one after them" {
+			if err := s.ForgetRun(scan()); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if got := s.hasRow(t, version); got != stands {
+			t.Errorf("the other Resume %s: the run has a row: %v", goes, got)
 		}
 	}
 }
