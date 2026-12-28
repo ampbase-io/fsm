@@ -354,6 +354,12 @@ func TestResumeOfARecord(t *testing.T) {
 			ran:  []string{"end done"},
 			halt: &CancelError{Reason: "operator"},
 		},
+		"it halted in a step": {
+			transitions: []string{"first", "second", "renamed"},
+			recorded:    []*fsmv1.StateEvent{{Type: canceled, State: "first", ErrorState: "first", Error: "operator", HaltKind: fsmv1.HaltKind_HALT_KIND_CANCELED}},
+			ran:         []string{"end done"},
+			halt:        &CancelError{Reason: "operator"},
+		},
 		"nothing but an end": {transitions: []string{"done"}, ran: []string{"end done"}},
 		"no transitions":     {ran: []string{"end done"}},
 		"a step twice": {
