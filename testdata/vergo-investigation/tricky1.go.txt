@@ -1,0 +1,361 @@
+package tricky
+
+import (
+	"errors"
+	"slices"
+	"strings"
+)
+
+type box struct {
+	xs  []int
+	arr [4]int
+	n   int
+}
+
+type node struct {
+	v    int
+	kids []int
+}
+
+func SubsliceAppend(a, b, c int) (int, int, int) {
+	xs := []int{a, b, c}
+	ys := append(xs[:1], 9)
+	return xs[1], ys[1], xs[2]
+}
+
+func ThreeIndex(a, b, c int) (int, int) {
+	xs := []int{a, b, c}
+	ys := append(xs[:1:1], 9)
+	return xs[1], ys[1]
+}
+
+func SpareCap(n int, m int) (int, int) {
+	xs := make([]int, 1, 4)
+	ys := append(xs, n)
+	zs := append(xs, m)
+	return ys[1], zs[1]
+}
+
+func StructCopySharesSlice(n int) (int, int) {
+	a := box{xs: []int{1, 2}}
+	b := a
+	b.xs[0] = n
+	b.arr[0] = n
+	return a.xs[0], a.arr[0]
+}
+
+func ArrayCopy(n int) (int, int) {
+	a := [3]int{1, 2, 3}
+	b := a
+	b[0] = n
+	return a[0], b[0]
+}
+
+func RangeArrayCopy(n int) int {
+	a := [3]int{1, 2, 3}
+	s := 0
+	for i, v := range a {
+		a[2] = n
+		s += v * (i + 1)
+	}
+	return s
+}
+
+func RangeSliceLive(n int) int {
+	a := []int{1, 2, 3}
+	s := 0
+	for i, v := range a {
+		a[2] = n
+		s += v * (i + 1)
+	}
+	return s
+}
+
+func CopyOverlap(a, b, c, d int) (int, int, int, int) {
+	xs := []int{a, b, c, d}
+	copy(xs[1:], xs)
+	return xs[0], xs[1], xs[2], xs[3]
+}
+
+func CopyDown(a, b, c, d int) (int, int, int) {
+	xs := []int{a, b, c, d}
+	n := copy(xs, xs[2:])
+	return n, xs[0], xs[2]
+}
+
+func DeferNamed(n int) (r int) {
+	defer func() { r += n }()
+	r = 3
+	return r * 2
+}
+
+func DeferArg(n int) (r int) {
+	x := n
+	defer func(y int) { r += y }(x)
+	x = 100
+	return x
+}
+
+func RecoverIndex(xs []int, i int) (r int, bad bool) {
+	defer func() {
+		if recover() != nil {
+			bad = true
+		}
+	}()
+	r = 7
+	r = xs[i]
+	return r, false
+}
+
+func ClosureLoopVar(a, b, c int) int {
+	var fs []func() int
+	for i, v := range []int{a, b, c} {
+		fs = append(fs, func() int { return v*10 + i })
+	}
+	return fs[0]() - fs[2]()
+}
+
+func ClosureShared(n int) int {
+	x := n
+	inc := func() int { x++; return x }
+	return inc()*10 + inc() + x
+}
+
+func MapNilRead(k string) (int, bool, int) {
+	var m map[string]int
+	v, ok := m[k]
+	return v, ok, len(m)
+}
+
+func MapAliased(k string, n int) int {
+	m := map[string]int{"a": 1}
+	w := m
+	w[k] = n
+	delete(m, "a")
+	return len(w) + m[k]
+}
+
+func MapSliceShared(k string, n int) int {
+	m := map[string][]int{"a": {1, 2}}
+	s := m["a"]
+	s[0] = n
+	if len(m[k]) > 0 {
+		return m[k][0]
+	}
+	return -1
+}
+
+func DeleteInPlace(xs []int, bad int) (int, int) {
+	c := slices.Clone(xs)
+	d := slices.DeleteFunc(c, func(x int) bool { return x == bad })
+	s := 0
+	for _, x := range c {
+		s += x
+	}
+	return len(d), s
+}
+
+func FilterInPlace(a, b, c, bad int) (int, int, int) {
+	xs := []int{a, b, c}
+	out := xs[:0]
+	for _, x := range xs {
+		if x != bad {
+			out = append(out, x)
+		}
+	}
+	return len(out), xs[0], xs[2]
+}
+
+func ReverseShared(a, b, c int) (int, int) {
+	xs := []int{a, b, c}
+	ys := xs[1:]
+	slices.Reverse(xs)
+	return ys[0], ys[1]
+}
+
+func InsertShift(a, b, n int) (int, int, int) {
+	xs := make([]int, 2, 8)
+	xs[0], xs[1] = a, b
+	ys := slices.Insert(xs, 0, n)
+	return xs[0], ys[0], ys[2]
+}
+
+func DivMin(a, b int8) int8 {
+	if b == 0 {
+		return 0
+	}
+	return a / b
+}
+
+func RemNeg(a, b int8) int8 {
+	if b == 0 {
+		return 0
+	}
+	return a % b
+}
+
+func ShiftBig(a int8, n uint8) (int8, int8, uint8) { return a << n, a >> n, uint8(a) >> n }
+
+func Narrow(a int64) (int8, uint8, int16) { return int8(a), uint8(a), int16(uint8(a)) }
+
+func AndNot(a, b uint16) uint16 { return a &^ b &^ (b << 3) }
+
+func RunesOf(s string) (int, int) {
+	n, last := 0, 0
+	for i, r := range s {
+		n += int(r)
+		last = i
+	}
+	return n, last
+}
+
+func RoundBytes(s string) string { return string([]rune(s)) }
+
+func Switchy(n int) int {
+	r := 0
+	switch {
+	case n > 10:
+		r++
+		fallthrough
+	case n > 100:
+		r += 10
+	case n < 0:
+		r = -1
+	default:
+		r = 5
+	}
+	return r
+}
+
+func Labelled(a, b int) int {
+	s := 0
+outer:
+	for i := range 5 {
+		for j := range 5 {
+			if j == a {
+				continue outer
+			}
+			if i == b {
+				break outer
+			}
+			s += i*5 + j
+		}
+	}
+	return s
+}
+
+func OrderOfEval(n int) (int, int) {
+	x := n
+	f := func() int { x *= 2; return x }
+	a, b := x+f(), f()+x
+	return a, b
+}
+
+func SwapElems(a, b, i, j int) (int, int) {
+	xs := []int{a, b}
+	i, j = i&1, j&1
+	xs[i], xs[j] = xs[j], xs[i]
+	return xs[0], xs[1]
+}
+
+func AssignIndexed(n int) (int, int, int) {
+	xs := []int{5, 6, 7}
+	i := 0
+	i, xs[i] = 2, n
+	return xs[0], xs[2], i
+}
+
+func PointerElem(n int) (int, int) {
+	xs := []node{{v: 1}, {v: 2}}
+	p := &xs[0]
+	xs = append(xs, node{v: 3})
+	p.v = n
+	return xs[0].v, p.v
+}
+
+func PointerElemSpare(n int) int {
+	xs := make([]node, 1, 4)
+	p := &xs[0]
+	xs = append(xs, node{v: 3})
+	p.v = n
+	return xs[0].v
+}
+
+func NodeCopy(n int) (int, int) {
+	a := node{v: 1, kids: []int{1}}
+	list := []node{a, a}
+	list[0].v = n
+	list[0].kids[0] = n
+	return list[1].v, list[1].kids[0]
+}
+
+func (b *box) push(x int) *box { b.xs = append(b.xs, x); b.n++; return b }
+
+func ChainShared(x, y int) (int, int, int) {
+	a := &box{xs: make([]int, 0, 2)}
+	b := *a
+	a.push(x)
+	b.push(y)
+	return a.xs[0], b.xs[0], a.n + b.n
+}
+
+var errA = errors.New("a")
+
+func pick(n int) (int, error) {
+	if n < 0 {
+		return n, errA
+	}
+	return n * 2, nil
+}
+
+func ShadowErr(n int) (r int, err error) {
+	if r, err := pick(n); err == nil {
+		return r + 1, nil
+	}
+	return r, err
+}
+
+func SplitJoin(s string) (int, string) {
+	p := strings.Split(s, ",")
+	last := p[len(p)-1]
+	p[len(p)-1] = "x"
+	return len(p), last + p[0]
+}
+
+func VariadicShared(a, b int) (int, int) {
+	xs := []int{a, b}
+	bump(xs...)
+	return xs[0], xs[1]
+}
+
+func bump(xs ...int) { xs[0]++; xs[len(xs)-1] *= 2 }
+
+func ArrayPtr(n int, i uint8) (int, int) {
+	a := [4]int{1, 2, 3, 4}
+	s := a[1:3]
+	s[i&1] = n
+	b := a
+	s[0] = 50
+	return b[1] + b[2], a[1]
+}
+
+func GrowThenShare(xs []int, n int) (int, int) {
+	c := append([]int{4}, xs...)
+	d := append(c, xs...)
+	d[0] = n
+	return c[0], d[0]
+}
+
+func ClipShare(xs []int, n int) int {
+	c := slices.Clip([]int{1, 2})
+	d := slices.Concat(c, xs)
+	d[0] = n
+	return c[0]
+}
+
+func AppendSelf(xs []int, n int) (int, int) {
+	h := box{xs: []int{8}}
+	g := box{xs: append(h.xs, xs...)}
+	h.xs[0] = n
+	return g.xs[0], len(g.xs)
+}

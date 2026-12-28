@@ -1,0 +1,290 @@
+package tricky2
+
+import (
+	"errors"
+	"fmt"
+	"slices"
+	"strconv"
+	"strings"
+)
+
+type tray struct {
+	cups []int
+	tag  string
+}
+
+type outer struct {
+	in  tray
+	alt tray
+}
+
+func extend(a, b []int) []int { return append(a, b...) }
+
+func filterPos(xs []int) []int {
+	out := make([]int, 0, len(xs))
+	for _, x := range xs {
+		if x > 0 {
+			out = append(out, x)
+		}
+	}
+	return out
+}
+
+func LitAppendSet(xs []int, n int) (int, int) {
+	a := []int{1, 2}
+	b := append(a, xs...)
+	a[0] = n
+	return b[0], len(b)
+}
+
+func NestedField(xs []int, n int) (int, int) {
+	o := outer{in: tray{cups: []int{3}}}
+	o.alt.cups = append(o.in.cups, xs...)
+	o.in.cups[0] = n
+	return o.alt.cups[0], o.in.cups[0]
+}
+
+func AppendFiltered(xs []int, n int) int {
+	a := tray{cups: []int{5}}
+	b := extend(a.cups, filterPos(xs))
+	b[0] = n
+	return a.cups[0]
+}
+
+func AppendString(s string, c byte) (byte, int) {
+	a := []byte("x")
+	b := append(a, s...)
+	a[0] = c
+	return b[0], len(b)
+}
+
+func ConcatKeep(xs []int, n int) int {
+	a := []int{7}
+	b := slices.Concat(a, xs)
+	a[0] = n
+	return b[0]
+}
+
+func CloneKeep(xs []int, n int) (int, bool) {
+	b := slices.Clone(xs)
+	if len(b) == 0 {
+		return 0, b == nil
+	}
+	b[0] = n
+	return xs[0], false
+}
+
+func NilOrEmpty(xs []int) (bool, bool) {
+	a := append([]int(nil), xs...)
+	b := append([]int{}, xs...)
+	return a == nil, b == nil
+}
+
+func SubNil(xs []int) bool { return xs[:0] == nil }
+
+func MakeNil(n uint8) bool { return make([]int, n%2) == nil }
+
+func FullCopyLoop(a, b, n int) (int, int) {
+	xs := []int{a, b}
+	ys := make([]int, len(xs))
+	for i := range xs {
+		ys[i] = xs[i]
+	}
+	xs[1] = n
+	return ys[1], xs[1]
+}
+
+func StructInSlice(n int) (int, int) {
+	xs := []tray{{tag: "a"}, {tag: "b"}}
+	t := xs[0]
+	t.tag = strconv.Itoa(n)
+	xs[1] = t
+	return len(xs[0].tag), len(xs[1].tag)
+}
+
+func set(t *tray, tag string) { t.tag = tag }
+
+func reset(t *tray) { *t = tray{tag: "new"} }
+
+func PtrParam(tag string) (string, string) {
+	a := tray{tag: "old"}
+	b := a
+	set(&a, tag)
+	return a.tag, b.tag
+}
+
+func PtrReset(tag string) string {
+	a := tray{tag: tag, cups: []int{1}}
+	reset(&a)
+	return a.tag + strconv.Itoa(len(a.cups))
+}
+
+func PtrField(tag string) (string, string) {
+	o := outer{}
+	p := &o.in
+	p.tag = tag
+	q := o
+	p.tag = "z"
+	return o.in.tag, q.in.tag
+}
+
+func TwoPtrs(n int) int {
+	a, b := tray{cups: []int{1}}, tray{cups: []int{2}}
+	p := &a
+	if n > 0 {
+		p = &b
+	}
+	p.tag = "x"
+	return len(a.tag)*10 + len(b.tag)
+}
+
+var table = map[string][]int{"a": {1}, "b": {}}
+
+func TableFirst(k string) int {
+	if v, ok := table[k]; ok && len(v) > 0 {
+		return v[0]
+	}
+	return -1
+}
+
+func TablePanics(k string) int { return table[k][0] }
+
+var names = [...]string{2: "two", 0: "zero"}
+
+func NameOf(i uint8) string { return names[i%3] }
+
+func MapOverwrite(k string, a, b int) (int, int) {
+	m := map[string]int{"x": 1}
+	m[k] = a
+	m["x"] += b
+	return m[k], len(m)
+}
+
+func MapDeleteLoop(a, b string) int {
+	m := map[string]int{a: 1}
+	m[b] += 2
+	delete(m, a)
+	return m[a]*10 + m[b]
+}
+
+type kindErr struct{ kind int }
+
+func (k *kindErr) Error() string { return "kind" }
+
+var errBase = errors.New("base")
+
+func make1(n int) error {
+	switch {
+	case n == 0:
+		return nil
+	case n < 0:
+		return fmt.Errorf("neg: %w", errBase)
+	case n > 100:
+		var k *kindErr
+		return k
+	}
+	return fmt.Errorf("kind: %w", &kindErr{n})
+}
+
+func ErrNilness(n int) (bool, bool) {
+	err := make1(n)
+	return err == nil, errors.Is(err, errBase)
+}
+
+func ErrKind(n int) int {
+	var k *kindErr
+	if errors.As(make1(n), &k) && k != nil {
+		return k.kind
+	}
+	return -1
+}
+
+func CutParts(s string) (string, string, bool) {
+	a, b, ok := strings.Cut(s, "::")
+	return b, a, ok
+}
+
+func TrimTwice(s string) string { return strings.TrimPrefix(strings.TrimSuffix(s, "ab"), "ab") }
+
+func SplitCount(s string) int { return len(strings.Split(s, "")) }
+
+func SplitN0(s string) int { return len(strings.SplitN(s, ",", 2)) + len(strings.SplitN(s, ",", 0)) }
+
+func Fields(s string) int { return len(strings.Fields(s)) }
+
+func IndexAny(s string) (int, int) { return strings.IndexByte(s, 'a'), strings.LastIndex(s, "") }
+
+func AtoiSum(s string) (int, bool) {
+	n, err := strconv.Atoi(s)
+	return n, err != nil
+}
+
+func Spr(n int, s string) string { return fmt.Sprintf("%03d|%d|%s|%v|%5d", n, n, s, n > 0, n) }
+
+func MixInt(a int32, b uint32) (int64, uint32, int32) {
+	return int64(a) * int64(b), uint32(a) + b, a - int32(b)
+}
+
+func AbsMin(a int64) int64 {
+	if a < 0 {
+		return -a
+	}
+	return a
+}
+
+func MidOver(a, b int32) (int32, int32) { return (a + b) / 2, a + (b-a)/2 }
+
+func ShiftVar(a int32, n uint8) (int32, uint32) { return a >> (n & 63), uint32(a) << (n & 63) }
+
+func FloatCmp(a, b float64) (bool, bool, bool) { return a < b, a == a, !(a >= b) }
+
+func FloatInt(a int32) (int32, bool) { f := float32(a); return int32(f / 2), int32(float64(a)) == a }
+
+func MinMax(a, b float64) (float64, float64) { return min(a, b), max(a, b) }
+
+func NestedLoops(a, b uint8) int {
+	s := 0
+	for i := uint8(0); i < a%7; i++ {
+		for j := i; j < b%9; j += 2 {
+			s = s*3 + int(i^j)
+		}
+	}
+	return s
+}
+
+func Wrap8(a uint8) int {
+	n := 0
+	for i := a; i != 3; i += 5 {
+		n++
+		if n > 300 {
+			break
+		}
+	}
+	return n
+}
+
+func SortStable(a, b, c int) (int, int) {
+	xs := []tray{{tag: "x", cups: []int{a}}, {tag: "y", cups: []int{b}}, {tag: "z", cups: []int{c}}}
+	slices.SortStableFunc(xs, func(p, q tray) int { return p.cups[0]/2 - q.cups[0]/2 })
+	return xs[0].cups[0], xs[2].cups[0]
+}
+
+func SwitchType(n int) string {
+	var v any
+	switch n % 3 {
+	case 0:
+		v = n
+	case 1:
+		v = int64(n)
+	case 2:
+		v = "s"
+	}
+	switch v := v.(type) {
+	case int:
+		return strconv.Itoa(v)
+	case string:
+		return v
+	default:
+		return "other"
+	}
+}
