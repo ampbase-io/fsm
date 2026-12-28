@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"slices"
 	"sync"
 	"testing"
@@ -12,6 +13,7 @@ import (
 	fsmv1 "github.com/ampbase-io/fsm/gen/fsm/v1"
 
 	"github.com/oklog/ulid/v2"
+	"go.etcd.io/bbolt"
 )
 
 // TestRetriesAreTheTransitionsOwn verifies what RetryFromContext answers in a run that goes on after a crash:
@@ -289,6 +291,198 @@ func testRetriesOfACanceledRunsFinisher(t *testing.T, b *backend) {
 		t.Errorf("the finalizers found %d retries, want the 3 of their own", got)
 	}
 	mustCancelError(t, waitFor(third, version), "operator", "Wait")
+}
+
+// TestStaleDispatchRestoresNoRetries verifies a dispatch that waited for a runner while another one failed at the
+// step the run is in, and then gave the run up, does not go on at the retries it was made from: it is refused, and
+// a new resume finds those recorded. BoltDB only: TestClaimHasTheRetriesOfItsWrite is the object backend's.
+func TestStaleDispatchRestoresNoRetries(t *testing.T) {
+	const refused = "run went on since this dispatch was made, leaving it to a later resume"
+	logs := &logCapture{}
+	b := newBoltBackend(t)
+	b.configureManager = func(cfg *Config) { cfg.Logger = slog.New(slog.NewTextHandler(logs, nil)) }
+	m, _ := b.newManager(map[string]int{"q": 1})
+	faults := faultAppends(m)
+	faults.set(func(event *fsmv1.StateEvent) error { // neither its end nor its halt can be recorded
+		if event.GetType() == fsmv1.EventType_EVENT_TYPE_ERROR {
+			return nil
+		}
+		return bbolt.ErrValueTooLarge
+	}, nil)
+	var (
+		mu       sync.Mutex
+		attempts []uint64
+		entered  = make(chan struct{})
+		gate     = make(chan struct{})
+	)
+	seen := func() []uint64 {
+		mu.Lock()
+		defer mu.Unlock()
+		return slices.Clone(attempts)
+	}
+	start, resume, err := m.Register[orderReq, orderResp]("stale").
+		Start("work", func(ctx context.Context, _ *Request[orderReq, orderResp]) (*Response[orderResp], error) {
+			n := RetryFromContext(ctx)
+			mu.Lock()
+			attempts = append(attempts, n)
+			first := len(attempts) == 1
+			mu.Unlock()
+			if first {
+				close(entered)
+				<-gate
+			}
+			if n < 3 {
+				return nil, fmt.Errorf("attempt %d", n)
+			}
+			return nil, nil
+		}).End("done").Build(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	version, err := start(context.Background(), "order-1", NewRequest(&orderReq{}, &orderResp{}), WithQueue("q"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	within(t, entered, 5*time.Second, "the first dispatch")
+	if err := resume(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	close(gate)
+	eventually(t, 10*time.Second, func() bool {
+		return len(linesWithMessage(logs.lines(), refused)) > 0 || len(seen()) > 4
+	}, "the second dispatch did not begin")
+	if got, want := seen(), []uint64{0, 1, 2, 3}; !slices.Equal(got, want) {
+		t.Fatalf("attempts at retries %v, want %v and the second dispatch refused", got, want)
+	}
+
+	faults.set(nil, nil)
+	if err := resume(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if err := waitFor(m, version); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := seen(), []uint64{0, 1, 2, 3, 3}; !slices.Equal(got, want) {
+		t.Errorf("attempts at retries %v, want %v", got, want)
+	}
+}
+
+// TestClaimHasTheRetriesOfItsWrite verifies the object backend has no such dispatch: a claim whose scan read the
+// run's manifest before its owner recorded failed attempts resumes from the manifest it takes the run with, and
+// once it has the run, the owner before it can record none.
+func TestClaimHasTheRetriesOfItsWrite(t *testing.T) {
+	h, ctx := newLeaseHarness(t), context.Background()
+	owner, claimer := h.store("node-a", time.Minute), h.store("node-b", time.Minute)
+	run := startRun(t, owner, "order-1")
+	fail := func(retries uint64) error {
+		_, err := owner.Append(ctx, run, &fsmv1.StateEvent{
+			Type: fsmv1.EventType_EVENT_TYPE_ERROR, Id: run.ID, ResourceType: run.TypeName, Action: run.Action,
+			State: "created", Error: fmt.Sprintf("attempt %d", retries), RetryCount: retries,
+		})
+		return err
+	}
+	scanned := mustManifest(t, claimer, run.StartVersion)
+	for n := range uint64(3) {
+		if err := fail(n); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := owner.ForgetRun(run); err != nil {
+		t.Fatal(err)
+	}
+	hold := lockHold{key: claimer.lockKey(run), version: run.StartVersion}
+	claimed, err := claimer.claimManifest(ctx, lockEntry{lockHold: hold, manifest: scanned}, verdicts{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if claimed.retryCount != 3 || claimed.retried != "created" {
+		t.Errorf("claimed at retry %d of %q, want 3 of created", claimed.retryCount, claimed.retried)
+	}
+	if err := fail(3); !errors.Is(err, ErrLeaseLost) {
+		t.Errorf("the owner before it recorded a failed attempt: %v, want %v", err, ErrLeaseLost)
+	}
+}
+
+// TestSignalLeavesAWaitingDispatchGood verifies a signal sent to a run while its dispatch waits for a slot is no
+// progress of the run's: the dispatch executes it, and the run receives the signal.
+func TestSignalLeavesAWaitingDispatchGood(t *testing.T) {
+	runBackends(t, func(t *testing.T, b *backend) {
+		m, _ := b.newManager(map[string]int{"q": 1})
+		holding, done := make(chan struct{}, 1), make(chan struct{})
+		if _, err := blockingFSM(t, m, "holder", holding, done)(context.Background(), "holder-1", NewRequest(&orderReq{}, &orderResp{}), WithQueue("q")); err != nil {
+			t.Fatal(err)
+		}
+		within(t, holding, 10*time.Second, "the run that holds the slot")
+		start, _, err := m.Register[orderReq, orderResp]("signaled").
+			Start("work", func(ctx context.Context, req *Request[orderReq, orderResp]) (*Response[orderResp], error) {
+				select {
+				case <-testAdvance.Receive(req):
+					return nil, nil
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+			}).End("done", acceptTestSignals()).Build(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		version, err := start(context.Background(), "order-1", NewRequest(&orderReq{}, &orderResp{}), WithQueue("q"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := testAdvance.Send(context.Background(), m, version, &command{}); err != nil {
+			t.Fatal(err)
+		}
+		close(done)
+		if err := waitFor(m, version); err != nil {
+			t.Errorf("Wait = %v", err)
+		}
+	})
+}
+
+// TestFirstErrorIsRecordedWhateverItSays verifies the first failed attempt at a transition is recorded: there is
+// no error before it that its message could repeat.
+func TestFirstErrorIsRecordedWhateverItSays(t *testing.T) {
+	for _, message := range []string{"initial error", ""} {
+		t.Run("saying "+message, func(t *testing.T) {
+			runBackends(t, func(t *testing.T, b *backend) {
+				reached, went := make(chan struct{}), make(chan uint64, 1)
+				build := func(m *Manager, resumed bool) (Start[orderReq, orderResp], Resume) {
+					start, resume, err := m.Register[orderReq, orderResp]("first-error").
+						Start("work", func(ctx context.Context, _ *Request[orderReq, orderResp]) (*Response[orderResp], error) {
+							switch n := RetryFromContext(ctx); {
+							case resumed:
+								went <- n
+								return nil, nil
+							case n == 0:
+								return nil, errors.New(message)
+							}
+							close(reached)
+							<-ctx.Done()
+							return nil, ctx.Err()
+						}).End("done").Build(context.Background())
+					if err != nil {
+						t.Fatal(err)
+					}
+					return start, resume
+				}
+				before, stop := b.newManager(nil)
+				start, _ := build(before, false)
+				if _, err := start(context.Background(), "order-1", NewRequest(&orderReq{}, &orderResp{})); err != nil {
+					t.Fatal(err)
+				}
+				within(t, reached, 10*time.Second, "the attempt after a failed one")
+				stop()
+				after, _ := b.newManager(nil)
+				_, resume := build(after, true)
+				if err := resume(context.Background()); err != nil {
+					t.Fatal(err)
+				}
+				if got := within(t, went, 10*time.Second, "the resumed run"); got != 1 {
+					t.Errorf("resumed at retry %d, want 1", got)
+				}
+			})
+		})
+	}
 }
 
 // stopCanceled stops m with a cancel recorded of a run that it executes, and leaves that to the next dispatch to

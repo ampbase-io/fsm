@@ -597,8 +597,8 @@ var defects = []defect{
 		id: "R39", from: "#143", what: "BoltDB: a dispatch made from an earlier record runs what another has recorded since",
 		edits: []edit{{
 			file: "store.go",
-			old:  `	case ends != run.ends:`,
-			new:  `	case ends < run.ends:`,
+			old:  `	case progress != run.progress:`,
+			new:  `	case progress != run.progress && false:`,
 		}},
 		caught: []witness{
 			{"TestStaleDispatchRunsNothing/COMPLETE_first", `ran ["first" "stage 1" "first"]`},
@@ -925,6 +925,29 @@ func (e *UnrecordableError) Error() string {`,
 			{"TestRetriesAreTheTransitionsOwn/in_the_transition_that_failed/object", `found ["initializer 2" "first 2"`},
 		},
 	},
+	{
+		id: "R59", from: "#168", what: "BoltDB: a dispatch made before attempts failed under another one goes on at the retries it was made from",
+		edits: []edit{{
+			file: "store.go",
+			old:  `t != fsmv1.EventType_EVENT_TYPE_START && t != fsmv1.EventType_EVENT_TYPE_SIGNAL {`,
+			new:  `t != fsmv1.EventType_EVENT_TYPE_START && t != fsmv1.EventType_EVENT_TYPE_SIGNAL && t != fsmv1.EventType_EVENT_TYPE_ERROR {`,
+		}},
+		caught: []witness{
+			{"TestStaleDispatchRestoresNoRetries", "attempts at retries [0 1 2 3 0"},
+		},
+	},
+	{
+		id: "R60", from: "#168", what: "a first failed attempt whose error says what a placeholder does is not recorded",
+		edits: []edit{{
+			file: "interceptor.go",
+			old:  `return lastErr != nil && lastErr.Error() == err.Error() }`,
+			new:  `return lastErr == nil && err.Error() == "initial error" || lastErr != nil && lastErr.Error() == err.Error() }`,
+		}},
+		caught: []witness{
+			{"TestFirstErrorIsRecordedWhateverItSays/saying_initial_error/bolt", "resumed at retry 0, want 1"},
+			{"TestFirstErrorIsRecordedWhateverItSays/saying_initial_error/object", "resumed at retry 0, want 1"},
+		},
+	},
 }
 
 // passSeparators has a walk over a run's events yield whatever shares their prefix, which with an id
@@ -1020,4 +1043,6 @@ R55 #167
 R56 #168
 R57 #168
 R58 #168
+R59 #168
+R60 #168
 `

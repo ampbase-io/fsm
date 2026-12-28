@@ -117,8 +117,9 @@ backend's distributed-execution design is the active work.
 - `store.go` — the BoltDB implementation. `boltStore` is memdb-backed and private; the object
   impl is `objectStore`. A dispatch can be stale — a Resume's scan outlived the run — so `SetRunning`
   and FINISH both ask whether the run is still the one its ACTIVE entry names (`activeIn`), read
-  under the index writer: `SetRunning` refuses any other run, and one that recorded more ends of transitions
-  than the dispatch was made from (`Run.ends`, `errDispatchStale`), and a FINISH from one writes nothing
+  under the index writer: `SetRunning` refuses any other run, and one that has recorded an event since the
+  read the dispatch was made from (`Run.progress`, `errDispatchStale`: the last event but for signals, so it moves with
+  whatever a dispatch carries), and a FINISH from one writes nothing
   and drops only an incomplete row. A missing row is never the evidence. **A row stands while its run's ACTIVE entry
   does**: a settled run's is COMPLETE before its FINISH is recorded, and without it the dispatch that waits would
   execute a canceled run. So START evicts only the rows of finished runs, `Active` seeds only a run that has none, and

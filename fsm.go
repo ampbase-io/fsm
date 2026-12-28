@@ -323,9 +323,10 @@ type Run struct {
 	// Its caller reports what fails, so the backend does not.
 	pending *pendingAppend
 
-	// ends is how many ends of transitions, iterations included, were recorded when this dispatch was
-	// made. It goes on from there, so it is stale once there are more (boltStore.SetRunning).
-	ends int
+	// progress is the version of the last event in the BoltDB record this dispatch was made from that moved the
+	// run on, zero if none had. The dispatch goes on from there, so it is stale once there is a later one
+	// (boltStore.SetRunning).
+	progress ulid.ULID
 }
 
 // stacks reports whether the run's key carries its version, so it shares its resource with the
@@ -572,7 +573,7 @@ func (m *Manager) resumeOne[R, W any](f *fsm) func(ctx context.Context, resource
 			Exclusive:    startOpt.exclusive,
 			Parent:       startOpt.parent,
 			fsmErr:       resource.fsmError,
-			ends:         len(resource.completedTransitions),
+			progress:     resource.progress,
 		}
 
 		var req R

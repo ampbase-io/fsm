@@ -559,6 +559,11 @@ func isEventUnder(prefix, k []byte) bool {
 	return err == nil
 }
 
+// eventVersionOf is the version that ends an event's key, which runEvents has found to be one.
+func eventVersionOf(k []byte) ulid.ULID {
+	return ulid.MustParse(string(k[len(k)-ulid.EncodedSize:]))
+}
+
 // runEvents walks the events of ae's run in order, from its START, passing over those of other runs
 // that sort among them. What it yields is valid only until the transaction ends or writes.
 func runEvents(b *bbolt.Bucket, ae *fsmv1.ActiveEvent) iter.Seq2[[]byte, []byte] {
@@ -596,10 +601,10 @@ type activeResource struct {
 
 	fsmError RunErr
 
-	// progressed reports the run recorded progress before this resume — a transition completed or
-	// halted, or an attempt failed — so it has started. Only the BoltDB fold sets it; the object
-	// backend's manifest records the same fact as its status.
-	progressed bool
+	// progress is the version of the last event that moved the run on: any but its START and the signals sent to
+	// it, which change nothing that a dispatch carries. Zero is a run that has recorded no progress. Only the BoltDB
+	// fold sets it; the object backend's manifest has a status, and a claim reads what it takes the run with.
+	progress ulid.ULID
 }
 
 // resumedState is the state a resumed run's row starts in: running once it has progressed, as the
@@ -608,7 +613,7 @@ type activeResource struct {
 // crashed in its first transition before recording anything resumes pending, unless it was canceled
 // there: only a run that has started carries a requested halt (requestCancel).
 func resumedState(r *activeResource) fsmv1.RunState {
-	if r.progressed || r.active.GetRequestedHalt() != fsmv1.HaltKind_HALT_KIND_UNSPECIFIED {
+	if r.progress != (ulid.ULID{}) || r.active.GetRequestedHalt() != fsmv1.HaltKind_HALT_KIND_UNSPECIFIED {
 		return fsmv1.RunState_RUN_STATE_RUNNING
 	}
 	return fsmv1.RunState_RUN_STATE_PENDING
@@ -739,20 +744,19 @@ func (s *boltStore) foldEvents(ctx context.Context, eventB *bbolt.Bucket, ae *fs
 			continue
 		}
 
+		if t := event.GetType(); t != fsmv1.EventType_EVENT_TYPE_START && t != fsmv1.EventType_EVENT_TYPE_SIGNAL {
+			folded.progress = eventVersionOf(eventKey)
+		}
 		switch event.Type {
 		case fsmv1.EventType_EVENT_TYPE_COMPLETE:
-			folded.progressed = true
 			folded.completedTransitions = append(folded.completedTransitions, event.GetState())
 			if event.GetResponse() != nil {
 				folded.response = event.GetResponse()
 			}
 			folded.iterations = recordIteration(folded.iterations, &event)
 		case fsmv1.EventType_EVENT_TYPE_CANCEL:
-			folded.progressed = true
 			folded.completedTransitions = append(folded.completedTransitions, event.GetState())
 			folded.fsmError = recordedRunErr(&event)
-		case fsmv1.EventType_EVENT_TYPE_ERROR:
-			folded.progressed = true
 		}
 		recordRetries(&folded.retryCount, &folded.retried, &event)
 	}
@@ -946,10 +950,10 @@ func (s *boltStore) SetRunning(ctx context.Context, run Run) error {
 	}
 	// Another dispatch may have executed part of the run while this one waited, and given it up. No other
 	// does from here on: this one is registered.
-	switch ends, err := s.endsRecorded(ctx, run); {
+	switch progress, err := s.progressOf(ctx, run); {
 	case err != nil:
 		return fmt.Errorf("%w: %w", errRunUnverified, err)
-	case ends != run.ends:
+	case progress != run.progress:
 		return errDispatchStale
 	}
 
@@ -1444,20 +1448,19 @@ func dropIncompleteRow(txn *memdb.Txn, run Run) error {
 	return nil
 }
 
-// endsRecorded counts the ends of transitions in the run's record, as Active folds them.
-func (s *boltStore) endsRecorded(ctx context.Context, run Run) (ends int, err error) {
+// progressOf is the last event in the run's record that moved it on, as Active folds them.
+func (s *boltStore) progressOf(ctx context.Context, run Run) (progress ulid.ULID, err error) {
 	version := []byte(run.StartVersion.String())
 	err = s.db.View(func(tx *bbolt.Tx) error {
-		folded := s.foldEvents(ctx, tx.Bucket(eventsBucket), &fsmv1.ActiveEvent{
+		progress = s.foldEvents(ctx, tx.Bucket(eventsBucket), &fsmv1.ActiveEvent{
 			ResourceId:   run.ID,
 			Action:       run.Action,
 			StartVersion: version,
 			StartEvent:   eventPrefix(run.ID, run.Action, version),
-		})
-		ends = len(folded.completedTransitions)
+		}).progress
 		return nil
 	})
-	return ends, err
+	return progress, err
 }
 
 // History answers from the run's ARCHIVE entry until the archive loop has moved the run, and from
