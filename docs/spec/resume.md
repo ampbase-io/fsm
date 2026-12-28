@@ -85,8 +85,8 @@ the snapshot, so there is no old one.
 ## A cancel that was accepted
 
 `Cancel` returning nil says that the request is taken, and not that the run will end canceled. The model has the rules
-of #143, which is in the code compared here, and of #151 at 808167d (object storage) and #152 at f64a3d9 (BoltDB),
-**which are not**: without those two the next owner does not ask, and `takes-over-unasked` is what the code does.
+of #143 and #151 (object storage), which are in the code compared here, and of #152 at 2aa8f12 (BoltDB), **which is
+not**: without it a run that is resumed on BoltDB is not asked about, and `takes-over-unasked` is what the code does there.
 
 - **The record decides** (`RecordDecides`). Once the last transition is recorded as done, the run ends with its own
   outcome, whichever execution finishes it. A cancel that the last handler ignored is too late.
@@ -109,7 +109,7 @@ Both have 2 transitions, the second repeated twice, and 3 lease epochs, and ever
 | `cancel-unheard` | Allowed | The cancel comes too late for the owner's next sweep. No crash is needed |
 | `cancel-while-finishing` | Allowed | The same, and the next owner has only the finisher left |
 | `cancel-ignored` | Allowed | It reaches the last handler, which succeeds all the same |
-| `takes-over-unasked` | A rule broken | The next owner does not ask, as in the code without #151 and #152 |
+| `takes-over-unasked` | A rule broken | The next owner does not ask, as in the code before #151, and on BoltDB without #152 |
 | `unread-is-none` | A rule broken | It asks, and takes a failed read for none |
 | `cancel-after-the-end` | A rule broken | The execution that ran the last handler goes by the cancel and not by the record, as #143 did at cfb9a17 |
 
@@ -157,6 +157,6 @@ Most of these rules were written from the guards. `goes-on-unrecorded` is a defe
 
 ## Keeping it in step
 
-**Compared with the Go code at `c7e68d13f981fdcf07f51a8abd76c86a1b361f7f`** (24 December 2026, storage generation
+**Compared with the Go code at `1b023dffa94bdaabcb46c646a0adb650f3b426bd`** (28 December 2026, storage generation
 1017). `StorageGeneration` in `fsm.tla` covers this model too. The rest of *Keeping it in step* in `README.md` holds
 here as well.

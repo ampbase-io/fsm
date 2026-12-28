@@ -260,8 +260,11 @@ func TestStopWaitsForNoContextOfAnInitializer(t *testing.T) {
 
 // oneP has the test run on one processor, so a goroutine that something starts does not run before the test
 // waits: what a call left to one has not happened when it returns.
-func oneP(t *testing.T) {
-	before := runtime.GOMAXPROCS(1)
+func oneP(t *testing.T) { processors(t, 1) }
+
+// processors has the test run on n, whatever it was started with.
+func processors(t *testing.T, n int) {
+	before := runtime.GOMAXPROCS(n)
 	t.Cleanup(func() { runtime.GOMAXPROCS(before) })
 }
 
@@ -417,10 +420,16 @@ func TestReturnedContextKeepsItsOwn(t *testing.T) {
 	}
 }
 
-// earlyContext ends as if its deadline had passed, when it has not.
-type earlyContext struct{ context.Context }
+// earlyContext ends as if its deadline had passed, when it has not. That is not what context.Context says of
+// DeadlineExceeded, and is the point: a caller's type may do it.
+type earlyContext struct {
+	context.Context
+	deadline time.Time
+}
 
-func (earlyContext) Deadline() (time.Time, bool) { return time.Now().Add(time.Hour), true }
+func early(ctx context.Context) earlyContext { return earlyContext{ctx, time.Now().Add(time.Hour)} }
+
+func (c earlyContext) Deadline() (time.Time, bool) { return c.deadline, true }
 func (c earlyContext) Err() error {
 	if c.Context.Err() != nil {
 		return context.DeadlineExceeded
@@ -443,8 +452,8 @@ func TestReturnedContextEndsForItsOwnReason(t *testing.T) {
 		t.Errorf("ended before: err %v, cause %v", child.Err(), context.Cause(child))
 	}
 
-	early, expire := context.WithCancelCause(context.Background())
-	ctx = rejoin(context.Background(), earlyContext{early})
+	returned, expire := context.WithCancelCause(context.Background())
+	ctx = rejoin(context.Background(), early(returned))
 	expire(reason)
 	within(t, ctx.Done(), time.Second, "the end before the deadline")
 
@@ -480,7 +489,7 @@ func TestNoStepBeginsAfterTheEnd(t *testing.T) {
 		}},
 		"an end before its deadline": {err: context.Canceled, make: func() (context.Context, func()) {
 			returned, end := context.WithCancel(context.Background())
-			return rejoin(context.Background(), earlyContext{returned}), end
+			return rejoin(context.Background(), early(returned)), end
 		}},
 		"the end of an earlier initializer's": {err: context.Canceled, make: func() (context.Context, func()) {
 			returned, end := context.WithCancel(context.Background())
@@ -553,8 +562,10 @@ func TestNoStepBeginsAfterTheEnd(t *testing.T) {
 }
 
 // TestNoStepBeginsWhileTheEndIsTold: a context that has ended tells those derived from it one after another. A
-// step under one that is yet to be told does not begin. This needs more than one processor.
+// step under one that is yet to be told does not begin. Nothing of a test's runs between the two, which are one call
+// of the context package's, so this tries many times, and has the two processors that takes.
 func TestNoStepBeginsWhileTheEndIsTold(t *testing.T) {
+	processors(t, max(2, runtime.GOMAXPROCS(0)))
 	began := 0
 	step := newTransition("work", func(context.Context, *Request[orderReq, orderResp]) (*Response[orderResp], error) {
 		began++
@@ -577,6 +588,65 @@ func TestNoStepBeginsWhileTheEndIsTold(t *testing.T) {
 	}
 	if began != 0 {
 		t.Errorf("the handler began %d of %d times after the deadline", began, times)
+	}
+}
+
+// dueContext ends when pass says that its deadline has passed: no timer of its own tells it.
+type dueContext struct {
+	context.Context
+	deadline time.Time
+	done     chan struct{}
+}
+
+func dueNow() dueContext {
+	return dueContext{context.Background(), time.Now().Add(200 * time.Microsecond), make(chan struct{})}
+}
+
+// pass waits for the deadline without leaving the processor, and ends the context. Call it once. Whoever waits on
+// Done is told then. On one processor neither they nor a timer come before what the caller does next.
+func (c dueContext) pass() {
+	for time.Now().Before(c.deadline) {
+	}
+	close(c.done)
+}
+
+func (c dueContext) Deadline() (time.Time, bool) { return c.deadline, true }
+
+func (c dueContext) Done() <-chan struct{} { return c.done }
+
+func (c dueContext) Err() error {
+	select {
+	case <-c.done:
+		return context.DeadlineExceeded
+	default:
+		return nil
+	}
+}
+
+// TestNoStepBeginsBeforeTheTimer: the returned context's deadline has passed, and the timer that a step's context
+// has for it has yet to fire. A step waits for that. The timer cannot be first here, nor the goroutine that waits on
+// the returned context's Done: the one processor there is does not leave this goroutine for either.
+func TestNoStepBeginsBeforeTheTimer(t *testing.T) {
+	oneP(t)
+	began := 0
+	step := newTransition("work", func(context.Context, *Request[orderReq, orderResp]) (*Response[orderResp], error) {
+		began++
+		return nil, nil
+	}, TransitionConfig[orderReq, orderResp]{}).impl
+	req := NewRequest(&orderReq{}, &orderResp{})
+	const times = 50
+	for range times {
+		own, stop := context.WithCancel(context.Background())
+		returned := dueNow()
+		ctx := rejoin(own, returned)
+		returned.pass()
+		if _, err := step(ctx, req); err != nil && err != context.DeadlineExceeded {
+			t.Errorf("past the deadline: err %v", err)
+		}
+		stop()
+	}
+	if began != 0 {
+		t.Errorf("the handler began %d of %d times with the timer yet to fire", began, times)
 	}
 }
 

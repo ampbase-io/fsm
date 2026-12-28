@@ -191,7 +191,7 @@ func TestAbortedStartIsNoRun(t *testing.T) {
 					t.Errorf("WaitRun = %v, want ErrStartAborted", err)
 				}
 				for name, ask := range map[string]func() error{
-					"cancel":          func() error { return h.self.requestCancel(ctx, run.StartVersion, errors.New("stop")) },
+					"cancel":          func() error { _, err := h.self.requestCancel(ctx, run.StartVersion, errors.New("stop")); return err },
 					"signal":          func() error { _, err := h.self.liveRun(ctx, run.StartVersion); return err },
 					"History":         func() error { _, err := h.self.History(ctx, run.StartVersion); return err },
 					"RunResult":       func() error { _, err := h.self.RunResult(ctx, run.StartVersion); return err },

@@ -495,7 +495,7 @@ func TestRunKeysAreEveryKeyWritten(t *testing.T) {
 	if err := s.recordSignal(ctx, run, &fsmv1.Signal{Id: ulid.Make().String(), Name: "poke"}); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.requestCancel(ctx, run.StartVersion, errors.New("stop")); err != nil {
+	if _, err := s.requestCancel(ctx, run.StartVersion, errors.New("stop")); err != nil {
 		t.Fatal(err)
 	}
 	finishRun(t, s, run)

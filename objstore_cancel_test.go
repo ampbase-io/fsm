@@ -27,7 +27,7 @@ func TestRequestCancelWritesSentinel(t *testing.T) {
 	ctx := context.Background()
 
 	run := startRun(t, s, "rc-1")
-	if err := s.requestCancel(ctx, run.StartVersion, errors.New("operator stop")); err != nil {
+	if _, err := s.requestCancel(ctx, run.StartVersion, errors.New("operator stop")); err != nil {
 		t.Fatalf("requestCancel failed: %v", err)
 	}
 
@@ -46,12 +46,12 @@ func TestRequestCancelIsIdempotentFirstCauseWins(t *testing.T) {
 	ctx := context.Background()
 
 	run := startRun(t, s, "rc-2")
-	if err := s.requestCancel(ctx, run.StartVersion, errors.New("first")); err != nil {
+	if _, err := s.requestCancel(ctx, run.StartVersion, errors.New("first")); err != nil {
 		t.Fatalf("first requestCancel failed: %v", err)
 	}
 	// A second cancel of a still-active run observes the write-once sentinel (412) and reports
 	// success — the run is already being canceled.
-	if err := s.requestCancel(ctx, run.StartVersion, errors.New("second")); err != nil {
+	if _, err := s.requestCancel(ctx, run.StartVersion, errors.New("second")); err != nil {
 		t.Fatalf("second requestCancel should be idempotent success, got %v", err)
 	}
 
@@ -72,7 +72,7 @@ func TestRequestCancelTerminalRunNotFound(t *testing.T) {
 	run := startRun(t, s, "rc-3")
 	finishRun(t, s, run)
 
-	if err := s.requestCancel(ctx, run.StartVersion, errors.New("too late")); !errors.Is(err, ErrFsmNotFound) {
+	if _, err := s.requestCancel(ctx, run.StartVersion, errors.New("too late")); !errors.Is(err, ErrFsmNotFound) {
 		t.Fatalf("expected ErrFsmNotFound for a terminal run, got %v", err)
 	}
 	if _, _, err := s.getObject(ctx, s.cancelKey(run.StartVersion)); !errors.Is(err, ErrFsmNotFound) {
@@ -84,7 +84,7 @@ func TestRequestCancelUnknownRunNotFound(t *testing.T) {
 	h := newLeaseHarness(t)
 	s := h.store("node-a", 10*time.Second)
 
-	if err := s.requestCancel(context.Background(), ulid.Make(), errors.New("nobody home")); !errors.Is(err, ErrFsmNotFound) {
+	if _, err := s.requestCancel(context.Background(), ulid.Make(), errors.New("nobody home")); !errors.Is(err, ErrFsmNotFound) {
 		t.Fatalf("expected ErrFsmNotFound for an unknown run, got %v", err)
 	}
 }
