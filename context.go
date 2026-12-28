@@ -23,6 +23,13 @@ func withRetry(ctx context.Context, count uint64) context.Context {
 	return context.WithValue(ctx, retryContextKey, count)
 }
 
+// RetryFromContext is the retry index of the attempt ctx is of: zero for a run's first at a transition, and one
+// higher after each that fails. It is not a count of all failures once a run has been resumed: each transition left
+// to it then begins at the index recorded last, that of an attempt that failed, and one that fails with the same
+// error as the attempt before it is not recorded.
+//
+// The index is that of the run whose context ctx is: a run that is started from another run's handler, finalizer,
+// initializer or interceptor begins at zero.
 func RetryFromContext(ctx context.Context) uint64 {
 	v := ctx.Value(retryContextKey)
 	if v == nil {
@@ -41,6 +48,14 @@ func IsRestartFromContext(ctx context.Context) bool {
 		return false
 	}
 	return v.(bool)
+}
+
+// asRun is ctx with what the library puts in a run's context as this run has it. ctx is a caller's, who may be a
+// step of another run, a finalizer or an initializer: that run's retries and restart are not this one's. The rest
+// of its values stay, its span too, which this run's is a child of or linked to (run). A value that the library
+// gives a run to read back goes here, where every run begins.
+func asRun(ctx context.Context, restart bool, retries uint64) context.Context {
+	return withRestart(withRetry(ctx, retries), restart)
 }
 
 // joined ends as its Context does, in the same call and with the same cause, and has the values of another

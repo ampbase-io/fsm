@@ -83,7 +83,8 @@ backend's distributed-execution design is the active work.
   arriving in that window reaches the run's context instead of being lost) and the first
   transition. It runs under the run's own context (`runCtx`), which a cancel does not end: a start cut off by one
   hands the run back to be claimed again. A run is then asked for a recorded cancel
-  (`applyRecordedCancel`), once per dispatch and only with a transition left: a read that fails is no
+  (`applyRecordedCancel`; on BoltDB, from the `requested_halt` of its ACTIVE entry, which only a run that
+  has started is given: `requestCancel` settles any other, again if its FINISH was not recorded), once per dispatch and only with a transition left: a read that fails is no
   answer. One with none left is past canceling, and the finisher never asks. **The lease epoch does not say whether
   a run can have been canceled before**: every run that waited or moved is asked about, at its first epoch too. Only the
   dispatch by the Start that made the run, with nothing to wait for, skips the read (`runInstance.atOnce`, said by
@@ -91,7 +92,7 @@ backend's distributed-execution design is the active work.
   registered, so it must not be said of a runner that waits): a cancel recorded in that window is one that arrives just after
   the handler began, and the sweep or the bus applies it. That Start returns once the run is registered, so that a
   cancel sent on its own node finds it. **A run has one reason, its first cancel's**:
-  `requestCancel` returns the cancel that stands, read from the sentinel if another wrote it, and every use of a
+  `requestCancel` returns the cancel that stands, read from the sentinel (or the ACTIVE entry) if another wrote it, and every use of a
   reason is of that one. Unread, it is no reason: never put the caller's own in its place. That registration is `Manager.register`, which refuses a run whose earlier dispatch
   has not returned — one goroutine per run per process, on both backends — so the entry a goroutine
   removes as it returns (`deregister`) is always its own. It is BoltDB's only guard. On the object
@@ -107,19 +108,21 @@ backend's distributed-execution design is the active work.
   the object `SetRunning` hands back a run whose start it failed to write instead of leaving it to
   a lease nobody runs. **A settle takes only a run that never started** — manifest status PENDING
   (which only ever moves forward), or on BoltDB a row `Active` seeded from a record with no
-  progress (`resumedState`) — because a started run's cancel must reach its context so its
+  progress and no `requested_halt` (`resumedState`) — because a started run's cancel must reach its context so its
   finalizers run. A backend may also
   satisfy narrow capability views, each declared at its own call site: `appender`
-  (interceptor.go), `runClaimer`, `fencer`, `cancelSweeper` (coordinate.go), `cancelRecorder`
-  (manager.go), `nodeIdentified` (fsm.go). BoltDB implements none of the lease-shaped ones, so it
+  (interceptor.go), `runClaimer`, `fencer`, `cancelSweeper` (coordinate.go),
+  `nodeIdentified` (fsm.go). BoltDB implements none of the lease-shaped ones, so it
   is excluded structurally rather than by a nil check.
 - `store.go` — the BoltDB implementation. `boltStore` is memdb-backed and private; the object
   impl is `objectStore`. A dispatch can be stale — a Resume's scan outlived the run — so `SetRunning`
   and FINISH both ask whether the run is still the one its ACTIVE entry names (`activeIn`), read
   under the index writer: `SetRunning` refuses any other run, and one that recorded more ends of transitions
   than the dispatch was made from (`Run.ends`, `errDispatchStale`), and a FINISH from one writes nothing
-  and drops only an incomplete row. A missing row is never the evidence — `ForgetRun` leaves one
-  for a run whose start is still to dispatch it. An id may hold the key separator, so `Runs` asks
+  and drops only an incomplete row. A missing row is never the evidence. **A row stands while its run's ACTIVE entry
+  does**: a settled run's is COMPLETE before its FINISH is recorded, and without it the dispatch that waits would
+  execute a canceled run. So START evicts only the rows of finished runs, `Active` seeds only a run that has none, and
+  `ForgetRun` drops a row only with the last dispatch that goes by it (`runSnapshot.holders`), and never a settled run's. An id may hold the key separator, so `Runs` asks
   the event, not the key, whose run it is when the key has more parts than its form (`eventRun`), and
   holds either answer to `isEventUnder`, the one rule for what a run's event key is.
   `Active` holds the index writer across its scan,
@@ -331,7 +334,9 @@ backend's distributed-execution design is the active work.
   context derived from one that a caller returned starts behind `context.WithoutCancel`), and transition
   interceptors (retry, cancel, finish). `Start`/`To` only record declarations; `End` builds every
   chain in one place (`build`): canceller, retry, the repeat gate, `InterceptAll`'s interceptors,
-  the transition's own. An initializer may return a context that does not derive from the run's: `rejoin`
+  the transition's own. **A context given to Start or Resume may be that of another run's step**: `asRun`
+  (context.go) replaces what the library put in it for that run (retries, restart), where every run begins, so a new such
+  value goes there. An initializer may return a context that does not derive from the run's: `rejoin`
   (context.go) gives it the run's end and the values the library reads back, so a new one goes there. The context
   that comes of it, and a finalizer's, is a child of the run's with the values of another (`joined`): nothing a step
   decides by may follow the run through a goroutine, or a step begins after `Cancel` has returned. A run's outcome is persisted as the `error` /
@@ -370,7 +375,7 @@ backend's distributed-execution design is the active work.
   on nothing that is only in memory. Only a
   store that takes no write, or that refuses the halt too, has the run given up (`giveUp`,
   `errGivenUp`), which `execute` takes for a stop, not a halt: its lease goes back, and on BoltDB its row
-  stays, since `ForgetRun` would tell its waiters there is no run.
+  stays, by which its waiters know it.
   The attempts share a `pendingAppend` on the `Run`: it carries the event's version, by which either
   backend finds what an unanswered attempt recorded, so an append that is tried again must go through it.
   An append that finds the run finished under another event (`errRunSettled`) stops the run like a

@@ -837,6 +837,66 @@ func (e *UnrecordableError) Error() string {`,
 			{"TestNoStepBeginsWhileTheEndIsTold", "times after the deadline"},
 		},
 	},
+	{
+		id: "R53", from: "#152", what: "a start evicts the row of a canceled run whose finish is not recorded, and the canceled run executes",
+		edits: []edit{{
+			file: "store.go",
+			old:  `					if live, err := activeIn(tx, rs.Run); err != nil || live {`,
+			new:  `					if live, err := activeIn(tx, rs.Run); err != nil && live {`,
+		}},
+		caught: []witness{
+			{"TestSettledRunStaysSettled/a_start_of_another_action,_before_the_FINISH", "the canceled run executed"},
+			{"TestSettledRunStaysSettled/a_start_of_another_action,_after_a_refused_FINISH", "the canceled run executed"},
+			{"TestSettledRunStaysSettled/a_start_behind_it,_before_the_FINISH", "the canceled run executed"},
+			{"TestSettledRunStaysSettled/a_start_behind_it,_after_a_refused_FINISH", "the canceled run executed"},
+			{"TestStartEvictsOnlyFinishedRows", "rows of runs that are not finished: settled false"},
+		},
+	},
+	{
+		id: "R54", from: "#152", what: "a resume that cannot decode a run drops its row though a dispatch waits with it, and a canceled run executes or a waiting one cannot be canceled",
+		edits: []edit{{
+			file: "store.go",
+			old: `|| rs.State == fsmv1.RunState_RUN_STATE_COMPLETE {
+		return err
+	}
+	rs.holders--`,
+			new: `{
+		return err
+	}
+	rs.holders = 0`,
+		}},
+		caught: []witness{
+			{"TestSettledRunStaysSettled/a_resume_that_cannot_decode_it,_before_the_FINISH", "the canceled run executed"},
+			{"TestSettledRunStaysSettled/a_resume_that_cannot_decode_it,_after_a_refused_FINISH", "the canceled run executed"},
+			{"TestFailedResumeLeavesTheWaitingRun", "Cancel = FSM not found"},
+			{"TestFailedResumeForgetsItsOwnRow", "the settled run was forgotten"},
+			{"TestFailedResumeLeavesAnotherOnesRun", "the other Resume executes: its run was forgotten"},
+		},
+	},
+	{
+		id: "R55", from: "#167", what: "a run started from a step of another run begins at that run's retries",
+		edits: []edit{{
+			file: "fsm.go",
+			old:  `		ctx = asRun(ctx, false, 0)`,
+			new:  `		ctx = withRestart(ctx, false)`,
+		}},
+		caught: []witness{
+			{"TestNestedRunHasItsOwnRetries/bolt", "handler, at once: Wait = out of attempts"},
+			{"TestNestedRunHasItsOwnRetries/object", "handler, at once: Wait = out of attempts"},
+		},
+	},
+	{
+		id: "R56", from: "#157", what: "a cancel that ends the stand-in for a removed transition is recorded as a plain error",
+		edits: []edit{{
+			file: "fsm.go",
+			old:  `canceller(m.store, m.instruments, f.wCodec), cancelReason}`,
+			new:  `canceller(m.store, m.instruments, f.wCodec)}`,
+		}},
+		caught: []witness{
+			{"TestCancelMeetsARemovedTransition/bolt", "the finalizers: expected *CancelError, got context canceled"},
+			{"TestCancelMeetsARemovedTransition/object", "the finalizers: expected *CancelError, got context canceled"},
+		},
+	},
 }
 
 // passSeparators has a walk over a run's events yield whatever shares their prefix, which with an id
@@ -926,4 +986,8 @@ R49 #148
 R50 #159
 R51 #159
 R52 #159
+R53 #152
+R54 #152
+R55 #167
+R56 #157
 `
