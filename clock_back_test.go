@@ -131,6 +131,38 @@ func TestSignalWithTheClockSetBack(t *testing.T) {
 	}
 }
 
+// TestUnfollowedRunKeepsItsCancel verifies a run that was canceled before its record was found not to be followed
+// can still be ended, and with the reason of that first cancel.
+func TestUnfollowedRunKeepsItsCancel(t *testing.T) {
+	ctx := context.Background()
+	b := newBoltBackend(t)
+	before, stop := b.newManager(nil)
+	second := make(chan struct{}, 1)
+	start, _ := startedFSM(t, before, "canceled", make(chan struct{}, 1), second, make(chan RunErr, 1))
+	version := startStaged(t, start)
+	within(t, second, 5*time.Second, "the second transition")
+	s := before.store.(*boltStore)
+	if _, err := s.requestCancel(ctx, version, &CancelError{Reason: "operator"}); err != nil {
+		t.Fatal(err)
+	}
+	stop()
+
+	after, _ := b.newManager(nil)
+	if err := after.store.(*boltStore).db.Update(func(tx *bbolt.Tx) error {
+		return tx.Bucket(eventsBucket).Put(append(eventPrefix("order-1", "canceled", versionBytes(version)), ulid.Make().String()...), []byte{0xff})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_, resume := startedFSM(t, after, "canceled", nil, nil, nil)
+	if err := resume(ctx); !errors.Is(err, errRecordUnfollowed) {
+		t.Fatalf("Resume = %v", err)
+	}
+	if err := after.Cancel(ctx, version, "another"); err != nil {
+		t.Errorf("Cancel = %v", err)
+	}
+	mustCancelError(t, waitFor(after, version), "operator", "Wait")
+}
+
 // TestSlowClockOnTheObjectBackend verifies the object backend does not go by the order of a run's event keys, which
 // nodes with their own clocks do not keep: the manifest has the order, for a node that claims the run as for what
 // is told of it once it finished, archived or not, its FINISH event lost included.
@@ -188,7 +220,8 @@ func TestSlowClockOnTheObjectBackend(t *testing.T) {
 
 // TestUnfollowedRecordIsNotExecuted verifies what a BoltDB file reads as that an earlier version wrote with its
 // clock set back. A run whose events do not tell where it is is reported by Resume and not executed, since what
-// they hide may be a transition that has completed, and the other runs are resumed. One that they do tell goes on.
+// they hide may be a transition that has completed, and the other runs are resumed. It stays known: Wait and a run
+// that starts after it wait, its resource is held, and a cancel ends it. One that they do tell goes on.
 func TestUnfollowedRecordIsNotExecuted(t *testing.T) {
 	const (
 		failed   = fsmv1.EventType_EVENT_TYPE_ERROR
@@ -207,48 +240,51 @@ func TestUnfollowedRecordIsNotExecuted(t *testing.T) {
 		events []event // in the order that they sort in
 		next   string  // where the run goes on, empty if it does not
 	}{
-		"a COMPLETE before the START":            {events: []event{{kind: complete, state: "a", early: true}}},
-		"a CANCEL before the START":              {events: []event{{kind: canceled, state: "a", early: true}}},
-		"an ERROR before the START":              {events: []event{{kind: failed, state: "a", early: true}}},
-		"a signal before the START":              {events: []event{{kind: signal, early: true}}},
-		"two COMPLETEs the wrong way round":      {events: []event{{kind: complete, state: "b"}, {kind: complete, state: "a"}}},
-		"a CANCEL before an earlier COMPLETE":    {events: []event{{kind: canceled, state: "b"}, {kind: complete, state: "a"}}},
-		"an ERROR of a step long past":           {events: []event{{kind: complete, state: "a"}, {kind: complete, state: "b"}, {kind: failed, state: "a"}}},
-		"two iterations the wrong way round":     {events: []event{{kind: complete, state: "a"}, {kind: complete, state: "b", iterations: 2}, {kind: complete, state: "b", iterations: 1}}},
-		"an iteration after the last one":        {events: []event{{kind: complete, state: "a"}, {kind: complete, state: "b"}, {kind: complete, state: "b", iterations: 1}}},
-		"a COMPLETE after the CANCEL":            {events: []event{{kind: canceled, state: "a"}, {kind: complete, state: "a"}}},
-		"a COMPLETE that does not decode":        {events: []event{{kind: complete, state: "a", garbled: true}}},
-		"in order":                               {events: []event{{kind: signal}, {kind: failed, state: "a"}, {kind: complete, state: "a"}, {kind: failed, state: "b"}}, next: "b"},
-		"iterations in order":                    {events: []event{{kind: complete, state: "a"}, {kind: complete, state: "b", iterations: 1}, {kind: complete, state: "b", iterations: 2}}, next: "b"},
-		"a COMPLETE twice":                       {events: []event{{kind: complete, state: "a"}, {kind: complete, state: "a"}}, next: "b"},
-		"an ERROR after the COMPLETE it was for": {events: []event{{kind: complete, state: "a"}, {kind: failed, state: "a"}}, next: "b"},
-		"failed finishes after a CANCEL":         {events: []event{{kind: canceled, state: "a"}, {kind: failed, state: "done"}}, next: "done"},
+		"a COMPLETE before the START":              {events: []event{{kind: complete, state: "a", early: true}}},
+		"a CANCEL before the START":                {events: []event{{kind: canceled, state: "a", early: true}}},
+		"an ERROR before the START":                {events: []event{{kind: failed, state: "a", early: true}}},
+		"a signal before the START":                {events: []event{{kind: signal, early: true}}},
+		"two COMPLETEs the wrong way round":        {events: []event{{kind: complete, state: "b"}, {kind: complete, state: "a"}}},
+		"a CANCEL before an earlier COMPLETE":      {events: []event{{kind: canceled, state: "b"}, {kind: complete, state: "a"}}},
+		"an ERROR of a step long past":             {events: []event{{kind: complete, state: "a"}, {kind: complete, state: "b"}, {kind: failed, state: "a"}}},
+		"two iterations the wrong way round":       {events: []event{{kind: complete, state: "a"}, {kind: complete, state: "b", iterations: 2}, {kind: complete, state: "b", iterations: 1}}},
+		"an iteration after the last one":          {events: []event{{kind: complete, state: "a"}, {kind: complete, state: "b"}, {kind: complete, state: "b", iterations: 1}}},
+		"a COMPLETE of the step that was canceled": {events: []event{{kind: canceled, state: "a"}, {kind: complete, state: "a"}}, next: "done"},
+		"a CANCEL twice":                           {events: []event{{kind: canceled, state: "a"}, {kind: canceled, state: "a"}}, next: "done"},
+		"a CANCEL of the step that completed":      {events: []event{{kind: complete, state: "a"}, {kind: canceled, state: "a"}}, next: "done"},
+		"a COMPLETE that does not decode":          {events: []event{{kind: complete, state: "a", garbled: true}}},
+		"in order":                                 {events: []event{{kind: signal}, {kind: failed, state: "a"}, {kind: complete, state: "a"}, {kind: failed, state: "b"}}, next: "b"},
+		"iterations in order":                      {events: []event{{kind: complete, state: "a"}, {kind: complete, state: "b", iterations: 1}, {kind: complete, state: "b", iterations: 2}}, next: "b"},
+		"a COMPLETE twice":                         {events: []event{{kind: complete, state: "a"}, {kind: complete, state: "a"}}, next: "b"},
+		"an ERROR after the COMPLETE it was for":   {events: []event{{kind: complete, state: "a"}, {kind: failed, state: "a"}}, next: "b"},
+		"failed finishes after a CANCEL":           {events: []event{{kind: canceled, state: "a"}, {kind: failed, state: "done"}}, next: "done"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			b := newBoltBackend(t)
 			before, stop := b.newManager(map[string]int{"never": 0})
-			build := func(m *Manager, ran chan<- string) (Start[orderReq, orderResp], Resume) {
+			build := func(m *Manager, ran *steps) (Start[orderReq, orderResp], Resume) {
 				body := func(ctx context.Context, req *Request[orderReq, orderResp]) (*Response[orderResp], error) {
-					ran <- req.Run().ID + " " + req.Run().CurrentState
+					ran.add(req.Run().ID + " " + req.Run().CurrentState)
 					return nil, nil
 				}
 				start, resume, err := m.Register[orderReq, orderResp]("followed").Start("a", body).To("b", body).
-					End("done", WithFinalizers(func(_ context.Context, req *Request[orderReq, orderResp], _ RunErr) { ran <- req.Run().ID + " done" })).
+					End("done", WithFinalizers(func(_ context.Context, req *Request[orderReq, orderResp], _ RunErr) { ran.add(req.Run().ID + " done") })).
 					Build(context.Background())
 				if err != nil {
 					t.Fatal(err)
 				}
 				return start, resume
 			}
-			start, _ := build(before, make(chan string, 16))
-			waiting := func(id string) ulid.ULID {
-				version, err := start(context.Background(), id, NewRequest(&orderReq{}, &orderResp{}), WithQueue("never"))
+			start, _ := build(before, &steps{})
+			waiting := func(id string, opt StartOptionsFn) ulid.ULID {
+				version, err := start(context.Background(), id, NewRequest(&orderReq{}, &orderResp{}), opt)
 				if err != nil {
 					t.Fatal(err)
 				}
 				return version
 			}
-			version, sound := waiting("order-1"), waiting("order-2")
+			version, sound := waiting("order-1", WithExclusiveQueue("never")), waiting("order-2", WithQueue("never"))
+			follower := waiting("order-3", WithRunAfter(version))
 			db := before.store.(*boltStore).db
 			if err := db.Update(func(tx *bbolt.Tx) error {
 				prefix := eventPrefix("order-1", "followed", versionBytes(version))
@@ -281,30 +317,53 @@ func TestUnfollowedRecordIsNotExecuted(t *testing.T) {
 			stop()
 
 			after, _ := b.newManager(map[string]int{"never": 1})
-			ran := make(chan string, 16)
-			_, resume := build(after, ran)
+			ran := &steps{}
+			start, resume := build(after, ran)
 			if err := resume(context.Background()); errors.Is(err, errRecordUnfollowed) != (tc.next == "") || (err != nil) != (tc.next == "") {
 				t.Errorf("Resume = %v", err)
 			}
 			if err := waitFor(after, sound); err != nil {
 				t.Errorf("the other run: %v", err)
 			}
+			first := func(id string) string { // the step a run went on at
+				for _, step := range ran.all() {
+					if state, ours := strings.CutPrefix(step, id+" "); ours {
+						return state
+					}
+				}
+				return ""
+			}
 			if tc.next != "" {
 				waitFor(after, version)
-			}
-			close(ran) // the runs that were to execute have
-			first := ""
-			for step := range ran {
-				if state, ours := strings.CutPrefix(step, "order-1 "); ours && first == "" {
-					first = state
+				if got := first("order-1"); got != tc.next {
+					t.Errorf("the run went on at %q, want %q", got, tc.next)
 				}
+				return
 			}
-			if first != tc.next {
-				t.Errorf("the run went on at %q, want %q", first, tc.next)
+
+			time.Sleep(100 * time.Millisecond) // for what must not execute
+			if got := first("order-1"); got != "" {
+				t.Errorf("the run went on at %q, want %q", got, "")
 			}
-			run := Run{ID: "order-1", Action: "followed", TypeName: "orderReq", Queue: "never", StartVersion: version}
-			if err := after.store.SetRunning(context.Background(), run); tc.next == "" && !errors.Is(err, errRunUnverified) {
+			if first("order-3") != "" {
+				t.Error("the run that starts after it did not wait for it")
+			}
+			if _, err := startExclusive(start, "order-1", "never"); err == nil {
+				t.Error("another run of its resource started")
+			}
+			run := Run{ID: "order-1", Action: "followed", TypeName: "orderReq", Queue: "never", Exclusive: true, StartVersion: version}
+			if err := after.store.SetRunning(context.Background(), run); !errors.Is(err, errRunUnverified) {
 				t.Errorf("SetRunning = %v, want %v", err, errRunUnverified)
+			}
+			if err := after.Cancel(context.Background(), version, "operator"); err != nil {
+				t.Errorf("Cancel = %v", err)
+			}
+			mustCancelError(t, waitFor(after, version), "operator", "Wait")
+			if err := waitFor(after, follower); err != nil {
+				t.Errorf("the run that starts after it: %v", err)
+			}
+			if _, err := startExclusive(start, "order-1", "never"); err != nil {
+				t.Errorf("a start after the cancel: %v", err)
 			}
 		})
 	}

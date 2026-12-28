@@ -619,15 +619,21 @@ type activeResource struct {
 	// nothing that a dispatch carries. Only the BoltDB fold sets it; the object
 	// backend's manifest has a status, and a claim reads what it takes the run with.
 	progress int
+
+	// unfollowed is a run whose record does not tell where it is (errRecordUnfollowed), so only what its
+	// ACTIVE entry says is here.
+	unfollowed bool
 }
 
 // resumedState is the state a resumed run's row starts in: running once it has progressed, as the
 // object backend's manifest records it, so a cancel leaves it to its own context and finalizers
 // instead of settling it as never started. BoltDB does not record a start durably, so a run that
 // crashed in its first transition before recording anything resumes pending, unless it was canceled
-// there: only a run that has started carries a requested halt (requestCancel).
+// there: only a run that has started carries a requested halt (requestCancel). A run that is not
+// followed is pending whatever it did: no execution will be there for a cancel to reach, so the
+// cancel settles it, which is the only end it can have.
 func resumedState(r *activeResource) fsmv1.RunState {
-	if r.progress > 0 || r.active.GetRequestedHalt() != fsmv1.HaltKind_HALT_KIND_UNSPECIFIED {
+	if !r.unfollowed && (r.progress > 0 || r.active.GetRequestedHalt() != fsmv1.HaltKind_HALT_KIND_UNSPECIFIED) {
 		return fsmv1.RunState_RUN_STATE_RUNNING
 	}
 	return fsmv1.RunState_RUN_STATE_PENDING
@@ -637,7 +643,8 @@ func (s *boltStore) Active(ctx context.Context, key fsmKey) ([]*activeResource, 
 	var (
 		resourceType = key.typeName
 		activeEvents []*activeResource
-		unusable     error // of the runs left out
+		unfollowed   []*activeResource // runs that are known and not resumed
+		unusable     error             // what is wrong with them
 		// "<resource_name>#"
 		resourcePrefixKey = bytes.Join([][]byte{[]byte(resourceType), emptyPrefix}, keySeparator)
 	)
@@ -684,6 +691,7 @@ func (s *boltStore) Active(ctx context.Context, key fsmKey) ([]*activeResource, 
 			if err != nil {
 				logger.ErrorContext(ctx, "run's record cannot be followed, not resuming it", "error", err, versionAttr(version))
 				unusable = errors.Join(unusable, err)
+				unfollowed = append(unfollowed, &activeResource{active: &ae, version: version, unfollowed: true})
 				continue
 			}
 			resource.version = version
@@ -696,7 +704,7 @@ func (s *boltStore) Active(ctx context.Context, key fsmKey) ([]*activeResource, 
 		return nil, err
 	}
 
-	for _, ae := range activeEvents {
+	for _, ae := range slices.Concat(activeEvents, unfollowed) {
 		// A row that is there stands, since it knows more than the entry. One that records an outcome is of a
 		// run that was settled — takePending records the outcome before the FINISH that deletes the
 		// entry — so seeding it PENDING here would undo the settle and let the resume run a
@@ -801,35 +809,31 @@ func (s *boltStore) foldEvents(eventB *bbolt.Bucket, ae *fsmv1.ActiveEvent) (act
 type stepOrder struct {
 	transitions []string
 	at          int    // the transition the run is in, or comes to next
+	ended       string // the last one it ended
 	iterations  uint32 // completed in that one
 }
 
-// follows reports whether event may come next in the record. A run completes its transitions in order, so one of
-// an earlier transition is out of place. A second COMPLETE of the last one is not, which an earlier version could
-// record, nor is an ERROR of it: neither changes where the run is.
+// follows reports whether event may come next in the record. A run ends its transitions in order, so an event of
+// an earlier one is out of place. One more of the last one it ended is not, which an earlier version could record:
+// that does not change where the run is, unless it is an iteration.
 func (o *stepOrder) follows(event *fsmv1.StateEvent) bool {
 	i := slices.Index(o.transitions, event.GetState())
 	if i < 0 {
 		return true // a START, a signal, or a state that says nothing of the order
 	}
 	n := event.GetIterationsCompleted()
-	switch event.GetType() {
-	case fsmv1.EventType_EVENT_TYPE_ERROR:
-		return i >= o.at-1
-	case fsmv1.EventType_EVENT_TYPE_CANCEL:
-		if i < o.at {
-			return false
-		}
-		o.at, o.iterations = len(o.transitions)-1, 0 // the finisher
-	case fsmv1.EventType_EVENT_TYPE_COMPLETE:
-		switch {
-		case n == 0 && i < o.at-1, n > 0 && i < o.at, n > 0 && i == o.at && n < o.iterations:
-			return false
-		case n > 0:
-			o.at, o.iterations = i, n
-		default:
-			o.at, o.iterations = i+1, 0
-		}
+	iterating := event.GetType() == fsmv1.EventType_EVENT_TYPE_COMPLETE && n > 0
+	switch {
+	case i < o.at && (iterating || event.GetState() != o.ended):
+		return false
+	case iterating && i == o.at && n < o.iterations:
+		return false
+	case iterating:
+		o.at, o.iterations = i, n
+	case event.GetType() == fsmv1.EventType_EVENT_TYPE_COMPLETE:
+		o.at, o.iterations, o.ended = max(o.at, i+1), 0, event.GetState()
+	case event.GetType() == fsmv1.EventType_EVENT_TYPE_CANCEL:
+		o.at, o.iterations, o.ended = len(o.transitions)-1, 0, event.GetState() // on to the finisher
 	}
 	return true
 }
@@ -1061,12 +1065,24 @@ func runRow(txn *memdb.Txn, version ulid.ULID) (runSnapshot, error) {
 // such record: after a crash it would wait out its delay, and then run finalizers it is not to have. A run
 // no Resume has found since a restart is unknown here, as it is to every query of this store.
 func (s *boltStore) requestCancel(ctx context.Context, version ulid.ULID, cause error) (*CancelError, error) {
-	standing := &CancelError{Reason: errorText(cause)}
-	if err := s.cancelPending(ctx, version, cause); !errors.Is(err, ErrFsmNotFound) {
-		return standing, err
-	}
 	rs, err := runRow(s.memDB.Txn(false), version)
 	if err != nil {
+		return nil, err
+	}
+	standing := &CancelError{Reason: errorText(cause)}
+	if rs.State == fsmv1.RunState_RUN_STATE_PENDING {
+		// One that is not followed may have been canceled before.
+		switch recorded, err := s.recordedCancel(ctx, rs.Run); {
+		case err != nil:
+			return nil, err
+		case recorded != nil:
+			standing = recorded
+		}
+	}
+	if err := s.cancelPending(ctx, version, standing); !errors.Is(err, ErrFsmNotFound) {
+		return standing, err
+	}
+	if rs, err = runRow(s.memDB.Txn(false), version); err != nil {
 		return nil, err
 	}
 	if rs.State == fsmv1.RunState_RUN_STATE_COMPLETE {
