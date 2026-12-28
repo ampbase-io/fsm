@@ -14,8 +14,8 @@ backend's distributed-execution design is the active work.
 - `docs/rfc-addendum-signals.md` — signals: typed handles, at-least-once delivery consumed at
   COMPLETE, the `signals/` markers, and the sender-never-writes-the-manifest rule.
 - `docs/spec/` — the TLA+ model of START, claims, fencing, FINISH and the archive pass on the object
-  backend, checked by `docs/spec/check.sh` (needs Java). Each action names the function it is of: compare a
-  change to one of those with it. A raised `storageGeneration` fails `TestSpecIsOfThisGeneration` until the
+  backend, and of queue admission (`queue.tla`), checked by `docs/spec/check.sh` (needs Java). Each action
+  names the function it is of: compare a change to one of those with it. A raised `storageGeneration` fails `TestSpecIsOfThisGeneration` until the
   model has been looked at and says the same.
 
 ## Hard constraints
