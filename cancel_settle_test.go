@@ -145,7 +145,7 @@ func TestFailedResumeForgetsItsOwnRow(t *testing.T) {
 		t.Error("the run has a row after the failed resume")
 	}
 
-	run := Run{ID: "order-1", Action: "waiting", TypeName: "orderReq", Queue: "never", StartVersion: version, seeded: true}
+	run := Run{ID: "order-1", Action: "waiting", TypeName: "orderReq", Queue: "never", StartVersion: version}
 	if _, err := s.Active(context.Background(), fsmKey{typeName: run.TypeName, action: run.Action}); err != nil {
 		t.Fatal(err)
 	}
@@ -157,6 +157,44 @@ func TestFailedResumeForgetsItsOwnRow(t *testing.T) {
 	}
 	if !s.hasRow(t, version) {
 		t.Error("the settled run was forgotten")
+	}
+}
+
+// TestFailedResumeLeavesAnotherOnesRun verifies a Resume that fails to decode a run leaves the row it gave the
+// run once another Resume has been handed the run by it, whether that one's dispatch waits or executes.
+func TestFailedResumeLeavesAnotherOnesRun(t *testing.T) {
+	for _, executing := range []bool{false, true} {
+		b := newBoltBackend(t)
+		before, stop := b.newManager(map[string]int{"never": 0})
+		start, _ := startedFSM(t, before, "waiting", nil, nil, nil)
+		version, err := start(context.Background(), "order-1", NewRequest(&orderReq{}, &orderResp{}), WithQueue("never"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		stop()
+
+		after, _ := b.newManager(nil)
+		s := after.store.(*boltStore)
+		scan := func() Run {
+			t.Helper()
+			active, err := s.Active(context.Background(), fsmKey{typeName: "orderReq", action: "waiting"})
+			if err != nil || len(active) != 1 {
+				t.Fatalf("Active = %d runs, %v", len(active), err)
+			}
+			return Run{ID: "order-1", Action: "waiting", TypeName: "orderReq", Queue: "never", StartVersion: version}
+		}
+		fails, goesOn := scan(), scan()
+		if executing {
+			if err := s.SetRunning(context.Background(), goesOn); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := s.ForgetRun(fails); err != nil {
+			t.Fatal(err)
+		}
+		if !s.hasRow(t, version) {
+			t.Errorf("executing %v: the run of the other Resume was forgotten", executing)
+		}
 	}
 }
 

@@ -326,10 +326,6 @@ type Run struct {
 	// ends is how many ends of transitions, iterations included, were recorded when this dispatch was
 	// made. It goes on from there, so it is stale once there are more (boltStore.SetRunning).
 	ends int
-
-	// seeded says that the Resume which made this dispatch gave the run its BoltDB row, so nobody else here
-	// knows the run by it (boltStore.ForgetRun).
-	seeded bool
 }
 
 // stacks reports whether the run's key carries its version, so it shares its resource with the
@@ -504,6 +500,10 @@ type runSnapshot struct {
 	State fsmv1.RunState
 
 	Error RunErr
+
+	// known is set on BoltDB once more goes by this row than the Resume that seeded it: another Resume, which
+	// marks any row it finds, the run's execution or its settle. A Resume that fails leaves it (ForgetRun).
+	known bool
 }
 
 // nodeIdentified is a backend with a node identity; one without is single-process and has no
@@ -573,7 +573,6 @@ func (m *Manager) resumeOne[R, W any](f *fsm) func(ctx context.Context, resource
 			Parent:       startOpt.parent,
 			fsmErr:       resource.fsmError,
 			ends:         len(resource.completedTransitions),
-			seeded:       resource.seeded,
 		}
 
 		var req R

@@ -122,7 +122,7 @@ backend's distributed-execution design is the active work.
   and drops only an incomplete row. A missing row is never the evidence. **A row stands while its run's ACTIVE entry
   does**: a settled run's is COMPLETE before its FINISH is recorded, and without it the dispatch that waits would
   execute a canceled run. So START evicts only the rows of finished runs, `Active` seeds only a run that has none, and
-  `ForgetRun` drops only what the Resume that failed seeded (`Run.seeded`). An id may hold the key separator, so `Runs` asks
+  `ForgetRun` drops only a row that nothing but the failed Resume goes by (`runSnapshot.known`). An id may hold the key separator, so `Runs` asks
   the event, not the key, whose run it is when the key has more parts than its form (`eventRun`), and
   holds either answer to `isEventUnder`, the one rule for what a run's event key is.
   `Active` holds the index writer across its scan,

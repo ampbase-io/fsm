@@ -598,9 +598,6 @@ type activeResource struct {
 	// halted, or an attempt failed — so it has started. Only the BoltDB fold sets it; the object
 	// backend's manifest records the same fact as its status.
 	progressed bool
-
-	// seeded is set on BoltDB if this read gave the run its row.
-	seeded bool
 }
 
 // resumedState is the state a resumed run's row starts in: running once it has progressed, as the
@@ -687,9 +684,12 @@ func (s *boltStore) Active(ctx context.Context, key fsmKey) ([]*activeResource, 
 			return nil, err
 		}
 		if row.StartVersion == ae.version {
+			row.known = true
+			if err := txn.Insert(fsmTable, row); err != nil {
+				return nil, err
+			}
 			continue
 		}
-		ae.seeded = true
 
 		// The queue and parent are restored from the persisted event options rather than from f,
 		// whose fields only reflect the most recent Start call.
@@ -950,7 +950,7 @@ func (s *boltStore) SetRunning(ctx context.Context, run Run) error {
 		return errDispatchStale
 	}
 
-	if err := txn.Insert(fsmTable, runSnapshot{Run: run, State: fsmv1.RunState_RUN_STATE_RUNNING}); err != nil {
+	if err := txn.Insert(fsmTable, runSnapshot{Run: run, State: fsmv1.RunState_RUN_STATE_RUNNING, known: true}); err != nil {
 		return err
 	}
 	txn.Commit()
@@ -1092,6 +1092,7 @@ func (s *boltStore) takePending(version ulid.ULID, outcome RunErr) (Run, error) 
 	rs.State = fsmv1.RunState_RUN_STATE_COMPLETE
 	rs.Error = outcome
 	rs.Run.fsmErr = outcome
+	rs.known = true
 	if err := txn.Insert(fsmTable, rs); err != nil {
 		return Run{}, err
 	}
@@ -1099,16 +1100,13 @@ func (s *boltStore) takePending(version ulid.ULID, outcome RunErr) (Run, error) 
 	return rs.Run, nil
 }
 
-// ForgetRun drops the row that a Resume gave a run which it then could not dispatch. Any other row stands: by
-// it Wait and Cancel know a run that is executing here or that a dispatch still waits with, and SetRunning one
-// that was settled.
+// ForgetRun drops the row that a Resume gave a run which it then could not dispatch. One that more goes by
+// stands (runSnapshot.known): by it Wait and Cancel know a run that is executing here or that a dispatch still
+// waits with, and SetRunning one that was settled.
 func (s *boltStore) ForgetRun(run Run) error {
-	if !run.seeded {
-		return nil
-	}
 	txn := s.memDB.Txn(true)
 	defer txn.Abort()
-	if rs, err := runRow(txn, run.StartVersion); err != nil || rs.State == fsmv1.RunState_RUN_STATE_COMPLETE {
+	if rs, err := runRow(txn, run.StartVersion); err != nil || rs.known {
 		return err
 	}
 	if err := txn.Delete(fsmTable, runSnapshot{Run: run}); err != nil {
