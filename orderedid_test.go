@@ -1,6 +1,7 @@
 package fsm
 
 import (
+	"bytes"
 	"crypto/rand"
 	"os"
 	"path/filepath"
@@ -113,5 +114,35 @@ func TestOrderedIDs_AreTheOnlyMinterOfSignalIDs(t *testing.T) {
 	}
 	if builders == 0 {
 		t.Fatal("no file builds an fsmv1.Signal; the check above matched nothing")
+	}
+}
+
+// TestMintAfter verifies an ID minted after one that another process minted sorts after it, by a clock that is
+// behind it as by one that is not, and that those minted next go on from there.
+func TestMintAfter(t *testing.T) {
+	for name, floor := range map[string]ulid.ULID{
+		"none":                     {},
+		"behind":                   ulid.MustNew(900, rand.Reader),
+		"in the same millisecond":  ulid.MustNew(1000, bytes.NewReader(bytes.Repeat([]byte{0xff}, 10))),
+		"ahead by hours":           ulid.MustNew(20_000_000, rand.Reader),
+		"in its millisecond's end": ulid.MustNew(20_000_000, bytes.NewReader(bytes.Repeat([]byte{0xff}, 10))),
+	} {
+		t.Run(name, func(t *testing.T) {
+			ids := newOrderedIDs(func() uint64 { return 1000 })
+			last := floor
+			for range 3 {
+				id, err := ids.mintAfter(last)
+				if err != nil || id.Compare(last) <= 0 {
+					t.Fatalf("minted %s after %s, %v", id, last, err)
+				}
+				last = id
+			}
+			if id := ids.mint(); id.Compare(last) <= 0 {
+				t.Errorf("minted %s after %s", id, last)
+			}
+		})
+	}
+	if id, err := newOrderedIDs(ulid.Now).mintAfter(ulid.MustNew(ulid.MaxTime(), rand.Reader)); err == nil {
+		t.Errorf("minted %s after the last millisecond there is", id)
 	}
 }

@@ -948,6 +948,41 @@ func (e *UnrecordableError) Error() string {`,
 			{"TestFirstErrorIsRecordedWhateverItSays/saying_initial_error/object", "resumed at retry 0, want 1"},
 		},
 	},
+	{
+		id: "R61", from: "#168", what: "BoltDB: a process whose clock is behind records events that sort before the run's earlier ones, and the run cannot go on or repeats what it completed",
+		edits: []edit{{
+			file: "store.go",
+			old:  `			return s.versions.mintAfter(ulid.MustParseStrict(string(bytes.TrimPrefix(k, prefix))))`,
+			new:  `			return s.versions.mint(), nil`,
+		}},
+		caught: []witness{
+			{"TestClockSetBackAcrossRestarts/a_COMPLETE,_by_hours", "Resume in process 3 = "},
+			{"TestClockSetBackAcrossRestarts/a_CANCEL,_by_hours", "Resume in process 3 = "},
+			{"TestClockSetBackAcrossRestarts/failed_attempts,_by_hours", "Resume in process 3 = "},
+			{"TestClockSetBackAcrossRestarts/one_after_a_slow_one,_by_less_than_the_run_took", "Resume in process 3 = "},
+			{"TestSignalWithTheClockSetBack", "events in key order are [EVENT_TYPE_SIGNAL EVENT_TYPE_START]"},
+		},
+	},
+	{
+		id: "R62", from: "#168", what: "BoltDB: a run whose events are not in order goes on from what a resume makes of them, and repeats what it completed",
+		edits: []edit{{
+			file: "store.go",
+			old: `		for k, v := c.Seek(prefix); k != nil && bytes.HasPrefix(k, prefix); k, v = c.Next() {
+			if isEventUnder(prefix, k) && !yield(k, v) {`,
+			new: `		for k, v := c.Seek(ae.GetStartEvent()); k != nil && bytes.HasPrefix(k, prefix); k, v = c.Next() {
+			if isEventUnder(prefix, k) && !yield(k, v) {`,
+		}, {
+			file: "store.go",
+			old:  `		if !steps.follows(&event) {`,
+			new:  `		if !steps.follows(&event) && false {`,
+		}},
+		caught: []witness{
+			{"TestUnfollowedRecordIsNotExecuted/a_COMPLETE_before_the_START", `the run went on at "a", want ""`},
+			{"TestUnfollowedRecordIsNotExecuted/a_CANCEL_before_the_START", `the run went on at "a", want ""`},
+			{"TestUnfollowedRecordIsNotExecuted/two_COMPLETEs_the_wrong_way_round", `the run went on at "b", want ""`},
+			{"TestUnfollowedRecordIsNotExecuted/two_iterations_the_wrong_way_round", `the run went on at "b", want ""`},
+		},
+	},
 }
 
 // passSeparators has a walk over a run's events yield whatever shares their prefix, which with an id
@@ -1045,4 +1080,6 @@ R57 #168
 R58 #168
 R59 #168
 R60 #168
+R61 #168
+R62 #168
 `
