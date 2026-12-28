@@ -2,7 +2,9 @@ package fsm
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
+	"sync"
 	"testing"
 	"time"
 
@@ -53,6 +55,45 @@ func BenchmarkInterceptedStep(b *testing.B) {
 					b.Fatal(err)
 				}
 			}
+		})
+	}
+}
+
+// BenchmarkInterceptedRuns is the same with many runs at once, each with one interceptor that adds a value: they have
+// nothing in common that one would wait for.
+func BenchmarkInterceptedRuns(b *testing.B) {
+	m := &Manager{store: recordsAll{}, tracer: noop.NewTracerProvider().Tracer(""), logger: slog.New(slog.DiscardHandler)}
+	var err error
+	if m.instruments, err = newInstruments(metricnoop.NewMeterProvider().Meter("fsm")); err != nil {
+		b.Fatal(err)
+	}
+	step := &fsmTransition[orderReq, orderResp]{transitionStep[orderReq, orderResp]{m: m, f: &fsm{wCodec: &jsonCodec{}}}}
+	t := step.build(declaration[orderReq, orderResp]{name: "work", body: noOp[orderReq, orderResp]}, []TransitionInterceptorFunc{
+		passes(func(ctx context.Context) (context.Context, func()) {
+			return context.WithValue(ctx, benchKey{}, 1), func() {}
+		}),
+	})
+	for _, runs := range []int{1, 8, 64, 512} {
+		b.Run(fmt.Sprint(runs), func(b *testing.B) {
+			var wg sync.WaitGroup
+			for i := range runs {
+				steps := b.N / runs
+				if i == 0 {
+					steps += b.N % runs
+				}
+				wg.Go(func() {
+					run, stop := context.WithCancel(context.Background())
+					defer stop()
+					req := NewRequest(&orderReq{}, &orderResp{})
+					req.withLogger(m.logger)
+					for range steps {
+						if _, err := t.impl(run, req); err != nil {
+							b.Error(err)
+						}
+					}
+				})
+			}
+			wg.Wait()
 		})
 	}
 }

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"runtime/debug"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -379,6 +380,10 @@ type attempt struct {
 
 	// over is set once the attempt has returned. Later calls of next begin nothing.
 	over atomic.Bool
+
+	// mu guards Msg and W of the requests that are copied for the attempt, as they are copied and taken back, and
+	// what is noted about the copies (lent). An interceptor may call next with one request several times at once.
+	mu sync.Mutex
 }
 
 // callerChain is what the calls of next of one transition have in common.

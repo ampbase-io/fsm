@@ -200,7 +200,8 @@ func WithInitializers[R, W any](i ...Initializer[R, W]) StartOption[R, W] {
 // the two, or both in different interceptors. For a call that replaces the request and also gives a context
 // without the values of the interceptor's own, next runs nothing, since nobody can tell which run it is for, and
 // returns an error that halts the run. A request that an interceptor makes and wraps in a type of its own says
-// nothing of the attempt either: give it on with the values of the context.
+// nothing of the attempt either: give it on with the values of the context. Several calls of next in one attempt
+// may share a request. Runs may not share one: a handler's response is written to it.
 //
 // Once the attempt has returned, a later call of next runs nothing and returns an error that is context.Canceled.
 // So do not keep a context or a request for a later attempt: next refuses it each time, and the run goes on trying.

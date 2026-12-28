@@ -161,7 +161,7 @@ func (r *Request[_, _]) issuedFor() *attempt {
 	return r.attempt
 }
 
-// lent is the state of a request issued for an attempt, guarded by handover.
+// lent is the state of a request issued for an attempt, guarded by the attempt's mu.
 type lent[R, W any] struct {
 	to *Request[R, W]
 
@@ -174,14 +174,10 @@ type lent[R, W any] struct {
 	answer *Response[W]
 }
 
-// handover guards Msg and W of a request as they are copied and taken back, and lent. An interceptor may call
-// next with one request several times at once.
-var handover sync.Mutex
-
 // issue returns a copy of r that is a's for good. What is left in the copy goes back into r by takeBack.
 func (r *Request[R, W]) issue(a *attempt) AnyRequest {
-	handover.Lock()
-	defer handover.Unlock()
+	a.mu.Lock()
+	defer a.mu.Unlock()
 	issued := &Request[R, W]{
 		Msg: r.Msg, W: r.W, base: r.base, logger: r.logger, run: r.run,
 		response: r.response, signals: r.signals, stops: r.stops, drained: r.drained,
@@ -195,9 +191,9 @@ func (r *Request[R, W]) issue(a *attempt) AnyRequest {
 // still has it, an interceptor gave up on that one's handler, which may be writing to it: then it is not read, and
 // r gets the last answer that a handler gave.
 func (r *Request[R, W]) takeBack(issued AnyRequest) {
-	handover.Lock()
-	defer handover.Unlock()
 	copied := issued.(*Request[R, W])
+	copied.attempt.mu.Lock()
+	defer copied.attempt.mu.Unlock()
 	if copied.lent.using != 0 {
 		if copied.lent.answer != nil {
 			r.W = *copied.lent.answer
@@ -219,8 +215,8 @@ func (r *Request[_, _]) use() (done func()) {
 		return func() {}
 	}
 	add := func(n int) {
-		handover.Lock()
-		defer handover.Unlock()
+		r.attempt.mu.Lock()
+		defer r.attempt.mu.Unlock()
 		r.lent.using += n
 	}
 	add(1)
@@ -233,8 +229,8 @@ func (r *Request[R, W]) respond(res Response[W]) {
 	if r.lent == nil || r.lent.to != r {
 		return
 	}
-	handover.Lock()
-	defer handover.Unlock()
+	r.attempt.mu.Lock()
+	defer r.attempt.mu.Unlock()
 	r.lent.answer = &res
 }
 
