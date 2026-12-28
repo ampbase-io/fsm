@@ -16,6 +16,13 @@ var (
 	// without recording FINISH; the new owner drives it to completion.
 	ErrLeaseLost = errors.New("run lease lost")
 
+	// ErrRunUnfollowed is in what Resume returns for a run on BoltDB whose recorded events do not tell where it
+	// is: one does not decode, or they are not in the order they were recorded in, as an earlier version could
+	// leave them when the clock had been set back. What such a record hides may be a transition that has
+	// completed, so the run is not executed. The other runs were resumed. This one holds its resource, and those
+	// that wait for it wait, until Cancel ends it, which leaves its finalizers out.
+	ErrRunUnfollowed = errors.New("run's events cannot be followed")
+
 	// ErrShutdown is the cancel cause of a run stopped because its Manager is shutting down. The
 	// run records nothing and resumes where it left off on the next start or claim.
 	ErrShutdown = errors.New("manager shutting down")

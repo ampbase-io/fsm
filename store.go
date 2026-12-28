@@ -620,7 +620,7 @@ type activeResource struct {
 	// backend's manifest has a status, and a claim reads what it takes the run with.
 	progress int
 
-	// unfollowed is a run whose record does not tell where it is (errRecordUnfollowed), so only what its
+	// unfollowed is a run whose record does not tell where it is (ErrRunUnfollowed), so only what its
 	// ACTIVE entry says is here.
 	unfollowed bool
 }
@@ -690,7 +690,7 @@ func (s *boltStore) Active(ctx context.Context, key fsmKey) ([]*activeResource, 
 			resource, err := s.foldEvents(eventB, &ae)
 			if err != nil {
 				logger.ErrorContext(ctx, "run's record cannot be followed, not resuming it", "error", err, versionAttr(version))
-				unusable = errors.Join(unusable, err)
+				unusable = errors.Join(unusable, fmt.Errorf("run %s: %w", version, err))
 				unfollowed = append(unfollowed, &activeResource{active: &ae, version: version, unfollowed: true})
 				continue
 			}
@@ -750,6 +750,9 @@ func (s *boltStore) Active(ctx context.Context, key fsmKey) ([]*activeResource, 
 			State:   resumedState(ae),
 			holders: 1,
 		}
+		if ae.unfollowed && ae.active.GetRequestedHalt() == fsmv1.HaltKind_HALT_KIND_CANCELED {
+			rs.Error = RunErr{Err: halt(&CancelError{Reason: ae.active.GetRequestedHaltReason()}), State: cancelBeforeExecState}
+		}
 		if err := txn.Insert(fsmTable, rs); err != nil {
 			return nil, err
 		}
@@ -759,11 +762,6 @@ func (s *boltStore) Active(ctx context.Context, key fsmKey) ([]*activeResource, 
 	return activeEvents, unusable
 }
 
-// errRecordUnfollowed reports a run whose events do not tell where it is: one does not decode, or they are not in
-// the order they were recorded in, as an earlier version could leave them whose clock had been set back. What
-// such a record leaves out may be a transition that has completed, so the run is not executed.
-var errRecordUnfollowed = errors.New("run's events cannot be followed")
-
 // foldEvents walks a run's recorded events and returns what resume needs from them: the transitions
 // completed, the latest response, the retry count and any halt.
 func (s *boltStore) foldEvents(eventB *bbolt.Bucket, ae *fsmv1.ActiveEvent) (activeResource, error) {
@@ -772,15 +770,15 @@ func (s *boltStore) foldEvents(eventB *bbolt.Bucket, ae *fsmv1.ActiveEvent) (act
 	started := false
 	for eventKey, eventValue := range runEvents(eventB, ae) {
 		if !started && !bytes.Equal(eventKey, ae.GetStartEvent()) {
-			return activeResource{}, fmt.Errorf("%w: %q sorts before its start", errRecordUnfollowed, eventKey)
+			return activeResource{}, fmt.Errorf("%w: %q sorts before its start", ErrRunUnfollowed, eventKey)
 		}
 		started = true
 		var event fsmv1.StateEvent
 		if err := proto.Unmarshal(eventValue, &event); err != nil {
-			return activeResource{}, fmt.Errorf("%w: event %q: %w", errRecordUnfollowed, eventKey, err)
+			return activeResource{}, fmt.Errorf("%w: event %q: %w", ErrRunUnfollowed, eventKey, err)
 		}
 		if !steps.follows(&event) {
-			return activeResource{}, fmt.Errorf("%w: %q is of a step the run was past", errRecordUnfollowed, eventKey)
+			return activeResource{}, fmt.Errorf("%w: %q is of a step the run was past", ErrRunUnfollowed, eventKey)
 		}
 
 		if t := event.GetType(); t != fsmv1.EventType_EVENT_TYPE_START && t != fsmv1.EventType_EVENT_TYPE_SIGNAL {
@@ -800,7 +798,7 @@ func (s *boltStore) foldEvents(eventB *bbolt.Bucket, ae *fsmv1.ActiveEvent) (act
 		recordRetries(&folded.retryCount, &folded.retried, &event)
 	}
 	if !started {
-		return activeResource{}, fmt.Errorf("%w: its start %q is not there", errRecordUnfollowed, ae.GetStartEvent())
+		return activeResource{}, fmt.Errorf("%w: its start %q is not there", ErrRunUnfollowed, ae.GetStartEvent())
 	}
 	return folded, nil
 }
@@ -1065,24 +1063,12 @@ func runRow(txn *memdb.Txn, version ulid.ULID) (runSnapshot, error) {
 // such record: after a crash it would wait out its delay, and then run finalizers it is not to have. A run
 // no Resume has found since a restart is unknown here, as it is to every query of this store.
 func (s *boltStore) requestCancel(ctx context.Context, version ulid.ULID, cause error) (*CancelError, error) {
-	rs, err := runRow(s.memDB.Txn(false), version)
-	if err != nil {
-		return nil, err
-	}
 	standing := &CancelError{Reason: errorText(cause)}
-	if rs.State == fsmv1.RunState_RUN_STATE_PENDING {
-		// One that is not followed may have been canceled before.
-		switch recorded, err := s.recordedCancel(ctx, rs.Run); {
-		case err != nil:
-			return nil, err
-		case recorded != nil:
-			standing = recorded
-		}
-	}
-	if err := s.cancelPending(ctx, version, standing); !errors.Is(err, ErrFsmNotFound) {
+	if err := s.cancelPending(ctx, version, cause); !errors.Is(err, ErrFsmNotFound) {
 		return standing, err
 	}
-	if rs, err = runRow(s.memDB.Txn(false), version); err != nil {
+	rs, err := runRow(s.memDB.Txn(false), version)
+	if err != nil {
 		return nil, err
 	}
 	if rs.State == fsmv1.RunState_RUN_STATE_COMPLETE {
@@ -1183,6 +1169,10 @@ func (s *boltStore) takePending(version ulid.ULID, outcome RunErr) (Run, error) 
 		return Run{}, ErrFsmNotFound
 	}
 
+	// A run has one reason, its first cancel's, which a run that is not followed may have had before.
+	if isA[*CancelError](rs.Error.Err) {
+		outcome = rs.Error
+	}
 	rs.State = fsmv1.RunState_RUN_STATE_COMPLETE
 	rs.Error = outcome
 	rs.Run.fsmErr = outcome

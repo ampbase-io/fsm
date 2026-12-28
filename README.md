@@ -33,7 +33,7 @@ if err != nil {
 
 // Resume any runs that were interrupted before completing.
 if err := resume(ctx); err != nil {
-    // ...
+    // Some runs could not be resumed; the others were. Report it and go on.
 }
 
 version, err := start(ctx, "resource-id", fsm.NewRequest(&CreateReq{Name: "widget"}, &CreateResp{}))

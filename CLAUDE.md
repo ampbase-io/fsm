@@ -138,7 +138,7 @@ backend's distributed-execution design is the active work.
   prefix: walk a run's events only through `runEvents`, which yields the prefix and one event version, nothing longer.
   **A run's events are read in key order, so each is minted after the last one there** (`mintEvent`, in the
   transaction that writes it), whatever the clock says: a new kind of event is minted there too. A record that does
-  not tell where the run is (`errRecordUnfollowed`: an event that does not decode, one before the START, or one of a step the run was past,
+  not tell where the run is (`ErrRunUnfollowed`: an event that does not decode, one before the START, or one of a step the run was past,
   as an earlier version could write with its clock set back) has the run reported and not executed. It keeps a row, pending, so that
   its waiters wait and a cancel can settle it.
 - `objstore_store.go` / `objstore_lease.go` / `objstore_cancel.go` / `objstore.go` — the object

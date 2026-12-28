@@ -154,7 +154,7 @@ func TestUnfollowedRunKeepsItsCancel(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, resume := startedFSM(t, after, "canceled", nil, nil, nil)
-	if err := resume(ctx); !errors.Is(err, errRecordUnfollowed) {
+	if err := resume(ctx); !errors.Is(err, ErrRunUnfollowed) {
 		t.Fatalf("Resume = %v", err)
 	}
 	if err := after.Cancel(ctx, version, "another"); err != nil {
@@ -319,7 +319,7 @@ func TestUnfollowedRecordIsNotExecuted(t *testing.T) {
 			after, _ := b.newManager(map[string]int{"never": 1})
 			ran := &steps{}
 			start, resume := build(after, ran)
-			if err := resume(context.Background()); errors.Is(err, errRecordUnfollowed) != (tc.next == "") || (err != nil) != (tc.next == "") {
+			if err := resume(context.Background()); errors.Is(err, ErrRunUnfollowed) != (tc.next == "") || (err != nil) != (tc.next == "") {
 				t.Errorf("Resume = %v", err)
 			}
 			if err := waitFor(after, sound); err != nil {
