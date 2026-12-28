@@ -65,8 +65,9 @@ message RunManifest {
 
   bytes run_after = 18;
 
-  // retry_count is how many attempts have failed at the step named in retried_state, as far as they were
-  // recorded: an ERROR sets both, a COMPLETE or a CANCEL unsets them, and a claim leaves them.
+  // retry_count is the retry index at which a resumed run goes on at the step named in retried_state, one past
+  // that of the last attempt recorded: an ERROR sets both, a COMPLETE or a CANCEL unsets them, and a claim
+  // leaves them. An attempt that fails with the same error as the one before it is not recorded.
   uint64 retry_count = 19;
 
   string error = 20;

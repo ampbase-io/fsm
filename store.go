@@ -590,7 +590,7 @@ type activeResource struct {
 
 	response []byte
 
-	// retryCount is how many attempts have failed at the transition named retried (recordRetries).
+	// retryCount is the retry index the run goes on at in the transition named retried (recordRetries).
 	retryCount uint64
 	retried    string
 

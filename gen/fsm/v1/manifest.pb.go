@@ -104,8 +104,9 @@ type RunManifest struct {
 	TraceContext   map[string]string `protobuf:"bytes,16,rep,name=trace_context,json=traceContext,proto3" json:"trace_context,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
 	DelayUntil     int64             `protobuf:"varint,17,opt,name=delay_until,json=delayUntil,proto3" json:"delay_until,omitempty"`
 	RunAfter       []byte            `protobuf:"bytes,18,opt,name=run_after,json=runAfter,proto3" json:"run_after,omitempty"`
-	// retry_count is how many attempts have failed at the step named in retried_state, as far as they were
-	// recorded: an ERROR sets both, a COMPLETE or a CANCEL unsets them, and a claim leaves them.
+	// retry_count is the retry index at which a resumed run goes on at the step named in retried_state, one past
+	// that of the last attempt recorded: an ERROR sets both, a COMPLETE or a CANCEL unsets them, and a claim
+	// leaves them. An attempt that fails with the same error as the one before it is not recorded.
 	RetryCount uint64 `protobuf:"varint,19,opt,name=retry_count,json=retryCount,proto3" json:"retry_count,omitempty"`
 	Error      string `protobuf:"bytes,20,opt,name=error,proto3" json:"error,omitempty"`
 	ErrorState string `protobuf:"bytes,21,opt,name=error_state,json=errorState,proto3" json:"error_state,omitempty"`

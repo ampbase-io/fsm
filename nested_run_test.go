@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -58,6 +60,15 @@ func TestNestedRunHasItsOwnRetries(t *testing.T) {
 				if !resumed {
 					return
 				}
+				started := func(id string, version ulid.ULID, err error) {
+					if err != nil {
+						t.Errorf("start %s: %v", id, err)
+						return
+					}
+					mu.Lock()
+					defer mu.Unlock()
+					runs[id] = version
+				}
 				if got := RetryFromContext(ctx); got == 0 && from != "finalizer" {
 					t.Errorf("the %s has no retries to hand on", from)
 				}
@@ -69,17 +80,11 @@ func TestNestedRunHasItsOwnRetries(t *testing.T) {
 				} {
 					id := from + ", " + how
 					version, err := child(ctx, id, NewRequest(&orderReq{}, &orderResp{}), opts...)
-					if err != nil {
-						t.Errorf("start %s: %v", id, err)
-					}
-					runs[id] = version
+					started(id, version, err)
 				}
 				id := from + ", opaque"
 				version, err := m.startOpaque(ctx, "orderReq", "child", id, []byte("{}"))
-				if err != nil {
-					t.Errorf("start %s: %v", id, err)
-				}
-				runs[id] = version
+				started(id, version, err)
 			}
 			start, resume, err := m.Register[orderReq, orderResp]("parent").
 				Start("work", func(ctx context.Context, req *Request[orderReq, orderResp]) (*Response[orderResp], error) {
@@ -130,42 +135,53 @@ func TestNestedRunHasItsOwnRetries(t *testing.T) {
 		if err := waitFor(after, parent); err != nil {
 			t.Fatalf("the parent: %v", err)
 		}
-		if len(runs) != 4*5 {
-			t.Errorf("%d children started, want 20", len(runs))
+		mu.Lock()
+		children := maps.Clone(runs)
+		mu.Unlock()
+		if len(children) != 4*5 {
+			t.Errorf("%d children started, want 20", len(children))
 		}
-		for id, version := range runs {
+		for id, version := range children {
 			if err := waitFor(after, version); err != nil {
 				t.Errorf("%s: Wait = %v", id, err)
 				continue
 			}
 			mu.Lock()
-			got, first := saw[id], init[id]
+			got, ran := saw[id]
+			first, began := init[id]
 			mu.Unlock()
+			if !began || !ran {
+				t.Errorf("%s: finished, and its initializer ran: %v, its handler: %v", id, began, ran)
+				continue
+			}
 			if first != 0 {
 				t.Errorf("%s: its initializer found %d retries, want 0", id, first)
 			}
 			if got.retries != 0 {
 				t.Errorf("%s: began at retry %d, want 0", id, got.retries)
 			}
-		}
-		// What no claim or resume had a hand in is no restart.
-		for _, from := range []string{"handler", "initializer", "interceptor", "finalizer"} {
-			for _, how := range []string{"at once", "delayed", "after"} {
-				if id := from + ", " + how; saw[id].restart {
-					t.Errorf("%s: began as a restart", id)
-				}
+			// What no claim had a hand in is no restart. The object backend claims a queued run and an opaque one.
+			claimed := strings.HasSuffix(id, ", queued") || strings.HasSuffix(id, ", opaque")
+			if got.restart != (claimed && b.name == "object") {
+				t.Errorf("%s: began as a restart: %v", id, got.restart)
 			}
 		}
 	})
 }
 
 // TestResumeGoesByTheRecordedRetries verifies a run that is resumed or claimed goes on at the retries its record
-// has, whatever the context of the Resume says of another run, and however the run was started.
+// has, whatever the context of the Resume says of another run, and however the run was started. The record has one
+// more than the index of the last attempt whose error was not that of the one before it.
 func TestResumeGoesByTheRecordedRetries(t *testing.T) {
-	for name, opts := range map[string][]StartOptionsFn{
-		"at once": nil,
-		"queued":  {WithQueue("jobs")},
-		"delayed": {WithDelayedStart(time.Now())},
+	for name, tc := range map[string]struct {
+		opts []StartOptionsFn
+		same bool // the three attempts fail with one error
+		want uint64
+	}{
+		"at once":                 {want: 3},
+		"queued":                  {opts: []StartOptionsFn{WithQueue("jobs")}, want: 3},
+		"delayed":                 {opts: []StartOptionsFn{WithDelayedStart(time.Now())}, want: 3},
+		"at once, with one error": {same: true, want: 1},
 	} {
 		t.Run(name, func(t *testing.T) {
 			runBackends(t, func(t *testing.T, b *backend) {
@@ -178,6 +194,8 @@ func TestResumeGoesByTheRecordedRetries(t *testing.T) {
 							case resumed:
 								went <- inherited{n, IsRestartFromContext(ctx)}
 								return nil, nil
+							case n < 3 && tc.same:
+								return nil, errors.New("the same")
 							case n < 3:
 								return nil, fmt.Errorf("attempt %d", n)
 							}
@@ -194,7 +212,7 @@ func TestResumeGoesByTheRecordedRetries(t *testing.T) {
 				before, stop := b.newManager(queues)
 				start, _ := build(before, false)
 				// As from a step of a run that has retried for long.
-				if _, err := start(asRun(context.Background(), true, 99), "order-1", NewRequest(&orderReq{}, &orderResp{}), opts...); err != nil {
+				if _, err := start(asRun(context.Background(), true, 99), "order-1", NewRequest(&orderReq{}, &orderResp{}), tc.opts...); err != nil {
 					t.Fatal(err)
 				}
 				within(t, reached, 10*time.Second, "the attempt after three failed ones")
@@ -205,7 +223,7 @@ func TestResumeGoesByTheRecordedRetries(t *testing.T) {
 				if err := resume(asRun(context.Background(), false, 99)); err != nil {
 					t.Fatal(err)
 				}
-				if got, want := within(t, went, 10*time.Second, "the resumed run"), (inherited{3, true}); got != want {
+				if got, want := within(t, went, 10*time.Second, "the resumed run"), (inherited{tc.want, true}); got != want {
 					t.Errorf("resumed at %+v, want %+v", got, want)
 				}
 			})

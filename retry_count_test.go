@@ -13,7 +13,7 @@ import (
 )
 
 // TestRetriesAreTheTransitionsOwn verifies what RetryFromContext answers in a run that goes on after a crash:
-// the failed attempts at the step it is in, so those the record has at the step the run crashed in, and none at
+// the retry index at the step it is in, so what the record has at the step the run crashed in, and zero at
 // the first attempt at any other, each iteration of a repeated transition and the finalizers included. A new
 // Manager resumes the run, which on the object backend is another node that takes it over.
 //
