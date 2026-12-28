@@ -68,10 +68,26 @@ resume_cancels='
 resume-cancel      2      2       2          3      2          false -
 resume-cancel-late 2      2       2          3      1          false late'
 
+# A later build may lack steps of the definition that the run was started with. removable is which, by number, where the
+# finisher has the one after the last transition. unfixed is the executions, by lease epoch, of a build that does with a
+# missing finisher what the code does now, and gone is what the others do with it. The last column is the properties that
+# are checked besides those of every row above, of which a row that begins with a dash has the last alone.
+#
+# name                    transitions repeats iterations leases unanswered halts cancels removable unfixed gone    property
+resume_definitions='
+resume-definition         2 2 2 3 1 true  -       1,2,3 -   current ReturnsForAReason,OnlyAFinishEndsIt
+resume-definition-refuse  2 - 1 3 1 true  -       1,2,3 -   refuse  ReturnsForAReason,OnlyAFinishEndsIt,FinalizersOfItsStart
+resume-definition-mixed   1 1 2 3 1 true  -       1,2   1,2 current FixedReturnsForAReason
+resume-definition-cancel  2 - 1 3 1 false cancels 2,3   -   current ReturnsForAReason,OnlyAFinishEndsIt,KeptByTheNextOwner
+resume-definition-live    2 2 2 3 0 false -       1,2,3 -   current -IsFinished
+resume-mixed-live         1 - 1 3 0 false -       1,2   1,2 current -IsFinished'
+
 pull_request='ownership resource
   queue-node queue-pair queue-exclusive queue-limit queue-handlers queue-progress-node queue-progress-runs
   resume-run resume-long resume-refused resume-late
-  resume-cancel resume-cancel-late'
+  resume-cancel resume-cancel-late
+  resume-definition resume-definition-refuse resume-definition-mixed resume-definition-cancel
+  resume-definition-live resume-mixed-live'
 
 # Each has to be found by the steps that controls.md gives, and no others.
 #
@@ -170,6 +186,22 @@ resume_cancels_broken='
 takes-over-unasked        1 - 1 2 0 false KeptByTheNextOwner
 unread-is-none            1 - 1 2 0 false KeptByTheNextOwner
 cancel-after-the-end      1 - 1 1 0 false RecordDecides
+'
+
+# The columns of resume_definitions. A fix of the first two of the table below that has one of these rules broken.
+resume_definitions_broken='
+recorded-finisher-is-done 1 - 1 3 0 false -       2 1,2 current FixedReturnsForAReason
+stand-in-is-not-seen      1 - 1 2 0 false cancels 2 -   current RecordDecides
+'
+
+# The same, with no rule broken: what the code does now with a run whose finisher the definition lacks, and what becomes
+# of such a run under either of the ways to fix that.
+resume_definitions_open='
+renamed-end               1 - 1 3 0 false -       2 1,2,3 current ReturnsForAReason
+renamed-end               1 - 1 3 0 false -       2 1,2,3 current WholeDefinitionEndsIt
+renamed-end-halted        1 - 1 2 0 true  -       2 1,2   current ReturnsForAReason
+other-finalizers          1 - 1 2 0 false -       2 -     current FinalizersOfItsStart
+refused-for-ever          1 - 1 2 0 false -       2 -     refuse  -IsFinished
 '
 
 # What the protocol does not keep, with no rule broken. The steps are held to controls.md as those above are, so
@@ -277,11 +309,11 @@ live_config() {
     must "" "${13}"; } >"$work/tlc.cfg"
 }
 
-# resume_config rule <the columns of resume_holds but the last> invariants properties refused [cancels]. cancels is not
-# empty if an operator may cancel the run.
+# resume_config rule <the columns of resume_holds but the last> invariants properties refused [cancels] [removable
+# unfixed gone]. cancels is not empty if an operator may cancel the run. A property of liveness takes fairness.
 resume_config() {
   model=resume
-  { echo "SPECIFICATION Spec"
+  { [[ $9 == IsFinished ]] && echo "SPECIFICATION FairSpec" || echo "SPECIFICATION Spec"
     echo "CONSTANTS"
     echo "  Transitions = $2"
     echo "  Repeats = {${3#-}}"
@@ -294,6 +326,9 @@ resume_config() {
     [[ $refused != late ]] || refused=
     echo "  TooLarge = {${refused#-}}"
     [[ -n ${11:-} ]] && echo "  Cancels = TRUE" || echo "  Cancels = FALSE"
+    echo "  Removable = {${12:-}}"
+    echo "  Unfixed = {${13:-}}"
+    echo "  Gone = \"${14:-current}\""
     echo "  Broken = {${1:+\"$1\"}}"
     echo "VIEW State"
     must "$8" "$9"; } >"$work/tlc.cfg"
@@ -424,6 +459,22 @@ while read -r name columns; do
   check_holds "$name" || status=1
 done <<<"$resume_cancels"
 
+# definition_config rule <the columns of resume_definitions> [alone], where alone is to check the last column alone.
+definition_config() {
+  local invariants="" actions="" property=${12//,/ } cancels=${8#-}
+  [[ -n ${13:-} || $property == -* ]] || { invariants=$resume_invariants actions=$resume_properties; }
+  if [[ $property == *IsFinished ]]; then actions=IsFinished; else invariants+=" $property"; fi
+  resume_config "$1" "${@:2:6}" "$invariants" "$actions" - "$cancels" "${9#-}" "${10#-}" "${11}"
+}
+
+while read -r name columns; do
+  asked "$name" resume || continue
+  found=yes
+  # shellcheck disable=SC2086
+  definition_config "" $columns
+  check_holds "$name" || status=1
+done <<<"$resume_definitions"
+
 while read -r rule nodes versions restarts leases unanswered property; do
   [[ -n $rule ]] && { all_of fsm || [[ $wanted == "$rule" ]]; } || continue
   found=yes
@@ -485,6 +536,24 @@ while read -r rule columns; do
   # shellcheck disable=SC2086
   check_resume "$rule" $columns open || status=1
 done <<<"$resume_open"
+
+while read -r rule columns; do
+  [[ -n $rule ]] && { all_of resume || [[ $wanted == "$rule" ]]; } || continue
+  found=yes
+  property=${columns##* }
+  # shellcheck disable=SC2086
+  definition_config "$rule" $columns alone
+  check_broken "$rule" "${property#-}" || status=1
+done <<<"$resume_definitions_broken"
+
+while read -r rule columns; do
+  [[ -n $rule ]] && { all_of resume || [[ $wanted == "$rule" ]]; } || continue
+  found=yes
+  property=${columns##* }
+  # shellcheck disable=SC2086
+  definition_config "" $columns alone
+  check_broken "$rule" "${property#-}" || status=1
+done <<<"$resume_definitions_open"
 
 [[ -n $found ]] || { echo "check.sh: there is no $wanted" >&2; exit 2; }
 exit "$status"

@@ -23,6 +23,11 @@ CONSTANTS
     RetryRefused,       \* whether storage may refuse a COMPLETE that is sent again, for good, after an attempt that
                         \* it did not answer
     Cancels,            \* whether an operator may cancel the run, which is accepted before any execution hears of it
+    Removable,          \* the steps that the definition of a later build may lack, by number. The finisher is Finisher
+    Unfixed,            \* the executions, by lease epoch, that are of a build that stands in for a finisher it lacks
+                        \* as for any other transition (missing, fsm.go)
+    Gone,               \* what the other builds do with a run whose finisher they lack: "current" ends it with the
+                        \* finalizers of their own definition, "none" with no finalizers, and "refuse" leaves it
     Broken              \* rules that are not kept, for the configurations that must fail
 
 VARIABLES
@@ -34,6 +39,7 @@ VARIABLES
     applied,            \* the events that the manifest took in, in that order: the run's record
     dropped,            \* the COMPLETEs whose execution went on without knowing that they were recorded
     ran,                \* the bodies that ran: which execution, transition and iteration
+    skipped,            \* the transitions that an execution stood in for, since its definition lacks them
     asked,              \* the lease epoch at which a cancel was accepted, or 0: the sentinel, cancel/<version>, or
                         \* on BoltDB requested_halt of the ACTIVE entry
     heard,              \* the executions whose context a cancel has ended
@@ -41,7 +47,7 @@ VARIABLES
     wrong,              \* what was done that may not be, by name
     step                \* the last action, for TLC to print and not part of the state (State)
 
-Progress == <<manifest, events, exec, flying, unanswered, applied, dropped, ran, wrong>>
+Progress == <<manifest, events, exec, flying, unanswered, applied, dropped, ran, skipped, wrong>>
 cancel == <<asked, heard, unheard>>
 State == <<Progress, cancel>>
 vars == <<State, step>>
@@ -57,6 +63,9 @@ Places == {Place(t, i) : t \in 1..Transitions, i \in 0..Iterations} \
 Bodies == {p \in Places : HasBody(p)}
 Before(p, q) == p.t < q.t \/ (p.t = q.t /\ p.i < q.i)
 
+(* The finisher is a step of the run too, and START records its name with those of the transitions. *)
+Finisher == Transitions + 1
+
 After(p) == IF p.t \in Repeats /\ HasBody(p) THEN Place(p.t, p.i + 1) ELSE Place(p.t + 1, 0)
 
 (* An event is of its place, and of the execution that wrote it. A COMPLETE of an iteration counts it
@@ -67,7 +76,7 @@ Counts(p) == IF p.t \in Repeats /\ HasBody(p) THEN p.i + 1 ELSE 0
 
 None == [t |-> 0, by |-> 0]      \* no outcome recorded: the run succeeded, or goes on
 
-NoExec == [at |-> "none", place |-> Place(0, 0), halt |-> None]
+NoExec == [at |-> "none", place |-> Place(0, 0), halt |-> None, lacks |-> {}]
 
 -----------------------------------------------------------------------------
 (* The manifest, and what it folds an event into (appendMidRun, commitFinish).
@@ -97,7 +106,7 @@ Fold(m, event, halt) ==
 
 Init ==
     /\ manifest = [status |-> "live", owner |-> 0, lease |-> 0, completed |-> <<>>,
-                   counts |-> [t \in 1..Transitions |-> 0], outcome |-> None, end |-> 0, writes |-> 0]
+                   counts |-> [t \in 1..Finisher |-> 0], outcome |-> None, end |-> 0, writes |-> 0]
     /\ events = {}
     /\ exec = [e \in 1..MaxLease |-> NoExec]
     /\ flying = {}
@@ -105,6 +114,7 @@ Init ==
     /\ applied = <<>>
     /\ dropped = {}
     /\ ran = {}
+    /\ skipped = {}
     /\ asked = 0
     /\ heard = {}
     /\ unheard = {}
@@ -122,18 +132,42 @@ Ours(e) == manifest.status = "live" /\ manifest.owner = e /\ manifest.lease = e
 (* A claim, and what it resumes from: the manifest that its own write left (claimReserved, manifestResource,
    remaining). The owner before it is dead, or gave the run back. *)
 
-Resumed(m) ==
-    LET p == NextOf(m) IN
-    [at |-> IF p.t > Transitions \/ (m.outcome # None /\ "outcome-ignored" \notin Broken) THEN "finalizers"
-            ELSE IF Cancels /\ m.lease # 0 /\ "takes-over-unasked" \notin Broken THEN "asks" ELSE "body",
-     place |-> p,
-     halt |-> IF "outcome-ignored" \in Broken THEN None ELSE m.outcome]
+(* Whether execution e has something in the place of its finisher that is none (missing, whose finishes is false). *)
+StandsIn(e, lacks) == Finisher \in lacks /\ e \in Unfixed
+
+(* Where an execution goes that has only its finisher left. To one without a finisher that is a step like another,
+   which runs nothing and is recorded as done. A run that has halted skips it, as it does the rest. After it there is
+   nothing, and the run loop returns. *)
+Ending(e, x) ==
+    CASE ~StandsIn(e, x.lacks) -> [x EXCEPT !.at = "finalizers"]
+      [] x.halt = None /\ x.place.t < Finisher -> [x EXCEPT !.at = "body", !.place = Place(Finisher, 0)]
+      [] x.halt = None /\ x.place.t = Finisher /\ x.at = "claimed" -> [x EXCEPT !.at = "body"]
+      [] OTHER -> [x EXCEPT !.at = "returned"]
+
+(* resumeAt goes by the record. One that has the finisher as done leaves nothing, whatever the definition has. *)
+NothingLeft(e, m) ==
+    /\ \E k \in 1..Len(m.completed) : m.completed[k] = Finisher
+    /\ e \in Unfixed \/ "recorded-finisher-is-done" \in Broken
+
+Resumed(e, m, lacks) ==
+    LET p == NextOf(m)
+        x == [at |-> "claimed", place |-> p, lacks |-> lacks,
+              halt |-> IF "outcome-ignored" \in Broken THEN None ELSE m.outcome]
+        y == IF p.t > Transitions \/ x.halt # None THEN Ending(e, x) ELSE [x EXCEPT !.at = "body"] IN
+    IF NothingLeft(e, m) THEN [x EXCEPT !.at = "returned"]
+    ELSE IF Finisher \in lacks /\ e \notin Unfixed /\ Gone = "refuse" THEN [x EXCEPT !.at = "refuses"]
+    ELSE IF y.at = "body" /\ Cancels /\ m.lease # 0 /\ "takes-over-unasked" \notin Broken THEN [y EXCEPT !.at = "asks"]
+    ELSE y
+
+(* The first execution is of the build that started the run, and lacks nothing. A run that another build claims first
+   is one whose first owner stopped before it did anything. *)
+Lacks(e) == IF e = 1 THEN {{}} ELSE SUBSET Removable
 
 RECURSIVE FoldAll(_, _)
 FoldAll(m, record) == IF record = <<>> THEN m ELSE FoldAll(Fold(m, Head(record), None), Tail(record))
 
 (* What a read before the claim may have seen: the record as it was earlier. *)
-Earlier(m) == {FoldAll([m EXCEPT !.completed = <<>>, !.counts = [t \in 1..Transitions |-> 0]],
+Earlier(m) == {FoldAll([m EXCEPT !.completed = <<>>, !.counts = [t \in 1..Finisher |-> 0]],
                        SubSeq(applied, 1, k)) : k \in 0..Len(applied)}
 
 (* On BoltDB an execution is a dispatch, and one may have been queued with what the record said earlier. It starts
@@ -151,9 +185,9 @@ Claim ==
     /\ manifest.lease < MaxLease
     /\ LET e == manifest.lease + 1 IN
        /\ manifest' = [manifest EXCEPT !.owner = e, !.lease = e, !.writes = @ + 1]
-       /\ \E m \in Snapshots(manifest) :
-            exec' = [exec EXCEPT ![e] = Resumed(m)]
-    /\ UNCHANGED <<events, flying, unanswered, applied, dropped, ran, wrong>>
+       /\ \E m \in Snapshots(manifest), lacks \in Lacks(e) :
+            exec' = [exec EXCEPT ![e] = Resumed(e, m, lacks)]
+    /\ UNCHANGED <<events, flying, unanswered, applied, dropped, ran, skipped, wrong>>
 
 -----------------------------------------------------------------------------
 (* The run loop: iterate, execute (fsm.go), the repeat gate (repeat.go) and the canceller (interceptor.go).
@@ -169,9 +203,9 @@ Recorded(p, by) == \E k \in 1..Len(applied) :
 Ask(e) ==
     /\ exec[e].at = "asks"
     /\ \/ exec' = [exec EXCEPT ![e] = IF asked = 0 THEN [@ EXCEPT !.at = "body"]
-                                    ELSE [@ EXCEPT !.at = "finalizers", !.halt = [t |-> exec[e].place.t, by |-> e]]]
+                                    ELSE Ending(e, [@ EXCEPT !.halt = [t |-> exec[e].place.t, by |-> e]])]
        \/ "unread-is-none" \in Broken /\ At(e, "body")
-    /\ UNCHANGED <<manifest, events, flying, unanswered, applied, dropped, ran, wrong>>
+    /\ UNCHANGED <<manifest, events, flying, unanswered, applied, dropped, ran, skipped, wrong>>
 
 (* An accepted cancel ends the context of an execution (sweepCancellations, cancelRunning). A handler that it
    reaches may return an error, and halts, or ignore it. *)
@@ -189,21 +223,33 @@ BodyRefused(e) ==
     /\ exec[e].at = "body"
     /\ e \in heard
     /\ exec' = [exec EXCEPT ![e].at = "event", ![e].halt = [t |-> exec[e].place.t, by |-> e]]
-    /\ UNCHANGED <<manifest, events, flying, unanswered, applied, dropped, ran, wrong>>
+    /\ UNCHANGED <<manifest, events, flying, unanswered, applied, dropped, ran, skipped, wrong>>
 
 Body(e) ==
     LET p == exec[e].place IN
     /\ exec[e].at \in {"body", "refused"}
     /\ e \notin heard
+    /\ p.t \notin exec[e].lacks
     /\ \E halt \in IF MayHalt THEN {TRUE, FALSE} ELSE {FALSE} :
-         exec' = [exec EXCEPT ![e] = [at |-> "event", place |-> p,
-                    halt |-> IF halt /\ HasBody(p) THEN [t |-> p.t, by |-> e] ELSE None]]
+         exec' = [exec EXCEPT ![e].at = "event",
+                              ![e].halt = IF halt /\ HasBody(p) THEN [t |-> p.t, by |-> e] ELSE None]
     /\ ran' = IF HasBody(p) THEN ran \cup {<<e, p>>} ELSE ran
     /\ Wrong( (IF HasBody(p) /\ Recorded(p, 1..e) THEN {"ran a recorded body"} ELSE {})
          \cup (IF <<e, p>> \in ran THEN {"ran a body twice"} ELSE {})
          \cup (IF exec[e].at = "refused" THEN {"ran after it was refused"} ELSE {})
          \cup (IF manifest.lease = e /\ manifest.outcome # None THEN {"ran past a halt"} ELSE {}))
-    /\ UNCHANGED <<manifest, events, flying, unanswered, applied, dropped>>
+    /\ UNCHANGED <<manifest, events, flying, unanswered, applied, dropped, skipped>>
+
+(* missing: the definition lacks the transition, so nothing runs, and it is recorded as done, all its iterations
+   with it. *)
+LastOf(t) == Place(t, IF t \in Repeats THEN Iterations ELSE 0)
+Skip(e) ==
+    /\ exec[e].at = "body"
+    /\ e \notin heard
+    /\ exec[e].place.t \in exec[e].lacks
+    /\ exec' = [exec EXCEPT ![e].at = "event", ![e].place = LastOf(@.t)]
+    /\ skipped' = skipped \cup {<<e, exec[e].place.t>>}
+    /\ UNCHANGED <<manifest, events, flying, unanswered, applied, dropped, ran, wrong>>
 
 EventOf(e) == Event(IF exec[e].halt # None THEN "CANCEL" ELSE "COMPLETE", e, exec[e].place)
 
@@ -215,17 +261,18 @@ PutEvent(e) ==
     /\ ~Refused(e)
     /\ events' = IF "manifest-first" \in Broken THEN events ELSE events \cup {EventOf(e)}
     /\ At(e, "record")
-    /\ UNCHANGED <<manifest, flying, unanswered, applied, dropped, ran, wrong>>
+    /\ UNCHANGED <<manifest, flying, unanswered, applied, dropped, ran, skipped, wrong>>
 
 (* Where the execution goes once its event is recorded, or not known to be. A cancel that the handler ignored halts
    the run then, unless that was the end of its last transition: the record says that it succeeded, as it would to
    whoever resumed it (execute). The rule broken is #143 as it was at cfb9a17. *)
 GoOn(e, x) ==
     LET p == After(x.place)
-        over == p.t > Transitions /\ "cancel-after-the-end" \notin Broken IN
+        unseen == StandsIn(e, x.lacks) \/ ("stand-in-is-not-seen" \in Broken /\ Finisher \in x.lacks)
+        over == p.t > Transitions /\ ~unseen /\ "cancel-after-the-end" \notin Broken IN
     IF x.halt = None /\ e \in heard /\ ~over
-    THEN [x EXCEPT !.at = "finalizers", !.halt = [t |-> x.place.t, by |-> e]]
-    ELSE IF x.halt # None \/ p.t > Transitions THEN [x EXCEPT !.at = "finalizers"]
+    THEN Ending(e, [x EXCEPT !.halt = [t |-> x.place.t, by |-> e]])
+    ELSE IF x.halt # None \/ p.t > Transitions THEN Ending(e, x)
     ELSE [x EXCEPT !.at = "body", !.place = p]
 Onward(e) == GoOn(e, exec[e])
 
@@ -244,7 +291,7 @@ PutEventFails(e) ==
     /\ Unanswered
     /\ \E there \in {TRUE, FALSE} : events' = IF there THEN events \cup {EventOf(e)} ELSE events
     /\ Unconfirmed(e, "event")
-    /\ UNCHANGED <<manifest, flying, applied, ran, wrong>>
+    /\ UNCHANGED <<manifest, flying, applied, ran, skipped, wrong>>
 
 MayRecord(e) ==
     \/ Ours(e)
@@ -265,7 +312,7 @@ FoundRecorded(e) ==
     /\ IsLatest(e)
     /\ "records-again" \notin Broken
     /\ exec' = [exec EXCEPT ![e] = Onward(e)]
-    /\ UNCHANGED <<manifest, events, flying, unanswered, applied, dropped, ran, wrong>>
+    /\ UNCHANGED <<manifest, events, flying, unanswered, applied, dropped, ran, skipped, wrong>>
 
 Record(e) ==
     /\ exec[e].at = "record"
@@ -275,7 +322,7 @@ Record(e) ==
     /\ manifest' = Fold(manifest, EventOf(e), exec[e].halt)
     /\ applied' = Append(applied, EventOf(e))
     /\ exec' = [exec EXCEPT ![e] = Onward(e)]
-    /\ UNCHANGED <<events, flying, unanswered, dropped, ran, wrong>>
+    /\ UNCHANGED <<events, flying, unanswered, dropped, ran, skipped, wrong>>
 
 (* The write of the manifest is sent, and not answered. *)
 RecordUnanswered(e) ==
@@ -287,7 +334,7 @@ RecordUnanswered(e) ==
     /\ flying' = flying \cup {[expect |-> manifest, new |-> Fold(manifest, EventOf(e), exec[e].halt),
                                event |-> EventOf(e)]}
     /\ Unconfirmed(e, "record")
-    /\ UNCHANGED <<manifest, events, applied, ran, wrong>>
+    /\ UNCHANGED <<manifest, events, applied, ran, skipped, wrong>>
 
 (* Another has the run, or it is finished: ErrLeaseLost, errRunSettled. The execution stops. *)
 RecordRefused(e) ==
@@ -296,7 +343,7 @@ RecordRefused(e) ==
     /\ exec' = [exec EXCEPT ![e] =
          IF "refusal-ignored" \in Broken /\ Onward(e).at = "body" THEN [Onward(e) EXCEPT !.at = "refused"]
          ELSE [@ EXCEPT !.at = "stopped"]]
-    /\ UNCHANGED <<manifest, events, flying, unanswered, applied, dropped, ran, wrong>>
+    /\ UNCHANGED <<manifest, events, flying, unanswered, applied, dropped, ran, skipped, wrong>>
 
 (* an operator's cancel that arrives while the end of a transition is being recorded waits for that. The
    finalizers are next, and the FINISH carries the cancel. *)
@@ -304,8 +351,8 @@ CancelWaits(e) ==
     /\ Halts
     /\ exec[e].at = "body"
     /\ applied # <<>> /\ applied[Len(applied)].lease = e
-    /\ exec' = [exec EXCEPT ![e].at = "finalizers", ![e].halt = [t |-> exec[e].place.t, by |-> e]]
-    /\ UNCHANGED <<manifest, events, flying, unanswered, applied, dropped, ran, wrong>>
+    /\ exec' = [exec EXCEPT ![e] = Ending(e, [@ EXCEPT !.halt = [t |-> exec[e].place.t, by |-> e]])]
+    /\ UNCHANGED <<manifest, events, flying, unanswered, applied, dropped, ran, skipped, wrong>>
 
 (* storage refuses the COMPLETE for good. The run halts there, and a CANCEL is recorded in place of the
    COMPLETE (haltOnRefusal). *)
@@ -313,7 +360,7 @@ CancelInstead(e) ==
     /\ exec[e].at = "event"
     /\ Refused(e)
     /\ exec' = [exec EXCEPT ![e].halt = [t |-> exec[e].place.t, by |-> e]]
-    /\ UNCHANGED <<manifest, events, flying, unanswered, applied, dropped, ran, wrong>>
+    /\ UNCHANGED <<manifest, events, flying, unanswered, applied, dropped, ran, skipped, wrong>>
 
 (* An attempt was not answered, and may have been taken in or may yet be. The next is refused where it puts the
    event again, before it has read the manifest. The first alternative is not needed to break refusal-is-final, and
@@ -331,7 +378,7 @@ RetryIsRefused(e) ==
     /\ exec' = [exec EXCEPT ![e] =
          IF IsLatest(e) /\ Ours(e) /\ "refusal-is-final" \notin Broken THEN Onward(e)
          ELSE [@ EXCEPT !.at = "event", !.halt = [t |-> exec[e].place.t, by |-> e]]]
-    /\ UNCHANGED <<manifest, events, flying, unanswered, applied, dropped, ran, wrong>>
+    /\ UNCHANGED <<manifest, events, flying, unanswered, applied, dropped, ran, skipped, wrong>>
 
 FoundCompleted(e) ==
     /\ exec[e].at = "record"
@@ -339,7 +386,7 @@ FoundCompleted(e) ==
     /\ Ours(e)
     /\ CompleteWasRecorded(e)
     /\ exec' = [exec EXCEPT ![e] = GoOn(e, [exec[e] EXCEPT !.halt = None])]
-    /\ UNCHANGED <<manifest, events, flying, unanswered, applied, dropped, ran, wrong>>
+    /\ UNCHANGED <<manifest, events, flying, unanswered, applied, dropped, ran, skipped, wrong>>
 
 (* The CANCEL is refused too. The run is given back with no FINISH (giveUp). *)
 GiveUp(e) ==
@@ -348,7 +395,14 @@ GiveUp(e) ==
     /\ exec[e].halt # None
     /\ manifest' = IF Ours(e) THEN [manifest EXCEPT !.owner = 0, !.writes = @ + 1] ELSE manifest
     /\ At(e, "stopped")
-    /\ UNCHANGED <<events, flying, unanswered, applied, dropped, ran, wrong>>
+    /\ UNCHANGED <<events, flying, unanswered, applied, dropped, ran, skipped, wrong>>
+
+(* The build lacks the finisher, and leaves the run to one that has it. *)
+HandBack(e) ==
+    /\ exec[e].at = "refuses"
+    /\ manifest' = IF Ours(e) THEN [manifest EXCEPT !.owner = 0, !.writes = @ + 1] ELSE manifest
+    /\ At(e, "stopped")
+    /\ UNCHANGED <<events, flying, unanswered, applied, dropped, ran, skipped, wrong>>
 
 -----------------------------------------------------------------------------
 (* FINISH: the finisher runs the finalizers, and then appendFinish. *)
@@ -358,7 +412,7 @@ Finalize(e) ==
     /\ events' = events \cup {Event("FINISH", e, Place(0, 0))}
     /\ At(e, "finish")
     /\ unheard' = IF asked # 0 /\ exec[e].halt = None THEN unheard \cup {e} ELSE unheard
-    /\ UNCHANGED <<manifest, flying, unanswered, applied, dropped, ran, wrong, asked, heard>>
+    /\ UNCHANGED <<manifest, flying, unanswered, applied, dropped, ran, skipped, wrong, asked, heard>>
 
 FinishEvent(e) == Event("FINISH", e, Place(0, 0))
 
@@ -368,14 +422,14 @@ Finish(e) ==
     /\ manifest' = Fold(manifest, FinishEvent(e), exec[e].halt)
     /\ applied' = Append(applied, FinishEvent(e))
     /\ At(e, "finished")
-    /\ UNCHANGED <<events, flying, unanswered, dropped, ran, wrong>>
+    /\ UNCHANGED <<events, flying, unanswered, dropped, ran, skipped, wrong>>
 
 (* Somebody's FINISH was first, or another has the run. *)
 FinishRefused(e) ==
     /\ exec[e].at = "finish"
     /\ ~Ours(e)
     /\ At(e, IF "wins-by-status" \in Broken /\ manifest.status = "finished" THEN "finished" ELSE "stopped")
-    /\ UNCHANGED <<manifest, events, flying, unanswered, applied, dropped, ran, wrong>>
+    /\ UNCHANGED <<manifest, events, flying, unanswered, applied, dropped, ran, skipped, wrong>>
 
 FinishUnanswered(e) ==
     /\ exec[e].at = "finish"
@@ -384,7 +438,7 @@ FinishUnanswered(e) ==
     /\ flying' = flying \cup {[expect |-> manifest, new |-> Fold(manifest, FinishEvent(e), exec[e].halt),
                                event |-> FinishEvent(e)]}
     /\ At(e, "reconcile")
-    /\ UNCHANGED <<manifest, events, applied, dropped, ran, wrong>>
+    /\ UNCHANGED <<manifest, events, applied, dropped, ran, skipped, wrong>>
 
 (* reconcileFinish: its own FINISH is what the manifest names, or the run is given back, or it is another's. *)
 Reconcile(e) ==
@@ -392,7 +446,7 @@ Reconcile(e) ==
     /\ manifest' = IF Ours(e) /\ "unconfirmed-is-lost" \notin Broken
                    THEN [manifest EXCEPT !.owner = 0, !.writes = @ + 1] ELSE manifest
     /\ At(e, IF manifest.status = "finished" /\ manifest.end = e THEN "finished" ELSE "stopped")
-    /\ UNCHANGED <<events, flying, unanswered, applied, dropped, ran, wrong>>
+    /\ UNCHANGED <<events, flying, unanswered, applied, dropped, ran, skipped, wrong>>
 
 (* Storage does not answer the release. The execution is told that it lost, and the release is sent until it is
    answered (freeSlot, resendRelease). The flip may land before that. *)
@@ -400,13 +454,13 @@ ReleaseUnanswered(e) ==
     /\ exec[e].at = "reconcile"
     /\ Unanswered
     /\ At(e, "releasing")
-    /\ UNCHANGED <<manifest, events, flying, applied, dropped, ran, wrong>>
+    /\ UNCHANGED <<manifest, events, flying, applied, dropped, ran, skipped, wrong>>
 
 ReleaseAgain(e) ==
     /\ exec[e].at = "releasing"
     /\ manifest' = IF Ours(e) THEN [manifest EXCEPT !.owner = 0, !.writes = @ + 1] ELSE manifest
     /\ At(e, IF manifest.status = "finished" /\ manifest.end = e THEN "won unknown" ELSE "stopped")
-    /\ UNCHANGED <<events, flying, unanswered, applied, dropped, ran, wrong>>
+    /\ UNCHANGED <<events, flying, unanswered, applied, dropped, ran, skipped, wrong>>
 
 -----------------------------------------------------------------------------
 Land(w) ==
@@ -415,7 +469,7 @@ Land(w) ==
     /\ IF manifest = w.expect \/ ("complete-without-if-match" \in Broken /\ w.event.kind # "FINISH")
        THEN manifest' = w.new /\ applied' = Append(applied, w.event)
        ELSE UNCHANGED <<manifest, applied>>
-    /\ UNCHANGED <<events, exec, unanswered, dropped, ran, wrong>>
+    /\ UNCHANGED <<events, exec, unanswered, dropped, ran, skipped, wrong>>
 
 (* requestCancel: it is durable, and the caller has been told that it is taken. One of a run that no execution has
    begun settles it, which is queue.tla's to check. *)
@@ -432,6 +486,8 @@ Moves ==
     \/ \E e \in 1..MaxLease :
          \/ Body(e) /\ Did(<<IF HasBody(exec[e].place) THEN "Body" ELSE "RepeatDone", e,
                              exec[e].place.t, exec[e].place.i>>)
+         \/ Skip(e) /\ Did(<<"Skip", e, exec[e].place.t>>)
+         \/ HandBack(e) /\ Did(<<"HandBack", e>>)
          \/ PutEvent(e) /\ Did(<<"PutEvent", e, exec[e].place.t, exec[e].place.i>>)
          \/ PutEventFails(e) /\ Did(<<"PutEventFails", e, exec[e].place.t, exec[e].place.i>>)
          \/ Record(e) /\ Did(<<"Record", e, exec[e].place.t, exec[e].place.i>>)
@@ -467,7 +523,8 @@ TypeOK ==
     /\ manifest.owner \in {0, manifest.lease}
     /\ \A e \in 1..MaxLease :
          /\ exec[e].at \in {"none", "asks", "body", "refused", "event", "record", "finalizers", "finish", "reconcile",
-                            "releasing", "finished", "won unknown", "stopped"}
+                            "releasing", "finished", "won unknown", "stopped", "refuses", "returned"}
+         /\ exec[e].lacks \subseteq 1..Finisher
          /\ (exec[e].at = "none") = (e > manifest.lease)
 
 IsProgress(k) == applied[k].kind # "FINISH"
@@ -489,8 +546,12 @@ RecordOnlyGrows ==
         /\ SubSeq(manifest'.completed, 1, Len(manifest.completed)) = manifest.completed
         /\ Finished => manifest' = manifest ]_<<manifest, applied>>
 
-(* No body runs before every one that comes before it has run, in this execution or an earlier one. *)
-NoneSkipped == \A x \in ran : \A p \in Bodies : Before(p, x[2]) => \E y \in ran : y[2] = p /\ y[1] <= x[1]
+(* No body runs before every one that comes before it has run, in this execution or an earlier one. One of a transition
+   that a definition lacked may not have, once that is recorded. *)
+StoodInFor(p) == \E x \in skipped : x[2] = p.t /\ Recorded(LastOf(p.t), {x[1]})
+NoneSkipped ==
+    \A x \in ran : \A p \in Bodies :
+        Before(p, x[2]) => StoodInFor(p) \/ \E y \in ran : y[2] = p /\ y[1] <= x[1]
 
 (* An execution runs no body that was recorded when it took the run, or that it recorded, and none twice. *)
 NoneRunAgain == "ran a recorded body" \notin wrong
@@ -509,15 +570,15 @@ WinnerIsTold == Finished => exec[manifest.end].at # "stopped"
    storage did not confirm. *)
 FinishedAfterLast ==
     Finished /\ manifest.outcome = None =>
-        /\ \A p \in Bodies : \E x \in ran : x[2] = p
-        /\ \A p \in Places : Recorded(p, 1..MaxLease) \/ p \in dropped
+        /\ \A p \in Bodies : StoodInFor(p) \/ \E x \in ran : x[2] = p
+        /\ \A p \in Places : Recorded(p, 1..MaxLease) \/ p \in dropped \/ StoodInFor(p)
 
 (* The outcome is the one that the execution which finished the run had computed, or resumed with. *)
 OutcomeIsTheFinishers == Finished => manifest.outcome = exec[manifest.end].halt
 
 (* The record decides: a run whose last transition was recorded as done ends with its own outcome, whichever execution
    finishes it and whatever has reached that one. *)
-LastPlace == Place(Transitions, IF Transitions \in Repeats THEN Iterations ELSE 0)
+LastPlace == LastOf(Transitions)
 LastIsDone == \E k \in 1..Len(applied) : applied[k].kind = "COMPLETE" /\ applied[k].at = LastPlace
 RecordDecides == Finished => (manifest.outcome = None <=> LastIsDone)
 
@@ -527,7 +588,32 @@ KeptByTheNextOwner ==
     Finished /\ manifest.outcome = None /\ asked # 0 /\ asked < manifest.end => ~RecordedSome(manifest.end)
 
 (* A run that succeeded has the COMPLETE of every transition in its record. *)
-EveryCompleteIsRecorded == Finished /\ manifest.outcome = None => \A p \in Places : Recorded(p, 1..MaxLease)
+EveryCompleteIsRecorded ==
+    Finished /\ manifest.outcome = None => \A p \in Places : Recorded(p, 1..MaxLease) \/ StoodInFor(p)
+
+-----------------------------------------------------------------------------
+(* A change of the definition between owners.
+
+   An execution that returns has recorded the run's FINISH or was stopped. "returned" is where the run loop has nothing
+   left and did neither: nobody executes the run, its owner keeps the lease, and Wait hangs. *)
+ReturnsForAReason == \A e \in 1..MaxLease : exec[e].at # "returned"
+FixedReturnsForAReason == \A e \in 1..MaxLease : exec[e].at = "returned" => e \in Unfixed
+
+(* A build that has the whole definition can end the run, whatever others did before. *)
+WholeDefinitionEndsIt == \A e \in 1..MaxLease : exec[e].lacks = {} => exec[e].at # "returned"
+
+(* No record says that every step is done, the finisher among them, of a run that is not finished. *)
+OnlyAFinishEndsIt == Finished \/ \A k \in 1..Len(manifest.completed) : manifest.completed[k] # Finisher
+
+(* Which finalizers ran is not a rule of the protocol: what a build does whose definition lacks them is Gone. *)
+FinalizersOfItsStart == Finished => Finisher \notin exec[manifest.end].lacks
+
+(* A run that goes on being resumed is finished, if storage answers and no owner stops for good. *)
+Executing(e) ==
+    \/ Body(e) \/ Skip(e) \/ BodyRefused(e) \/ PutEvent(e) \/ Record(e) \/ RecordRefused(e) \/ HandBack(e)
+    \/ Finish(e) \/ FinishRefused(e) \/ Finalize(e)
+FairSpec == Spec /\ WF_vars(Claim /\ Next) /\ \A e \in 1..MaxLease : WF_vars(Executing(e) /\ Next)
+IsFinished == <>Finished
 
 -----------------------------------------------------------------------------
 (* No finalizer runs, and nothing is finished, before the end of every body that the execution ran is recorded. *)

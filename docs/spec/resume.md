@@ -28,7 +28,8 @@ violation:
 | `resume-refused` | 3,947 | 17 | 1 s | the same |
 | `resume-late` | 1,824,421 | 32 | 38 s | the same |
 
-A pull request runs them, and the two of *A cancel that was accepted*. Nothing is said beyond these bounds.
+A pull request runs them, and those of *A cancel that was accepted* and *A definition that changed*. Nothing is said
+beyond these bounds.
 
 ## What is checked
 
@@ -113,6 +114,60 @@ Both have 2 transitions, the second repeated twice, and 3 lease epochs, and ever
 | `unread-is-none` | A rule broken | It asks, and takes a failed read for none |
 | `cancel-after-the-end` | A rule broken | The execution that ran the last handler goes by the cancel and not by the record, as #143 did at cfb9a17 |
 
+## A definition that changed
+
+A run keeps the names of its steps from its START, the finisher's last. A later build may lack any of them. Then
+`missing` stands in: it runs nothing, and the step is recorded as done. For a transition that is meant, and the
+properties above hold with it: a body may be left out only if a stand-in for it is recorded.
+
+**For the finisher it is a defect, which the code has.** An `End` that was renamed has no finisher under the old name.
+Once such a build resumes the run (`renamed-end`), the stand-in's COMPLETE is recorded, the run loop has nothing left,
+and it returns with no finalizers and no FINISH. Nobody executes the run, and `Wait` hangs. The model has that build as
+`Unfixed`. Two things follow that are easy to miss:
+
+- **The old build cannot end the run any more.** The record has the finisher as done, so a resume finds nothing left,
+  whatever its definition has (`renamed-end`, the second). This was confirmed with a test of the code, on both backends.
+- **A run that has halted is left as well** (`renamed-end-halted`). The loop skips the stand-in, so nothing is recorded,
+  and a build with the old `End` does finish that one.
+
+**What a fix has to do for the properties to hold:**
+
+1. An execution whose definition lacks the finisher ends the run with a FINISH, or gives it back.
+2. A run that is not finished is given a finisher though its record has that as done
+   (`recorded-finisher-is-done`). Otherwise the runs that are stranded already stay so, and so does each one that a node
+   without the fix strands during an upgrade.
+3. What stands in for the finisher counts as one where the run loop asks for the last transition
+   (`stand-in-is-not-seen`). Otherwise a cancel that came too late replaces the outcome that the record has.
+
+**The model does not say which finalizers should run.** It holds with each of these, which `Gone` names:
+
+| `Gone` | The run | What it costs |
+|---|---|---|
+| `current` | Ends with the finalizers of the definition that is there | They are not those it was started with (`other-finalizers`) |
+| `none` | Ends with no finalizers | None run, whatever they would have cleaned up. To the model it is as `current` |
+| `refuse` | Is given back, for a build that has the finisher | It never ends if none comes (`refused-for-ever`) |
+
+| Property | Says |
+|---|---|
+| `ReturnsForAReason` | An execution returns only when it has recorded the FINISH, or was refused, or gave the run back. `FixedReturnsForAReason` says it of the builds with the fix alone |
+| `OnlyAFinishEndsIt` | No record says that every step is done, the finisher among them, of a run that is not finished |
+| `WholeDefinitionEndsIt` | An execution whose definition lacks nothing does not return with the run unfinished |
+| `FinalizersOfItsStart` | The finalizers that ran are those of the definition the run was started with. Only `refuse` gives that |
+| `IsFinished` | A run that goes on being resumed is finished, if storage answers and no execution stops for good |
+
+| Configuration | Transitions | The build of an execution | Unanswered writes | Distinct states | Depth | Time, 4 cores |
+|---|---|---|---|---|---|---|
+| `resume-definition` | 2, the second twice | `current` | 1 | 3,077,279 | 26 | 1 min 3 s |
+| `resume-definition-refuse` | 2 | `refuse` | 1 | 347,919 | 20 | 6 s |
+| `resume-definition-mixed` | 1, twice | the first two without the fix, then `current` | 1 | 309,747 | 23 | 6 s |
+| `resume-definition-cancel` | 2 | `current`, and an operator may cancel | 1 | 3,906,221 | 26 | 1 min 4 s |
+| `resume-definition-live` | 2, the second twice | `current`, for `IsFinished` alone | none | 73,576 | 24 | 6 s |
+| `resume-mixed-live` | 1 | as `mixed`, for `IsFinished` alone | none | 3,033 | 15 | 1 s |
+
+All have 3 lease epochs. The first execution is of the build that started the run, and each later one may lack any of
+the steps, but for the first transition in `resume-definition-cancel`. Run to their end on 28 December 2026, and none
+found a violation.
+
 ## How often a body can run
 
 - **To its end, once per execution.** An execution begins with a claim, or with the START, so the bound is the
@@ -132,6 +187,8 @@ So a body has to bear being run again.
 | `PutEvent`, `PutEventFails` | `appendMidRun`, `putIdempotent` | It comes before the manifest | `manifest-first` |
 | `Record`, `RecordUnanswered` | `recordEnd`, `appendMidRun`, `casOwned` | The manifest names this lease, and is as it was read | `unfenced-complete`, `complete-without-if-match` |
 | `FoundRecorded`, `RetryIsRefused`, `FoundCompleted` | `appendMidRun`, `confirmRefusal`, `canceller` | The manifest names the event, or does not | `records-again`, `refusal-is-final`, `asks-only-once` |
+| `Skip` | `remaining`, `missing` | The definition lacks the transition. It is recorded as any other | `renamed-end`, for a finisher |
+| `HandBack` | Nothing yet | The definition lacks the finisher, and `Gone` is `refuse` | `refused-for-ever` |
 | `Finish`, `FinishRefused` | `commitFinish` | The same. The winner is known by its event's key | `wins-by-status` |
 | `Reconcile` | `reconcileFinish`, `clearOwner` | The run is given back, so that the flip in flight is refused | `unconfirmed-is-lost` |
 | `ReleaseUnanswered`, `ReleaseAgain` | `clearOwner`, `freeSlot`, `resendRelease` | Storage did not answer the release, which is sent until it does | |
@@ -150,10 +207,11 @@ Most of these rules were written from the guards. `goes-on-unrecorded` is a defe
 | Responses and signals | That the last response stands, and that a signal is consumed with its COMPLETE |
 | The kinds of outcome | The triple is one value: where the run halted, and which execution said so. That it is written and read whole is `stamp` and `recordedRunErr`'s |
 | What finalizers do | They run once in each execution that comes to them, before its FINISH, and so more than once for a run |
-| A change of the FSM between owners | `missing`: a recorded transition that is not declared any more |
+| Other changes of the FSM between owners | A step that was added, which no run started before has, a new order, and a transition that is repeated no more, or only now |
+| Which build may claim a run | Every node may take it here. `refuse` could also be a node that does not claim it |
 | How a cancel travels | The sweep, the broadcast and how long they take, a second cancel, and a cancel of a run that never started, which `queue.tla` has |
 | BoltDB, but for a second dispatch and the rules above | One process, and one transaction for the event and the entry. Which run it takes for one that never started, whose cancel settles it |
-| Liveness | That a run finishes |
+| Liveness, but for a definition that changed | That a run finishes though storage goes on failing |
 
 ## Keeping it in step
 
