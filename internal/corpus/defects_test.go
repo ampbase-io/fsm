@@ -898,7 +898,7 @@ func (e *UnrecordableError) Error() string {`,
 		},
 	},
 	{
-		id: "R57", from: "#PR", what: "a run whose end the definition has renamed or removed ends with no FINISH",
+		id: "R57", from: "#171", what: "a run whose end the definition has renamed or removed ends with no FINISH",
 		edits: []edit{{
 			file: "fsm.go",
 			old:  `			finisher:        f.finisher(),`,
@@ -922,7 +922,7 @@ func (e *UnrecordableError) Error() string {`,
 		},
 	},
 	{
-		id: "R58", from: "#PR", what: "a run finishes in the middle of its steps, at one whose name is the definition's end now, and executes the rest",
+		id: "R58", from: "#171", what: "a run finishes in the middle of its steps, at one whose name is the definition's end now, and executes the rest",
 		edits: []edit{{
 			file: "fsm.go",
 			old:  `		if !ok || t.finishes {`,
@@ -934,7 +934,7 @@ func (e *UnrecordableError) Error() string {`,
 		},
 	},
 	{
-		id: "R59", from: "#PR", what: "a run whose finisher failed for good counts as finished, and its node keeps its lease",
+		id: "R59", from: "#171", what: "a run whose finisher failed for good counts as finished, and its node keeps its lease",
 		edits: []edit{{
 			file: "builder.go",
 			old: `			finishOrGiveUp(s.m.store),
@@ -1043,7 +1043,7 @@ R53 #152
 R54 #152
 R55 #167
 R56 #157
-R57 #PR
-R58 #PR
-R59 #PR
+R57 #171
+R58 #171
+R59 #171
 `
