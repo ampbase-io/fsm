@@ -500,6 +500,10 @@ type runSnapshot struct {
 	State fsmv1.RunState
 
 	Error RunErr
+
+	// holders is how many dispatches go by this row on BoltDB: the run's own start and each Resume that was handed
+	// the run. Only a Resume that fails gives its hold up, and the last one takes the row with it (ForgetRun).
+	holders int
 }
 
 // nodeIdentified is a backend with a node identity; one without is single-process and has no
@@ -590,8 +594,7 @@ func (m *Manager) resumeOne[R, W any](f *fsm) func(ctx context.Context, resource
 
 		remainingTransitions := m.remaining[R, W](ctx, f, resource)
 
-		ctx = withRetry(ctx, resource.retryCount)
-		ctx = withRestart(ctx, true)
+		ctx = asRun(ctx, true, resource.retryCount)
 
 		ctx = (propagation.TraceContext{}).Extract(ctx, propagation.MapCarrier(resource.active.TraceContext))
 
@@ -632,10 +635,10 @@ func (m *Manager) remaining[R, W any](ctx context.Context, f *fsm, resource *act
 }
 
 // missing stands in for a recorded transition this definition no longer has: it runs nothing
-// and records the transition complete.
+// and records the transition complete, or the operator's cancel if one has reached the run.
 func (m *Manager) missing[R, W any](f *fsm, name string) *transition {
 	return newTransition(name, noOp, TransitionConfig[R, W]{
-		interceptors: []TransitionInterceptorFunc{canceller(m.store, m.instruments, f.wCodec)},
+		interceptors: []TransitionInterceptorFunc{canceller(m.store, m.instruments, f.wCodec), cancelReason},
 	})
 }
 
@@ -782,7 +785,7 @@ func (m *Manager) start[R, W any](f *fsm) func(ctx context.Context, id string, r
 			return runVersion, nil
 		}
 
-		ctx = withRestart(ctx, false)
+		ctx = asRun(ctx, false, 0)
 
 		r, atOnce := runnerFromOpts(&startOpt, m)
 
@@ -1112,12 +1115,6 @@ func (m *Manager) beginRun(ctx context.Context, request AnyRequest) error {
 	return nil
 }
 
-// cancelReader is a backend that keeps a cancel until the run finishes.
-type cancelReader interface {
-	// recordedCancel returns the cancel recorded for the run, nil if there is none.
-	recordedCancel(ctx context.Context, run Run) (*CancelError, error)
-}
-
 // errCancelUnread has applyRecordedCancel's backoff try again. It carries nothing of what the store said.
 var errCancelUnread = errors.New("recorded cancel unread")
 
@@ -1131,14 +1128,13 @@ var errCancelUnread = errors.New("recorded cancel unread")
 // cancel that reached this execution meanwhile, or a stop, which the first transition then finds. ctx is the
 // run's own, and no initializer has run: the end of a context that one returned is not the run's.
 func (m *Manager) applyRecordedCancel(ctx context.Context, request AnyRequest, left *immutable.List[*transition]) {
-	reader, ok := m.store.(cancelReader)
-	if !ok || left.Len() == 0 || left.Get(0).finishes || request.Run().fsmErr.Err != nil {
+	if left.Len() == 0 || left.Get(0).finishes || request.Run().fsmErr.Err != nil {
 		return
 	}
 	run := request.Run()
 	var canceled *CancelError
 	backoff.Retry(func() (err error) {
-		if canceled, err = reader.recordedCancel(ctx, run); err != nil {
+		if canceled, err = m.store.recordedCancel(ctx, run); err != nil {
 			m.logger.WarnContext(ctx, "failed to read whether the run was canceled, holding it until that is known", "error", err, runAttr(run))
 			return errCancelUnread
 		}
