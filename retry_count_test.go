@@ -367,6 +367,56 @@ func TestStaleDispatchRestoresNoRetries(t *testing.T) {
 	}
 }
 
+// TestStaleDispatchWithTheClockSetBack verifies whether a dispatch is stale does not hang on the order of the
+// run's events, which another process whose clock is behind does not keep: one recorded before an earlier event
+// is progress too, and one recorded before the START, which no resume reads, refuses no dispatch.
+func TestStaleDispatchWithTheClockSetBack(t *testing.T) {
+	const began = 10_000 // the clock at the START, in milliseconds
+	for name, tc := range map[string]struct {
+		clocks []uint64 // at each event recorded after the START
+		read   int      // how many of them there are when the dispatch is made
+		want   error
+	}{
+		"nothing since":                 {clocks: []uint64{began + 10}, read: 1},
+		"an event since":                {clocks: []uint64{began + 10, began + 20}, read: 1, want: errDispatchStale},
+		"one that sorts before another": {clocks: []uint64{began + 10, began + 5}, read: 1, want: errDispatchStale},
+		"one that sorts before START":   {clocks: []uint64{began - 5}, read: 1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx, s := context.Background(), boltStoreOf(t)
+			at := func(clock uint64) { s.versions = newOrderedIDs(func() uint64 { return clock }) }
+			run := Run{ID: "order-1", StartVersion: ulid.Make(), Action: "deploy", TypeName: "orderReq"}
+			at(began)
+			if _, err := s.Start(ctx, run, &fsmv1.StateEvent{
+				Type: fsmv1.EventType_EVENT_TYPE_START, Id: run.ID, ResourceType: run.TypeName, Action: run.Action,
+			}, &startRecord{Resource: []byte("{}"), Transitions: []string{"one", "done"}}); err != nil {
+				t.Fatal(err)
+			}
+			for i := range len(tc.clocks) + 1 {
+				if i == tc.read {
+					active, err := s.Active(ctx, fsmKey{typeName: run.TypeName, action: run.Action})
+					if err != nil || len(active) != 1 {
+						t.Fatalf("Active = %d runs, %v", len(active), err)
+					}
+					run.progress = active[0].progress
+				}
+				if i == len(tc.clocks) {
+					break
+				}
+				at(tc.clocks[i])
+				if _, err := s.Append(ctx, run, &fsmv1.StateEvent{
+					Type: fsmv1.EventType_EVENT_TYPE_ERROR, Id: run.ID, ResourceType: run.TypeName, Action: run.Action, State: "one",
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := s.SetRunning(ctx, run); !errors.Is(err, tc.want) {
+				t.Errorf("SetRunning = %v, want %v", err, tc.want)
+			}
+		})
+	}
+}
+
 // TestClaimHasTheRetriesOfItsWrite verifies the object backend has no such dispatch: a claim whose scan read the
 // run's manifest before its owner recorded failed attempts resumes from the manifest it takes the run with, and
 // once it has the run, the owner before it can record none.

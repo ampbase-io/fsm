@@ -323,10 +323,9 @@ type Run struct {
 	// Its caller reports what fails, so the backend does not.
 	pending *pendingAppend
 
-	// progress is the version of the last event in the BoltDB record this dispatch was made from that moved the
-	// run on, zero if none had. The dispatch goes on from there, so it is stale once there is a later one
-	// (boltStore.SetRunning).
-	progress ulid.ULID
+	// progress is how many events in the BoltDB record this dispatch was made from had moved the run on. The
+	// dispatch goes on from there, so it is stale once there are more (boltStore.SetRunning).
+	progress int
 }
 
 // stacks reports whether the run's key carries its version, so it shares its resource with the
