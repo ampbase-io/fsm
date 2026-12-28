@@ -132,7 +132,7 @@ func TestSignalWithTheClockSetBack(t *testing.T) {
 }
 
 // TestUnfollowedRunKeepsItsCancel verifies a run that was canceled before its record was found not to be followed
-// can still be ended, and with the reason of that first cancel.
+// ends with that cancel once it is resumed, without another.
 func TestUnfollowedRunKeepsItsCancel(t *testing.T) {
 	ctx := context.Background()
 	b := newBoltBackend(t)
@@ -157,10 +157,13 @@ func TestUnfollowedRunKeepsItsCancel(t *testing.T) {
 	if err := resume(ctx); !errors.Is(err, ErrRunUnfollowed) {
 		t.Fatalf("Resume = %v", err)
 	}
-	if err := after.Cancel(ctx, version, "another"); err != nil {
-		t.Errorf("Cancel = %v", err)
-	}
 	mustCancelError(t, waitFor(after, version), "operator", "Wait")
+	if _, err := after.History(ctx, version); err != nil {
+		t.Errorf("History = %v, want the run finished", err)
+	}
+	if err := after.Cancel(ctx, version, "another"); !errors.Is(err, ErrFsmNotFound) {
+		t.Errorf("Cancel of the finished run = %v", err)
+	}
 }
 
 // TestSlowClockOnTheObjectBackend verifies the object backend does not go by the order of a run's event keys, which

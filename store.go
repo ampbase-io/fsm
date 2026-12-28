@@ -630,10 +630,10 @@ type activeResource struct {
 // instead of settling it as never started. BoltDB does not record a start durably, so a run that
 // crashed in its first transition before recording anything resumes pending, unless it was canceled
 // there: only a run that has started carries a requested halt (requestCancel). A run that is not
-// followed is pending whatever it did: no execution will be there for a cancel to reach, so the
-// cancel settles it, which is the only end it can have.
+// followed has no progress to tell of, and is pending: no execution will be there for a cancel to
+// reach, so the cancel settles it, which is the only end it can have.
 func resumedState(r *activeResource) fsmv1.RunState {
-	if !r.unfollowed && (r.progress > 0 || r.active.GetRequestedHalt() != fsmv1.HaltKind_HALT_KIND_UNSPECIFIED) {
+	if r.progress > 0 || r.active.GetRequestedHalt() != fsmv1.HaltKind_HALT_KIND_UNSPECIFIED {
 		return fsmv1.RunState_RUN_STATE_RUNNING
 	}
 	return fsmv1.RunState_RUN_STATE_PENDING
@@ -704,6 +704,7 @@ func (s *boltStore) Active(ctx context.Context, key fsmKey) ([]*activeResource, 
 		return nil, err
 	}
 
+	var canceled []Run
 	for _, ae := range slices.Concat(activeEvents, unfollowed) {
 		// A row that is there stands, since it knows more than the entry. One that records an outcome is of a
 		// run that was settled — takePending records the outcome before the FINISH that deletes the
@@ -751,7 +752,11 @@ func (s *boltStore) Active(ctx context.Context, key fsmKey) ([]*activeResource, 
 			holders: 1,
 		}
 		if ae.unfollowed && ae.active.GetRequestedHalt() == fsmv1.HaltKind_HALT_KIND_CANCELED {
+			// Its cancel was taken, and no dispatch will come to apply it.
+			rs.State = fsmv1.RunState_RUN_STATE_COMPLETE
 			rs.Error = RunErr{Err: halt(&CancelError{Reason: ae.active.GetRequestedHaltReason()}), State: cancelBeforeExecState}
+			rs.Run.fsmErr = rs.Error
+			canceled = append(canceled, rs.Run)
 		}
 		if err := txn.Insert(fsmTable, rs); err != nil {
 			return nil, err
@@ -759,6 +764,12 @@ func (s *boltStore) Active(ctx context.Context, key fsmKey) ([]*activeResource, 
 	}
 	txn.Commit()
 
+	for _, run := range canceled {
+		// Its row says it is canceled, so a cancel asked for again records what this does not.
+		if err := s.settle(ctx, run); err != nil {
+			s.logger.ErrorContext(ctx, "failed to settle a canceled run that cannot be followed", "error", err, versionAttr(run.StartVersion))
+		}
+	}
 	return activeEvents, unusable
 }
 
@@ -1169,10 +1180,6 @@ func (s *boltStore) takePending(version ulid.ULID, outcome RunErr) (Run, error) 
 		return Run{}, ErrFsmNotFound
 	}
 
-	// A run has one reason, its first cancel's, which a run that is not followed may have had before.
-	if isA[*CancelError](rs.Error.Err) {
-		outcome = rs.Error
-	}
 	rs.State = fsmv1.RunState_RUN_STATE_COMPLETE
 	rs.Error = outcome
 	rs.Run.fsmErr = outcome
