@@ -63,7 +63,7 @@ resume-refused  2         2       2          3      1          true  1
 resume-late     2         2       2          3      2          true  late
 '
 
-# The columns of resume_holds. An operator may cancel the run, with the rules of #151, and of #152, which is not on main.
+# The columns of resume_holds. An operator may cancel the run, with the rules of #151 and #152.
 resume_cancels='
 resume-cancel      2      2       2          3      2          false -
 resume-cancel-late 2      2       2          3      1          false late'
