@@ -119,8 +119,10 @@ backend's distributed-execution design is the active work.
   and FINISH both ask whether the run is still the one its ACTIVE entry names (`activeIn`), read
   under the index writer: `SetRunning` refuses any other run, and one that recorded more ends of transitions
   than the dispatch was made from (`Run.ends`, `errDispatchStale`), and a FINISH from one writes nothing
-  and drops only an incomplete row. A missing row is never the evidence — `ForgetRun` leaves one
-  for a run whose start is still to dispatch it. An id may hold the key separator, so `Runs` asks
+  and drops only an incomplete row. A missing row is never the evidence. **A row stands while its run's ACTIVE entry
+  does**: a settled run's is COMPLETE before its FINISH is recorded, and without it the dispatch that waits would
+  execute a canceled run. So START evicts only the rows of finished runs, `Active` seeds only a run that has none, and
+  `ForgetRun` drops only what the Resume that failed seeded (`Run.seeded`). An id may hold the key separator, so `Runs` asks
   the event, not the key, whose run it is when the key has more parts than its form (`eventRun`), and
   holds either answer to `isEventUnder`, the one rule for what a run's event key is.
   `Active` holds the index writer across its scan,
@@ -371,7 +373,7 @@ backend's distributed-execution design is the active work.
   on nothing that is only in memory. Only a
   store that takes no write, or that refuses the halt too, has the run given up (`giveUp`,
   `errGivenUp`), which `execute` takes for a stop, not a halt: its lease goes back, and on BoltDB its row
-  stays, since `ForgetRun` would tell its waiters there is no run.
+  stays, by which its waiters know it.
   The attempts share a `pendingAppend` on the `Run`: it carries the event's version, by which either
   backend finds what an unanswered attempt recorded, so an append that is tried again must go through it.
   An append that finds the run finished under another event (`errRunSettled`) stops the run like a

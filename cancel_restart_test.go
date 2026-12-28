@@ -194,12 +194,7 @@ func TestUnstartedCancelIsSettledOrRefused(t *testing.T) {
 	}
 	s := m.store.(*boltStore)
 	run := Run{ID: "delayed-1", Action: "delayed", TypeName: "orderReq", StartVersion: version}
-	if err := s.db.Update(func(tx *bbolt.Tx) error {
-		_, err := tx.Bucket(archiveBucket).CreateBucket([]byte(version.String())) // so its FINISH is refused
-		return err
-	}); err != nil {
-		t.Fatal(err)
-	}
+	allow := refuseFinish(t, s, version)
 	if err := m.Cancel(context.Background(), version, "operator"); err == nil {
 		t.Error("Cancel = nil for a run that was not settled")
 	}
@@ -207,11 +202,7 @@ func TestUnstartedCancelIsSettledOrRefused(t *testing.T) {
 		t.Errorf("recorded cancel %v, %v, want none", canceled, err)
 	}
 
-	if err := s.db.Update(func(tx *bbolt.Tx) error {
-		return tx.Bucket(archiveBucket).DeleteBucket([]byte(version.String()))
-	}); err != nil {
-		t.Fatal(err)
-	}
+	allow()
 	if err := m.Cancel(context.Background(), version, "another"); err != nil {
 		t.Errorf("Cancel, asked again = %v", err)
 	}

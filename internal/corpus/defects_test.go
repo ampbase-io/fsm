@@ -837,6 +837,43 @@ func (e *UnrecordableError) Error() string {`,
 			{"TestNoStepBeginsWhileTheEndIsTold", "times after the deadline"},
 		},
 	},
+	{
+		id: "R53", from: "#152", what: "a start evicts the row of a canceled run whose finish is not recorded, and the canceled run executes",
+		edits: []edit{{
+			file: "store.go",
+			old:  `					if live, err := activeIn(tx, rs.Run); err != nil || live {`,
+			new:  `					if live, err := activeIn(tx, rs.Run); err != nil && live {`,
+		}},
+		caught: []witness{
+			{"TestSettledRunStaysSettled/a_start_of_another_action,_before_the_FINISH", "the canceled run executed"},
+			{"TestSettledRunStaysSettled/a_start_of_another_action,_after_a_refused_FINISH", "the canceled run executed"},
+			{"TestSettledRunStaysSettled/a_start_behind_it,_before_the_FINISH", "the canceled run executed"},
+			{"TestSettledRunStaysSettled/a_start_behind_it,_after_a_refused_FINISH", "the canceled run executed"},
+			{"TestStartEvictsOnlyFinishedRows", "rows of runs that are not finished: settled false"},
+		},
+	},
+	{
+		id: "R54", from: "#152", what: "a resume that cannot decode a run drops its row though a dispatch waits with it, and a canceled run executes or a waiting one cannot be canceled",
+		edits: []edit{{
+			file: "store.go",
+			old: `	if !run.seeded {
+		return nil
+	}
+	txn := s.memDB.Txn(true)
+	defer txn.Abort()
+	if rs, err := runRow(txn, run.StartVersion); err != nil || rs.State == fsmv1.RunState_RUN_STATE_COMPLETE {
+		return err
+	}`,
+			new: `	txn := s.memDB.Txn(true)
+	defer txn.Abort()`,
+		}},
+		caught: []witness{
+			{"TestSettledRunStaysSettled/a_resume_that_cannot_decode_it,_before_the_FINISH", "the canceled run executed"},
+			{"TestSettledRunStaysSettled/a_resume_that_cannot_decode_it,_after_a_refused_FINISH", "the canceled run executed"},
+			{"TestFailedResumeLeavesTheWaitingRun", "Cancel = FSM not found"},
+			{"TestFailedResumeForgetsItsOwnRow", "the settled run was forgotten"},
+		},
+	},
 }
 
 // passSeparators has a walk over a run's events yield whatever shares their prefix, which with an id
@@ -926,4 +963,6 @@ R49 #148
 R50 #159
 R51 #159
 R52 #159
+R53 #152
+R54 #152
 `
