@@ -885,6 +885,18 @@ func (e *UnrecordableError) Error() string {`,
 			{"TestNestedRunHasItsOwnRetries/object", "handler, at once: Wait = out of attempts"},
 		},
 	},
+	{
+		id: "R56", from: "#157", what: "a cancel that ends the stand-in for a removed transition is recorded as a plain error",
+		edits: []edit{{
+			file: "fsm.go",
+			old:  `canceller(m.store, m.instruments, f.wCodec), cancelReason}`,
+			new:  `canceller(m.store, m.instruments, f.wCodec)}`,
+		}},
+		caught: []witness{
+			{"TestCancelMeetsARemovedTransition/bolt", "the finalizers: expected *CancelError, got context canceled"},
+			{"TestCancelMeetsARemovedTransition/object", "the finalizers: expected *CancelError, got context canceled"},
+		},
+	},
 }
 
 // passSeparators has a walk over a run's events yield whatever shares their prefix, which with an id
@@ -977,4 +989,5 @@ R52 #159
 R53 #152
 R54 #152
 R55 #167
+R56 #157
 `
