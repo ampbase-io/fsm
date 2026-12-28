@@ -80,23 +80,32 @@ func (s *boltStore) recordSignal(_ context.Context, run Run, sig *fsmv1.Signal) 
 // activeIn reports, within tx, whether run is still active: its ACTIVE entry is this run's and has
 // not ended. FINISH deletes the entry, and a later run of the same resource replaces it.
 func activeIn(tx *bbolt.Tx, run Run) (bool, error) {
+	ae, err := activeEntry(tx, run)
+	return ae != nil, err
+}
+
+// activeEntry returns the run's ACTIVE entry, nil if the run has none or it has ended.
+func activeEntry(tx *bbolt.Tx, run Run) (*fsmv1.ActiveEvent, error) {
 	key, err := activeKey(run)
 	if err != nil {
-		return false, err
+		return nil, err
 	}
 	v := tx.Bucket(activeBucket).Get(key)
 	if v == nil {
-		return false, nil
+		return nil, nil
 	}
 	var ae fsmv1.ActiveEvent
 	if err := proto.Unmarshal(v, &ae); err != nil {
-		return false, err
+		return nil, err
 	}
 	var started ulid.ULID
 	if err := started.UnmarshalText(ae.GetStartVersion()); err != nil {
-		return false, err
+		return nil, err
 	}
-	return ae.GetEndEvent() == nil && started == run.StartVersion, nil
+	if ae.GetEndEvent() != nil || started != run.StartVersion {
+		return nil, nil
+	}
+	return &ae, nil
 }
 
 // pendingSignalIDs returns the IDs of the run's pending signals.
