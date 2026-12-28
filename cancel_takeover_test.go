@@ -2,6 +2,8 @@ package fsm
 
 import (
 	"context"
+	"errors"
+	"log/slog"
 	"net/http"
 	"slices"
 	"sync"
@@ -11,6 +13,8 @@ import (
 	fsmv1 "github.com/ampbase-io/fsm/gen/fsm/v1"
 
 	"github.com/ampbase-io/fsm/fsmtest/fake"
+
+	"github.com/oklog/ulid/v2"
 )
 
 // TestTakeoverAppliesTheCancel verifies a cancel that its owner stopped before reading is applied by the
@@ -260,5 +264,75 @@ func TestCancelMeetsARemovedTransition(t *testing.T) {
 		}
 		mustCancelError(t, within(t, finalized, 5*time.Second, "the finalizers").Err, "operator", "the finalizers")
 		mustCancelError(t, waitFor(after, version), "operator", "Wait")
+	})
+}
+
+// TestCancelAfterTheStandInIsTooLate verifies a cancel that lands once the stand-in for a removed transition is
+// through is not recorded in place of its COMPLETE, and one that ended it is. The stand-in runs a no-op, so it
+// returns nothing or its context's error: no halt of its own, and no lost lease, which only an append reports.
+func TestCancelAfterTheStandInIsTooLate(t *testing.T) {
+	runBackends(t, func(t *testing.T, b *backend) {
+		for name, want := range map[string]string{"through": "COMPLETE removed", "ended": "CANCEL removed"} {
+			t.Run(name, func(t *testing.T) {
+				m, stop := b.newManager(nil)
+				t.Cleanup(stop) // a BoltDB file has one process at a time
+				run := Run{ID: name, Action: "deploy", TypeName: "orderReq", StartVersion: ulid.Make(), CurrentState: "removed"}
+				started := &startRecord{Resource: []byte("{}"), Transitions: []string{"removed", "done"}}
+				if _, err := m.store.Start(context.Background(), run, &fsmv1.StateEvent{
+					Type: fsmv1.EventType_EVENT_TYPE_START, Id: run.ID, ResourceType: run.TypeName, Action: run.Action,
+				}, started); err != nil {
+					t.Fatal(err)
+				}
+				run.token = started.token
+				ctx, cancel := context.WithCancelCause(context.Background())
+				defer cancel(nil)
+				standIn := func(context.Context, AnyRequest) (AnyResponse, error) {
+					cancel(&CancelError{Reason: "operator"})
+					if name == "ended" {
+						return nil, ctx.Err()
+					}
+					return nil, nil
+				}
+				faults := faultAppends(m)
+				req := NewRequest(&orderReq{}, &orderResp{})
+				req.run = run
+				req.withLogger(slog.New(slog.DiscardHandler))
+				_, err := canceller(m.store, m.instruments, &jsonCodec{})(cancelReason(standIn))(ctx, req)
+				if faults.times(want) != 1 {
+					t.Errorf("recorded %q, want %q", faults.asked, want)
+				}
+				if name == "ended" {
+					mustCancelError(t, err, "operator", "the stand-in")
+				} else if err != nil {
+					t.Errorf("the stand-in returned %v", err)
+				}
+			})
+		}
+	})
+}
+
+// TestHaltOutlivesTheCancel verifies a handler that halts the run after a cancel has reached it ends the run with
+// its own halt, not with the cancel's.
+func TestHaltOutlivesTheCancel(t *testing.T) {
+	runBackends(t, func(t *testing.T, b *backend) {
+		m, _ := b.newManager(nil)
+		entered, own := make(chan struct{}), errors.New("half done")
+		start, _, err := m.Register[orderReq, orderResp]("halts").
+			Start("work", func(ctx context.Context, _ *Request[orderReq, orderResp]) (*Response[orderResp], error) {
+				close(entered)
+				<-ctx.Done()
+				return nil, Abort(own)
+			}).End("done").Build(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		version := startStaged(t, start)
+		within(t, entered, 5*time.Second, "the handler")
+		if err := m.Cancel(context.Background(), version, "operator"); err != nil {
+			t.Fatal(err)
+		}
+		if err := waitFor(m, version); !isA[*AbortError](err) {
+			t.Errorf("Wait = %v, want the handler's own halt", err)
+		}
 	})
 }
