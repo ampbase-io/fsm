@@ -445,7 +445,7 @@ backend's distributed-execution design is the active work.
   code, and `convert -apply` begins only from the store it describes. `verify` (verify.go) works out from that inventory every key a
   converted store holds and what is under each, and finds a key missing, surplus or not as owed. It shares the record types and the reader with
   `convert` and nothing else: repeat a rule there, never call it. A check that did not examine all it owed is no pass, and a new one goes in
-  `allChecks`. Nothing activates a converted store yet. `docs/runbook-format-2-migration.md` is the operator's: a finding added to
+  `allChecks`. `activate` judges both reports again by what is in them, and makes one write. `docs/runbook-format-2-migration.md` is the operator's: a finding added to
   `inventory` is added there too, which a test asks.
 - `fsmtest/fake` — the in-memory S3 (`fake.S3`, which answers as Tigris was recorded to, ETags that
   repeat with the body included, with fault hooks and counters; paginated

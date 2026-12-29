@@ -3,8 +3,8 @@
 For an operator with a bucket that v0.1.0 or v0.1.1 wrote. It is one offline operation, in place. Every process
 that uses the store is stopped for all of it. **A backup is the only way back**, and only until an upgraded worker has run.
 
-> **Not usable yet.** `fsmmigrate activate` does not exist, and today's builds convert to a development format that no release
-> reads. Until both have changed, use this only on a store to be thrown away, with `-development` on `convert`.
+> **Not usable yet.** Today's builds convert to a development format that no release reads. Until the release, use this only on a
+> store to be thrown away, with `-development` on `convert -apply` and `activate`.
 
 The reasoning is in the [design note](notes/row-11-migration.md) and the [reference](rfc-object-storage-commit-and-discovery-reference.md), *Migration*.
 
@@ -111,7 +111,7 @@ Go on only if its report says `"approves_format_2": true`. Keep the report. An a
 **8. Verify.** With the read-only key:
 
 ```
-fsmmigrate verify -bucket $BUCKET -prefix $PREFIX -inventory source.inventory
+fsmmigrate verify -bucket $BUCKET -prefix $PREFIX -inventory source.inventory -report verified.json
 ```
 
 | It says | Then |
@@ -123,7 +123,14 @@ fsmmigrate verify -bucket $BUCKET -prefix $PREFIX -inventory source.inventory
 
 This comes after step 7 on purpose: from the moment the old keys are shown to be refused, what is verified stays as it is.
 
-**9. Activate.** *Not built yet.* It will take both reports and let workers start.
+**9. Activate.** With the migration key, and with the number of excluded versions that you accept, if there are any:
+
+```
+fsmmigrate activate -bucket $BUCKET -prefix $PREFIX -verified verified.json -approved probe.json -excluded 0
+```
+
+`probe.json` is step 7's report. It makes one write. It refuses unless the verification passed, by this same build of the tool; the approval is of this bucket and prefix, and was finished before the verification began; and
+the store lists exactly as it did then. If its answer is lost, run it again: a store it has activated already is a success.
 
 **10. Start.**
 
