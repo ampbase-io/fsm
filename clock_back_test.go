@@ -132,7 +132,7 @@ func TestSignalWithTheClockSetBack(t *testing.T) {
 }
 
 // TestUnfollowedRunKeepsItsCancel verifies a run that was canceled before its record was found not to be followed
-// ends with that cancel once it is resumed, without another.
+// ends with that cancel once it is resumed, without another, and by the next Resume if its FINISH was refused.
 func TestUnfollowedRunKeepsItsCancel(t *testing.T) {
 	ctx := context.Background()
 	b := newBoltBackend(t)
@@ -154,8 +154,13 @@ func TestUnfollowedRunKeepsItsCancel(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, resume := startedFSM(t, after, "canceled", nil, nil, nil)
+	allow := refuseFinish(t, after.store.(*boltStore), version)
+	if err := resume(ctx); !errors.Is(err, ErrRunUnfollowed) || !errors.Is(err, bbolt.ErrIncompatibleValue) {
+		t.Errorf("Resume = %v, want the run and why it was not settled", err)
+	}
+	allow()
 	if err := resume(ctx); !errors.Is(err, ErrRunUnfollowed) {
-		t.Fatalf("Resume = %v", err)
+		t.Errorf("Resume = %v", err)
 	}
 	mustCancelError(t, waitFor(after, version), "operator", "Wait")
 	if _, err := after.History(ctx, version); err != nil {
@@ -246,7 +251,7 @@ func TestUnfollowedRecordIsNotExecuted(t *testing.T) {
 		"a COMPLETE before the START":              {events: []event{{kind: complete, state: "a", early: true}}},
 		"a CANCEL before the START":                {events: []event{{kind: canceled, state: "a", early: true}}},
 		"an ERROR before the START":                {events: []event{{kind: failed, state: "a", early: true}}},
-		"a signal before the START":                {events: []event{{kind: signal, early: true}}},
+		"a signal before the START":                {events: []event{{kind: signal, early: true}, {kind: complete, state: "a"}}, next: "b"},
 		"two COMPLETEs the wrong way round":        {events: []event{{kind: complete, state: "b"}, {kind: complete, state: "a"}}},
 		"a CANCEL before an earlier COMPLETE":      {events: []event{{kind: canceled, state: "b"}, {kind: complete, state: "a"}}},
 		"an ERROR of a step long past":             {events: []event{{kind: complete, state: "a"}, {kind: complete, state: "b"}, {kind: failed, state: "a"}}},

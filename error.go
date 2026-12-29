@@ -20,7 +20,8 @@ var (
 	// is: one does not decode, or they are not in the order they were recorded in, as an earlier version could
 	// leave them when the clock had been set back. What such a record hides may be a transition that has
 	// completed, so the run is not executed. The other runs were resumed. This one holds its resource, and those
-	// that wait for it wait, until Cancel ends it, which leaves its finalizers out. One that was canceled before
+	// that wait for it wait, until Cancel ends it, which leaves its finalizers out and
+	// keeps no response. One that was canceled before
 	// ends as it is resumed.
 	ErrRunUnfollowed = errors.New("run's events cannot be followed")
 

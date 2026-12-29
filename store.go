@@ -724,6 +724,9 @@ func (s *boltStore) Active(ctx context.Context, key fsmKey) ([]*activeResource, 
 			if err := txn.Insert(fsmTable, row); err != nil {
 				return nil, err
 			}
+			if ae.unfollowed && row.State == fsmv1.RunState_RUN_STATE_COMPLETE {
+				canceled = append(canceled, row.Run) // its FINISH was refused before
+			}
 			continue
 		}
 
@@ -765,9 +768,9 @@ func (s *boltStore) Active(ctx context.Context, key fsmKey) ([]*activeResource, 
 	txn.Commit()
 
 	for _, run := range canceled {
-		// Its row says it is canceled, so a cancel asked for again records what this does not.
-		if err := s.settle(ctx, run); err != nil {
-			s.logger.ErrorContext(ctx, "failed to settle a canceled run that cannot be followed", "error", err, versionAttr(run.StartVersion))
+		// Its row says it is canceled, so another cancel or Resume records what this does not.
+		if err := s.settle(ctx, run); err != nil && !errors.Is(err, ErrFsmNotFound) {
+			unusable = errors.Join(unusable, fmt.Errorf("settle the canceled run %s: %w", run.StartVersion, err))
 		}
 	}
 	return activeEvents, unusable
@@ -780,19 +783,21 @@ func (s *boltStore) foldEvents(eventB *bbolt.Bucket, ae *fsmv1.ActiveEvent) (act
 	steps := stepOrder{transitions: ae.GetTransitions()}
 	started := false
 	for eventKey, eventValue := range runEvents(eventB, ae) {
-		if !started && !bytes.Equal(eventKey, ae.GetStartEvent()) {
-			return activeResource{}, fmt.Errorf("%w: %q sorts before its start", ErrRunUnfollowed, eventKey)
-		}
-		started = true
 		var event fsmv1.StateEvent
 		if err := proto.Unmarshal(eventValue, &event); err != nil {
 			return activeResource{}, fmt.Errorf("%w: event %q: %w", ErrRunUnfollowed, eventKey, err)
+		}
+		if event.GetType() == fsmv1.EventType_EVENT_TYPE_SIGNAL {
+			continue // wherever it sorts: it does not move the run, and its pending entry is what delivers it
+		}
+		if started = started || bytes.Equal(eventKey, ae.GetStartEvent()); !started {
+			return activeResource{}, fmt.Errorf("%w: %q sorts before its start", ErrRunUnfollowed, eventKey)
 		}
 		if !steps.follows(&event) {
 			return activeResource{}, fmt.Errorf("%w: %q is of a step the run was past", ErrRunUnfollowed, eventKey)
 		}
 
-		if t := event.GetType(); t != fsmv1.EventType_EVENT_TYPE_START && t != fsmv1.EventType_EVENT_TYPE_SIGNAL {
+		if event.GetType() != fsmv1.EventType_EVENT_TYPE_START {
 			folded.progress++
 		}
 		switch event.Type {

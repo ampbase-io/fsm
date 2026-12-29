@@ -929,8 +929,8 @@ func (e *UnrecordableError) Error() string {`,
 		id: "R59", from: "#168", what: "BoltDB: a dispatch made before attempts failed under another one goes on at the retries it was made from",
 		edits: []edit{{
 			file: "store.go",
-			old:  `t != fsmv1.EventType_EVENT_TYPE_START && t != fsmv1.EventType_EVENT_TYPE_SIGNAL {`,
-			new:  `t != fsmv1.EventType_EVENT_TYPE_START && t != fsmv1.EventType_EVENT_TYPE_SIGNAL && t != fsmv1.EventType_EVENT_TYPE_ERROR {`,
+			old:  `		if event.GetType() != fsmv1.EventType_EVENT_TYPE_START {`,
+			new:  `		if event.GetType() != fsmv1.EventType_EVENT_TYPE_START && event.GetType() != fsmv1.EventType_EVENT_TYPE_ERROR {`,
 		}},
 		caught: []witness{
 			{"TestStaleDispatchRestoresNoRetries", "attempts at retries [0 1 2 3 0"},
