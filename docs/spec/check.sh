@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# Checks the specs with TLC. README.md says what each name covers, queue.md those that begin with queue, and
-# resume.md those that begin with resume.
+# Checks the specs with TLC. README.md says what each name covers, queue.md those that begin with queue,
+# resume.md those that begin with resume, and boltrow.md those that begin with bolt.
 #
 #   check.sh              what a pull request runs: the small configurations, and every broken rule
-#   check.sh fsm          the same of one model: fsm, queue or resume
+#   check.sh fsm          the same of one model: fsm, queue, resume or bolt
 #   check.sh ownership    one configuration: the others are too long for a pull request
 #   check.sh second-claim one broken rule, with the steps that show it
 #
@@ -82,12 +82,21 @@ resume-definition-cancel  2 - 1 3 1 false cancels 2,3   -   current ReturnsForAR
 resume-definition-live    2 2 2 3 0 false -       1,2,3 -   current -IsFinished
 resume-mixed-live         1 - 1 3 0 false -       1,2   1,2 current -IsFinished'
 
+# The runs are of one resource id, and shares is whether they have one ACTIVE entry, one after the other.
+#
+# name          runs shares transitions tries dispatches restarts failures
+bolt_holds='
+bolt-one        1 true  2 1 3 1 1
+bolt-two        2 true  1 1 2 1 1
+bolt-apart      2 false 1 0 2 1 1'
+
 pull_request='ownership resource
   queue-node queue-pair queue-exclusive queue-limit queue-handlers queue-progress-node queue-progress-runs
   resume-run resume-long resume-refused resume-late
   resume-cancel resume-cancel-late
   resume-definition resume-definition-refuse resume-definition-mixed resume-definition-cancel
-  resume-definition-live resume-mixed-live'
+  resume-definition-live resume-mixed-live
+  bolt-one bolt-two bolt-apart'
 
 # Each has to be found by the steps that controls.md gives, and no others.
 #
@@ -204,6 +213,26 @@ other-finalizers          1 - 1 2 0 false -       2 -     current FinalizersOfIt
 refused-for-ever          1 - 1 2 0 false -       2 -     refuse  -IsFinished
 '
 
+# rule                    the columns of bolt_holds  property
+bolt_broken='
+dispatch-is-never-stale   1 true  2 0 2 0 1 NoneRunAgain
+attempts-uncounted        1 true  1 1 2 0 1 StaleRunsNothing
+settled-row-is-not-asked  1 true  1 0 1 0 1 SettledRunsNothing
+entry-is-not-asked        2 true  1 0 1 0 0 SettledRunsNothing
+evicts-an-unfinished-row  2 false 1 0 1 0 1 SettledRunsNothing
+row-is-seeded-again       1 true  1 0 2 0 1 SettledRunsNothing
+row-is-seeded-again       1 true  1 0 2 0 0 StartedIsNotSettled
+forget-drops-the-row      1 true  1 0 2 0 0 WaitingHasItsRow
+settle-takes-a-started-run 1 true 1 0 1 0 0 StartedIsNotSettled
+does-not-ask              1 true  1 1 2 1 0 AcceptedIsKept
+two-at-once               1 true  1 0 2 0 0 OneAtATime
+'
+
+# With no rule broken.
+bolt_open='
+at-once-is-not-asked      1 true  1 0 2 0 1 AcceptedIsKeptAtOnce
+'
+
 # What the protocol does not keep, with no rule broken. The steps are held to controls.md as those above are, so
 # that a change which comes to keep one of them is seen.
 resume_open='
@@ -228,6 +257,9 @@ resume_invariants='TypeOK RecordedOnce RecordedEventExists NoneSkipped NoneRunAg
   FinalizersAwaitTheRecord OneRunAgain RecordDecides'
 resume_properties='RecordOnlyGrows'
 cancel_invariants='KeptByTheNextOwner'
+
+bolt_invariants='TypeOK EntryIsTheRun FinishedOnce NoneRunAgain OneAtATime StaleRunsNothing SettledRunsNothing
+  StartedIsNotSettled WaitingHasItsRow AcceptedIsKept'
 
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
@@ -334,6 +366,23 @@ resume_config() {
     must "$8" "$9"; } >"$work/tlc.cfg"
 }
 
+# bolt_config rule <the columns of bolt_holds> invariants
+bolt_config() {
+  model=boltrow
+  { echo "SPECIFICATION Spec"
+    echo "CONSTANTS"
+    echo "  Runs = {$(names "" "$2")}"
+    echo "  Shares = ${3^^}"
+    echo "  Transitions = $4"
+    echo "  MaxTries = $5"
+    echo "  MaxDispatches = $6"
+    echo "  MaxRestarts = $7"
+    echo "  MaxFailures = $8"
+    echo "  Broken = {${1:+\"$1\"}}"
+    echo "VIEW State"
+    must "$9" ""; } >"$work/tlc.cfg"
+}
+
 # tlc name workers runs what the last config said, and leaves TLC's own words in the log of that name and its exit
 # status in $ended.
 tlc() {
@@ -407,7 +456,7 @@ check_broken() {
 
 wanted=${1:-}
 steps=$wanted
-[[ $wanted != fsm && $wanted != queue && $wanted != resume ]] || steps=
+[[ ! $wanted =~ ^(fsm|queue|resume|bolt)$ ]] || steps=
 status=0
 found=
 
@@ -474,6 +523,14 @@ while read -r name columns; do
   definition_config "" $columns
   check_holds "$name" || status=1
 done <<<"$resume_definitions"
+
+while read -r name columns; do
+  asked "$name" bolt || continue
+  found=yes
+  # shellcheck disable=SC2086
+  bolt_config "" $columns "$bolt_invariants"
+  check_holds "$name" || status=1
+done <<<"$bolt_holds"
 
 while read -r rule nodes versions restarts leases unanswered property; do
   [[ -n $rule ]] && { all_of fsm || [[ $wanted == "$rule" ]]; } || continue
@@ -554,6 +611,22 @@ while read -r rule columns; do
   definition_config "" $columns alone
   check_broken "$rule" "${property#-}" || status=1
 done <<<"$resume_definitions_open"
+
+while read -r rule columns; do
+  [[ -n $rule ]] && { all_of bolt || [[ $wanted == "$rule" ]]; } || continue
+  found=yes
+  # shellcheck disable=SC2086
+  bolt_config "$rule" $columns
+  check_broken "$rule" "${columns##* }" || status=1
+done <<<"$bolt_broken"
+
+while read -r rule columns; do
+  [[ -n $rule ]] && { all_of bolt || [[ $wanted == "$rule" ]]; } || continue
+  found=yes
+  # shellcheck disable=SC2086
+  bolt_config "" $columns
+  check_broken "$rule" "${columns##* }" || status=1
+done <<<"$bolt_open"
 
 [[ -n $found ]] || { echo "check.sh: there is no $wanted" >&2; exit 2; }
 exit "$status"

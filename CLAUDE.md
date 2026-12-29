@@ -14,9 +14,10 @@ backend's distributed-execution design is the active work.
 - `docs/rfc-addendum-signals.md` — signals: typed handles, at-least-once delivery consumed at
   COMPLETE, the `signals/` markers, and the sender-never-writes-the-manifest rule.
 - `docs/spec/` — the TLA+ model of START, claims, fencing, FINISH and the archive pass on the object
-  backend, and of queue admission (`queue.tla`) and a run's progress (`resume.tla`), checked by
-  `docs/spec/check.sh` (needs Java). Each action names the function it is of: compare a change to one of those with it.
-  A raised `storageGeneration` fails `TestSpecIsOfThisGeneration` until the model has been looked at and says the same.
+  backend, of queue admission (`queue.tla`), of a run's progress (`resume.tla`) and of its row on BoltDB
+  (`boltrow.tla`), checked by `docs/spec/check.sh` (needs Java). Each action names the function it is of: compare a
+  change to one of those with it. A raised `storageGeneration` fails `TestSpecIsOfThisGeneration` until the model has
+  been looked at and says the same.
   A pull request that changes a file in `docs/spec/watched.txt` moves the README's "Last compared with" commit,
   or says `Model: unaffected — <why>` in its description, in a paragraph of its own; the `fresh` check fails otherwise.
 

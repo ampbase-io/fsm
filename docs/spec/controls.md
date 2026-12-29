@@ -1301,3 +1301,170 @@ cancel is taken for the outcome, though the record says that the last transition
 | `Record 2 1 0` | `appendMidRun`, the CAS | the manifest has it |
 | `Finalize 2` | `finisher` | execution 2 runs the finalizers for a run that was canceled |
 | `Finish 2` | `commitFinish` | its FINISH is the run's |
+
+# A run's row on BoltDB
+
+Of `boltrow.tla`, which `boltrow.md` describes. The steps name the run, and then the dispatch: 1 is that of the run's own
+`Start`, and 2 that of a Resume.
+
+## dispatch-is-never-stale: NoneRunAgain
+
+**R39 of the corpus.** `SetRunning` does not ask what was recorded since the dispatch was made (`endsRecorded`).
+
+| Step | In the code | |
+|---|---|---|
+| `Start 1` | `record` | run 1 is started, and its dispatch waits for its turn |
+| `Scan 1 2` | `Active` | a Resume reads the record of run 1, for dispatch 2 |
+| `Register 1 1` | `register` | the turn of dispatch 1 has come |
+| `SetRunning 1 1` | `SetRunning` | dispatch 1 executes run 1 |
+| `Complete 1 1` | `canceller`, `record` | a transition ends, and is recorded |
+| `GiveUp 1 1` | `giveUp` | storage refuses what is recorded next, and dispatch 1 gives the run up |
+| `Dispatch 1 2` | `resumeOne` | dispatch 2 waits for its turn |
+| `Register 1 2` | `register` | the turn of dispatch 2 has come |
+| `SetRunning 1 2` | `SetRunning` | dispatch 2 executes, though a transition was recorded since it read the record |
+| `Ask 1 2` | `applyRecordedCancel` | no cancel is recorded |
+| `Complete 1 2` | `canceller`, `record` | it runs that transition again |
+
+## attempts-uncounted: StaleRunsNothing
+
+**What the code did when this was written.** `SetRunning` counts the ends of transitions, and not the attempts that failed.
+
+| Step | In the code | |
+|---|---|---|
+| `Start 1` | `record` | run 1 is started, and its dispatch waits for its turn |
+| `Scan 1 2` | `Active` | a Resume reads the record of run 1, for dispatch 2 |
+| `Register 1 1` | `register` | the turn of dispatch 1 has come |
+| `SetRunning 1 1` | `SetRunning` | dispatch 1 executes run 1 |
+| `Fail 1 1` | `retry`, `record` | an attempt fails, and is recorded |
+| `GiveUp 1 1` | `giveUp` | storage refuses what is recorded next, and dispatch 1 gives the run up |
+| `Dispatch 1 2` | `resumeOne` | dispatch 2 waits for its turn |
+| `Register 1 2` | `register` | the turn of dispatch 2 has come |
+| `SetRunning 1 2` | `SetRunning` | dispatch 2 executes from a record without the failed attempt |
+
+## settled-row-is-not-asked: SettledRunsNothing
+
+`SetRunning` does not ask whether the row is of a settled run.
+
+| Step | In the code | |
+|---|---|---|
+| `Start 1` | `record` | run 1 is started, and its dispatch waits for its turn |
+| `CancelWaitingFails 1` | `takePending`, `settle` | a cancel takes the run by its row, and its FINISH fails |
+| `Register 1 1` | `register` | the turn of dispatch 1 has come |
+| `SetRunning 1 1` | `SetRunning` | the canceled run executes |
+
+## entry-is-not-asked: SettledRunsNothing
+
+`SetRunning` goes by the row alone, and does not ask whether the entry still names the run (`activeIn`).
+
+| Step | In the code | |
+|---|---|---|
+| `Start 1` | `record` | run 1 is started, and its dispatch waits for its turn |
+| `CancelWaiting 1` | `takePending`, `settle` | the run waits to start, so a cancel settles it |
+| `Register 1 1` | `register` | the turn of dispatch 1 has come |
+| `Start 2` | `record` | the next run of the resource starts, and drops the row of the first |
+| `SetRunning 1 1` | `SetRunning` | the first has no row, and executes though it is finished |
+
+## evicts-an-unfinished-row: SettledRunsNothing
+
+**R53 of the corpus.** A START drops the row of a settled run whose FINISH is not recorded.
+
+| Step | In the code | |
+|---|---|---|
+| `Start 1` | `record` | run 1 is started, and its dispatch waits for its turn |
+| `CancelWaitingFails 1` | `takePending`, `settle` | a cancel takes the run by its row, and its FINISH fails |
+| `Register 1 1` | `register` | the turn of dispatch 1 has come |
+| `Start 2` | `record` | a run of the same id and another action starts, and drops the row of the first |
+| `SetRunning 1 1` | `SetRunning` | nothing says any more that the first was canceled, and it executes |
+
+## row-is-seeded-again: SettledRunsNothing
+
+`Active` writes a row of its own over the one that is there.
+
+| Step | In the code | |
+|---|---|---|
+| `Start 1` | `record` | run 1 is started, and its dispatch waits for its turn |
+| `CancelWaitingFails 1` | `takePending`, `settle` | a cancel takes the run by its row, and its FINISH fails |
+| `Scan 1 2` | `Active` | a Resume finds the entry, and has the run waiting to start again |
+| `Register 1 1` | `register` | the turn of dispatch 1 has come |
+| `SetRunning 1 1` | `SetRunning` | the canceled run executes |
+
+## row-is-seeded-again: StartedIsNotSettled
+
+The same, of a run that executes and has recorded nothing yet.
+
+| Step | In the code | |
+|---|---|---|
+| `Start 1` | `record` | run 1 is started, and its dispatch waits for its turn |
+| `Register 1 1` | `register` | the turn of dispatch 1 has come |
+| `SetRunning 1 1` | `SetRunning` | dispatch 1 executes run 1 |
+| `Scan 1 2` | `Active` | a Resume finds the entry, and has the run waiting to start again |
+| `CancelWaiting 1` | `takePending`, `settle` | a cancel settles a run whose handler is at work |
+
+## forget-drops-the-row: WaitingHasItsRow
+
+**R54 of the corpus.** `ForgetRun` drops the row though another dispatch goes by it.
+
+| Step | In the code | |
+|---|---|---|
+| `Start 1` | `record` | run 1 is started, and its dispatch waits for its turn |
+| `Scan 1 2` | `Active` | a Resume reads the record of run 1, for dispatch 2 |
+| `Forget 1 2` | `ForgetRun` | it cannot decode the run, and drops the row. The first dispatch still waits, and no cancel finds the run |
+
+## settle-takes-a-started-run: StartedIsNotSettled
+
+`takePending` does not ask whether the run is waiting.
+
+| Step | In the code | |
+|---|---|---|
+| `Start 1` | `record` | run 1 is started, and its dispatch waits for its turn |
+| `Register 1 1` | `register` | the turn of dispatch 1 has come |
+| `SetRunning 1 1` | `SetRunning` | dispatch 1 executes run 1 |
+| `CancelWaiting 1` | `takePending`, `settle` | a cancel settles a run whose handler is at work |
+
+## does-not-ask: AcceptedIsKept
+
+**What the code did before #152.** A run that is resumed is not asked for a cancel that was recorded.
+
+| Step | In the code | |
+|---|---|---|
+| `Start 1` | `record` | run 1 is started, and its dispatch waits for its turn |
+| `Register 1 1` | `register` | the turn of dispatch 1 has come |
+| `SetRunning 1 1` | `SetRunning` | dispatch 1 executes run 1 |
+| `CancelStarted 1` | `requestCancel` | the cancel is recorded on the entry, and accepted |
+| `Restart` |  | the process stops, and starts again |
+| `Scan 1 2` | `Active` | a Resume reads the record of run 1, for dispatch 2 |
+| `Dispatch 1 2` | `resumeOne` | dispatch 2 waits for its turn |
+| `Register 1 2` | `register` | the turn of dispatch 2 has come |
+| `SetRunning 1 2` | `SetRunning` | dispatch 2 has the run |
+| `Ask 1 2` | `applyRecordedCancel` | it does not find the cancel, and goes on with the run |
+
+## two-at-once: OneAtATime
+
+`register` does not refuse a run that executes here.
+
+| Step | In the code | |
+|---|---|---|
+| `Start 1` | `record` | run 1 is started, and its dispatch waits for its turn |
+| `Scan 1 2` | `Active` | a Resume reads the record of run 1, for dispatch 2 |
+| `Register 1 1` | `register` | the turn of dispatch 1 has come |
+| `SetRunning 1 1` | `SetRunning` | dispatch 1 executes run 1 |
+| `Dispatch 1 2` | `resumeOne` | dispatch 2 waits for its turn |
+| `Register 1 2` | `register` | its turn comes while dispatch 1 executes |
+| `SetRunning 1 2` | `SetRunning` | dispatch 2 executes the run too |
+
+## at-once-is-not-asked: AcceptedIsKeptAtOnce
+
+**No rule is broken here: this is what the code does.** The run's own `Start` dispatched it at once, and does not ask.
+
+| Step | In the code | |
+|---|---|---|
+| `Start 1` | `record` | run 1 is started, and its dispatch waits for its turn |
+| `Scan 1 2` | `Active` | a Resume reads the record of run 1, for dispatch 2 |
+| `Dispatch 1 2` | `resumeOne` | dispatch 2 waits for its turn |
+| `Register 1 2` | `register` | the turn of dispatch 2 has come |
+| `SetRunning 1 2` | `SetRunning` | dispatch 2 executes run 1 |
+| `CancelStarted 1` | `requestCancel` | the cancel is recorded on the entry, and reaches dispatch 2 |
+| `Ask 1 2` | `applyRecordedCancel` | dispatch 2 goes to its finalizers |
+| `GiveUp 1 2` | `giveUp` | storage refuses what it records, and it gives the run up |
+| `Register 1 1` | `register` | the turn of dispatch 1 has come |
+| `SetRunning 1 1` | `SetRunning` | dispatch 1 executes the canceled run, and does not ask |
