@@ -603,6 +603,7 @@ var defects = []defect{
 		caught: []witness{
 			{"TestStaleDispatchRunsNothing/COMPLETE_first", `ran ["first" "stage 1" "first"]`},
 			{"TestStaleDispatchRunsNothing/COMPLETE_stage_2", `ran ["first" "stage 1" "stage 2" "stage 2"]`},
+			{"TestBoltSequences/seeds_from_1", `answered "ok", want "stale"`},
 		},
 	},
 	{
@@ -850,6 +851,7 @@ func (e *UnrecordableError) Error() string {`,
 			{"TestSettledRunStaysSettled/a_start_behind_it,_before_the_FINISH", "the canceled run executed"},
 			{"TestSettledRunStaysSettled/a_start_behind_it,_after_a_refused_FINISH", "the canceled run executed"},
 			{"TestStartEvictsOnlyFinishedRows", "rows of runs that are not finished: settled false"},
+			{"TestBoltSequences/seeds_from_1", `answered "ok", want "settled"`},
 		},
 	},
 	{
@@ -871,6 +873,7 @@ func (e *UnrecordableError) Error() string {`,
 			{"TestFailedResumeLeavesTheWaitingRun", "Cancel = FSM not found"},
 			{"TestFailedResumeForgetsItsOwnRow", "the settled run was forgotten"},
 			{"TestFailedResumeLeavesAnotherOnesRun", "the other Resume executes: its run was forgotten"},
+			{"TestBoltSequences/seeds_from_1", `answered "not found", want "ok"`},
 		},
 	},
 	{
@@ -934,6 +937,7 @@ func (e *UnrecordableError) Error() string {`,
 		}},
 		caught: []witness{
 			{"TestStaleDispatchRestoresNoRetries", "attempts at retries [0 1 2 3 0"},
+			{"TestBoltSequences/seeds_from_1", "run 1: unfinished false with signals [], want true"},
 		},
 	},
 	{
@@ -961,6 +965,7 @@ func (e *UnrecordableError) Error() string {`,
 			{"TestClockSetBackAcrossRestarts/failed_attempts,_by_hours", "Resume in process 3 = "},
 			{"TestClockSetBackAcrossRestarts/one_after_a_slow_one,_by_less_than_the_run_took", "Resume in process 3 = "},
 			{"TestSignalWithTheClockSetBack", "events in key order are [EVENT_TYPE_SIGNAL EVENT_TYPE_START]"},
+			{"TestBoltSequences/seeds_from_1", "sorts before its start"},
 		},
 	},
 	{

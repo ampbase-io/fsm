@@ -559,6 +559,10 @@ backend's distributed-execution design is the active work.
   `fsmtest/fake`. The `backend` type, `asymmetricTimings` and `eventually` therefore exist
   twice — once in-package (`backend_test.go`, `lease_test.go`, `eventbus_test.go`) and once
   exported in `fsmtest`; keep the two in step.
+- `TestBoltSequences` (store_sequence_test.go) draws sequences of calls on a BoltDB store and holds every answer to a small
+  model, `expected`. The model says what is promised of a run: when it and the store differ, find out which is wrong, and
+  never copy the store's rule into it. A new call of the store, or a new thing kept of a run, belongs in it. A report has
+  the seed (`-sequence.seed`).
 - Object-backend managers take the fake's client (`Client: s3.Client()`, static credentials), so
   nothing calls `t.Setenv` except the one test of the `Endpoint`-built client.
 - **The regression corpus** (`internal/corpus`) holds this repository's past defects, each as the
