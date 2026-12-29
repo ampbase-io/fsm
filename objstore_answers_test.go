@@ -646,10 +646,39 @@ func (i *interview) listings(round int) {
 		i.walk(l)
 	}
 
+	i.describes(dir + "described/")
+
 	if deleted := i.delete(dir+"one/a", nil); deleted.err != nil {
 		i.t.Errorf("failed to delete the only key: %v", deleted.err)
 	}
 	i.walk(askedListing{question: "prefix just emptied", under: dir + "one/"})
+}
+
+// describes asks whether a listing gives each object the size and the ETag that its last write was answered
+// with: of one just written, one written over, and one with nothing in it.
+func (i *interview) describes(dir string) {
+	i.t.Helper()
+	i.mustPut(dir+"replaced", []byte("before"))
+	want := map[string]string{}
+	for name, body := range map[string]string{"empty": "", "replaced": "and after", "written": "written"} {
+		etag := i.mustPut(dir+name, []byte(body))
+		want[name] = fmt.Sprintf("size %d, ETag %s", len(body), etag)
+	}
+	in := &s3.ListObjectsV2Input{Bucket: &i.bucket, Prefix: i.key(dir)}
+	if err := i.pages(i.t.Context(), i.routed, in, func(page *s3.ListObjectsV2Output, _ wireReply) {
+		for _, object := range page.Contents {
+			name := strings.TrimPrefix(aws.ToString(object.Key), *in.Prefix)
+			answer := "the size and ETag of its last PUT"
+			if object.Size == nil || object.ETag == nil {
+				answer = "no size, or no ETag"
+			} else if got := fmt.Sprintf("size %d, ETag %s", *object.Size, *object.ETag); got != want[name] {
+				answer = "another size or ETag than its last PUT's"
+			}
+			i.note("LIST, what it says of an object "+name, answer)
+		}
+	}); err != nil {
+		i.t.Errorf("LIST of described objects (%s): %v", i.routing, err)
+	}
 }
 
 // readsBack writes an object and replaces it, and reads it after each: what comes back must be
