@@ -3,7 +3,7 @@
 |              |                                                                                  |
 |--------------|----------------------------------------------------------------------------------|
 | **For**      | Row 11 of the [commit and discovery RFC](../rfc-object-storage-commit-and-discovery.md). "Reference" is its [reference](../rfc-object-storage-commit-and-discovery-reference.md), section *Migration* |
-| **Status**   | Questions 1 to 3 decided by JP on 2026-12-29, relayed by the lead. 4 to 8 are open |
+| **Status**   | Questions 1 to 3 and 8 decided by JP on 2026-12-29, relayed by the lead. 4 to 7 are open |
 | **Read at**  | `main` at `f764fc5` (generation 1017); format 1 at tag `v0.1.1` (`09eaefd`) |
 
 The reference already decides the shape: offline, in place, one executor, a backup as the only way back,
@@ -30,7 +30,7 @@ protos do not differ between the two older tags, and v0.1.1 changed only `contex
 | `runs/<v>`, PENDING or RUNNING | manifest | START; every event; claim; release; **a heartbeat on every run held, waiting ones included** | manifest, unowned, `generation` | **Converted**, one CAS. Clears `owner_node`, `lease_expiry`; keeps `lease_epoch` |
 | `runs/<v>`, COMPLETE | manifest | FINISH | the same, plus `completion_stamp`, `final_state`; a resource entry; a completion entry if a child; a due marker | **Converted**: entries and marker first, then one CAS. `final_state` from the FINISH event, or from history if that is gone. `completed_at` becomes the stamp |
 | `runs/<v>`, ARCHIVED or any other status | — | nothing in v0.1.x | — | **Refused** |
-| `history/<date>/<v>`, manifest there | history record | FINISH, or the archive pass | unchanged | **Left**. One not under its UTC date: question 8 |
+| `history/<date>/<v>`, manifest there | history record | FINISH, or the archive pass | unchanged | **Left**. One not under its UTC date is copied there |
 | `history/<date>/<v>`, no manifest | the same | the same, then the archive pass deleted the manifest | compact record, resource entry, completion entry | **Left**, and the three are created from it |
 | `locks/<type>/<id>/<action>[/<v>]` | the version as text | START; deleted by FINISH, a start or a claim scan | a `ResourceLock` message | Over an unfinished run: **converted** under its ETag. Over anything else: **deleted** under its ETag. Missing: created |
 | `events/<id>/<action>/<v>/<e>` | event | every append; a signal's sender | unchanged | **Left**. One whose version has neither manifest nor history gets an exclusion record |
@@ -227,7 +227,8 @@ message those show as unknown fields. A test walks the descriptor, so every form
 mapped or listed as dropped.
 
 The source inventory rests on a listing giving each key's size and ETag. No recorded answer of the real bucket says so
-yet: `TestBucketAnswers` has to ask first.
+yet: `TestBucketAnswers` has to ask first. In a run of `inventory` over the fixtures on a real bucket on 2026-12-29, every listed key had
+both, the same as its GET.
 
 **Scale.** The inventory is held in memory, a few hundred bytes a key. That is fine for some millions of
 keys, not for hundreds of millions (question 7).
@@ -253,7 +254,7 @@ keys, not for hundreds of millions (question 7).
 
 ## 8. Questions for JP
 
-Work goes on along the recommendations. **1 to 3 are decided: yes to each** (JP, 2026-12-29). The history step of `convert` waits for 8. The rest are cheap to change.
+Work goes on along the recommendations. **1 to 3 and 8 are decided: yes to each** (JP, 2026-12-29). The rest are cheap to change.
 
 1. *Decided: yes.* **May the library learn to read exclusion records?** The reference decides that they exist and that `Wait` gives them an error of
    their own; no row built it. *Recommend yes*, in its own pull request, which takes a new generation.
@@ -274,6 +275,6 @@ Work goes on along the recommendations. **1 to 3 are decided: yes to each** (JP,
    yes.* A bucket with snapshots is not an alternative: the probe refuses one.
 7. **How many objects are in the bucket to be migrated?** *Assumed: a few million at most.* `inventory` is
    read-only and answers it as soon as it exists.
-8. **History filed by local date: may `main` file it by UTC date, and the conversion create the UTC copy of a record that
-   is under another?** *Recommend yes*, the change to `main` in a pull request of its own, before the release. The
-   alternative is that every node runs in one time zone for good, the one the old fleet had.
+8. *Decided: yes.* **History records filed by the wrong day.** Today the day in a history record's key is the local date of the
+   worker that wrote it, so a worker in another time zone may not find it. `main` now files by the date in UTC (#182), and the
+   conversion copies any record that is under another day to its UTC key. The original stays.
