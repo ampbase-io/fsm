@@ -94,7 +94,7 @@ with `main` it means `main` as it was then, before row 4. Format 2 is:
 6. **A run is owned by a node epoch**, as the node-liveness addendum specifies, with that as the
    only ownership representation.
 
-**Formats change offline.** A bucket moves from format 1 to format 2 with every process stopped,
+**Formats change offline.** (Replaced on 2026-12-29: format 2 starts on a fresh prefix. See *Migration*.) A bucket moves from format 1 to format 2 with every process stopped,
 by one maintenance tool run by one executor, in place, and is verified in full before it is
 activated. No binary runs both formats. A migrated run obeys the same storage contract as a run
 created under format 2. The maintenance window is as long as that takes.
@@ -284,8 +284,7 @@ was no record, not that the prefix was still empty, and a format 1 START can lan
 idle format 1 fleet writes nothing, so its prefix looks empty. Nothing in the library can check
 this; the operator ensures that no format 1 process can write to the prefix.
 
-**v0.1.x and later versions never share a prefix**, at the same time or in turn, other than
-through the migration. A later version refuses a v0.1.x store that holds data. v0.1.0 does not read
+**v0.1.x and later versions never share a prefix**, at the same time or in turn. A later version refuses a v0.1.x store that holds data. v0.1.0 does not read
 the record, and neither does v0.2.0-alpha.0, tagged on `main` before row 4. A check for v0.1
 is deferred (#102, closed unmerged). Until there is one, only the operator's procedure and separate
 keys keep a v0.1 worker off a later version's prefix.
@@ -646,6 +645,9 @@ line naming the operator's reason. Neither is ever invoked by the migration or b
 | **settle** | a run that cannot be reached to cancel | records a FINISH with a cancellation outcome through the winner rule | settle itself **skips the run's finalizers**. A previous owner may have performed some or all of their work: external state and current resource ownership are checked before any cleanup by hand |
 
 ## Migration
+
+**Replaced on 2026-12-29** by draining the v0.1.x fleet and starting format 2 on a fresh, empty prefix: [row 11's note](notes/row-11-migration.md).
+This section, and what others say of a migrated bucket, is kept for a user who has to convert a store in place. Nothing of it is on `main`.
 
 ### Scope
 
@@ -1538,8 +1540,8 @@ Each row is one or more pull requests, reviewable alone, updating the documents 
 | 8 | Bounded `Runs` on both backends | format 2 | 7 |
 | 9 | Archive: stamped markers, compaction in place, history reconstruction, progress. Design note first | format 2 | 3, 4, 7 |
 | 10 | Administrative `settle`. `release` is accepted but may be left out to reduce work; without it a run in an invalid ownership state stays reported and unclaimed until `settle` ends it | format 2 | 5, 9 |
-| 11 | The migration tool, the source inventory and independent verification, the runbook. **Required: every format 1 lock converted or removed** before activation, a runbook step by which an operator finds and removes one that lands after it (*Ownership*), and the tool's own definition of the format 1 records. Its format 1 fixtures are `testdata/format1.json`, written by v0.1.0's store; there is no nested module. The liveness workstream supplies the ownership conversion rules and fixtures | migration | 4–10 |
-| 12 | Release: the generation becomes 2, in a release that can run a migrated bucket. Approved jointly, after the storage, migration, recovery, correctness and performance checks pass | release | all above |
+| 11 | **Replaced on 2026-12-29** by draining to a fresh prefix: [row 11's note](notes/row-11-migration.md), and `fsmmigrate inventory`, which says whether a store is drained. It was: the migration tool, the source inventory and independent verification, the runbook. **Required: every format 1 lock converted or removed** before activation, a runbook step by which an operator finds and removes one that lands after it (*Ownership*), and the tool's own definition of the format 1 records. Its format 1 fixtures are `testdata/format1.json`, written by v0.1.0's store; there is no nested module. The liveness workstream supplies the ownership conversion rules and fixtures | migration | 4–10 |
+| 12 | Release: the generation becomes 2. Approved jointly, after the storage, migration, recovery, correctness and performance checks pass | release | all above |
 
 **Who defines the shared records.** This workstream owns the format record, permanent START
 occupation, the discovery entries and queries, archive, administrative settlement, the migration
@@ -1566,8 +1568,8 @@ from real data:
 
 What this costs, and is accepted:
 
-- **No release can be cut from `main` for a user with format 1 data** until the migration tool
-  exists. A fix such a user needs would mean taking `release/v0.1` up again.
+- **No release can be cut from `main` for a user with format 1 data** other than onto a fresh prefix, once
+  their v0.1.x fleet is drained. A fix such a user needs would mean taking `release/v0.1` up again.
 - **A pre-release of `main` cannot be upgraded from.** Its buckets are thrown away.
 
 No binary ever chooses a format at run time. Row 12 sets the generation to 2 and removes the
@@ -1591,7 +1593,7 @@ parent-and-child and deployment sections.
 
 | | Decision |
 |---|---|
-| Migration | Offline, in place, one tool, one executor, shared with node liveness. No mixed-format operation, no online preparation, no abandon |
+| Migration | **Replaced on 2026-12-29, below.** Was: offline, in place, one tool, one executor, shared with node liveness. No mixed-format operation, no online preparation, no abandon |
 | Window | As long as a complete, independently verified conversion takes |
 | Format | An explicit record, read at start-up; workers fail closed |
 | Archived runs | Every history record becomes a compact record with its entries |
@@ -1683,6 +1685,16 @@ decision is written down, or built.
 | The same, when the listing itself fails | Documented, not changed: once the listing's own attempts have failed, the FINISH is recorded with an empty list and a warning | #131, open |
 | A format 1 lock that lands after activation | The legacy-lock rule is not built. Row 11's runbook has an operator find and remove such a lock. "Runbook is good here and it's very unlikely for this to happen during the migration IMO." Decided on 2026-12-23 | Here; the step is owed by row 11 |
 | v0.1.x | Work has stopped, and no v0.1.1 is planned. #98, #102, #108 and #114 were closed unmerged on 2026-12-23 | Row 4's design note, on `main` |
+
+### Decided on 2026-12-29
+
+By JP, relayed by the lead.
+
+| | Decision |
+|---|---|
+| Moving from v0.1.x to format 2 | Drain the v0.1.x fleet and start format 2 on a fresh, empty prefix. No store is converted in place. One known user and no production customer: the conversion tool is out of proportion. Procedure and what is given up: [row 11's note](notes/row-11-migration.md) |
+| What this replaces | The rows *Migration*, *Window*, *Archived runs* and *Way back* above, and every decision about the conversion: the source inventory, the preserved fencing tokens, late requests of the old fleet, and the step for a late format 1 lock |
+| The work done on a conversion | #183 to #187 stay open as drafts, for a user who has data to keep |
 
 ### Answered
 
