@@ -1018,7 +1018,7 @@ func (e *UnrecordableError) Error() string {`,
 		},
 	},
 	{
-		id: "R65", from: "#168", what: "BoltDB: a process whose clock is behind records events that sort before the run's earlier ones, and a resume repeats what the run completed",
+		id: "R65", from: "#168", what: "BoltDB: a process whose clock is behind, or in the same millisecond, records events that sort before the run's earlier ones, and a resume repeats what the run completed",
 		edits: []edit{{
 			file: "store.go",
 			old:  `			return s.versions.mintAfter(ulid.MustParseStrict(string(bytes.TrimPrefix(k, prefix))))`,
@@ -1030,6 +1030,7 @@ func (e *UnrecordableError) Error() string {`,
 			{"TestClockSetBackAcrossRestarts/failed_attempts,_by_hours", `ran ["a 2" `},
 			{"TestSignalWithTheClockSetBack", "events in key order are [EVENT_TYPE_SIGNAL EVENT_TYPE_START]"},
 			{"TestBoltSequences/seeds_from_1", `answered "1: 0 ends, retry 1", want "1: 0 ends, retry 2"`},
+			{"TestTwoProcessesInOneMillisecond", "the run is read out of order"},
 		},
 	},
 	{
