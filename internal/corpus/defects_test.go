@@ -1029,7 +1029,7 @@ func (e *UnrecordableError) Error() string {`,
 			{"TestClockSetBackAcrossRestarts/one_after_a_slow_one,_by_less_than_the_run_took", `ran ["b 0" "c 0" "finalizer 0"], want ["c 0"`},
 			{"TestClockSetBackAcrossRestarts/failed_attempts,_by_hours", `ran ["a 2" `},
 			{"TestSignalWithTheClockSetBack", "events in key order are [EVENT_TYPE_SIGNAL EVENT_TYPE_START]"},
-			{"TestBoltSequences/seeds_from_1", "sorts before its start"},
+			{"TestBoltSequences/seeds_from_1", `answered "1: 0 ends, retry 1", want "1: 0 ends, retry 2"`},
 		},
 	},
 	{
