@@ -162,10 +162,8 @@ func checkRefusedDispatch(t *testing.T, s Store, r Run) {
 			t.Error("initializer ran")
 			return ctx
 		}},
-		transitions: immutable.NewList[*transition](
-			&transition{name: "body", impl: body},
-			&transition{name: "finish", impl: body, finishes: true},
-		),
+		steps:    immutable.NewList[*transition](&transition{name: "body", impl: body}),
+		finisher: &transition{name: "finish", impl: body, finishes: true},
 	}
 	run(t.Context(), req, m, defaultRunner(), ri)
 	m.wg.Wait()

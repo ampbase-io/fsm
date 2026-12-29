@@ -897,6 +897,59 @@ func (e *UnrecordableError) Error() string {`,
 			{"TestCancelMeetsARemovedTransition/object", "the finalizers: expected *CancelError, got context canceled"},
 		},
 	},
+	{
+		id: "R57", from: "#171", what: "a run whose end the definition has renamed or removed ends with no FINISH",
+		edits: []edit{{
+			file: "fsm.go",
+			old:  `			finisher:        f.finisher(),`,
+			new: `			finisher: func() *transition {
+				end := resource.active.Transitions[len(resource.active.Transitions)-1]
+				if t, ok := f.registeredTransitions[f.transitionKey(end)]; ok {
+					return t
+				}
+				return m.missing[R, W](f, end)
+			}(),`,
+		}},
+		caught: []witness{
+			{"TestResumeUnderAnotherDefinition/end_renamed/bolt", "the run ended with no outcome: Wait timed out and it is not executing"},
+			{"TestResumeUnderAnotherDefinition/end_renamed,_its_old_name_is_a_step/bolt", "the run ended with no outcome: Wait timed out and it is not executing"},
+			{"TestCancelUnderARenamedEnd/as_the_run_begins/bolt", "the run ended with no outcome: Wait timed out and it is not executing"},
+			{"TestRenamedEndGivesTheQueueBack/bolt", "the run ended with no outcome: Wait timed out and it is not executing"},
+			{"TestResumeUnderAnotherDefinition/end_renamed/object", "the run ended with no outcome: Wait timed out and it is not executing"},
+			{"TestResumeUnderAnotherDefinition/end_renamed,_its_old_name_is_a_step/object", "the run ended with no outcome: Wait timed out and it is not executing"},
+			{"TestCancelUnderARenamedEnd/as_the_run_begins/object", "the run ended with no outcome: Wait timed out and it is not executing"},
+			{"TestRenamedEndGivesTheQueueBack/object", "the run ended with no outcome: Wait timed out and it is not executing"},
+		},
+	},
+	{
+		id: "R58", from: "#171", what: "a run finishes in the middle of its steps, at one whose name is the definition's end now, and executes the rest",
+		edits: []edit{{
+			file: "fsm.go",
+			old:  `		if !ok || t.finishes {`,
+			new:  `		if !ok {`,
+		}},
+		caught: []witness{
+			{"TestResumeUnderAnotherDefinition/a_step's_old_name_is_the_end/bolt", `ran ["end second" "third"`},
+			{"TestResumeUnderAnotherDefinition/a_step's_old_name_is_the_end/object", `ran ["end second" "third"`},
+		},
+	},
+	{
+		id: "R59", from: "#171", what: "a run whose finisher failed for good counts as finished, and its node keeps its lease",
+		edits: []edit{{
+			file: "builder.go",
+			old: `			finishOrGiveUp(s.m.store),
+`,
+			new: ``,
+		}, {
+			file: "fsm.go",
+			old:  `		return stepStop // only its nil, above, is an outcome`,
+			new:  `		return stepNext`,
+		}},
+		caught: []witness{
+			{"TestFinisherThatFailsForGoodGivesTheRunUp/bolt", "1 runs counted as completed, and there is no FINISH"},
+			{"TestFinisherThatFailsForGoodGivesTheRunUp/object", "a live node owns the run and does not run it"},
+		},
+	},
 }
 
 // passSeparators has a walk over a run's events yield whatever shares their prefix, which with an id
@@ -990,4 +1043,7 @@ R53 #152
 R54 #152
 R55 #167
 R56 #157
+R57 #171
+R58 #171
+R59 #171
 `
