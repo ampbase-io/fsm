@@ -24,6 +24,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"flag"
@@ -189,9 +190,16 @@ func runInventory(ctx context.Context, args []string, out io.Writer, client newC
 		return errors.New("-out and -migration go together")
 	}
 	if *migration != "" {
-		if _, err := canonicalVersion(*migration); err != nil {
+		version, err := canonicalVersion(*migration)
+		if err != nil {
 			return fmt.Errorf("-migration: %w", err)
 		}
+		if at := ulid.Time(version.Time()); at.After(time.Now()) {
+			return fmt.Errorf("-migration: %s is of %s, which is yet to come", *migration, at.UTC().Format(time.RFC3339))
+		}
+	}
+	if err := areNew(*outTo, *reportTo); err != nil {
+		return err
 	}
 	var held *inventory
 	if *compareTo != "" {
@@ -232,6 +240,9 @@ func runVerify(ctx context.Context, args []string, out io.Writer, client newClie
 	heldTo := flags.String("inventory", "", "the source inventory (required)")
 	b, err := flags.open(ctx, args, client)
 	if err != nil {
+		return err
+	}
+	if err := areNew(*reportTo); err != nil {
 		return err
 	}
 	inv, err := readInventory(*heldTo)
@@ -297,6 +308,19 @@ func keepReport(out io.Writer, path, command string, r interface {
 	}
 	r.summarize(out)
 	fmt.Fprintln(out, "report:", path)
+	return nil
+}
+
+// areNew says before the work that a file is there already, which writeNew would only after it.
+func areNew(paths ...string) error {
+	for _, path := range paths {
+		if path == "" {
+			continue
+		}
+		if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("%s is there already, and is not written over: %w", path, cmp.Or(err, os.ErrExist))
+		}
+	}
 	return nil
 }
 
