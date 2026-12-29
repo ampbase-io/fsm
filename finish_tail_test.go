@@ -329,20 +329,19 @@ func TestSettleOfArchivedRunIsNoFailure(t *testing.T) {
 
 	t.Run("object", func(t *testing.T) {
 		h := newLeaseHarness(t)
-		reads := &manifestReads{}
-		s := h.faultyStore("worker", nil, nil, reads)
+		s := h.store("worker", 10*time.Second)
 		run := startRun(t, s, "settle-1")
 		deleted := false
-		reads.arm(func(n int) bool {
-			// The first read finds the run pending; the second is its FINISH's.
-			if n != 2 {
-				return false
+		// The settle has read the run pending, and this is its FINISH's flip.
+		h.s3.SetPrePut(func(key string) {
+			if key != s.manifestKey(run.StartVersion) {
+				return
 			}
+			h.s3.SetPrePut(nil)
 			deleted = true
-			if err := s.deleteObject(ctx, s.manifestKey(run.StartVersion)); err != nil {
+			if err := s.deleteObject(ctx, key); err != nil {
 				t.Errorf("failed to delete the manifest: %v", err)
 			}
-			return false
 		})
 		if err := s.cancelOwnedRun(ctx, run.token, cause); err != nil {
 			t.Errorf("cancelOwnedRun = %v, want nil", err)

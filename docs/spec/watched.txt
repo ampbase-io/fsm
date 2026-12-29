@@ -9,6 +9,7 @@ objstore_abort.go
 objstore_archive.go
 objstore_cancel.go
 objstore_format.go
+objstore_known.go
 objstore_lease.go
 objstore_node.go
 objstore_queue.go

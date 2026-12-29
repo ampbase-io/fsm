@@ -276,7 +276,7 @@ run's result is its last recorded response; a node that cannot renew its registr
 runs; the list of signals a run left unread stays best effort; nothing starts after a transition until
 its COMPLETE is recorded; a cancel after the last transition is too late, and one before it survives a
 takeover; a queue entry is tied to its owner's node registration, in place of the roster's heartbeat;
-FINISH stops writing the history record, which the archive pass writes. *Reference: Decided on 2026-12-22 and
+a run's owner writes its manifest without reading it first. *Reference: Decided on 2026-12-22 and
 23.*
 
 Deferred on 2026-12-22: a check in v0.1 for the format record. Work on v0.1.x has stopped and no

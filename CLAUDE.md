@@ -19,7 +19,9 @@ backend's distributed-execution design is the active work.
   change to one of those with it. A raised `storageGeneration` fails `TestSpecIsOfThisGeneration` until the model has
   been looked at and says the same.
   A pull request that changes a file in `docs/spec/watched.txt` moves the README's "Last compared with" commit,
-  or says `Model: unaffected — <why>` in its description, in a paragraph of its own; the `fresh` check fails otherwise.
+  or says `Model: unaffected — <why>` in its description, in a paragraph of its own; the `fresh` check
+  (docs/spec/fresh) fails otherwise. It is a gate: whatever it cannot tell is a failure, so a new way for it to pass
+  needs a test that nothing passes that way unchecked.
 
 ## Hard constraints
 - **Object storage is the only required dependency.** No broker/queue/DB in `go.mod`. The
@@ -164,6 +166,12 @@ backend's distributed-execution design is the active work.
   completion stamp and `generation`. The archive pass writes it (`compactRecord`), and it is kept for good: it is
   terminal, `checkFence` answers it `errRunSettled` before looking for an owner, it is nobody's win to
   confirm (`reconcileFinish`), and what it leaves out is in history or nowhere.
+- `objstore_known.go` — what an acquisition knows of its run's manifest and lock (`knownObjects`), which spares
+  the owner the read before a write. **It is only ever written over**: `casKnown` takes from it a write and
+  never an answer, so whatever the mutator says but "write" is asked of storage again. It is taken before the write is sent and
+  known again only once storage acknowledged it. The body is kept with its ETag, so a match says the bytes are
+  those the write was worked out from. It goes with the acquisition: a claim starts with none. The lock's delete
+  (`releaseKnownLock`) reads the lock once it is refused.
 - `objstore_archive.go` — the archive pass. It never lists `runs/`: FINISH writes an empty marker,
   `archive-due/<stamp>/<version>`, beside its event and before the flip, and the CAS records the
   same `completion_stamp`, so a finished run names its marker. The stamp is taken once per FINISH,
@@ -337,7 +345,10 @@ backend's distributed-execution design is the active work.
   context derived from one that a caller returned starts behind `context.WithoutCancel`), and transition
   interceptors (retry, cancel, finish). `Start`/`To` only record declarations; `End` builds every
   chain in one place (`build`): canceller, retry, the repeat gate, `InterceptAll`'s interceptors,
-  the transition's own. **A context given to Start or Resume may be that of another run's step**: `asRun`
+  the transition's own. **What an interceptor gives `next` is its contract, not the library's to enforce**
+  (`TransitionInterceptorFunc`): #165 held a handler to its run whatever an interceptor passed on, and cost far more than
+  the defect. Do not build it again without the owner's word. **A context given to Start or Resume may be that of
+  another run's step**: `asRun`
   (context.go) replaces what the library put in it for that run (retries, restart), where every run begins, so a new such
   value goes there. An initializer may return a context that does not derive from the run's: `rejoin`
   (context.go) gives it the run's end and the values the library reads back, so a new one goes there. The context
