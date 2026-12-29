@@ -58,7 +58,9 @@ type formatWire struct {
 	// before is called ahead of each request, but not of those it sends itself.
 	before func(name string)
 	inside bool
-	faults map[string]func(*http.Request, sender) (*http.Response, error)
+	// stopsAt is asked of each request as it is recorded, one at a time (stopWhen).
+	stopsAt func(name string) bool
+	faults  map[string]func(*http.Request, sender) (*http.Response, error)
 }
 
 // sender delivers a request to the fake.
@@ -85,6 +87,15 @@ func (w *formatWire) each(do func(name string)) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	w.before = do
+}
+
+// stopWhen has the first request that at is true of answered 403, and every one after it. at is called with the name
+// of each request, one at a time, until stopWhen is called with nil. Unlike what is given to each it misses none of
+// those sent at once, and it must send none itself.
+func (w *formatWire) stopWhen(at func(name string) bool) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.stopsAt = at
 }
 
 func (w *formatWire) announce(name string) {
@@ -123,6 +134,9 @@ func (w *formatWire) do(req *http.Request) (*http.Response, error) {
 	w.sends[name]++
 	if req.Header.Get("X-Tigris-Consistent") != "true" {
 		w.plain = append(w.plain, name)
+	}
+	if w.stopsAt != nil && w.stopsAt(name) {
+		w.refused = []string{""}
 	}
 	fault := w.faults[nthSend(name, w.sends[name])]
 	if slices.ContainsFunc(w.refused, func(prefix string) bool { return strings.HasPrefix(name, prefix) }) {
