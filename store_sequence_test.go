@@ -41,6 +41,14 @@ var sequenceOps = []string{
 	"cancel", "cancel fails", "signal", "restart",
 }
 
+// resumesAt says where a run goes on. Which step the failed attempts are of matters only if there are some.
+func resumesAt(version ulid.ULID, ended []string, retry uint64, of string) string {
+	if retry == 0 {
+		return fmt.Sprintf("%d: ended %v", version.Time(), ended)
+	}
+	return fmt.Sprintf("%d: ended %v, %s at retry %d", version.Time(), ended, of, retry)
+}
+
 func drawSequence(seed uint64) []call {
 	rnd := rand.New(rand.NewPCG(seed, 0))
 	calls := make([]call, sequenceCalls)
@@ -191,7 +199,7 @@ func (q *sequence) do(c call) (diff string) {
 		read := map[ulid.ULID]int{}
 		for _, r := range found {
 			read[r.version] = r.progress
-			has = append(has, fmt.Sprintf("%d: %d ends, retry %d", r.version.Time(), len(r.completedTransitions), r.retryCount))
+			has = append(has, resumesAt(r.version, r.completedTransitions, r.retryCount, r.retried))
 		}
 		for _, e := range q.runs {
 			if !e.live || e.run.Action != action {
@@ -213,7 +221,7 @@ func (q *sequence) do(c call) (diff string) {
 				run.progress = read[run.StartVersion] // as resumeOne takes it over
 				q.queue = append(q.queue, &sequenceDispatch{of: e, run: run, moves: e.moves, waited: true})
 			}
-			wants = append(wants, fmt.Sprintf("%d: %d ends, retry %d", e.run.StartVersion.Time(), e.ends, e.retry))
+			wants = append(wants, resumesAt(e.run.StartVersion, sequenceStates[:e.ends], e.retry, sequenceStates[e.ends]))
 		}
 		got, want = strings.Join(has, "; "), strings.Join(wants, "; ")
 
