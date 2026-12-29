@@ -232,6 +232,10 @@ The proto change is in `service.proto` alone.
 
 ## 6. The migration's step 6
 
+**Historical.** This is about the offline, in-place conversion, which is parked. As decided on 2026-12-29 (#179), the old
+fleet is drained and format 2 starts on a fresh prefix. That procedure settles nothing offline, and its own step 6
+only reads.
+
 **The migration's `settle` is a different program with the same rule.** This one cannot serve it:
 
 | | This one | Step 6 |
@@ -253,7 +257,8 @@ All on the object backend, with one on BoltDB for the refusal. Each is proved by
 
 | Test | Rule taken out |
 |---|---|
-| Every row of §1's three tables, driven like `TestOwnershipDecidesClaim`, met on the first read and on a refused swap alike. A refusal leaves the bucket as it was | each condition in turn |
+| Every row of §1's three tables, driven like `TestOwnershipDecidesClaim`, each met on the first read. A refusal there leaves the bucket as it was | each condition in turn |
+| A `settle` refused at its swap has written the FINISH event, the entry and the marker. The manifest and the outcome of whoever won are kept, and the run is archived as if there had been no `settle` | the whole comparison in step 2 |
 | No cancel stands: refused, and nothing written | condition 4 |
 | A handler blocks on a live node; a peer's `settle` is refused, and the run then ends with its finalizers | condition 5 |
 | The fenced owner's transition, and its FINISH, after `settle`: `errRunSettled`, no finalizers twice, the outcome unchanged | `manifestTerminal` in `commitFinish` |

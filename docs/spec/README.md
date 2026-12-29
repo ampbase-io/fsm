@@ -168,6 +168,7 @@ another way:
 | Two processes with one node id | `queue.tla` has a little of it. `ErrNodeSuperseded`, after which a node registers no more. One that was fenced, or whose registration lapsed, may register again, and does in the model |
 | Records that contradict each other | The refusals of `checkLock` and `checkOwnLock`, and in the archive pass those of `ensureHistory`, `checkLockLeft`, `checkResourceEntry`, `checkParent` and `checkLeftEvents`, which leave a run as it is |
 | The format record, and other generations | `openFormat` |
+| An operator's settle (`settleRun`), and ownership that is invalid | It ends a run that nobody alive owns, without its lease, and so breaks `FinishedByItsOwner` by design. The results above do not cover a bucket on which it was used |
 | Liveness | That a run finishes, or a lock is freed. Every property here is that nothing bad happens |
 
 ## Keeping it in step
