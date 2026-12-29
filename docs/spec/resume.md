@@ -79,8 +79,9 @@ To ask once, when the refusal arrives, is not enough (`asks-only-once`), and not
 
 **A second dispatch on BoltDB may have an old snapshot** (`stale-dispatch`). There an execution is a dispatch, with no
 lease to refuse it. One queued before a transition was recorded, and started after the first gave the run up, would
-run that transition again. `SetRunning` refuses it when more ends were recorded than its snapshot had. An iteration has
-to count as much as a transition (`iterations-uncounted`), and does. On the object backend the claim's own write gives
+run that transition again. `SetRunning` refuses it when more events that move the run were recorded than its snapshot
+had: every end, which is what the model has, and since #168 a failed attempt too. An iteration has to count as much as a
+transition (`iterations-uncounted`), and does. On the object backend the claim's own write gives
 the snapshot, so there is no old one.
 
 ## A cancel that was accepted
@@ -208,11 +209,11 @@ Most of these rules were written from the guards. `goes-on-unrecorded` is a defe
 | What finalizers do | They run once in each execution that comes to them, before its FINISH, and so more than once for a run |
 | Other changes of the FSM between owners | A step that was added, which no run started before has, a new order, and a transition that is repeated no more, or only now |
 | How a cancel travels | The sweep, the broadcast and how long they take, a second cancel, and a cancel of a run that never started, which `queue.tla` has |
-| BoltDB, but for a second dispatch and the rules above | One process, and one transaction for the event and the entry. Which run it takes for one that never started, whose cancel settles it |
+| BoltDB, but for a second dispatch and the rules above | One process, one transaction for the event and the entry, and the order of its events, which is that of their versions and so of a clock that may be set back (`mintEvent`, #168). Which run it takes for one that never started, whose cancel settles it |
 | Liveness, but for a definition that changed | That a run finishes though storage goes on failing |
 
 ## Keeping it in step
 
-**Compared with the Go code at `f764fc5ad8db33e6922a78215f0d5641262305bb`** (29 December 2026, storage generation
-1017). `StorageGeneration` in `fsm.tla` covers this model too. The rest of *Keeping it in step* in `README.md` holds
+**Compared with the Go code at `5c7373e984d4d7bd3698640b30f05aec39a51ae7`** (29 December 2026, storage generation
+1018). `StorageGeneration` in `fsm.tla` covers this model too. The rest of *Keeping it in step* in `README.md` holds
 here as well.

@@ -278,7 +278,7 @@ For any node to resume a run mid-flight, the manifest must contain sufficient st
 - The serialized request resource (`resource` field from `ActiveEvent`)
 - The list of all transitions and which have completed (`transitions`, `completed_states`)
 - The latest response bytes (written into COMPLETE events and the FINISH, also cached in manifest)
-- The retry count for the current transition
+- The retry count and the transition it is of: the retry index a resumed run goes on at in it, unset once its COMPLETE or CANCEL is recorded
 - The error state if the run was halted
 
 On resume, a node deserializes the resource, reconstructs the `Request` object, skips completed transitions, and continues execution from the next uncompleted transition. This is the same logic as the existing `resume()` function, generalized to work from the manifest rather than from BoltDB.
