@@ -3,7 +3,7 @@
 |              |                                                                                  |
 |--------------|----------------------------------------------------------------------------------|
 | **For**      | Row 11 of the [commit and discovery RFC](../rfc-object-storage-commit-and-discovery.md). "Reference" is its [reference](../rfc-object-storage-commit-and-discovery-reference.md), section *Migration* |
-| **Status**   | Design, for review. No code yet |
+| **Status**   | Questions 1 to 3 decided by JP on 2026-12-29, relayed by the lead. 4 to 8 are open |
 | **Read at**  | `main` at `f764fc5` (generation 1017); format 1 at tag `v0.1.1` (`09eaefd`) |
 
 The reference already decides the shape: offline, in place, one executor, a backup as the only way back,
@@ -113,7 +113,8 @@ The reference compares only the token, so a converter that dropped a run's compl
 | Every history-only version has a compact record that agrees with its history | The same |
 | Every lock is a format 2 body over an unfinished run at the key that run builds; none has two | Unfinished runs are counted from the inventory; the number of locks must equal it |
 | Entries, completion entries, links, markers: both directions | Each set is computed from the inventory and compared with the listing, key for key. An empty listing is not a pass unless the set is empty |
-| `events/`, `history/`, `cancel/`, `signals/`, `index/` unchanged | Key, size and ETag against the inventory |
+| `events/`, `history/`, `cancel/`, `signals/`, `index/`: every source key unchanged | Key, size and ETag against the inventory |
+| No key added there but the UTC copies of question 8 | The copies owed are computed from the inventory: one for each run with a history record and none under its UTC date. A copy missing, one not owed, or one whose bytes are not the original's is a failure |
 | Rosters: the inventory's capacity, no job, `revision` 1 | Run over the inventory's lines |
 | `format` is MIGRATING with this identifier | Missing, ACTIVE or another identifier is a failure |
 
@@ -189,7 +190,7 @@ finds it. v0.1.1 can still end it, tried against the fake:
 **The cost:** v0.1.1 looks for a cancel at its next heartbeat, not when it takes the run. The step the run was in begins
 again first. Of two trials, the run whose step went on was canceled, and the one whose step returned at once finished as a success.
 
-**The offline settle is not built** (question 3). Row 10's (#178) cannot do it: it is a format 2 operation, and `New` refuses a
+**The offline settle is not built** (JP, 2026-12-29; question 3). Row 10's (#178) cannot do it: it is a format 2 operation, and `New` refuses a
 format 1 prefix. The hand-over needs a v0.1.x worker that still registers the run's FSM. If there is none, the way left is a `fsmmigrate settle -version <v> -reason <text>`,
 under these rules:
 
@@ -252,16 +253,16 @@ keys, not for hundreds of millions (question 7).
 
 ## 8. Questions for JP
 
-Work goes on along the recommendations. **1 to 3 and 8 must be answered before `convert` is written.** The rest are cheap to change.
+Work goes on along the recommendations. **1 to 3 are decided: yes to each** (JP, 2026-12-29). The history step of `convert` waits for 8. The rest are cheap to change.
 
-1. **May the library learn to read exclusion records?** The reference decides that they exist and that `Wait` gives them an error of
+1. *Decided: yes.* **May the library learn to read exclusion records?** The reference decides that they exist and that `Wait` gives them an error of
    their own; no row built it. *Recommend yes*, in its own pull request, which takes a new generation.
    The alternative, recording them as aborted, says of a run that it never ran when nobody knows.
-2. **Where the two differ, may the converted manifest take the response its FINISH has?** `main` refuses to archive
+2. *Decided: yes.* **Where the two differ, may the converted manifest take the response its FINISH has?** `main` refuses to archive
    the run otherwise. *Recommend yes.* It is what v0.1.1 answers once it has archived the run, from the history record. A
    halted run then loses the response only its manifest had; a success whose COMPLETE was lost gets its real one. The other
    way is to relax `main`'s check for these runs for good.
-3. **Two live runs: is ending one on v0.1.1 enough, with no offline settle built (section 5)?** The reference's step 6
+3. *Decided: yes, and no offline settle is built.* **Two live runs: is ending one on v0.1.1 enough, with no offline settle built (section 5)?** The reference's step 6
    counts on a settle for a run with no owner, and row 10's is not one. *Recommend yes*, accepting that the unwanted
    run's current step may run again. `fsmmigrate settle`, about 150 lines, is built only if `inventory` finds such a run on the real bucket whose
    FSM no v0.1.x worker can still run.
