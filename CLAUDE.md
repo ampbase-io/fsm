@@ -434,11 +434,14 @@ backend's distributed-execution design is the active work.
   fails each handler with storage's words behind each known error: a new handler goes in its table.
 - `metrics.go` — the OTel `instruments`, built once in `New` from the Meter and threaded like
   the tracer (`Manager`, `retry`, `objectStore`); attribute keys and bucket advice live there.
-- `cmd/fsmmigrate` — the migration from format 1 (docs/notes/row-11-migration.md). Only `inventory` so far, which reads a
+- `cmd/fsmmigrate` — the migration from format 1 (docs/notes/row-11-migration.md). `inventory` reads a
   v0.1.x prefix, reports what stops a migration, and sends no write. It decodes with `fsm.format1.v1`, v0.1.1's protos word
   for word: never edit them. Its fixtures (`testdata/format1`) were written by the released v0.1.1 through the nested module
   `testdata/generate`: add one under a new name, never regenerate or edit one. A finding nobody has listed as harmless
-  (`reportedOnly`) stops the migration.
+  (`reportedOnly`) stops the migration. `convert` (convert.go) keeps no journal: **a write of it has one result, whenever it is made**, so
+  a time comes from a record or the migration's identifier, never the clock, and one refused or unanswered is settled by
+  reading the key. Every run version's key is filled before a lock or a link goes. `targetGeneration` is held to `storageGeneration` by a
+  test: a change that raises the one looks at what its layout asks of a converted store, and raises the other. Nothing verifies or activates a converted store yet.
 - `fsmtest/fake` — the in-memory S3 (`fake.S3`, which answers as Tigris was recorded to, ETags that
   repeat with the body included, with fault hooks and counters; paginated
   listings and `PageSize`; `DenyDeletes`/`Confine`/`Revoke`/`ClientAs` for what one access key may do;
