@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -38,6 +39,7 @@ func readyFrom(t *testing.T, name string) *ready {
 	if err != nil {
 		t.Fatal(err)
 	}
+	r.verified.SourceTaken = started.Add(-2 * time.Hour).Format(time.RFC3339)
 	side := map[string]any{"bucket": stored.Bucket(), "key_prefix": "fsm"}
 	r.approved = map[string]any{
 		"schema": probeSchema, "result": "APPROVED: storage format 2", "approves_format_2": true,
@@ -152,8 +154,15 @@ func TestActivateRefuses(t *testing.T) {
 		"another bucket approved": func(_ *testing.T, r *ready) {
 			r.approved["sides"] = []any{map[string]any{"bucket": "other"}, map[string]any{"bucket": "other"}}
 		},
-		"one side":                  func(_ *testing.T, r *ready) { r.approved["sides"] = r.approved["sides"].([]any)[:1] },
-		"an approval from before":   func(_ *testing.T, r *ready) { run(r)["started"] = time.Unix(1_700_000_000, 0) },
+		"one side":                func(_ *testing.T, r *ready) { r.approved["sides"] = r.approved["sides"].([]any)[:1] },
+		"an approval from before": func(_ *testing.T, r *ready) { run(r)["started"] = time.Now().Add(-3 * time.Hour) },
+		"no time of the source":   func(_ *testing.T, r *ready) { r.verified.SourceTaken = "" },
+		"another result":          func(_ *testing.T, r *ready) { r.approved["result"] = "NOT APPROVED" },
+		"a refusal":               func(_ *testing.T, r *ready) { r.approved["refusals"] = []string{"x"} },
+		"exclusions not summed up": func(_ *testing.T, r *ready) {
+			i := slices.IndexFunc(r.verified.Checks, func(c checkResult) bool { return c.Check == checkExcluded })
+			r.verified.Checks[i].Owed, r.verified.Checks[i].Examined = 4, 4
+		},
 		"an approval from after":    func(_ *testing.T, r *ready) { run(r)["finished"] = time.Now().Add(time.Hour) },
 		"an approval that is going": func(_ *testing.T, r *ready) { delete(run(r), "finished") },
 		"no format record":          func(t *testing.T, r *ready) { gone("format", "")(t, nil, r.stored) },

@@ -29,11 +29,15 @@ type activation struct {
 // probeSchema is the storageprobe report this reads.
 const probeSchema = "fsm.storageprobe.report/v1"
 
+// probeApproves is the result of a report that approves a bucket for storage format 2.
+const probeApproves = "APPROVED: storage format 2"
+
 // probeReport is what activation asks of a storageprobe report. The rest of it is the operator's to keep.
 type probeReport struct {
-	Schema          string `json:"schema"`
-	Result          string `json:"result"`
-	ApprovesFormat2 bool   `json:"approves_format_2"`
+	Schema          string   `json:"schema"`
+	Result          string   `json:"result"`
+	ApprovesFormat2 bool     `json:"approves_format_2"`
+	Refusals        []string `json:"refusals"`
 	Run             struct {
 		Started   time.Time `json:"started"`
 		Finished  time.Time `json:"finished"`
@@ -73,36 +77,41 @@ func (a *activation) checkVerified() error {
 			return fmt.Errorf("the tool is not a build of one clean commit: %s", a.tool)
 		}
 	}
+	excluded := 0
 	for _, c := range allChecks {
 		i := slices.IndexFunc(r.Checks, func(got checkResult) bool { return got.Check == c })
 		if i < 0 || r.Checks[i].Owed != r.Checks[i].Examined {
 			return fmt.Errorf("it did not finish the check that %s", c)
 		}
+		if c == checkExcluded {
+			excluded = r.Checks[i].Examined
+		}
 	}
-	if r.Excluded != a.acknowledged {
-		return fmt.Errorf("%d versions are excluded, whose runs may have been: -excluded %d says that you accept that", r.Excluded, r.Excluded)
+	if r.Excluded != excluded || excluded != a.acknowledged {
+		return fmt.Errorf("%d versions are excluded, whose runs may have been: -excluded %d says that you accept that", excluded, excluded)
 	}
 	return nil
 }
 
 // checkApproved refuses an approval that is not storageprobe's of this bucket and prefix for format 2, given
-// once the migration had begun and before the verification: what is verified has to be out of the old keys' reach.
-func (a *activation) checkApproved(began time.Time) error {
+// after the source was inventoried and before the verification: what is verified has to be out of the old keys' reach.
+func (a *activation) checkApproved() error {
 	r := a.approved
-	verifying, err := time.Parse(time.RFC3339, a.verified.Started)
+	taken, takenErr := time.Parse(time.RFC3339, a.verified.SourceTaken)
+	verifying, startedErr := time.Parse(time.RFC3339, a.verified.Started)
 	switch {
-	case err != nil:
-		return fmt.Errorf("the verification started at %q: %w", a.verified.Started, err)
+	case takenErr != nil || startedErr != nil:
+		return fmt.Errorf("the verification does not say when it was: %w", errors.Join(takenErr, startedErr))
 	case r.Schema != probeSchema:
 		return fmt.Errorf("it is of schema %q, not %s", r.Schema, probeSchema)
-	case !r.ApprovesFormat2:
-		return fmt.Errorf("it does not approve storage format 2: %s", r.Result)
+	case !r.ApprovesFormat2 || r.Result != probeApproves || len(r.Refusals) != 0:
+		return fmt.Errorf("it does not approve storage format 2: %s, with %d refusals", r.Result, len(r.Refusals))
 	case strings.TrimSuffix(r.Run.KeyPrefix, "/")+"/" != a.prefix:
 		return fmt.Errorf("it is of prefix %s", r.Run.KeyPrefix)
 	case len(r.Sides) != 2:
 		return fmt.Errorf("it is of %d sides, not two", len(r.Sides))
-	case !r.Run.Started.After(began):
-		return fmt.Errorf("it was made at %s, before the migration", r.Run.Started)
+	case !r.Run.Started.After(taken):
+		return fmt.Errorf("it was made at %s, before the source was inventoried at %s", r.Run.Started, taken)
 	case r.Run.Finished.IsZero() || r.Run.Finished.After(verifying):
 		return fmt.Errorf("it was finished at %s, after the verification began at %s: verify again", r.Run.Finished, verifying)
 	}
@@ -123,7 +132,7 @@ func (a *activation) run(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("the verification's migration: %w", err)
 	}
-	if err := a.checkApproved(time.UnixMilli(int64(migration.Time()))); err != nil {
+	if err := a.checkApproved(); err != nil {
 		return fmt.Errorf("the approval: %w", err)
 	}
 

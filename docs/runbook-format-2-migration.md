@@ -150,7 +150,15 @@ fsmmigrate activate -bucket $BUCKET -prefix $PREFIX -verified verified.json -app
 ```
 
 `probe.json` is step 7's report. It makes one write. It refuses unless the verification passed, by this same build of the tool; the approval is of this bucket and prefix, and was finished before the verification began; and
-the store lists exactly as it did then. If its answer is lost, run it again: a store it has activated already is a success.
+the store lists exactly as it did then. It says "not activated", and why:
+
+| Why | Then |
+|---|---|
+| The store is not what was verified | Something has written to it, or a lifecycle rule has run. Find out what, and go back to step 8 |
+| The approval was finished after the verification began, or the tool is another build | Step 8 again, with this build |
+| The approval is from before the source was inventoried, or not of this bucket or prefix, or does not approve | Step 7 again, then step 8 |
+| Versions are excluded | Say how many you accept, with `-excluded` |
+| Storage failed, or did not answer | Run it again. A store it has activated already is a success |
 
 **10. Start.**
 
