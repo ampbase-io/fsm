@@ -236,6 +236,9 @@ func TestSettleOfAChangedRun(t *testing.T) {
 		}, ErrSettleRefused},
 		{"went on", func(h *nodeHarness, run Run) error { return appendComplete(h.peer, run) }, ErrSettleRefused},
 		{"finished", func(h *nodeHarness, run Run) error { return appendFinished(h.peer, run) }, ErrFsmNotFound},
+		{"canceled before it began", func(h *nodeHarness, run Run) error {
+			return h.peer.cancelPending(ctx, run.StartVersion, &CancelError{Reason: "stop"})
+		}, ErrFsmNotFound},
 		{"settled by another", func(h *nodeHarness, run Run) error {
 			_, err := h.store("second", time.Minute).settleRun(ctx, settleRequest(run))
 			return err
@@ -245,7 +248,7 @@ func TestSettleOfAChangedRun(t *testing.T) {
 			t.Parallel()
 			h := newNodeHarness(t)
 			run := h.unowned("subject")
-			if tc.name != "claimed" {
+			if tc.name != "claimed" && tc.name != "canceled before it began" {
 				// peer executes the run, was fenced, and has yet to notice.
 				claimed, err := claimVersion(ctx, h.peer, run.StartVersion, verdicts{})
 				if err != nil {
