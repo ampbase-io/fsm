@@ -1,5 +1,6 @@
 # Go leaves a built command here when it is not given an output path.
 /storageprobe
+/fsmmigrate
 
 # What TLC said when docs/spec/check.sh last ran.
 /docs/spec/out/
