@@ -162,7 +162,8 @@ with these differences:
 3. Read `runs/<that ULID>`. Nothing there, or a finished, compact, aborted or excluded record: go on. **An unfinished run: stop.** That is a conversion defect.
 4. Delete the lock with `If-Match` on that ETag.
 
-For a roster entry with no `owner_epoch`: the same, replacing the roster under its ETag without that entry and with `revision` raised.
+For a roster entry with no `owner_epoch`: stop the workers that have the queue, delete the roster under its ETag, and start them. The next
+admission makes it again, from the configured capacity.
 
 ## 5. What stops the migration
 
