@@ -239,8 +239,10 @@ JP's rule for the numbers, 2026-12-22:
 | 1015 | #116, history reconstruction |
 | 1016 | #124, permanent occupation |
 | 1017 | #148, queue entries tied to their node's registration |
-| 1018 | #168, the retry count of the step a run is in, with its name. **What `main` runs** |
-| 1019 | the next unused |
+| 1018 | #168, the retry count of the step a run is in, with its name |
+| 1019 | never on `main`: the parked conversion's layout, with exclusion records (#183 to #187) |
+| 1020 | #182, history filed by the date in UTC. **What `main` runs** |
+| 1021 | the next unused |
 
 The numbers left out were given to layouts that changed in review, before they merged. None of them is
 used again.

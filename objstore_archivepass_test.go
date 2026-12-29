@@ -351,7 +351,7 @@ func TestArchiveKeepsUnusableHistory(t *testing.T) {
 			s := h.store("node-a", 10*time.Second)
 			run := dueRun(t, s, "unusable", 0)
 			deleteHistory(t, s, run.StartVersion)
-			date := ulid.Time(run.StartVersion.Time()).Format(time.DateOnly)
+			date := historyDate(run.StartVersion)
 			if tc.body != nil {
 				if err := s.putIfAbsent(ctx, s.historyKey(date, run.StartVersion), tc.body); err != nil {
 					t.Fatal(err)
@@ -602,7 +602,7 @@ func TestArchiveKeepsARunWhoseRecordIsNotIts(t *testing.T) {
 		}
 	}
 	historyKey := func(s *objectStore, run Run) string {
-		return s.historyKey(ulid.Time(run.StartVersion.Time()).Format(time.DateOnly), run.StartVersion)
+		return s.historyKey(historyDate(run.StartVersion), run.StartVersion)
 	}
 	history := func(t *testing.T, s *objectStore, run Run) *fsmv1.HistoryEvent {
 		t.Helper()

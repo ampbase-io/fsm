@@ -36,7 +36,7 @@ func compactRun(t *testing.T, s *objectStore, version ulid.ULID) {
 
 func deleteHistory(t *testing.T, s *objectStore, version ulid.ULID) {
 	t.Helper()
-	date := ulid.Time(version.Time()).Format(time.DateOnly)
+	date := historyDate(version)
 	if err := s.deleteObject(context.Background(), s.historyKey(date, version)); err != nil {
 		t.Fatal(err)
 	}
