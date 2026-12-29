@@ -173,8 +173,8 @@ another way:
 
 ## Keeping it in step
 
-**Last compared with the Go code at `07e08f240489dffe52b8733318699ce6899a9bc5`** (28 December 2026, storage
-generation 1017), and with #168 (generation 1018). What had changed since the runs above was which function ends a registration, refusals in the archive
+**Last compared with the Go code at `5c7373e984d4d7bd3698640b30f05aec39a51ae7`** (29 December 2026, storage
+generation 1018). What had changed since the runs above was which function ends a registration, refusals in the archive
 pass, that a run is held to its lock (`checkLock`) again as it is claimed, settled and archived, and what a START, a
 renewal and a mid-run event make of an answer. No action or property of the model changed, so its results stand:
 
@@ -200,7 +200,8 @@ renewal and a mid-run event make of an answer. No action or property of the mode
 - The owner of a run writes its manifest from what it remembers of it (`knownObjects`), and reads it once refused. That
   is the same compare-and-swap: `Flip` and `ClearOwner` compare the manifest's value as they write, and in `resume.tla`
   `Record`, `Finish` and `Reconcile` do. What it remembers is only written over: an answer such as `FoundRecorded` comes
-  of a read, and after a write that was not answered nothing is remembered.
+  of a read, and after a write that was not answered nothing is remembered, nor once the lease has gone (#177). A write
+  that has no ETag to compare with is not sent.
 
 - Each action names the function it is of. A change to one of those is compared with the action, and the commit
   above is moved on.

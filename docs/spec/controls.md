@@ -1193,3 +1193,112 @@ have refused it.
 | `FinishUnanswered 1` | `commitFinish` | the flip is sent, and its answer is lost |
 | `ReleaseUnanswered 1` | `clearOwner`, `reconcileFinish` | the release fails. Execution 1 is told that it lost, and the release is to be sent again |
 | `Land FINISH 1` | storage | the flip arrives first. Its FINISH is the outcome |
+
+## renamed-end: ReturnsForAReason
+
+**What the code did before #171.** The `End` was renamed, so the definition had no finisher by the name that the run
+has.
+
+| Step | In the code | |
+|---|---|---|
+| `Claim 1` | `claimReserved`, `resumeOne` | execution 1 begins, and stops before it has done anything |
+| `Claim 2` | `claimReserved`, `resumeOne` | another build takes the run, whose definition lacks the finisher |
+| `Body 2 1 0` | `execute` | execution 2 runs T1 |
+| `PutEvent 2 1 0` | `appendMidRun`, its PUT | its event is written |
+| `Record 2 1 0` | `appendMidRun`, the CAS | the manifest has it |
+| `Skip 2 2` | `missing` | the stand-in for the finisher runs nothing |
+| `PutEvent 2 2 0` | `appendMidRun`, its PUT | the event says that the finisher is done |
+| `Record 2 2 0` | `appendMidRun`, the CAS | the manifest has it too. Nothing is left, and execution 2 returns: no finalizers, and no FINISH |
+
+## renamed-end: WholeDefinitionEndsIt
+
+**What the code did before #171.** The same, and then the build that started the run comes back.
+
+| Step | In the code | |
+|---|---|---|
+| `Claim 1` | `claimReserved`, `resumeOne` | execution 1 begins, and stops before it has done anything |
+| `Claim 2` | `claimReserved`, `resumeOne` | another build takes the run, whose definition lacks the finisher |
+| `Body 2 1 0` | `execute` | execution 2 runs T1 |
+| `PutEvent 2 1 0` | `appendMidRun`, its PUT | its event is written |
+| `Record 2 1 0` | `appendMidRun`, the CAS | the manifest has it |
+| `Skip 2 2` | `missing` | the stand-in for the finisher runs nothing |
+| `PutEvent 2 2 0` | `appendMidRun`, its PUT | the event says that the finisher is done |
+| `Record 2 2 0` | `appendMidRun`, the CAS | the manifest has it too, and execution 2 returns |
+| `Claim 3` | `claimReserved`, `resumeOne` | the old build takes the run. `resumeAt` is past the end, and execution 3 returns at once |
+
+## renamed-end-halted: ReturnsForAReason
+
+**What the code did before #171.** A run that has halted goes straight to its finisher, and what stood in for it was
+skipped as a transition would be.
+
+| Step | In the code | |
+|---|---|---|
+| `Claim 1` | `claimReserved`, `resumeOne` | execution 1 begins, and stops before it has done anything |
+| `Claim 2` | `claimReserved`, `resumeOne` | another build takes the run, whose definition lacks the finisher |
+| `Body 2 1 0` | `execute` | execution 2 runs T1, which halts the run |
+| `PutEvent 2 1 0` | `appendMidRun`, its PUT | its CANCEL is written |
+| `Record 2 1 0` | `appendMidRun`, the CAS | the manifest has the outcome. The rest is skipped, and execution 2 returns: no finalizers, and no FINISH |
+
+## other-finalizers: FinalizersOfItsStart
+
+**No rule is broken here: this is what the code does**, by decision. A run ends in the `End` of the definition that is
+there.
+
+| Step | In the code | |
+|---|---|---|
+| `Claim 1` | `claimReserved`, `resumeOne` | execution 1 begins, and stops before it has done anything |
+| `Claim 2` | `claimReserved`, `resumeOne` | another build takes the run, whose definition lacks the finisher |
+| `Body 2 1 0` | `execute` | execution 2 runs T1 |
+| `PutEvent 2 1 0` | `appendMidRun`, its PUT | its event is written |
+| `Record 2 1 0` | `appendMidRun`, the CAS | the manifest has it |
+| `Finalize 2` | `finisher` | execution 2 runs the finalizers of its own definition |
+| `Finish 2` | `commitFinish` | its FINISH is the run's |
+
+## failed-finisher-returns: ReturnsForAReason
+
+**What the code did before #171.** The finisher fails for good, and the run loop goes past it as past a transition
+(`finishOrGiveUp` left out).
+
+| Step | In the code | |
+|---|---|---|
+| `Claim 1` | `claimReserved`, `resumeOne` | execution 1 begins |
+| `Body 1 1 0` | `execute` | execution 1 runs T1 |
+| `PutEvent 1 1 0` | `appendMidRun`, its PUT | its event is written |
+| `Record 1 1 0` | `appendMidRun`, the CAS | the manifest has it |
+| `Finalize 1` | `finisher` | execution 1 runs the finalizers |
+| `FinishGivenUp 1` | `finishOrGiveUp` | storage refuses the FINISH, and execution 1 returns with the run unfinished |
+
+## recorded-finisher-is-done: FixedReturnsForAReason
+
+`remaining` leaves no finisher to a run whose record has that as done. Execution 2 is of a build before #171, and
+execution 3 of one since.
+
+| Step | In the code | |
+|---|---|---|
+| `Claim 1` | `claimReserved`, `resumeOne` | execution 1 begins, and stops before it has done anything |
+| `Claim 2` | `claimReserved`, `resumeOne` | another build takes the run, whose definition lacks the finisher |
+| `Body 2 1 0` | `execute` | execution 2 runs T1 |
+| `PutEvent 2 1 0` | `appendMidRun`, its PUT | its event is written |
+| `Record 2 1 0` | `appendMidRun`, the CAS | the manifest has it |
+| `Skip 2 2` | `missing` | the stand-in for the finisher runs nothing |
+| `PutEvent 2 2 0` | `appendMidRun`, its PUT | the event says that the finisher is done |
+| `Record 2 2 0` | `appendMidRun`, the CAS | the manifest has it too, and execution 2 returns |
+| `Claim 3` | `claimReserved`, `resumeOne` | the later build takes the run, finds nothing left, and returns |
+
+## stand-in-is-not-seen: RecordDecides
+
+`last` (`run`, in `fsm.go`) is not said of the last step when the `End` has another name than the run recorded. The
+cancel is taken for the outcome, though the record says that the last transition succeeded.
+
+| Step | In the code | |
+|---|---|---|
+| `Claim 1` | `claimReserved`, `resumeOne` | execution 1 begins, and stops before it has done anything |
+| `Claim 2` | `claimReserved`, `resumeOne` | another build takes the run, whose definition lacks the finisher |
+| `Ask 2` | `applyRecordedCancel` | no cancel is recorded |
+| `Body 2 1 0` | `execute` | execution 2 runs T1 |
+| `PutEvent 2 1 0` | `appendMidRun`, its PUT | its event is written |
+| `Cancel` | `requestCancel` | the sentinel is written, and `Cancel` returns nil |
+| `Hear 2` | `sweepCancellations`, `cancelRunning` | the cancel ends the context of execution 2 |
+| `Record 2 1 0` | `appendMidRun`, the CAS | the manifest has it |
+| `Finalize 2` | `finisher` | execution 2 runs the finalizers for a run that was canceled |
+| `Finish 2` | `commitFinish` | its FINISH is the run's |

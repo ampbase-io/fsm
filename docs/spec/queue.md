@@ -194,5 +194,5 @@ way the code can go: a node that had crashed closed itself. The model was correc
 
 ## Keeping it in step
 
-**Compared with the Go code at `07e08f240489dffe52b8733318699ce6899a9bc5`** (28 December 2026, storage generation 1017).
+**Compared with the Go code at `5c7373e984d4d7bd3698640b30f05aec39a51ae7`** (29 December 2026, storage generation 1018).
 `StorageGeneration` is in `fsm.tla` and covers both. The rest of *Keeping it in step* in `README.md` holds here too.
