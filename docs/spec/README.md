@@ -197,13 +197,21 @@ renewal and a mid-run event make of an answer. No action or property of the mode
 - Each action names the function it is of. A change to one of those is compared with the action, and the commit
   above is moved on.
 - **A pull request that changes a file in `watched.txt` has to say what that means for the model**, or the `fresh`
-  check fails. Either the commit above is moved to one that has those files as the pull request has them, or the
-  description has a line `Model: unaffected — ` and the reason, in a paragraph of its own with a blank line
-  before it. A line below other text, in a code block or in a comment does not count, and neither does one
-  without a reason. Only pull requests are checked, drafts and forks included.
-  **It cannot tell whether anyone compared**: a moved line and a reason are both taken at their word. It sees
-  nothing of a change in a file that is not listed, and a function named in the table above is only held to have
-  one of the files that declare its name on the list.
+  check fails. Either the commit above is moved, to one that has those files as the pull request has them. Or the
+  description has a line `Model: unaffected — ` and the reason, in a paragraph of its own with a blank line before it.
+  It does not count in a code block, a comment or an element such as `<details>`, nor with the form's own words for a
+  reason. Below markup that the check cannot follow it does not count either: the top of the description is always
+  safe, and the failure says what is wrong. Only pull requests are checked, drafts and forks included.
+  - **The list is the one of the branch, of where it left `main`, and of `main` as it is**, all taken together. So a
+    branch that is older than a file's place on it is held to it. With no list at any of them the check fails.
+  - **A file that is put back counts as changed**, though the commit above may have it so already.
+  - **It cannot tell whether anyone compared**: a moved line and a reason are both taken at their word. It sees
+    nothing of a change in a file that is not listed, and a function named in the table above is only held to have
+    one of the files that declare its name on the list. A pull request may change the check itself, or what is listed,
+    which is for its reviewer to see.
+  - **A result is of the day it was made.** Nothing runs the check again when `main` moves or gets a longer list. And
+    on a pull request that conflicts with `main` GitHub runs no check at all.
+  - It is no Markdown parser. HTML elements that are wrongly nested can mislead it, either way.
 - `StorageGeneration` is the generation the model was last compared with, and `TestSpecIsOfThisGeneration` fails
   when `storageGeneration` is another.
 - The claim is the one on `main` since #104, which sends one write. The code before it is `second-claim`.

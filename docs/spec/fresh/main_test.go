@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"errors"
 	"go/ast"
 	"go/parser"
@@ -18,6 +19,7 @@ type history struct {
 	repo
 	t    *testing.T
 	base string
+	head string // of the pull request, if that is not what is checked out
 }
 
 func newHistory(t *testing.T) *history {
@@ -71,7 +73,7 @@ func (h *history) commit() string {
 func (h *history) check(body string) error {
 	h.t.Helper()
 	pr := pullRequest{Body: body}
-	pr.Base.SHA, pr.Head.SHA = h.base, h.run("rev-parse", "HEAD")
+	pr.Base.SHA, pr.Head.SHA = h.base, cmp.Or(h.head, h.run("rev-parse", "HEAD"))
 	_, err := check(h.repo, pr)
 	return err
 }
@@ -97,7 +99,7 @@ func TestCheck(t *testing.T) {
 		"changed, with neither": {
 			change: func(h *history) { h.write("store.go", "package q\n"); h.commit() },
 			body:   "Fixes it.",
-			stale:  "these have changed since: store.go",
+			stale:  "names the commit that it named before",
 		},
 		"changed again after the comparison": {
 			change: func(h *history) {
@@ -127,6 +129,105 @@ func TestCheck(t *testing.T) {
 		"renamed": {
 			change: func(h *history) { h.run("mv", "store.go", "moved.go"); h.commit() },
 			stale:  "store.go",
+		},
+		"put back to what was compared": { // the base changed it, with a statement
+			change: func(h *history) {
+				h.write("store.go", "package q\n")
+				h.base = h.commit()
+				h.write("store.go", "package p\n")
+				h.commit()
+			},
+			stale: "names the commit that it named before",
+		},
+		"put back, and compared": {
+			change: func(h *history) {
+				h.write("store.go", "package q\n")
+				h.base = h.commit()
+				h.write("store.go", "package p\n")
+				h.compared(h.commit())
+				h.commit()
+			},
+		},
+		"on a branch older than the list": {
+			change: func(h *history) {
+				h.run("rm", "-q", watchedFile)
+				branched := h.commit()
+				h.write(watchedFile, "store.go\n")
+				h.base = h.commit()
+				h.run("checkout", "-q", branched)
+				h.write("store.go", "package q\n")
+				h.commit()
+			},
+			stale: "store.go",
+		},
+		"on a branch older than its place on the list": {
+			change: func(h *history) {
+				branched := h.run("rev-parse", "HEAD")
+				h.write(watchedFile, "store.go\nother.go\n")
+				h.base = h.commit()
+				h.run("checkout", "-q", branched)
+				h.write("other.go", "package q\n")
+				h.commit()
+			},
+			stale: "other.go",
+		},
+		"listed on a base that the event does not know": { // what is checked out is the merge
+			change: func(h *history) {
+				h.write("other.go", "package q\n")
+				h.head = h.commit()
+				h.write(watchedFile, "store.go\nother.go\n")
+				h.commit()
+			},
+			stale: "other.go",
+		},
+		"listed by the pull request alone, with something else checked out": {
+			change: func(h *history) {
+				h.write("other.go", "package q\n")
+				h.write(watchedFile, "store.go\nother.go\n")
+				h.head = h.commit()
+				h.run("checkout", "-q", h.base)
+			},
+			stale: "other.go",
+		},
+		"taken off the list by both sides since they parted": {
+			change: func(h *history) {
+				branched := h.run("rev-parse", "HEAD")
+				h.write(watchedFile, "other.go\n")
+				h.base = h.commit()
+				h.run("checkout", "-q", branched)
+				h.write(watchedFile, "other.go\n")
+				h.write("store.go", "package q\n")
+				h.commit()
+			},
+			stale: "store.go",
+		},
+		"with a list that tells git to pass over it": {
+			change: func(h *history) {
+				h.write("store.go", "package q\n")
+				h.write(watchedFile, "store.go\n:(exclude)store.go\n")
+				h.commit()
+			},
+			stale: "store.go",
+		},
+		"changed against one of two merge bases": {
+			change: func(h *history) {
+				start := h.run("rev-parse", "HEAD")
+				h.write("store.go", "package q\n")
+				h.write("a", "a")
+				one := h.commit()
+				h.run("checkout", "-q", start)
+				h.write("b", "b")
+				two := h.commit()
+				h.run("merge", "-q", "-m", "one side", one)
+				h.base = h.run("rev-parse", "HEAD")
+				h.run("checkout", "-q", one)
+				h.run("merge", "-q", "-m", "the other", two)
+				h.commit()
+				if bases := h.run("merge-base", "--all", h.base, "HEAD"); strings.Count(bases, "\n") != 1 {
+					h.t.Fatalf("merge bases %q, want two", bases)
+				}
+			},
+			stale: "store.go",
 		},
 		"the base moved on, and changed it": {
 			change: func(h *history) {
@@ -158,55 +259,176 @@ func TestCheck(t *testing.T) {
 	}
 }
 
-func TestUnaffected(t *testing.T) {
-	tests := map[string]struct{ body, want string }{
-		"a line of its own":        {"One.\n\nModel: unaffected — a comment\n\nTwo.", "a comment"},
-		"as the web form sends it": {"One.\r\n\r\nModel: unaffected — a comment\r\n", "a comment"},
-		"a hyphen for the dash":    {"Model: unaffected - a comment", "a comment"},
-		"shell in the reason":      {"Model: unaffected — $(touch x); `y` \"z\"", "$(touch x); `y` \"z\""},
-		"after a code block":       {"```\nx\n```\n\nModel: unaffected — a comment", "a comment"},
-		"no reason":                {"Model: unaffected —", ""},
-		"a blank reason":           {"Model: unaffected —   \n", ""},
-		"a reason without a word":  {"Model: unaffected — ...", ""},
-		"the form not filled in":   {"Model: unaffected — the reason", ""},
-		"its placeholder":          {"Model: unaffected — <reason>", ""},
-		"in a comment":             {"<!-- write\nModel: unaffected — a comment\n-->", ""},
-		"in an open comment":       {"<!-- write\nModel: unaffected — a comment", ""},
-		"in a code block":          {"```\nModel: unaffected — a comment\n```", ""},
-		"in a block of tildes":     {"~~~text\n```\nModel: unaffected — a comment\n~~~", ""},
-		"in an open code block":    {"```\nModel: unaffected — a comment", ""},
-		"as inline code":           {"`Model: unaffected — a comment`", ""},
-		"in code over lines":       {"`\nModel: unaffected — a comment\n`", ""},
-		"in code of two backticks": {"see ``a ` b\nModel: unaffected — a comment\n``", ""},
-		"after an odd backtick":    {"a ` b\n\nModel: unaffected — a comment", "a comment"},
-		"after a quotation":        {"> One.\n\nModel: unaffected — a comment", "a comment"},
-		"below a comment":          {"<!-- One. -->\nModel: unaffected — a comment", "a comment"},
-		"over two lines":           {"Model: unaffected — a comment\nand no more", "a comment"},
-		"below other text":         {"One.\nModel: unaffected — a comment", ""},
-		"below a quotation":        {"> One:\nModel: unaffected — a comment", ""},
-		"below an escape":          {"a \\` b\nModel: unaffected — a comment", ""},
-		"quoted":                   {"> Model: unaffected — a comment", ""},
-		"within a sentence":        {"I say Model: unaffected — a comment", ""},
-		"something else":           {"Model: affected — a comment", ""},
-		"empty":                    {"", ""},
+// TestCheckCannotTell verifies the check fails, and not as a stale model, where it has nothing to go by.
+func TestCheckCannotTell(t *testing.T) {
+	const statement = "Model: unaffected — only a log line moved"
+	tests := map[string]struct {
+		change func(h *history)
+		says   string
+	}{
+		"no list anywhere": {
+			change: func(h *history) { h.run("rm", "-q", watchedFile); h.base = h.commit(); h.commit() },
+			says:   "nothing was checked",
+		},
+		"a list of nothing": {
+			change: func(h *history) { h.write(watchedFile, "# a comment\n"); h.base = h.commit(); h.commit() },
+			says:   "nothing was checked",
+		},
+		"a base that is not in the clone": {
+			change: func(h *history) { h.base = strings.Repeat("ab", 20) },
+			says:   "find where the pull request branched",
+		},
+		"no commit in common": {
+			change: func(h *history) { h.run("checkout", "-q", "--orphan", "apart"); h.commit() },
+			says:   "find where the pull request branched",
+		},
 	}
 	for name, tt := range tests {
 		t.Run(name, func(t *testing.T) {
-			if got := unaffected(tt.body); got != tt.want {
-				t.Errorf("got %q, want %q", got, tt.want)
+			h := newHistory(t)
+			tt.change(h)
+			err := h.check(statement)
+			if _, stale := errors.AsType[*staleError](err); stale || err == nil || !strings.Contains(err.Error(), tt.says) {
+				t.Fatalf("got %v, want a failure that says %q", err, tt.says)
+			}
+		})
+	}
+}
+
+// TestIgnoredStatementIsSaid verifies the failure says of a statement in the description why it does not count.
+func TestIgnoredStatementIsSaid(t *testing.T) {
+	h := newHistory(t)
+	h.write("store.go", "package q\n")
+	h.commit()
+	if err := h.check("One.\nModel: unaffected — a comment"); err == nil || !strings.Contains(err.Error(), "does not count: it has no blank line before it") {
+		t.Fatalf("got %v, want it to say what is wrong with the line", err)
+	}
+}
+
+func TestUnaffected(t *testing.T) {
+	const line = "Model: unaffected — a comment"
+	counts := map[string]string{
+		"a line of its own":            "One.\n\n" + line + "\n\nTwo.",
+		"as the web form sends it":     "One.\r\n\r\n" + line + "\r\n",
+		"a hyphen for the dash":        "Model: unaffected - a comment",
+		"after a code block":           "```\nx\n```\n\n" + line,
+		"after a longer fence":         "````\n```\n````\n\n" + line,
+		"after an odd backtick":        "a ` b\n\n" + line,
+		"after a quotation":            "> One.\n\n" + line,
+		"below a comment":              "<!-- One. -->\n" + line,
+		"after a comment over lines":   "<!-- One.\n\n```\n<pre>\n-->\n\n" + line,
+		"after a comment in a line":    "One <!-- two --> three.\n\n" + line,
+		"over two lines":               line + "\nand no more",
+		"after an element":             "<details>\n<summary>s</summary>\n\n```\nx\n```\n\n</details>\n\n" + line,
+		"after elements of one name":   "<details><details></details>\n</DETAILS>\n\n" + line,
+		"after an element of no such":  "<div>\n\nchan<T>, a < b\n\n" + line,
+		"after a comment mark in code": "~~~html\n<!--\n~~~\n\n" + line,
+		"after a fence of a list":      "- a\n\n  ```go\n  x\n\n  y\n  ```\n\n" + line,
+		"after code with a tag":        "The `List<T>` of it.\n\n" + line,
+		"after an element in text":     "One <kbd>k</kbd> two.\n\n" + line,
+		"after one that does not":      "> " + line + "\n\n" + line,
+	}
+	for name, body := range counts {
+		t.Run(name, func(t *testing.T) {
+			if got, ignored := unaffected(body); got != "a comment" || ignored != "" {
+				t.Errorf("got %q and %q, want the reason", got, ignored)
+			}
+		})
+	}
+	if got, _ := unaffected("Model: unaffected — $(touch x); `y` \"z\""); got != "$(touch x); `y` \"z\"" {
+		t.Errorf("got %q, want the reason as it was written", got)
+	}
+
+	// Each has the line, and says why it does not count.
+	ignored := map[string]struct{ body, why string }{
+		"a blank reason":                    {"Model: unaffected —   \n", ""}, // no such line, once its end is trimmed
+		"a reason without a word":           {"Model: unaffected — ...", "gives no reason"},
+		"the form not filled in":            {"Model: unaffected — the reason", "gives no reason"},
+		"and with a full stop":              {"Model: unaffected — The reason.", "gives no reason"},
+		"its placeholder":                   {"Model: unaffected — <reason>", "gives no reason"},
+		"that of CLAUDE.md":                 {"Model: unaffected — <why>", "gives no reason"},
+		"and escaped":                       {"Model: unaffected — &lt;why&gt;", "gives no reason"},
+		"and as code":                       {"Model: unaffected — `<why>`", "gives no reason"},
+		"a reason in a comment":             {"Model: unaffected — <!-- a comment", "gives no reason"},
+		"in a comment":                      {"<!-- write\n" + line + "\n-->", "stands in a comment"},
+		"in one with a blank line":          {"<!-- write\n\n" + line + "\n-->", "stands in a comment"},
+		"in an open comment":                {"<!-- write\n" + line, "stands in a comment"},
+		"in one after another":              {"<!-- a --> <!-- b\n\n" + line + "\n-->", "cannot follow"},
+		"in a code block":                   {"```\n" + line + "\n```", "stands in a code block"},
+		"in a block of tildes":              {"~~~text\n```\n\n" + line + "\n~~~", "stands in a code block"},
+		"in an open code block":             {"```\n\n" + line, "stands in a code block"},
+		"in a longer fence":                 {"````\n```\n\n" + line, "stands in a code block"},
+		"after a fence with text":           {"```\n``` x\n\n" + line, "stands in a code block"},
+		"after inline code":                 {"``` `x`\n```\n\n" + line, "stands in a code block"}, // the first is no fence
+		"in code over lines":                {"`\n" + line + "\n`", "no blank line"},
+		"in code of two backticks":          {"see ``a ` b\n" + line + "\n``", "no blank line"},
+		"below other text":                  {"One.\n" + line, "no blank line"},
+		"below a quotation":                 {"> One:\n" + line, "no blank line"},
+		"below an escape":                   {"a \\` b\n" + line, "no blank line"},
+		"below text and a comment":          {"One <!-- a\n-->\n" + line, "cannot follow"},
+		"below a comment and text":          {"<!-- a --> One.\n" + line, "no blank line"},
+		"a comment that ends at once":       {"<!-->\n```\n<!-->\n" + line, "cannot follow"},
+		"in an instruction":                 {"<?x\n\n" + line, "cannot follow"},
+		"in CDATA":                          {"<![CDATA[\n\n" + line, "cannot follow"},
+		"after half an end":                 {"<pre>\n</pre\n\n" + line, "cannot follow"},
+		"after an end within text":          {"<del>\n\nx </del> y\n\n" + line, "stands in <del>"},
+		"after a fence in a list":           {"- ```\n  ```\n\n````\n\n" + line, "cannot follow"},
+		"after a list that ends in a fence": {"- a\n  ```\n```\n\n" + line, "cannot follow"},
+		"after another end of a comment":    {"<!--\n--!>\n<pre>\n-->\n\n" + line, "cannot follow"},
+		"in one of two elements":            {"<code>\n<details>\n</code>\n\n" + line, "stands in <details>"},
+		"in pre":                            {"<pre>\n\n" + line + "\n</pre>", "stands in <pre>"},
+		"in PRE with a class":               {"One <PRE class=x>\n\n" + line, "stands in <pre>"},
+		"in details":                        {"<details>\n\n" + line + "\n\n</details>", "stands in <details>"},
+		"in a struck text":                  {"<del>\n\n" + line + "\n\n</del>", "stands in <del>"},
+		"in a nested quotation":             {"<blockquote><blockquote>\n</blockquote>\n\n" + line, "stands in <blockquote>"},
+		"in pre, with a fence":              {"<pre>\n```\n</pre>\n```\n\n" + line, "cannot follow"},
+		"after an end in code":              {"<del>\n\n`</del>`\n\n" + line, "stands in <del>"},
+		"its end in code beside it":         {"<del> `</del>`\n\n" + line, "stands in <del>"},
+		"after an end in a block":           {"<del>\n\n    </del>\n\n" + line, "stands in <del>"},
+		"after an end in a fence":           {"<del>\n\n```\n</del>\n```\n\n" + line, "stands in <del>"},
+		"a fence in HTML":                   {"<div>\n```\n</div>\n\n```\n\n" + line, "cannot follow"},
+		"a fence below a tag":               {"One\n<b>\n```\n\n" + line + "\n```", "cannot follow"},
+		"a comment that is none":            {"One <!-- a\n\n<pre>\n-->\n\n" + line, "cannot follow"},
+		"a comment mark in code":            {"`<!--`\n\n<pre>\n-->\n\n" + line, "cannot follow"},
+		"a comment in a block":              {"    <!--\n\n<pre>\n-->\n\n" + line, "cannot follow"},
+		"no reason":                         {"Model: unaffected —", ""},
+		"as inline code":                    {"`" + line + "`", ""},
+		"quoted":                            {"> " + line, ""},
+		"in a list":                         {"- " + line, ""},
+		"indented":                          {"One.\n\n    " + line, ""},
+		"within a sentence":                 {"I say " + line, ""},
+		"something else":                    {"Model: affected — a comment", ""},
+		"empty":                             {"", ""},
+	}
+	for name, tt := range ignored {
+		t.Run(name, func(t *testing.T) {
+			got, why := unaffected(tt.body)
+			if got != "" || (why == "") != (tt.why == "") || !strings.Contains(why, tt.why) {
+				t.Errorf("got %q, ignored for %q, want none, ignored for %q", got, why, tt.why)
 			}
 		})
 	}
 }
 
 func TestReadEvent(t *testing.T) {
+	base, head := strings.Repeat("a", 40), strings.Repeat("b", 40)
+	shas := `"base": {"sha": "` + base + `"}, "head": {"sha": "` + head + `"}`
+	want := pullRequest{Body: "said"}
+	want.Base.SHA, want.Head.SHA = base, head
+	silent := want
+	silent.Body = ""
+
 	tests := map[string]struct {
 		event string
-		want  *pullRequest
+		want  pullRequest // the zero one for an error
 	}{
-		"a push":         {`{"ref": "refs/heads/main", "after": "abc"}`, nil},
-		"a pull request": {`{"action": "edited", "pull_request": {"body": "said", "draft": true}}`, &pullRequest{Body: "said"}},
-		"with no body":   {`{"pull_request": {"body": null}}`, &pullRequest{}},
+		"a pull request": {`{"action": "edited", "pull_request": {"body": "said", "draft": true, ` + shas + `}}`, want},
+		"with no body":   {`{"pull_request": {"body": null, ` + shas + `}}`, silent},
+		"a push":         {`{"ref": "refs/heads/main", "after": "abc"}`, pullRequest{}},
+		"a merge queue":  {`{"merge_group": {"head_sha": "` + head + `"}}`, pullRequest{}},
+		"without a base": {`{"pull_request": {"body": "said", "head": {"sha": "` + head + `"}}}`, pullRequest{}},
+		"an option":      {`{"pull_request": {"base": {"sha": "--all"}, "head": {"sha": "` + head + `"}}}`, pullRequest{}},
+		"not JSON":       {`said`, pullRequest{}},
 	}
 	for name, tt := range tests {
 		t.Run(name, func(t *testing.T) {
@@ -215,11 +437,8 @@ func TestReadEvent(t *testing.T) {
 				t.Fatal(err)
 			}
 			got, err := readEvent(path)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if (got == nil) != (tt.want == nil) || got != nil && *got != *tt.want {
-				t.Errorf("got %+v, want %+v", got, tt.want)
+			if got != tt.want || (err != nil) != (tt.want == pullRequest{}) {
+				t.Errorf("got %+v, %v, want %+v", got, err, tt.want)
 			}
 		})
 	}
