@@ -89,6 +89,26 @@ func TestNoInventoryOfARefusedStore(t *testing.T) {
 	}
 }
 
+// TestInventoryAsksFirst: what it could not write in the end is refused before the store is read.
+func TestInventoryAsksFirst(t *testing.T) {
+	t.Parallel()
+	stored := load(t, "finished").store(t)
+	there := inventoryOf(t, stored)
+	reads := stored.ConsistentReads()
+	for name, args := range map[string][]string{
+		"an inventory that is there": {"-migration", testMigration, "-out", there},
+		"a report that is there":     {"-report", there},
+		"a migration to come":        {"-migration", "7ZZZZZZZZZ0000000000000000", "-out", there + "2"},
+	} {
+		if _, err := command(t, stored, "inventory", args...); err == nil {
+			t.Errorf("%s was accepted", name)
+		}
+	}
+	if stored.ConsistentReads() != reads {
+		t.Error("the store was read")
+	}
+}
+
 // TestConvertNeedsItsInventory: -apply begins with none but its own.
 func TestConvertNeedsItsInventory(t *testing.T) {
 	t.Parallel()
