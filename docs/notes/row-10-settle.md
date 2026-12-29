@@ -196,7 +196,7 @@ A run that has **recorded a halt already**, and only its FINISH is missing, keep
 resumed. Its CANCEL event tells it too, and the archive pass keeps a run whose events and manifest tell two ends if the
 FINISH event is lost (`checkLeftEvents`). Decision 2.
 
-**The operator's own reason goes to the audit line**, at Warn with the run's identity: *run settled by an operator, its
+**The operator's own reason goes to the audit line**, at Warn with the run's identity: *settling a run for an operator,
 finalizers skipped*, with the reason, the state, the owner and lease epoch it was found with, and what was invalid
 about them. Every refusal is logged as well. The run is not counted in `fsm.run.completed`, like one that is settled
 before it begins.
