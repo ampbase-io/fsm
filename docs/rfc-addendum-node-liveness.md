@@ -310,6 +310,8 @@ The signal sweep rides the same tick and is likewise unchanged.
 
 ## Shared offline transition (revision 5 proposal)
 
+**Replaced on 2026-12-29:** no store is converted in place. See [row 11's note](notes/row-11-migration.md).
+
 The commit and discovery RFC owns the single resumable in-place migration and format commitment. Stop ingress, workers and background activity, revoke old access and establish storage quiescence. No incompatible workers may share the prefix. Ordinary startup requires a verified, committed format.
 
 Preserve run versions, meaningful keys, progress, delays, dependencies, cancellations and signal state. Convert recoverable work to unowned runs without resetting `lease_epoch`. Keep terminal work ineligible. Reconcile obsolete admissions and verify the ownership pairs, token floors and discovery reachability before committing. Account for any experimental registration records and the global counter. The proposed lock body carries both version and parent.
