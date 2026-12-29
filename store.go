@@ -620,17 +620,17 @@ type activeResource struct {
 	// backend's manifest has a status, and a claim reads what it takes the run with.
 	progress int
 
-	// unfollowed is a run whose record does not tell where it is (ErrRunUnfollowed), so only what its
+	// corrupt is a run whose record does not tell where it is (ErrRunRecordCorrupt), so only what its
 	// ACTIVE entry says is here.
-	unfollowed bool
+	corrupt bool
 }
 
 // resumedState is the state a resumed run's row starts in: running once it has progressed, as the
 // object backend's manifest records it, so a cancel leaves it to its own context and finalizers
 // instead of settling it as never started. BoltDB does not record a start durably, so a run that
 // crashed in its first transition before recording anything resumes pending, unless it was canceled
-// there: only a run that has started carries a requested halt (requestCancel). A run that is not
-// followed has no progress to tell of, and is pending: no execution will be there for a cancel to
+// there: only a run that has started carries a requested halt (requestCancel). A run whose
+// record is corrupt has no progress to tell of, and is pending: no execution will be there for a cancel to
 // reach, so the cancel settles it, which is the only end it can have.
 func resumedState(r *activeResource) fsmv1.RunState {
 	if r.progress > 0 || r.active.GetRequestedHalt() != fsmv1.HaltKind_HALT_KIND_UNSPECIFIED {
@@ -643,7 +643,7 @@ func (s *boltStore) Active(ctx context.Context, key fsmKey) ([]*activeResource, 
 	var (
 		resourceType = key.typeName
 		activeEvents []*activeResource
-		unfollowed   []*activeResource // runs that are known and not resumed
+		corrupt      []*activeResource // runs that are known and not resumed
 		unusable     error             // what is wrong with them
 		// "<resource_name>#"
 		resourcePrefixKey = bytes.Join([][]byte{[]byte(resourceType), emptyPrefix}, keySeparator)
@@ -689,9 +689,9 @@ func (s *boltStore) Active(ctx context.Context, key fsmKey) ([]*activeResource, 
 
 			resource, err := s.foldEvents(eventB, &ae)
 			if err != nil {
-				logger.ErrorContext(ctx, "run's record cannot be followed, not resuming it", "error", err, versionAttr(version))
+				logger.ErrorContext(ctx, "run's record is corrupt, not resuming it", "error", err, versionAttr(version))
 				unusable = errors.Join(unusable, fmt.Errorf("run %s: %w", version, err))
-				unfollowed = append(unfollowed, &activeResource{active: &ae, version: version, unfollowed: true})
+				corrupt = append(corrupt, &activeResource{active: &ae, version: version, corrupt: true})
 				continue
 			}
 			resource.version = version
@@ -705,7 +705,7 @@ func (s *boltStore) Active(ctx context.Context, key fsmKey) ([]*activeResource, 
 	}
 
 	var canceled []Run
-	for _, ae := range slices.Concat(activeEvents, unfollowed) {
+	for _, ae := range slices.Concat(activeEvents, corrupt) {
 		// A row that is there stands, since it knows more than the entry. One that records an outcome is of a
 		// run that was settled — takePending records the outcome before the FINISH that deletes the
 		// entry — so seeding it PENDING here would undo the settle and let the resume run a
@@ -724,7 +724,7 @@ func (s *boltStore) Active(ctx context.Context, key fsmKey) ([]*activeResource, 
 			if err := txn.Insert(fsmTable, row); err != nil {
 				return nil, err
 			}
-			if ae.unfollowed && row.State == fsmv1.RunState_RUN_STATE_COMPLETE {
+			if ae.corrupt && row.State == fsmv1.RunState_RUN_STATE_COMPLETE {
 				canceled = append(canceled, row.Run) // its FINISH was refused before
 			}
 			continue
@@ -754,7 +754,7 @@ func (s *boltStore) Active(ctx context.Context, key fsmKey) ([]*activeResource, 
 			State:   resumedState(ae),
 			holders: 1,
 		}
-		if ae.unfollowed && ae.active.GetRequestedHalt() == fsmv1.HaltKind_HALT_KIND_CANCELED {
+		if ae.corrupt && ae.active.GetRequestedHalt() == fsmv1.HaltKind_HALT_KIND_CANCELED {
 			// Its cancel was taken, and no dispatch will come to apply it.
 			rs.State = fsmv1.RunState_RUN_STATE_COMPLETE
 			rs.Error = RunErr{Err: halt(&CancelError{Reason: ae.active.GetRequestedHaltReason()}), State: cancelBeforeExecState}
@@ -785,16 +785,16 @@ func (s *boltStore) foldEvents(eventB *bbolt.Bucket, ae *fsmv1.ActiveEvent) (act
 	for eventKey, eventValue := range runEvents(eventB, ae) {
 		var event fsmv1.StateEvent
 		if err := proto.Unmarshal(eventValue, &event); err != nil {
-			return activeResource{}, fmt.Errorf("%w: event %q: %w", ErrRunUnfollowed, eventKey, err)
+			return activeResource{}, fmt.Errorf("%w: event %q: %w", ErrRunRecordCorrupt, eventKey, err)
 		}
 		if event.GetType() == fsmv1.EventType_EVENT_TYPE_SIGNAL {
 			continue // wherever it sorts: it does not move the run, and its pending entry is what delivers it
 		}
 		if started = started || bytes.Equal(eventKey, ae.GetStartEvent()); !started {
-			return activeResource{}, fmt.Errorf("%w: %q sorts before its start", ErrRunUnfollowed, eventKey)
+			return activeResource{}, fmt.Errorf("%w: %q sorts before its start", ErrRunRecordCorrupt, eventKey)
 		}
 		if !steps.follows(&event) {
-			return activeResource{}, fmt.Errorf("%w: %q is of a step the run was past", ErrRunUnfollowed, eventKey)
+			return activeResource{}, fmt.Errorf("%w: %q is of a step the run was past", ErrRunRecordCorrupt, eventKey)
 		}
 
 		if event.GetType() != fsmv1.EventType_EVENT_TYPE_START {
@@ -814,7 +814,7 @@ func (s *boltStore) foldEvents(eventB *bbolt.Bucket, ae *fsmv1.ActiveEvent) (act
 		recordRetries(&folded.retryCount, &folded.retried, &event)
 	}
 	if !started {
-		return activeResource{}, fmt.Errorf("%w: its start %q is not there", ErrRunUnfollowed, ae.GetStartEvent())
+		return activeResource{}, fmt.Errorf("%w: its start %q is not there", ErrRunRecordCorrupt, ae.GetStartEvent())
 	}
 	return folded, nil
 }
