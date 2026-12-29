@@ -141,6 +141,10 @@ func TestRetainedRunKeepsNoManifest(t *testing.T) {
 				if err := appendStartedWith(h.self, &run, &startRecord{Resource: []byte(strings.Repeat("x", size)), Transitions: []string{"created", "done"}}); err != nil {
 					t.Fatal(err)
 				}
+				// Its goroutine has yet to return when the lease ends, as a finisher's has.
+				if !h.self.beginExecution(run.token) {
+					t.Fatal("failed to take the slot for the execution")
+				}
 				kept[i] = run
 			}
 			end(t, h, kept)
