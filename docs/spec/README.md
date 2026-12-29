@@ -198,6 +198,7 @@ renewal and a mid-run event make of an answer. No action or property of the mode
   it is of (`retried_state`), in the writes they made before. This model has no transitions between START and FINISH,
   `resume.tla` leaves out ERROR events and the retry count, and nothing either has goes by those fields.
 - Generation 1020 files a history record by the date in UTC. No model has the key of one.
+- Generation 2, the release's, is the layout of 1020 under another number: no key, field or write changed.
 - What follows a mid-run event that storage did not confirm (#143) is `resume.tla`'s, which has it.
 - The owner of a run writes its manifest from what it remembers of it (`knownObjects`), and reads it once refused. That
   is the same compare-and-swap: `Flip` and `ClearOwner` compare the manifest's value as they write, and in `resume.tla`

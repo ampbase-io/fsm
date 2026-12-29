@@ -284,7 +284,6 @@ func newObjectStore(ctx context.Context, logger *slog.Logger, instruments *instr
 	if err := s.openFormat(ctx); err != nil {
 		return nil, err
 	}
-	s.warnUnreleasedFormat(ctx)
 	s.warnLateHeartbeat(ctx)
 
 	// Before any run is started or claimed: each names the registration it was taken under.

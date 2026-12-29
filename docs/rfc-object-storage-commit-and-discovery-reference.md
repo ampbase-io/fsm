@@ -7,7 +7,7 @@ table, case, test and cost figure. Read the RFC first; come here for the detail 
 |---------------|-----------------------------------------------------------------------------------|
 |**Created**    |2026-12-19                                                                         |
 |**Revision**   |8. Format 2 is built in place, after v0.1.0; see *Changes in revision 8*|
-|**Status**     |Draft, for review. Rows 1 to 5b and 7 to 9 are merged; see *Implementation Plan*   |
+|**Status**     |Draft, for review. Rows 1 to 10 are merged; see *Implementation Plan*              |
 |**Owner**      |JP                                                                                 |
 |**Parent**     |[Object Storage Backend](rfc-object-storage-backend.md), [Distributed Execution](rfc-object-storage-addendum-distributed-execution.md), [Node Liveness](rfc-addendum-node-liveness.md)|
 |**Target**     |ampbase-io/fsm v2                                                                  |
@@ -209,7 +209,7 @@ One object, `format`, under the configured prefix:
 
 ```protobuf
 message StorageFormat {
-  int32 generation = 1;   // 2 at the release; a development generation until then
+  int32 generation = 1;   // 2, or a development generation
   State state      = 2;   // MIGRATING or ACTIVE
   string migration = 3;   // identifies the migration that wrote MIGRATING
 }
@@ -218,9 +218,9 @@ message StorageFormat {
 A worker reads it **once, at start-up**. Formats do not change while workers run, so nothing is
 gained by reading it again.
 
-**The generation.** A binary runs exactly one, *g* below. The release's is 2. Until then it is a
-development generation, counted from 1001: every pull request that changes what is stored takes the
-next unused number. A build therefore refuses a bucket whose layout is not its own, the released
+**The generation.** A binary runs exactly one, *g* below. The release's is 2. A build between releases
+whose layout is not a release's runs a development generation, counted from 1001: every pull request that
+changes what is stored takes the next unused number. A build therefore refuses a bucket whose layout is not its own, the released
 format's included. There is no conversion between development generations and none from one to 2: a
 development bucket is emptied.
 
@@ -241,7 +241,8 @@ JP's rule for the numbers, 2026-12-22:
 | 1017 | #148, queue entries tied to their node's registration |
 | 1018 | #168, the retry count of the step a run is in, with its name |
 | 1019 | never on `main`: the parked conversion's layout, with exclusion records (#183 to #187) |
-| 1020 | #182, history filed by the date in UTC. **What `main` runs** |
+| 1020 | #182, history filed by the date in UTC |
+| 2 | #191, the release: the layout of 1020, and no other's. **What `main` runs** |
 | 1021 | the next unused |
 
 The numbers left out were given to layouts that changed in review, before they merged. None of them is
@@ -1508,7 +1509,7 @@ and `verify` on a copy of the real bucket, which sets the window.
 ## Implementation Plan
 
 Each row is one or more pull requests, reviewable alone, updating the documents they touch. As of
-2026-12-25:
+2026-12-29:
 
 | Row | State |
 |---|---|
@@ -1522,7 +1523,9 @@ Each row is one or more pull requests, reviewable alone, updating the documents 
 | 7 | Merged: #96, and #126, the order a claim pass scans types in. The design note, #93, was closed unmerged: the code replaces it |
 | 8 | Merged: #105. The design note, #101, was closed unmerged: the code replaces it |
 | 9 | Merged: #97, the BoltDB archive; #103, readers of a compact record; #117, a run's last response at its FINISH; #120, not-found for a result nothing records; #111, the archive pass; #116, history reconstruction. The design note, #94, was closed unmerged: the code replaces it |
-| 10 to 12 | Not started |
+| 10 | Merged: #178, the design note, and #180. `release` is not built |
+| 11 | Merged: #179, the note, and #181, `fsmmigrate inventory`. The conversion in place is parked: #183 to #187 |
+| 12 | #191 |
 
 #99, #106 and #133, all merged, only repair tests and belong to no row. Neither does #107, merged, by which
 `New` copies the configured queues.
@@ -1572,7 +1575,7 @@ What this costs, and is accepted:
   their v0.1.x fleet is drained. A fix such a user needs would mean taking `release/v0.1` up again.
 - **A pre-release of `main` cannot be upgraded from.** Its buckets are thrown away.
 
-No binary ever chooses a format at run time. Row 12 sets the generation to 2 and removes the
+No binary ever chooses a format at run time. Row 12 set the generation to 2 and removed the
 development warning; there is no constructor to switch and no second store to delete. The migration
 tool reads format 1 with readers of its own, taken from v0.1. A production bucket meets format 2
 only after rows 4–11 are complete.
