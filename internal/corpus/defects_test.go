@@ -834,7 +834,7 @@ func (e *UnrecordableError) Error() string {`,
 			new:  `	told := func() {}`,
 		}},
 		caught: []witness{
-			{"TestNoStepBeginsWhileTheEndIsTold", "times after the deadline"},
+			{"TestNoStepBeginsWhileTheEndIsTold", "the handler began after the end"},
 		},
 	},
 	{

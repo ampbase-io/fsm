@@ -4,7 +4,11 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"reflect"
 	"runtime"
+	"slices"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -563,32 +567,53 @@ func TestNoStepBeginsAfterTheEnd(t *testing.T) {
 
 // TestNoStepBeginsWhileTheEndIsTold: a context that has ended tells those derived from it one after another. A
 // step under one that is yet to be told does not begin. Nothing of a test's runs between the two, which are one call
-// of the context package's, so this tries many times, and has the two processors that takes.
+// of the context package's, so this holds the lock that the call needs to tell the derived one.
 func TestNoStepBeginsWhileTheEndIsTold(t *testing.T) {
-	processors(t, max(2, runtime.GOMAXPROCS(0)))
-	began := 0
+	returned, end := context.WithCancel(context.Background())
+	ctx := rejoin(context.Background(), returned)
+	derived, stopDerived := context.WithCancel(ctx)
+	defer stopDerived()
+	derived.Done() // made under the lock at the first call
+	field := reflect.ValueOf(derived).Elem().FieldByName("mu")
+	if !field.IsValid() || field.Type() != reflect.TypeFor[sync.Mutex]() {
+		t.Fatalf("%T has no mutex mu any more: this test needs another way to hold it", derived)
+	}
+	untold := (*sync.Mutex)(field.Addr().UnsafePointer())
+	untold.Lock()
+	end()
+	<-ctx.Done() // closed before the first of those derived is told
+
+	began, over := false, make(chan struct{})
 	step := newTransition("work", func(context.Context, *Request[orderReq, orderResp]) (*Response[orderResp], error) {
-		began++
+		began = true
 		return nil, nil
 	}, TransitionConfig[orderReq, orderResp]{}).impl
-	req := NewRequest(&orderReq{}, &orderResp{})
-	const times = 1500
-	for range times {
-		returned, stop := context.WithTimeout(context.Background(), 200*time.Microsecond)
-		ctx := rejoin(context.Background(), returned)
-		var derived []context.Context
-		for range 100 {
-			child, stop := context.WithCancel(ctx)
-			defer stop()
-			derived = append(derived, child)
+	go func() {
+		defer close(over)
+		_, _ = step(derived, NewRequest(&orderReq{}, &orderResp{}))
+	}()
+	for waits := false; !waits; {
+		select {
+		case <-over:
+			waits = true
+		case <-time.After(time.Millisecond):
+			waits = waitsForCause("TestNoStepBeginsWhileTheEndIsTold")
 		}
-		<-returned.Done()
-		_, _ = step(derived[0], req)
-		stop()
 	}
-	if began != 0 {
-		t.Errorf("the handler began %d of %d times after the deadline", began, times)
+	untold.Unlock()
+	<-over
+	if began {
+		t.Error("the handler began after the end")
 	}
+}
+
+// waitsForCause says whether a goroutine that test started is in context.Cause, which waits while an end is told.
+func waitsForCause(test string) bool {
+	stacks := make([]byte, 1<<20)
+	stacks = stacks[:runtime.Stack(stacks, true)]
+	return slices.ContainsFunc(strings.Split(string(stacks), "\n\n"), func(stack string) bool {
+		return strings.Contains(stack, "context.Cause(") && strings.Contains(stack, test+".func")
+	})
 }
 
 // dueContext ends when pass says that its deadline has passed: no timer of its own tells it.
