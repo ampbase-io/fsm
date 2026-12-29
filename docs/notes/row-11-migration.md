@@ -16,8 +16,9 @@ and `main`'s archive pass; the others are from reading.
 1. **A finished run converted as the table says can never be archived.** `main` holds the FINISH event to the manifest's
    `final_state`, which format 1 did not have: "finish event records another final state". Its `History` fails the
    same way if its history record is missing. The table says the event and the history are not read. They have to be.
-2. **So can a halted run that had recorded a response.** v0.1.x puts no response on a halted run's
-   FINISH and leaves the last one in the manifest: "records another response" (question 2).
+2. **Nor can a run whose manifest and FINISH differ on its response**: "records another response" (question 2). v0.1.x
+   writes two such: a halted run that had recorded one, which its FINISH leaves out; and a run whose last COMPLETE storage
+   refused, which v0.1.x logged and went on from, so that only the FINISH has the response.
 3. **`main` cannot read an exclusion record.** Cause 3 is reserved in the proto and refused by
    `checkAbort`. The library needs a change before anything can be converted (question 1).
 4. **A late format 1 roster write is no longer harmless.** The reference has it lapse by the roster's own
@@ -197,7 +198,7 @@ finds it. v0.1.1 can still end it, tried against the fake:
 again first. Of two trials, the run whose step went on was canceled, and the one whose step returned at once finished as a success.
 
 **Reported, not stopping:** excluded versions; finished runs with neither FINISH event nor history; locks to be
-deleted; halted runs whose response goes (question 2).
+deleted; runs whose manifest and FINISH differ on the response (question 2).
 
 ## 6. The tool
 
@@ -251,9 +252,10 @@ Work goes on along the recommendations. **1 to 3 and 8 must be answered before `
 1. **May the library learn to read exclusion records?** The reference decides that they exist and that `Wait` gives them an error of
    their own; no row built it. *Recommend yes*, in its own pull request, which takes a new generation.
    The alternative, recording them as aborted, says of a run that it never ran when nobody knows.
-2. **A halted run that had recorded a response: may its converted manifest lose it?** `main` refuses to archive
-   the run otherwise. *Recommend yes.* v0.1.1 stops answering it too, once it archives the run,
-   because its history record has none. The other way is to relax `main`'s check for these runs for good.
+2. **Where the two differ, may the converted manifest take the response its FINISH has?** `main` refuses to archive
+   the run otherwise. *Recommend yes.* It is what v0.1.1 answers once it has archived the run, from the history record. A
+   halted run then loses the response only its manifest had; a success whose COMPLETE was lost gets its real one. The other
+   way is to relax `main`'s check for these runs for good.
 3. **Two live runs: is ending one on v0.1.1 enough (section 5), without row 10's `settle`?** The reference
    counts on `settle` for a run with no owner. It is not built, and it would have to write format 1.
    *Recommend yes*, accepting that the unwanted run's current step may run again.
