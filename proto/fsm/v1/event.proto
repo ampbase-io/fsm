@@ -65,6 +65,8 @@ message StateEvent {
   // before the field carried presence stored an empty response as absent and read as none supplied.
   optional bytes response = 7;
 
+  // retry_count is, on an ERROR, the retry index of the attempt it is of, at the transition or the iteration of
+  // a repeated one: zero for the first. Zero on every other event.
   uint64 retry_count = 8;
 
   bytes run_version = 9;
