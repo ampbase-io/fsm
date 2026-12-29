@@ -1196,8 +1196,8 @@ have refused it.
 
 ## renamed-end: ReturnsForAReason
 
-**No rule is broken here: this is what the code does.** The `End` was renamed, so the definition has no finisher by
-the name that the run has.
+**What the code did before #171.** The `End` was renamed, so the definition had no finisher by the name that the run
+has.
 
 | Step | In the code | |
 |---|---|---|
@@ -1212,7 +1212,7 @@ the name that the run has.
 
 ## renamed-end: WholeDefinitionEndsIt
 
-**No rule is broken here: this is what the code does.** The same, and then the build that started the run comes back.
+**What the code did before #171.** The same, and then the build that started the run comes back.
 
 | Step | In the code | |
 |---|---|---|
@@ -1228,8 +1228,8 @@ the name that the run has.
 
 ## renamed-end-halted: ReturnsForAReason
 
-**No rule is broken here: this is what the code does.** A run that has halted goes straight to its finisher, and what
-stands in for it is skipped as a transition would be.
+**What the code did before #171.** A run that has halted goes straight to its finisher, and what stood in for it was
+skipped as a transition would be.
 
 | Step | In the code | |
 |---|---|---|
@@ -1241,7 +1241,8 @@ stands in for it is skipped as a transition would be.
 
 ## other-finalizers: FinalizersOfItsStart
 
-**No rule is broken here: this is what `current` gives**, and `none` without the finalizers.
+**No rule is broken here: this is what the code does**, by decision. A run ends in the `End` of the definition that is
+there.
 
 | Step | In the code | |
 |---|---|---|
@@ -1253,24 +1254,24 @@ stands in for it is skipped as a transition would be.
 | `Finalize 2` | `finisher` | execution 2 runs the finalizers of its own definition |
 | `Finish 2` | `commitFinish` | its FINISH is the run's |
 
-## refused-for-ever: IsFinished
+## failed-finisher-returns: ReturnsForAReason
 
-**No rule is broken here: this is what `refuse` gives**, if no build with the finisher comes. Nothing happens after the
-last step.
+**What the code did before #171.** The finisher fails for good, and the run loop goes past it as past a transition
+(`finishOrGiveUp` left out).
 
 | Step | In the code | |
 |---|---|---|
 | `Claim 1` | `claimReserved`, `resumeOne` | execution 1 begins |
 | `Body 1 1 0` | `execute` | execution 1 runs T1 |
-| `Claim 2` | `claimReserved`, `resumeOne` | another build takes the run, whose definition lacks the finisher |
-| `HandBack 2` | nothing yet | execution 2 has no finisher for the run, and gives it back |
 | `PutEvent 1 1 0` | `appendMidRun`, its PUT | its event is written |
-| `RecordRefused 1 1 0` | `checkFence`, `canceller` | execution 1 is refused, and stops |
+| `Record 1 1 0` | `appendMidRun`, the CAS | the manifest has it |
+| `Finalize 1` | `finisher` | execution 1 runs the finalizers |
+| `FinishGivenUp 1` | `finishOrGiveUp` | storage refuses the FINISH, and execution 1 returns with the run unfinished |
 
 ## recorded-finisher-is-done: FixedReturnsForAReason
 
-A fix that changes what is done with a missing finisher, and still goes by the record alone (`remaining`). Execution 2
-is of a build without the fix, and execution 3 of one with it.
+`remaining` leaves no finisher to a run whose record has that as done. Execution 2 is of a build before #171, and
+execution 3 of one since.
 
 | Step | In the code | |
 |---|---|---|
@@ -1282,11 +1283,11 @@ is of a build without the fix, and execution 3 of one with it.
 | `Skip 2 2` | `missing` | the stand-in for the finisher runs nothing |
 | `PutEvent 2 2 0` | `appendMidRun`, its PUT | the event says that the finisher is done |
 | `Record 2 2 0` | `appendMidRun`, the CAS | the manifest has it too, and execution 2 returns |
-| `Claim 3` | `claimReserved`, `resumeOne` | the fixed build takes the run, finds nothing left, and returns |
+| `Claim 3` | `claimReserved`, `resumeOne` | the later build takes the run, finds nothing left, and returns |
 
 ## stand-in-is-not-seen: RecordDecides
 
-A fix that ends the run, where `last` (`run`, in `fsm.go`) does not know what stands in for the finisher as one. The
+`last` (`run`, in `fsm.go`) is not said of the last step when the `End` has another name than the run recorded. The
 cancel is taken for the outcome, though the record says that the last transition succeeded.
 
 | Step | In the code | |

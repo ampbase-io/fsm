@@ -172,7 +172,7 @@ another way:
 
 ## Keeping it in step
 
-**Last compared with the Go code at `07e08f240489dffe52b8733318699ce6899a9bc5`** (28 December 2026, storage
+**Last compared with the Go code at `d0d4690afcc4c5e32bda0b7bf42e3386673eedfc`** (29 December 2026, storage
 generation 1017). What had changed since the runs above was which function ends a registration, refusals in the archive
 pass, that a run is held to its lock (`checkLock`) again as it is claimed, settled and archived, and what a START, a
 renewal and a mid-run event make of an answer. No action or property of the model changed, so its results stand:
