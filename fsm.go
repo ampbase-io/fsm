@@ -594,6 +594,14 @@ func (m *Manager) resumeOne[R, W any](f *fsm) func(ctx context.Context, resource
 
 		remainingTransitions, err := m.remaining[R, W](ctx, f, resource)
 		if err != nil {
+			// Nothing says which of its steps are left. A run that was halted or canceled runs none of them, and goes
+			// to its finisher.
+			r.fsmErr = m.recordedHalt(ctx, r)
+			if r.fsmErr.Err != nil {
+				remainingTransitions, err = m.registeredFrom[R, W](ctx, f, resource, 0), nil
+			}
+		}
+		if err != nil {
 			m.logger.ErrorContext(ctx, "run's record does not tell where it is, unable to resume", "error", err, versionAttr(r.StartVersion))
 			clearRun(r)
 			return fmt.Errorf("run %s: %w", r.StartVersion, err)
@@ -632,8 +640,30 @@ func (m *Manager) remaining[R, W any](ctx context.Context, f *fsm, resource *act
 	if err != nil {
 		return nil, err
 	}
+	return m.registeredFrom[R, W](ctx, f, resource, next), nil
+}
+
+// recordedHalt is what halted run before this dispatch: what its record says or, if that has nothing, a cancel
+// recorded beside it. A cancel that cannot be read is none here, and the run is asked about again when it is next
+// claimed.
+func (m *Manager) recordedHalt(ctx context.Context, run Run) RunErr {
+	if run.fsmErr.Err != nil {
+		return run.fsmErr
+	}
+	canceled, err := m.store.recordedCancel(ctx, run)
+	if err != nil {
+		m.logger.WarnContext(ctx, "failed to read whether the run was canceled", "error", err, runAttr(run))
+	}
+	if canceled == nil {
+		return RunErr{}
+	}
+	return RunErr{Err: halt(canceled), State: cancelBeforeExecState}
+}
+
+// registeredFrom is the run's recorded transitions from next on, each as this definition registers it.
+func (m *Manager) registeredFrom[R, W any](ctx context.Context, f *fsm, resource *activeResource, next int) *immutable.List[*transition] {
 	remaining := immutable.NewList[*transition]()
-	for _, name := range recorded[next:] {
+	for _, name := range resource.active.Transitions[next:] {
 		t, ok := f.registeredTransitions[f.transitionKey(name)]
 		if !ok {
 			m.logger.WarnContext(ctx, "transition did not exist", slog.Group("fsm", "version", resource.version.String(), "state", name))
@@ -641,7 +671,7 @@ func (m *Manager) remaining[R, W any](ctx context.Context, f *fsm, resource *act
 		}
 		remaining = remaining.Append(t)
 	}
-	return remaining, nil
+	return remaining
 }
 
 // missing stands in for a recorded transition this definition no longer has: it runs nothing

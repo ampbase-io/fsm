@@ -333,6 +333,22 @@ func TestManifestOfNoStepIsNotResumed(t *testing.T) {
 			if got := ran.all(); len(got) > 0 && got[0] != "first" || strings.Count(strings.Join(got, ","), "first") != 1 {
 				t.Errorf("ran %q, want the other run once", got)
 			}
+
+			// Whatever it did, a canceled run has only its end left. Another node takes it, since this one failed to.
+			if err := after.Cancel(ctx, damaged, "operator"); err != nil {
+				t.Errorf("Cancel = %v", err)
+			}
+			another, _ := b.newManager(map[string]int{"never": 2})
+			faultAppends(another)
+			ended := &steps{}
+			_, resume, _ = stagedFSM(t, another, ended)
+			if err := resume(ctx); err != nil {
+				t.Errorf("Resume of the canceled run = %v", err)
+			}
+			mustCancelError(t, waitFor(another, damaged), "operator", "Wait")
+			if got := ended.all(); len(got) != 1 || got[0] != "finalizer" {
+				t.Errorf("ran %q of the canceled run, want its finalizers", got)
+			}
 		})
 	}
 }
