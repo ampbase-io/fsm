@@ -137,10 +137,10 @@ StandsIn(e, lacks) == Finisher \in lacks /\ e \in Unfixed
    which runs nothing and is recorded as done. A run that has halted skips it, as it does the rest. After it there is
    nothing, and the run loop returns. *)
 Ending(e, x) ==
-    CASE ~StandsIn(e, x.lacks) -> [x EXCEPT !.at = "finalizers"]
-      [] x.halt = None /\ x.place.t < Finisher -> [x EXCEPT !.at = "body", !.place = Place(Finisher, 0)]
-      [] x.halt = None /\ x.place.t = Finisher /\ x.at = "claimed" -> [x EXCEPT !.at = "body"]
-      [] OTHER -> [x EXCEPT !.at = "returned"]
+    IF ~StandsIn(e, x.lacks) THEN [x EXCEPT !.at = "finalizers"]
+    ELSE CASE x.halt = None /\ x.place.t < Finisher -> [x EXCEPT !.at = "body", !.place = Place(Finisher, 0)]
+           [] x.halt = None /\ x.place.t = Finisher /\ x.at = "claimed" -> [x EXCEPT !.at = "body"]
+           [] OTHER -> [x EXCEPT !.at = "returned"]
 
 (* resumeAt goes by the record. One that has the finisher as done leaves nothing, whatever the definition has. *)
 NothingLeft(e, m) ==

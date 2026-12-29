@@ -133,11 +133,16 @@ that time as `Unfixed`. What follows from it:
 
 **The rules that keep it from happening:**
 
-- A run that is not finished gets its finisher though its record has that as done (`recorded-finisher-is-done`). So the
-  runs that were stranded are finished, and so is one that a node before #171 strands during an upgrade.
+- A run that is not finished gets its finisher though its record has that as done (`recorded-finisher-is-done`). So a
+  build since #171 finishes a run that was stranded, once it has the run.
 - The last step is known as the last, whatever the definition calls its end (`stand-in-is-not-seen`). Otherwise a cancel
   that came too late replaces the outcome that the record has.
 - A finisher that fails for good gives the run up, and the run loop does not go past it (`failed-finisher-returns`).
+
+**During an upgrade a node from before #171 can still strand a run.** While it lives and renews its lease, nobody else
+gets the run, and it stays stranded until a takeover. What is shown is what comes after that: a build since #171
+finishes the run once it has it, even with the old finisher recorded as done. `IsFinished` in `resume-mixed-live` takes
+for granted that the run is claimed in the end (`FairSpec`), and that the third owner is of such a build.
 
 **The finalizers that run are those of the definition that is there**, and not of the one the run was started with
 (`other-finalizers`). That is so by decision, and `check.sh` holds the steps.
@@ -148,7 +153,7 @@ that time as `Unfixed`. What follows from it:
 | `OnlyAFinishEndsIt` | No record says that every step is done, the finisher among them, of a run that is not finished |
 | `WholeDefinitionEndsIt` | An execution whose definition lacks nothing does not return with the run unfinished |
 | `FinalizersOfItsStart` | The finalizers that ran are those of the definition the run was started with. This does not hold |
-| `IsFinished` | A run that goes on being resumed is finished, if storage answers and no execution stops for good |
+| `IsFinished` | A run that goes on being claimed is finished, if storage answers, no execution stops for good, and the last owner is of a build since #171 |
 
 | Configuration | Transitions | The builds | Unanswered writes | Distinct states | Depth | Time, 4 cores |
 |---|---|---|---|---|---|---|
