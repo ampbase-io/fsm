@@ -5,7 +5,8 @@ resource. TLC tries every order in which the storage requests of a few nodes can
 unanswered, and checks that the rules below hold in each.
 
 `queue.tla` extends it with queue admission. **`queue.md` is its README**: its bounds, results and properties, and
-what it leaves out. All but *Running it* below is about `fsm.tla`.
+what it leaves out. `resume.tla` is a model of its own, of a run's progress and what a taker resumes, and
+`resume.md` is its README. All but *Running it* below is about `fsm.tla`.
 
 They find a protocol that is wrong however it is coded. They do not check the code: that is what the tests are
 for, and nothing here notices when the two differ but a person. See *Keeping it in step*.
@@ -18,7 +19,8 @@ have, which is checked too.
 ```
 docs/spec/check.sh               # what a pull request runs: the small configurations and every broken rule
 docs/spec/check.sh queue-node    # one configuration of the queue; queue.md has the others
-docs/spec/check.sh two-writes    # one configuration; so for one-restart and wide, which no job runs yet
+docs/spec/check.sh resume        # all that a pull request runs of one model: fsm, queue or resume
+docs/spec/check.sh two-writes    # one configuration; so for one-restart and wide
 docs/spec/check.sh second-claim  # one broken rule, and the states that show it
 ```
 
@@ -47,6 +49,7 @@ holds as well. Its use is that it needs no large machine.
 **The model holds for these bounds, and this says nothing beyond them.** A defect that needs a third node, or a
 third unanswered write, is not found. TLC tells states apart by a 64-bit fingerprint: its own estimate of the
 chance that it took two for one, and so left some unchecked, is about 3% for `wide`, and far less for the others.
+Every run picks its hash function anew, so two runs of `wide` that find nothing are worth more than one.
 
 **An earlier form of the model held for the same bounds, and those results are withdrawn.** It let a node claim
 a run it was still starting, which the code refuses, so two of the broken rules were found by steps the code
@@ -59,15 +62,10 @@ shows how little a run without a violation says by itself.
 the five has one. With two it is still found, as a run without its lock. `wide` contains `resource` and
 `one-restart`. `two-writes` is in none of the others.
 
-**For a nightly run**: `two-writes` and `wide`. On the machine above `wide` had 14 GB of heap and 14 GB for
-fingerprints outside it, used at least 23 GB of disk, and was given:
-
-```
-JAVA_TOOL_OPTIONS="-Xmx14g -XX:MaxDirectMemorySize=14g -Dtlc2.tool.fp.FPSet.impl=tlc2.tool.fp.OffHeapDiskFPSet"
-```
-
-The job has to create the machine, put the spec and the jar on it, bring the log back and destroy it, with a
-time limit that the machine keeps itself.
+**A nightly build runs `two-writes` and `wide`**, and the queue's long ones, by `.buildkite/pipeline.yml`, on 16 cores
+and 32 GB. `one-restart` is in `wide`. For `wide` on another machine: it had 14 GB of heap and 14 GB for fingerprints
+outside it, and used at least 23 GB of disk without the options in `TLC_FLAGS`. `.buildkite/tlc.sh` has what it is
+given.
 
 ## What is checked
 
@@ -166,7 +164,7 @@ another way:
 | STARTs that leave the run unowned | The model reaches an unowned run by a release |
 | A START's event and link, and an abort's marker | What a stopped START leaves behind (#124, #125) |
 | Unanswered writes of `nodes/<node>`, and the epoch counter | A registration, a fence or a renewal that lands late, and a counter that is lost. An epoch is always the record's and one more |
-| Transitions between START and FINISH | A FINISH stands for every write an owner makes |
+| Transitions between START and FINISH | `resume.tla` has them. A FINISH stands for every write an owner makes |
 | Two processes with one node id | `queue.tla` has a little of it. `ErrNodeSuperseded`, after which a node registers no more. One that was fenced, or whose registration lapsed, may register again, and does in the model |
 | Records that contradict each other | The refusals of `checkLock` and `checkOwnLock`, and in the archive pass those of `ensureHistory`, `checkLockLeft`, `checkResourceEntry`, `checkParent` and `checkLeftEvents`, which leave a run as it is |
 | The format record, and other generations | `openFormat` |
@@ -174,7 +172,7 @@ another way:
 
 ## Keeping it in step
 
-**Last compared with the Go code at `c7e68d13f981fdcf07f51a8abd76c86a1b361f7f`** (24 December 2026, storage
+**Last compared with the Go code at `07e08f240489dffe52b8733318699ce6899a9bc5`** (28 December 2026, storage
 generation 1017). What had changed since the runs above was which function ends a registration, refusals in the archive
 pass, that a run is held to its lock (`checkLock`) again as it is claimed, settled and archived, and what a START, a
 renewal and a mid-run event make of an answer. No action or property of the model changed, so its results stand:
@@ -194,9 +192,11 @@ renewal and a mid-run event make of an answer. No action or property of the mode
   it registers again, for queued runs that are still returning (`draining`), which is one more guard on `Register`. A
   node that closes sets the expiry of its fenced record to 0 (`fenceSelf`, `clearExpiry`), and the model has no expiry.
   A lost record is put back before that wait (`awaitRuns`), and the model loses none.
-- What follows a mid-run event that storage did not confirm (#143) is `resume.tla`'s, in a pull request on top of this.
+- What follows a mid-run event that storage did not confirm (#143) is `resume.tla`'s, which has it.
 - The owner of a run writes its manifest from what it remembers of it (`knownObjects`), and reads it once refused. That
-  is the same compare-and-swap: `Flip` and `ClearOwner` compare the manifest's value as they write.
+  is the same compare-and-swap: `Flip` and `ClearOwner` compare the manifest's value as they write, and in `resume.tla`
+  `Record`, `Finish` and `Reconcile` do. What it remembers is only written over: an answer such as `FoundRecorded` comes
+  of a read, and after a write that was not answered nothing is remembered.
 
 - Each action names the function it is of. A change to one of those is compared with the action, and the commit
   above is moved on.

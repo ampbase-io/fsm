@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -416,6 +417,11 @@ func (f *fsm) transitionKey(name string) transitionKey {
 	return transitionKey{action: f.action, typeName: f.typeName, name: name}
 }
 
+// finisher is the transition that End declared.
+func (f *fsm) finisher() *transition {
+	return f.registeredTransitions[f.transitionKey(f.endState)]
+}
+
 type transition struct {
 	name string
 
@@ -425,8 +431,8 @@ type transition struct {
 	// answers RepeatDone.
 	repeats bool
 
-	// finishes is set for the finisher, always the last transition, on a fresh start and on a
-	// resume alike: once it returns without error the run's FINISH is recorded.
+	// finishes is set for the finisher, which a run has apart from its steps (runInstance): once it
+	// returns without error the run's FINISH is recorded, and never otherwise.
 	finishes bool
 }
 
@@ -500,6 +506,10 @@ type runSnapshot struct {
 	State fsmv1.RunState
 
 	Error RunErr
+
+	// holders is how many dispatches go by this row on BoltDB: the run's own start and each Resume that was handed
+	// the run. Only a Resume that fails gives its hold up, and the last one takes the row with it (ForgetRun).
+	holders int
 }
 
 // nodeIdentified is a backend with a node identity; one without is single-process and has no
@@ -588,10 +598,9 @@ func (m *Manager) resumeOne[R, W any](f *fsm) func(ctx context.Context, resource
 		}
 		m.logger.DebugContext(ctx, "pruning completed transitions", "completed", resource.completedTransitions)
 
-		remainingTransitions := m.remaining[R, W](ctx, f, resource)
+		steps := m.remaining[R, W](ctx, f, resource)
 
-		ctx = withRetry(ctx, resource.retryCount)
-		ctx = withRestart(ctx, true)
+		ctx = asRun(ctx, true, resource.retryCount)
 
 		ctx = (propagation.TraceContext{}).Extract(ctx, propagation.MapCarrier(resource.active.TraceContext))
 
@@ -605,7 +614,8 @@ func (m *Manager) resumeOne[R, W any](f *fsm) func(ctx context.Context, resource
 
 		run(ctx, request, m, runner, &runInstance{
 			initializers:    f.initializers,
-			transitions:     remainingTransitions,
+			steps:           steps,
+			finisher:        f.finisher(),
 			iterations:      resource.iterations,
 			signals:         f.signals,
 			consumedSignals: resource.consumedSignals,
@@ -615,27 +625,36 @@ func (m *Manager) resumeOne[R, W any](f *fsm) func(ctx context.Context, resource
 	}
 }
 
-// remaining is what a resumed run has left to execute: its recorded transitions from resumeAt
-// on, each as this definition registers it.
+// remaining is the steps a resumed run has left before its finisher: those its START recorded, from resumeAt
+// on, each as this definition registers it. The last name recorded is the End's of the definition the run was
+// started with, and names no step, whatever this one has under it: the run ends in this definition's End. And
+// only the End finishes a run, so a step whose name this definition gives its End is one it no longer has.
 func (m *Manager) remaining[R, W any](ctx context.Context, f *fsm, resource *activeResource) *immutable.List[*transition] {
 	recorded := resource.active.Transitions
+	steps := recorded[:max(len(recorded)-1, 0)]
+	next := resumeAt(recorded, resource.completedTransitions, resource.iterations)
+
 	remaining := immutable.NewList[*transition]()
-	for _, name := range recorded[resumeAt(recorded, resource.completedTransitions, resource.iterations):] {
+	for _, name := range steps[min(next, len(steps)):] {
 		t, ok := f.registeredTransitions[f.transitionKey(name)]
-		if !ok {
+		if !ok || t.finishes {
 			m.logger.WarnContext(ctx, "transition did not exist", slog.Group("fsm", "version", resource.version.String(), "state", name))
 			t = m.missing[R, W](f, name)
 		}
 		remaining = remaining.Append(t)
 	}
+	if !slices.Equal(recorded[len(steps):], []string{f.endState}) {
+		m.logger.WarnContext(ctx, "definition has another end than the run was started with, finishing it with this one",
+			"recorded", recorded[len(steps):], slog.Group("fsm", "version", resource.version.String(), "state", f.endState))
+	}
 	return remaining
 }
 
 // missing stands in for a recorded transition this definition no longer has: it runs nothing
-// and records the transition complete.
+// and records the transition complete, or the operator's cancel if one has reached the run.
 func (m *Manager) missing[R, W any](f *fsm, name string) *transition {
 	return newTransition(name, noOp, TransitionConfig[R, W]{
-		interceptors: []TransitionInterceptorFunc{canceller(m.store, m.instruments, f.wCodec)},
+		interceptors: []TransitionInterceptorFunc{canceller(m.store, m.instruments, f.wCodec), cancelReason},
 	})
 }
 
@@ -782,15 +801,17 @@ func (m *Manager) start[R, W any](f *fsm) func(ctx context.Context, id string, r
 			return runVersion, nil
 		}
 
-		ctx = withRestart(ctx, false)
+		ctx = asRun(ctx, false, 0)
 
 		r, atOnce := runnerFromOpts(&startOpt, m)
 
-		transitions := immutable.NewList[*transition]()
+		steps := immutable.NewList[*transition]()
 		iter := f.transitions.Iterator()
 		for !iter.Done() {
 			_, value := iter.Next()
-			transitions = transitions.Append(f.registeredTransitions[f.transitionKey(value)])
+			if t := f.registeredTransitions[f.transitionKey(value)]; !t.finishes {
+				steps = steps.Append(t)
+			}
 		}
 
 		startedRun, err := m.persistStart(ctx, f, id, runVersion, resource, &startOpt, false)
@@ -804,7 +825,8 @@ func (m *Manager) start[R, W any](f *fsm) func(ctx context.Context, id string, r
 
 		run(ctx, request, m, r, &runInstance{
 			initializers: f.initializers,
-			transitions:  transitions,
+			steps:        steps,
+			finisher:     f.finisher(),
 			signals:      f.signals,
 			admitted:     m.takesSlot(&startOpt),
 			atOnce:       atOnce,
@@ -879,7 +901,10 @@ func invalidResource(f *fsm, err error) error {
 type runInstance struct {
 	initializers []InitializerFunc
 
-	transitions *immutable.List[*transition]
+	// steps is what the run has left to execute before finisher, which ends it: a run whose steps are
+	// through has its FINISH yet to record, however few there were and whatever they are called.
+	steps    *immutable.List[*transition]
+	finisher *transition
 
 	// iterations is where each repeated transition resumes: the number of its iterations already
 	// completed. Nil on a fresh start.
@@ -1010,7 +1035,7 @@ func run(ctx context.Context, request AnyRequest, m *Manager, r runner, ri *runI
 			return
 		}
 		if !ri.atOnce {
-			m.applyRecordedCancel(ctx, request, ri.transitions)
+			m.applyRecordedCancel(ctx, request, ri.steps)
 		}
 
 		logger.InfoContext(ctx, "starting fsm")
@@ -1031,20 +1056,20 @@ func run(ctx context.Context, request AnyRequest, m *Manager, r runner, ri *runI
 		finalizerCtx, release := finalizerContext(ctx, runCtx)
 		defer release()
 
-		for i := range ri.transitions.Len() {
-			t := ri.transitions.Get(i)
-			if !t.finishes && request.Run().fsmErr.Err != nil {
+		for i := range ri.steps.Len() {
+			if request.Run().fsmErr.Err != nil {
 				// A halted run goes straight to its finisher.
-				continue
+				break
 			}
-			transitionCtx := ctx
-			if t.finishes {
-				transitionCtx = finalizerCtx
-			}
-			last := i+1 < ri.transitions.Len() && ri.transitions.Get(i+1).finishes
-			if !iterate(runCtx, own, transitionCtx, request, t, int(ri.iterations[t.name]), last) {
+			t := ri.steps.Get(i)
+			last := i+1 == ri.steps.Len()
+			if !iterate(runCtx, own, ctx, request, t, int(ri.iterations[t.name]), last) {
 				return
 			}
+		}
+		// The one way out of the steps that is not a stop. The run has its outcome past this, or was stopped.
+		if execute(runCtx, own, finalizerCtx, request, ri.finisher, 0, false) == stepStop {
+			return
 		}
 
 		// The run's outcome is observed once, by the node that finishes it.
@@ -1112,17 +1137,11 @@ func (m *Manager) beginRun(ctx context.Context, request AnyRequest) error {
 	return nil
 }
 
-// cancelReader is a backend that keeps a cancel until the run finishes.
-type cancelReader interface {
-	// recordedCancel returns the cancel recorded for the run, nil if there is none.
-	recordedCancel(ctx context.Context, run Run) (*CancelError, error)
-}
-
 // errCancelUnread has applyRecordedCancel's backoff try again. It carries nothing of what the store said.
 var errCancelUnread = errors.New("recorded cancel unread")
 
 // applyRecordedCancel halts a run that was canceled before this execution, so that it goes straight to
-// its finisher. A run with no transition left is past canceling, and is not asked about, and neither
+// its finisher. A run with no step left is past canceling, and is not asked about, and neither
 // is one its Start dispatches at once (runInstance.atOnce): a cancel recorded before that dispatch reaches the
 // run as one recorded just after does, by the sweep or the bus. Every other run has waited or moved. The read
 // follows the registration, so a cancel sent here is read or finds the run there.
@@ -1131,14 +1150,13 @@ var errCancelUnread = errors.New("recorded cancel unread")
 // cancel that reached this execution meanwhile, or a stop, which the first transition then finds. ctx is the
 // run's own, and no initializer has run: the end of a context that one returned is not the run's.
 func (m *Manager) applyRecordedCancel(ctx context.Context, request AnyRequest, left *immutable.List[*transition]) {
-	reader, ok := m.store.(cancelReader)
-	if !ok || left.Len() == 0 || left.Get(0).finishes || request.Run().fsmErr.Err != nil {
+	if left.Len() == 0 || request.Run().fsmErr.Err != nil {
 		return
 	}
 	run := request.Run()
 	var canceled *CancelError
 	backoff.Retry(func() (err error) {
-		if canceled, err = reader.recordedCancel(ctx, run); err != nil {
+		if canceled, err = m.store.recordedCancel(ctx, run); err != nil {
 			m.logger.WarnContext(ctx, "failed to read whether the run was canceled, holding it until that is known", "error", err, runAttr(run))
 			return errCancelUnread
 		}
@@ -1225,9 +1243,8 @@ func execute(runCtx, own, ctx context.Context, req AnyRequest, t *transition, it
 		return stepNext
 	}
 
-	// The first halt is the run's outcome: a finisher failing after one does not replace it.
-	if req.Run().fsmErr.Err != nil {
-		return stepNext
+	if t.finishes {
+		return stepStop // only its nil, above, is an outcome
 	}
 
 	req.withError(RunErr{Err: err, State: t.name})
