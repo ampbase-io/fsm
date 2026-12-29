@@ -236,9 +236,6 @@ func TestSettleOfAChangedRun(t *testing.T) {
 		}, ErrSettleRefused},
 		{"went on", func(h *nodeHarness, run Run) error { return appendComplete(h.peer, run) }, ErrSettleRefused},
 		{"finished", func(h *nodeHarness, run Run) error { return appendFinished(h.peer, run) }, ErrFsmNotFound},
-		{"canceled before it began", func(h *nodeHarness, run Run) error {
-			return h.peer.cancelPending(ctx, run.StartVersion, &CancelError{Reason: "stop"})
-		}, ErrFsmNotFound},
 		{"settled by another", func(h *nodeHarness, run Run) error {
 			_, err := h.store("second", time.Minute).settleRun(ctx, settleRequest(run))
 			return err
@@ -248,7 +245,7 @@ func TestSettleOfAChangedRun(t *testing.T) {
 			t.Parallel()
 			h := newNodeHarness(t)
 			run := h.unowned("subject")
-			if tc.name != "claimed" && tc.name != "canceled before it began" {
+			if tc.name != "claimed" {
 				// peer executes the run, was fenced, and has yet to notice.
 				claimed, err := claimVersion(ctx, h.peer, run.StartVersion, verdicts{})
 				if err != nil {
@@ -277,6 +274,64 @@ func TestSettleOfAChangedRun(t *testing.T) {
 			}
 			if tc.want == ErrFsmNotFound {
 				outcomeOf(t, h.peer, run)
+			}
+		})
+	}
+}
+
+// TestSettleRacesACancel: of a settle and the cancel that ends a run before it begins, the one whose write lands
+// first wins. A settle that comes second is told that the run is not there to settle, and the cancel that it had its
+// way: the run ends canceled for the same reason either way.
+func TestSettleRacesACancel(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	settle := func(s *objectStore, run Run) error {
+		_, err := s.settleRun(ctx, settleRequest(run))
+		return err
+	}
+	cancel := func(s *objectStore, run Run) error {
+		return s.cancelPending(ctx, run.StartVersion, &CancelError{Reason: "stop"})
+	}
+	for _, tc := range []struct {
+		name          string
+		first, second func(*objectStore, Run) error
+		told          error // what the second is
+		state         string
+	}{
+		{"the cancel first", cancel, settle, ErrFsmNotFound, cancelBeforeExecState},
+		{"the settle first", settle, cancel, nil, settledState},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			h := newNodeHarness(t)
+			run := h.unowned("subject")
+			plantSentinel(t, h.peer, run.StartVersion, "stop")
+
+			var ended *fsmv1.RunManifest
+			h.next(putRun(run), after(func() {
+				if err := tc.first(h.peer, run); err != nil {
+					t.Errorf("the first: %v", err)
+				}
+				ended = mustManifest(t, h.peer, run.StartVersion)
+			}))
+			if err := tc.second(h.self, run); !errors.Is(err, tc.told) {
+				t.Errorf("the second: %v, want %v", err, tc.told)
+			}
+			if ended == nil {
+				t.Fatal("the second sent no write to race")
+			}
+			if left := mustManifest(t, h.peer, run.StartVersion); !proto.Equal(left, ended) {
+				t.Errorf("the second wrote over the first: %v, want %v", left, ended)
+			}
+			outcome, history := outcomeOf(t, h.peer, run)
+			if cancel, ok := errors.AsType[*CancelError](outcome.Err); !ok || cancel.Reason != "stop" {
+				t.Errorf("the outcome is %v, want the cancel", outcome)
+			}
+			if state := history.GetLastEvent().GetState(); state != tc.state {
+				t.Errorf("the FINISH is in state %q, want the first one's %q", state, tc.state)
+			}
+			if owns(h.self, run.StartVersion) || owns(h.peer, run.StartVersion) {
+				t.Error("a lease on the run is left")
 			}
 		})
 	}
