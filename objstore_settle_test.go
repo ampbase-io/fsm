@@ -557,16 +557,13 @@ func TestSettleThatStops(t *testing.T) {
 		h.rewriteRun(run.StartVersion, func(m *fsmv1.RunManifest) { m.OwnerEpoch = 0 })
 		plantSentinel(t, h.peer, run.StartVersion, "stop")
 
-		var n atomic.Int32
-		h.wire.each(func(name string) {
-			if len(changes([]string{name})) != 0 && int(n.Add(1)) >= stopAt {
-				h.wire.mu.Lock()
-				h.wire.refused = []string{""}
-				h.wire.mu.Unlock()
-			}
+		n := 0
+		h.wire.stopWhen(func(name string) bool {
+			n += len(changes([]string{name}))
+			return n >= stopAt
 		})
 		_, err := h.self.settleRun(ctx, settleRequest(run))
-		h.wire.each(nil)
+		h.wire.stopWhen(nil)
 		finished := manifestTerminal(mustManifest(t, h.peer, run.StartVersion))
 		if err == nil && !finished {
 			t.Error("settle said that it ended the run")
@@ -597,11 +594,11 @@ func TestSettleThatStops(t *testing.T) {
 			}
 			keys = append(keys, strings.NewReplacer(run.StartVersion.String(), "<run>", invertVersion(run.StartVersion).String(), "<inverted>", parent.String(), "<parent>").Replace(key))
 		}
-		return int(n.Load()), keys
+		return n, keys
 	}
 	writes, want := left(t, math.MaxInt)
-	if writes < 8 {
-		t.Fatalf("settle sent %d writes, and a child's has 8", writes)
+	if writes < 9 {
+		t.Fatalf("settle sent %d writes, and a child's has 9", writes)
 	}
 	for stopAt := 1; stopAt <= writes; stopAt++ {
 		t.Run(fmt.Sprint(stopAt), func(t *testing.T) {
