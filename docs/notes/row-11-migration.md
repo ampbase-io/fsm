@@ -113,7 +113,8 @@ The reference compares only the token, so a converter that dropped a run's compl
 | Every history-only version has a compact record that agrees with its history | The same |
 | Every lock is a format 2 body over an unfinished run at the key that run builds; none has two | Unfinished runs are counted from the inventory; the number of locks must equal it |
 | Entries, completion entries, links, markers: both directions | Each set is computed from the inventory and compared with the listing, key for key. An empty listing is not a pass unless the set is empty |
-| `events/`, `history/`, `cancel/`, `signals/`, `index/` unchanged | Key, size and ETag against the inventory |
+| `events/`, `history/`, `cancel/`, `signals/`, `index/`: every source key unchanged | Key, size and ETag against the inventory |
+| No key added there but the UTC copies of question 8 | The copies owed are computed from the inventory: one for each run with a history record and none under its UTC date. A copy missing, one not owed, or one whose bytes are not the original's is a failure |
 | Rosters: the inventory's capacity, no job, `revision` 1 | Run over the inventory's lines |
 | `format` is MIGRATING with this identifier | Missing, ACTIVE or another identifier is a failure |
 
