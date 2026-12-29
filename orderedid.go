@@ -46,6 +46,18 @@ func (s *orderedIDs) mint() ulid.ULID {
 	return ulid.MustNew(ms, s.mono)
 }
 
+// mintAfter mints an ID that sorts after floor too, which another process may have minted by a clock ahead of this
+// one: this one then goes on from the millisecond after floor's.
+func (s *orderedIDs) mintAfter(floor ulid.ULID) ulid.ULID {
+	if id := s.mint(); id.Compare(floor) > 0 {
+		return id
+	}
+	s.mu.Lock()
+	s.last = max(s.last, floor.Time()+1)
+	s.mu.Unlock()
+	return s.mint()
+}
+
 // setClock replaces the clock mint reads. The seam a consumer's test uses to
 // put several mints inside one millisecond, where only the entropy orders them.
 func (s *orderedIDs) setClock(now func() uint64) {

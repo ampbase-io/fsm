@@ -109,13 +109,17 @@ func historyRunErr(ctx context.Context, s Store, version ulid.ULID) (RunErr, err
 // resumeAt is the index in transitions a run executes next, and resumes at: the one after the
 // last transition it completed, or that one again when it recorded iterations, since only its
 // predicate knows whether another follows. A run completes its transitions in order and both
-// backends list them in completion order, so the last one listed is the furthest reached.
+// backends list them in completion order, so the last one listed is the furthest reached. Callers index
+// by it, so a record whose last one is none of the run's has the run begin again.
 func resumeAt(transitions, completed []string, iterations map[string]uint32) int {
 	if len(completed) == 0 {
 		return 0
 	}
 	last := completed[len(completed)-1]
 	i := slices.Index(transitions, last)
+	if i < 0 {
+		return 0
+	}
 	if _, repeats := iterations[last]; repeats {
 		return i
 	}
@@ -559,13 +563,31 @@ func isEventUnder(prefix, k []byte) bool {
 	return err == nil
 }
 
-// runEvents walks the events of ae's run in order, from its START, passing over those of other runs
+// mintEvent mints the version of a new event of the run prefix is of. A run's events are read in the order of
+// their keys, so it sorts after the last one there, which a process with its clock ahead may have recorded.
+func (s *boltStore) mintEvent(b *bbolt.Bucket, prefix []byte) ulid.ULID {
+	c := b.Cursor()
+	k, _ := c.Seek(append(bytes.Clone(prefix), 0xff)) // past every version
+	if k == nil {
+		k, _ = c.Last()
+	} else {
+		k, _ = c.Prev()
+	}
+	for ; bytes.HasPrefix(k, prefix); k, _ = c.Prev() {
+		if isEventUnder(prefix, k) {
+			return s.versions.mintAfter(ulid.MustParseStrict(string(bytes.TrimPrefix(k, prefix))))
+		}
+	}
+	return s.versions.mint()
+}
+
+// runEvents walks the events of ae's run in the order of their versions, passing over those of other runs
 // that sort among them. What it yields is valid only until the transaction ends or writes.
 func runEvents(b *bbolt.Bucket, ae *fsmv1.ActiveEvent) iter.Seq2[[]byte, []byte] {
 	prefix := eventPrefix(ae.GetResourceId(), ae.GetAction(), ae.GetStartVersion())
 	return func(yield func(k, v []byte) bool) {
 		c := b.Cursor()
-		for k, v := c.Seek(ae.GetStartEvent()); k != nil && bytes.HasPrefix(k, prefix); k, v = c.Next() {
+		for k, v := c.Seek(prefix); k != nil && bytes.HasPrefix(k, prefix); k, v = c.Next() {
 			if isEventUnder(prefix, k) && !yield(k, v) {
 				return
 			}
@@ -590,14 +612,15 @@ type activeResource struct {
 
 	response []byte
 
+	// retryCount is the retry index the run goes on at in the transition named retried (recordRetries).
 	retryCount uint64
+	retried    string
 
 	fsmError RunErr
 
-	// progressed reports the run recorded progress before this resume — a transition completed or
-	// halted, or an attempt failed — so it has started. Only the BoltDB fold sets it; the object
-	// backend's manifest records the same fact as its status.
-	progressed bool
+	// progress counts the events that moved the run on, any but its START and the signals sent to it, so a run
+	// that has some has started. Only the BoltDB fold sets it; the object backend's manifest has a status.
+	progress int
 }
 
 // resumedState is the state a resumed run's row starts in: running once it has progressed, as the
@@ -606,7 +629,7 @@ type activeResource struct {
 // crashed in its first transition before recording anything resumes pending, unless it was canceled
 // there: only a run that has started carries a requested halt (requestCancel).
 func resumedState(r *activeResource) fsmv1.RunState {
-	if r.progressed || r.active.GetRequestedHalt() != fsmv1.HaltKind_HALT_KIND_UNSPECIFIED {
+	if r.progress > 0 || r.active.GetRequestedHalt() != fsmv1.HaltKind_HALT_KIND_UNSPECIFIED {
 		return fsmv1.RunState_RUN_STATE_RUNNING
 	}
 	return fsmv1.RunState_RUN_STATE_PENDING
@@ -724,7 +747,7 @@ func (s *boltStore) Active(ctx context.Context, key fsmKey) ([]*activeResource, 
 	return activeEvents, nil
 }
 
-// foldEvents walks a run's recorded events from its START and returns what resume needs from
+// foldEvents walks a run's recorded events and returns what resume needs from
 // them: the transitions completed, the latest response, the retry count and any halt.
 func (s *boltStore) foldEvents(ctx context.Context, eventB *bbolt.Bucket, ae *fsmv1.ActiveEvent) activeResource {
 	s.logger.DebugContext(ctx, "iterating events", "start_event", string(ae.StartEvent))
@@ -737,22 +760,21 @@ func (s *boltStore) foldEvents(ctx context.Context, eventB *bbolt.Bucket, ae *fs
 			continue
 		}
 
+		if t := event.GetType(); t != fsmv1.EventType_EVENT_TYPE_START && t != fsmv1.EventType_EVENT_TYPE_SIGNAL {
+			folded.progress++
+		}
 		switch event.Type {
 		case fsmv1.EventType_EVENT_TYPE_COMPLETE:
-			folded.progressed = true
 			folded.completedTransitions = append(folded.completedTransitions, event.GetState())
 			if event.GetResponse() != nil {
 				folded.response = event.GetResponse()
 			}
 			folded.iterations = recordIteration(folded.iterations, &event)
 		case fsmv1.EventType_EVENT_TYPE_CANCEL:
-			folded.progressed = true
 			folded.completedTransitions = append(folded.completedTransitions, event.GetState())
 			folded.fsmError = recordedRunErr(&event)
-		case fsmv1.EventType_EVENT_TYPE_ERROR:
-			folded.progressed = true
-			folded.retryCount = event.GetRetryCount()
 		}
+		recordRetries(&folded.retryCount, &folded.retried, &event)
 	}
 	return folded
 }
@@ -944,10 +966,10 @@ func (s *boltStore) SetRunning(ctx context.Context, run Run) error {
 	}
 	// Another dispatch may have executed part of the run while this one waited, and given it up. No other
 	// does from here on: this one is registered.
-	switch ends, err := s.endsRecorded(ctx, run); {
+	switch progress, err := s.progressOf(ctx, run); {
 	case err != nil:
 		return fmt.Errorf("%w: %w", errRunUnverified, err)
-	case ends != run.ends:
+	case progress != run.progress:
 		return errDispatchStale
 	}
 
@@ -1236,7 +1258,7 @@ func (s *boltStore) record(ctx context.Context, run Run, event *fsmv1.StateEvent
 		// Minted inside the transaction, so a run's event keys sort in the order
 		// bolt commits them: a version minted before another writer's commit would
 		// sort before an event committed ahead of it.
-		eventVersion = s.versions.mint()
+		eventVersion = s.mintEvent(eventB, eventPrefix(event.GetId(), event.GetAction(), event.GetRunVersion()))
 		if p := run.pending; p != nil {
 			p.version = eventVersion
 		}
@@ -1442,20 +1464,15 @@ func dropIncompleteRow(txn *memdb.Txn, run Run) error {
 	return nil
 }
 
-// endsRecorded counts the ends of transitions in the run's record, as Active folds them.
-func (s *boltStore) endsRecorded(ctx context.Context, run Run) (ends int, err error) {
-	version := []byte(run.StartVersion.String())
+// progressOf counts the events in the run's record that moved it on, as Active folds them.
+func (s *boltStore) progressOf(ctx context.Context, run Run) (progress int, err error) {
 	err = s.db.View(func(tx *bbolt.Tx) error {
-		folded := s.foldEvents(ctx, tx.Bucket(eventsBucket), &fsmv1.ActiveEvent{
-			ResourceId:   run.ID,
-			Action:       run.Action,
-			StartVersion: version,
-			StartEvent:   eventPrefix(run.ID, run.Action, version),
-		})
-		ends = len(folded.completedTransitions)
+		progress = s.foldEvents(ctx, tx.Bucket(eventsBucket), &fsmv1.ActiveEvent{
+			ResourceId: run.ID, Action: run.Action, StartVersion: versionBytes(run.StartVersion),
+		}).progress
 		return nil
 	})
-	return ends, err
+	return progress, err
 }
 
 // History answers from the run's ARCHIVE entry until the archive loop has moved the run, and from

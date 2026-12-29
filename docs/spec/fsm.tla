@@ -26,7 +26,7 @@ CONSTANTS
 
 (* The generation of the storage layout this describes. spec_test.go compares it with storageGeneration
    (objstore_format.go): whoever raises that looks here. *)
-StorageGeneration == 1017
+StorageGeneration == 1018
 
 VARIABLES
     lock,               \* the version the resource's lock names
