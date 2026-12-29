@@ -208,13 +208,13 @@ func testRunResultOfAReusedRequest(t *testing.T, b *backend) {
 // expireHistory has the backend forget an archived run's history record.
 func expireHistory(t *testing.T, m *Manager, version ulid.ULID) {
 	t.Helper()
-	date := ulid.Time(version.Time()).Format(time.DateOnly)
 	switch s := m.store.(type) {
 	case *objectStore:
-		if err := s.deleteObject(context.Background(), s.historyKey(date, version)); err != nil {
+		if err := s.deleteObject(context.Background(), s.historyKey(historyDate(version), version)); err != nil {
 			t.Fatal(err)
 		}
 	case *boltStore:
+		date := ulid.Time(version.Time()).Format(time.DateOnly)
 		if err := s.history.Update(func(tx *bbolt.Tx) error {
 			return tx.Bucket(bytes.Join([][]byte{historyBucket, []byte(date)}, keySeparator)).Delete([]byte(version.String()))
 		}); err != nil {
