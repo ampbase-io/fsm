@@ -73,8 +73,12 @@ type verifyReport struct {
 	Prefix    string `json:"prefix"`
 	Migration string `json:"migration"`
 	Inventory string `json:"inventory_sha256"`
-	Started   string `json:"started"`
-	Finished  string `json:"finished"`
+
+	// SourceTaken is when the inventory was, which is before anything was converted.
+	SourceTaken string `json:"source_taken"`
+
+	Started  string `json:"started"`
+	Finished string `json:"finished"`
 
 	// Excluded is how many versions the migration knows too little of, for an operator to acknowledge.
 	Excluded int `json:"excluded"`
@@ -105,7 +109,7 @@ func verify(ctx context.Context, b *bucketReader, inv *inventory) *verifyReport 
 	started := time.Now()
 	r := &verifyReport{
 		Schema: verifySchema, Result: resultIncomplete, Tool: toolCommit(), Bucket: b.name, Prefix: b.prefix,
-		Migration: inv.header.Migration, Inventory: inv.digest, Started: started.UTC().Format(time.RFC3339),
+		Migration: inv.header.Migration, Inventory: inv.digest, SourceTaken: inv.header.Taken, Started: started.UTC().Format(time.RFC3339),
 	}
 	examined, owes, findings, err := (&verification{bucketReader: b, inventory: inv}).run(ctx)
 	r.Finished = time.Now().UTC().Format(time.RFC3339)
