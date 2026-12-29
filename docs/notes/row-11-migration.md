@@ -10,8 +10,8 @@ The reference already decides the shape: offline, in place, one executor, a back
 and the conversion table. This note does not repeat it. It says what the tool is, and where the
 reference no longer fits `main`, which has changed since it was written.
 
-**Four places the reference has to change.** The first two were run, against `testdata/format1.json`
-and `main`'s archive pass; the other two are from reading.
+**Five places the reference has to change.** The first two were run, against `testdata/format1.json`
+and `main`'s archive pass; the others are from reading.
 
 1. **A finished run converted as the table says can never be archived.** `main` holds the FINISH event to the manifest's
    `final_state`, which format 1 did not have: "finish event records another final state". Its `History` fails the
@@ -24,6 +24,8 @@ and `main`'s archive pass; the other two are from reading.
    timeout, which #148 removed. An entry that names no registration now holds its slot until an
    operator removes it. And a drained format 1 roster is byte for byte what the table's conversion writes, so its ETag can
    match and the late write can land. Conversion must raise `revision`, which makes the two differ.
+5. **A history record's date is the day in the writer's time zone** (`historyDate`, on both lines). A worker in UTC does
+   not find what one elsewhere filed under another day, and there can be two records of one run (question 8).
 
 ## 1. Inventory: what format 1 writes, and what becomes of it
 
@@ -35,7 +37,7 @@ protos do not differ between the two older tags, and v0.1.1 changed only `contex
 | `runs/<v>`, PENDING or RUNNING | manifest | START; every event; claim; release; **a heartbeat on every run held, waiting ones included** | manifest, unowned, `generation` | **Converted**, one CAS. Clears `owner_node`, `lease_expiry`; keeps `lease_epoch` |
 | `runs/<v>`, COMPLETE | manifest | FINISH | the same, plus `completion_stamp`, `final_state`; a resource entry; a completion entry if a child; a due marker | **Converted**: entries and marker first, then one CAS. `final_state` from the FINISH event, or from history if that is gone. `completed_at` becomes the stamp |
 | `runs/<v>`, ARCHIVED or any other status | — | nothing in v0.1.x | — | **Refused** |
-| `history/<date>/<v>`, manifest there | history record | FINISH, or the archive pass | unchanged | **Left** |
+| `history/<date>/<v>`, manifest there | history record | FINISH, or the archive pass | unchanged | **Left**. One not under its UTC date: question 8 |
 | `history/<date>/<v>`, no manifest | the same | the same, then the archive pass deleted the manifest | compact record, resource entry, completion entry | **Left**, and the three are created from it |
 | `locks/<type>/<id>/<action>[/<v>]` | the version as text | START; deleted by FINISH, a start or a claim scan | a `ResourceLock` message | Over an unfinished run: **converted** under its ETag. Over anything else: **deleted** under its ETag. Missing: created |
 | `events/<id>/<action>/<v>/<e>` | event | every append; a signal's sender | unchanged | **Left**. One whose version has neither manifest nor history gets an exclusion record |
@@ -205,18 +207,20 @@ as the probe does, and refuses to pass a build from a dirty tree.
 | Piece | Pull request | Lines, without tests |
 |---|---|---|
 | Format 1 record types: v0.1.1's protos under a package of their own | 2 | 250 proto, generated code apart |
-| Read-only client, listing, key parsing | 2 | 250 |
-| `inventory`: classes, findings, file, report | 2 | 450 |
-| Fixture generator, a module of its own | 2 | 350 |
+| `inventory`, the report only: client, keys, checks of records, findings | 2 | 1,150 |
+| Fixture generator, a module of its own | 2 | 500 |
 | Exclusion records in the library | 3 | 80 |
 | `convert`, `activate` | 4 | 600 |
-| `verify` | 5 | 500 |
+| `verify`, with the source inventory it is held to (`inventory -out`, `-compare`) | 5 | 700 |
 | Runbook | 6 | 200 of docs |
 
 **Own protos, not hand decoding.** Format 1 is frozen, so a copy cannot drift. `main`'s `RunManifest` will not do: it
 reserves 23 and 27, and it knows fields that in a format 1 bucket are evidence of something else. With format 1's own
 message those show as unknown fields. A test walks the descriptor, so every format 1 field is either
 mapped or listed as dropped.
+
+The source inventory rests on a listing giving each key's size and ETag. No recorded answer of the real bucket says so
+yet: `TestBucketAnswers` has to ask first.
 
 **Scale.** The inventory is held in memory, a few hundred bytes a key. That is fine for some millions of
 keys, not for hundreds of millions (question 7).
@@ -242,7 +246,7 @@ keys, not for hundreds of millions (question 7).
 
 ## 8. Questions for JP
 
-Work goes on along the recommendations. **1 to 3 must be answered before `convert` is written.** The rest are cheap to change.
+Work goes on along the recommendations. **1 to 3 and 8 must be answered before `convert` is written.** The rest are cheap to change.
 
 1. **May the library learn to read exclusion records?** The reference decides that they exist and that `Wait` gives them an error of
    their own; no row built it. *Recommend yes*, in its own pull request, which takes a new generation.
@@ -261,3 +265,6 @@ Work goes on along the recommendations. **1 to 3 must be answered before `conver
    yes.* A bucket with snapshots is not an alternative: the probe refuses one.
 7. **How many objects are in the bucket to be migrated?** *Assumed: a few million at most.* `inventory` is
    read-only and answers it as soon as it exists.
+8. **History filed by local date: may `main` file it by UTC date, and the conversion create the UTC copy of a record that
+   is under another?** *Recommend yes*, the change to `main` in a pull request of its own, before the release. The
+   alternative is that every node runs in one time zone for good, the one the old fleet had.
