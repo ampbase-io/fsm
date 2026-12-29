@@ -650,6 +650,89 @@ func TestMockSignals(t *testing.T) {
 	}
 }
 
+// afterListing has m's store call then each time a finisher has listed a run's unread signals, before
+// it writes the FINISH that carries them. Each wrapper embeds its backend's own type, so the Manager
+// still finds what else that backend implements.
+func afterListing(m *Manager, then func()) {
+	switch s := m.store.(type) {
+	case *objectStore:
+		m.store = listingObjectStore{s, then}
+	case *boltStore:
+		m.store = listingBoltStore{s, then}
+	}
+}
+
+type listingObjectStore struct {
+	*objectStore
+	then func()
+}
+
+func (s listingObjectStore) unreadSignalIDs(ctx context.Context, version ulid.ULID) ([]string, error) {
+	defer s.then()
+	return s.objectStore.unreadSignalIDs(ctx, version)
+}
+
+type listingBoltStore struct {
+	*boltStore
+	then func()
+}
+
+func (s listingBoltStore) unreadSignalIDs(ctx context.Context, version ulid.ULID) ([]string, error) {
+	defer s.then()
+	return s.boltStore.unreadSignalIDs(ctx, version)
+}
+
+// TestSignalAcceptedAsTheRunFinishes verifies what a sender may rely on while the run finishes: a
+// signal accepted before the finisher lists the unread ones is listed. One accepted after is accepted
+// all the same, and changes nothing for the run, whether or not it is listed.
+func TestSignalAcceptedAsTheRunFinishes(t *testing.T) {
+	runBackends(t, testSignalAcceptedAsTheRunFinishes)
+}
+
+func testSignalAcceptedAsTheRunFinishes(t *testing.T, b *backend) {
+	ctx := context.Background()
+	m, _ := b.newManager(nil)
+	var (
+		version ulid.ULID
+		late    []error
+	)
+	afterListing(m, func() {
+		_, err := testPause.Send(ctx, m, version, &command{Note: "late"})
+		late = append(late, err)
+	})
+	started := make(chan struct{})
+	start, _, err := m.Register[orderReq, orderResp]("signal-late").
+		Start("only", func(context.Context, *Request[orderReq, orderResp]) (*Response[orderResp], error) {
+			<-started
+			return nil, nil
+		}).
+		End("done", acceptTestSignals()).
+		Build(ctx)
+	if err != nil {
+		t.Fatalf("Build: %v", err)
+	}
+	version = startOrder(t, start, "signal-late")
+	early, err := testPause.Send(ctx, m, version, &command{Note: "early"})
+	if err != nil {
+		t.Fatalf("Send: %v", err)
+	}
+	close(started)
+
+	if err := waitFor(m, version); err != nil {
+		t.Errorf("the run ended with %v", err)
+	}
+	if len(late) != 1 || late[0] != nil {
+		t.Errorf("the late sends returned %v, want one accepted", late)
+	}
+	he, err := m.History(ctx, version)
+	if err != nil {
+		t.Fatalf("History: %v", err)
+	}
+	if got := he.GetLastEvent().GetDiscardedSignals(); !slices.Contains(got, early.String()) {
+		t.Errorf("the FINISH lists %v, want %s, accepted before the listing", got, early)
+	}
+}
+
 // TestSignalDiscardedAtFinish verifies a run's FINISH, as History returns it, lists the signals it
 // accepted and never read, and not those it read.
 func TestSignalDiscardedAtFinish(t *testing.T) { runBackends(t, testSignalDiscardedAtFinish) }
