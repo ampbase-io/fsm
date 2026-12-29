@@ -14,6 +14,7 @@ import (
 
 	"github.com/oklog/ulid/v2"
 	"go.etcd.io/bbolt"
+	"google.golang.org/protobuf/proto"
 )
 
 // TestRetriesAreTheTransitionsOwn verifies what RetryFromContext answers in a run that goes on after a crash:
@@ -400,6 +401,50 @@ func TestClaimHasTheRetriesOfItsWrite(t *testing.T) {
 	}
 	if err := fail(3); !errors.Is(err, ErrLeaseLost) {
 		t.Errorf("the owner before it recorded a failed attempt: %v, want %v", err, ErrLeaseLost)
+	}
+}
+
+// TestKnownManifestHasTheRetries verifies the manifest that an owner remembers, and works its next write out from
+// without a read, has the retries that storage has: none is lost to the write after a failed attempt, nor comes
+// back after the end of its step.
+func TestKnownManifestHasTheRetries(t *testing.T) {
+	h, ctx := newLeaseHarness(t), context.Background()
+	s := h.store("node-a", time.Minute)
+	run := startRun(t, s, "order-1")
+	for _, tc := range []struct {
+		event *fsmv1.StateEvent
+		count uint64
+		of    string
+	}{
+		{&fsmv1.StateEvent{Type: fsmv1.EventType_EVENT_TYPE_ERROR, State: "a", Error: "one", RetryCount: 0}, 1, "a"},
+		{&fsmv1.StateEvent{Type: fsmv1.EventType_EVENT_TYPE_ERROR, State: "a", Error: "two", RetryCount: 1}, 2, "a"},
+		{&fsmv1.StateEvent{Type: fsmv1.EventType_EVENT_TYPE_COMPLETE, State: "a"}, 0, ""},
+		{&fsmv1.StateEvent{Type: fsmv1.EventType_EVENT_TYPE_ERROR, State: "b", Error: "one", RetryCount: 0}, 1, "b"},
+		{&fsmv1.StateEvent{Type: fsmv1.EventType_EVENT_TYPE_CANCEL, State: "b", Error: "no more"}, 0, ""},
+	} {
+		tc.event.Id, tc.event.ResourceType, tc.event.Action = run.ID, run.TypeName, run.Action
+		reads := h.s3.ConsistentReads() + h.s3.NonConsistentReads()
+		if _, err := s.Append(ctx, run, tc.event); err != nil {
+			t.Fatal(err)
+		}
+		if n := h.s3.ConsistentReads() + h.s3.NonConsistentReads() - reads; n != 0 {
+			t.Errorf("%s: the owner read %d times, and this is to be of what it remembers", eventName(tc.event), n)
+		}
+		token := acquisitionFor(run)
+		known, etag := token.takeManifest()
+		if known == nil {
+			t.Fatalf("%s: the owner remembers no manifest", eventName(tc.event))
+		}
+		body, err := proto.Marshal(known)
+		if err != nil {
+			t.Fatal(err)
+		}
+		token.knowManifest(storedObject{body: body, etag: etag})
+		stored := mustManifest(t, s, run.StartVersion)
+		if known.GetRetryCount() != tc.count || known.GetRetriedState() != tc.of || !proto.Equal(known, stored) {
+			t.Errorf("%s: remembers %d retries of %q, storage has %d of %q, want %d of %q", eventName(tc.event),
+				known.GetRetryCount(), known.GetRetriedState(), stored.GetRetryCount(), stored.GetRetriedState(), tc.count, tc.of)
+		}
 	}
 }
 
