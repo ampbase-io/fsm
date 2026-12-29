@@ -4,7 +4,7 @@
 |---------------|--------------------------------------------------------------------------|
 |**Created**    |2026-12-19                                                                |
 |**Revision**   |8, condensed                                                              |
-|**Status**     |Draft, for review. Rows 1 to 5b and 7 to 9 of the plan are merged           |
+|**Status**     |Draft, for review. Rows 1 to 10 of the plan are merged; 11 and 12 are in it  |
 |**Owner**      |JP                                                                        |
 |**Baseline**   |`main` at `3c1197d`. Open pull requests are not baseline                    |
 |**Detail**     |[Reference](rfc-object-storage-commit-and-discovery-reference.md): every table, case, test and cost figure|
@@ -13,8 +13,8 @@ This is the whole proposal at reading length. Each section ends with the name of
 section that holds its detail.
 
 Revision 8 changes how format 2 is built, not what it is. v0.1.0 is released first and its line
-carries format 1. `main` then becomes format 2 in place, behind a format record that names a
-development generation until the release. The model and the offline migration are unchanged.
+carries format 1. `main` then becomes format 2 in place, behind a format record that named a
+development generation until the release's 2. The model and the offline migration are unchanged.
 *Reference: Changes in revision 8.*
 
 ## Overview
@@ -212,7 +212,7 @@ Risks that remain and are accepted or need a decision:
 
 ## Implementation Plan
 
-Each row is one or more pull requests, separate from the others. As of 2026-12-25, rows 1 to 9
+Each row is one or more pull requests, separate from the others. As of 2026-12-29, rows 1 to 10
 are merged.
 
 | # | Row | State |
@@ -227,21 +227,21 @@ are merged.
 | 7 | Committed discovery | Merged: #96, #126 |
 | 8 | Bounded `Runs` | Merged: #105 |
 | 9 | Archive | Merged: #97, #103, #111, #116, #117, #120 |
-| 10 | Administrative `settle` (`release` accepted, may be left out) | |
-| 11 | The move from v0.1.x: drain the old fleet to a fresh prefix, with a read-only `inventory` that says whether it is drained. Was: a migration tool, verification and a runbook, replaced on 2026-12-29 | #179 (note), #181 (`inventory`). The conversion in place is parked: #183 to #187 |
-| 12 | Release: the format 2 generation becomes 2. Approved jointly | |
+| 10 | Administrative `settle` (`release` accepted, may be left out) | Merged: #178 (design note), #180. `release` is not built |
+| 11 | The move from v0.1.x: drain the old fleet to a fresh prefix, with a read-only `inventory` that says whether it is drained. Was: a migration tool, verification and a runbook, replaced on 2026-12-29 | Merged: #179 (note), #181 (`inventory`). The conversion in place is parked: #183 to #187 |
+| 12 | Release: the format 2 generation becomes 2. Approved jointly | #191 |
 
 **Two lines.** v0.1.0 was cut from `main` with rows 1 to 3 in it, except #84. v0.1.0 is what
 anyone with data on object storage runs until format 2 is released. `release/v0.1` is there
-for fixes to it; no further release is planned. `main` is format 2 under construction.
+for fixes to it; no further release is planned. `main` is format 2.
 
-**One store, changed in place.** From row 4 on, `main` refuses a format 1 bucket. Until the
-release its format record carries a development generation, counted from 1001 and changed by every
+**One store, changed in place.** From row 4 on, `main` refuses a format 1 bucket. Until row 12
+its format record carried a development generation, counted from 1001 and changed by every
 change to what is stored, so two builds with different layouts refuse each other's buckets. JP's rule:
 "Assign generations in merge order, never reusing a generation previously assigned to a different
 storage layout, including unmerged branches."
-`main` is at 1020, and the next unused number is 1021. 2 is reserved for the release. A development
-bucket is thrown away, never converted.
+`main` is at 2, which is the layout of 1020 and is never given to another. A later change to what is
+stored takes 1021, the next unused number. A development bucket is thrown away, never converted.
 
 **The two lines never share a prefix.** `main` refuses a v0.1.x store. v0.1.0 does not read the
 record, and a check for it is deferred to the design of the cutover (#102, closed unmerged).

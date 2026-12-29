@@ -60,11 +60,12 @@ backend's distributed-execution design is the active work.
   stops them running over a newer prefix: point a newer version only at a prefix no older worker
   can write to. No lifecycle rule may expire the record: a prefix that lost it is refused.
   **A change to what the object backend
-  stores raises `storageGeneration` (objstore_format.go) by one in the same pull request** — a key,
-  a manifest field's meaning, an event a reader must not ignore. Development generations count from
-  1001 and are never reused. Assign generations in merge order, never reusing a generation previously
-  assigned to a different storage layout, including unmerged branches. 2 is reserved for the release, which sets it there. There is no
-  conversion between development generations: a refused development bucket is emptied.
+  stores raises `storageGeneration` (objstore_format.go) in the same pull request, to the next unused development
+  generation** — a key, a manifest field's meaning, an event a reader must not ignore. It is 2 now: format 2 as
+  released, and no other layout is ever given that number. Development generations count from 1001 and are never
+  reused: 1001 to 1020 are spent, and **the next is 1021**. Assign generations in merge order, never reusing a
+  generation previously assigned to a different storage layout, including unmerged branches. There is no conversion
+  between development generations, nor from one to 2: a refused development bucket is emptied.
 - **Logging is `log/slog` via `Config.Logger`; metrics are OpenTelemetry via
   `Config.MeterProvider`** (the global provider by default). Never import a logging framework or a
   metrics registry. Per-transition and per-wait lines are Debug; a run's start and stop, claims

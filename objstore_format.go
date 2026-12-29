@@ -15,14 +15,11 @@ import (
 
 // storageGeneration is the layout this binary reads and writes, and the only one it starts on.
 //
-// It is a development generation: format 2 is unreleased, and a bucket written part way through
-// building it must never pass as a finished one. Every pull request that changes what is stored
-// raises it by one, so two builds with different layouts refuse each other's buckets. 2 is
-// reserved for the release, which sets it here.
-const storageGeneration int32 = 1020
-
-// firstDevelopmentGeneration is where the generations no release runs begin.
-const firstDevelopmentGeneration int32 = 1001
+// 2 is storage format 2 as released, and is never given to another layout. A pull request that
+// changes what is stored sets this to the next unused development generation, so that two builds
+// with different layouts refuse each other's buckets, and a bucket written part way through building
+// a format never passes as a finished one. Those count from 1001, and the next unused is 1021.
+const storageGeneration int32 = 2
 
 // openFormat decides whether this store may run on its prefix, before it starts a goroutine or
 // writes anything else. A prefix with a format record is judged by it; an empty one is given a
@@ -54,15 +51,6 @@ func (s *objectStore) openFormat(ctx context.Context) error {
 		return s.readFormatOr(ctx, s.refuseUnrecorded(first))
 	}
 	return s.createFormat(ctx)
-}
-
-// warnUnreleasedFormat says at every start that a development build's data has no way forward: no
-// release reads it, and the migration tool does not convert it.
-func (s *objectStore) warnUnreleasedFormat(ctx context.Context) {
-	if storageGeneration < firstDevelopmentGeneration {
-		return
-	}
-	s.logger.WarnContext(ctx, "unreleased storage format: no release will read what this version stores", "generation", storageGeneration)
 }
 
 // readFormat is nil when the prefix's format record is one this binary runs, and

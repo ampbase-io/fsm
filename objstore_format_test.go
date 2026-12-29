@@ -374,20 +374,14 @@ func TestStorageFormatAtStart(t *testing.T) {
 			sent:    []string{getFormat},
 		},
 		{
-			// 2 is the release's: a development build must refuse a released store's bucket.
-			name:    "the released generation",
-			held:    record(2, formatActive),
-			refusal: "is generation 2,",
+			// The last one before the release. Its layout is the release's, and it is refused all the same.
+			name:    "a development generation",
+			held:    record(1020, formatActive),
+			refusal: "is generation 1020,",
 			sent:    []string{getFormat},
 		},
 		{
-			name:    "an earlier development generation",
-			held:    record(storageGeneration-1, formatActive),
-			refusal: fmt.Sprintf("is generation %d,", storageGeneration-1),
-			sent:    []string{getFormat},
-		},
-		{
-			name:    "a later development generation",
+			name:    "a later generation",
 			held:    record(storageGeneration+1, formatActive),
 			refusal: fmt.Sprintf("is generation %d,", storageGeneration+1),
 			sent:    []string{getFormat},
@@ -766,8 +760,9 @@ func TestUnusableRecord(t *testing.T) {
 	for cut := range len(whole) {
 		bodies[fmt.Sprintf("the first %d bytes of a record", cut)] = whole[:cut]
 	}
-	// Cut after its generation, and after its state.
-	parses := []string{whole[:3], whole[:5]}
+	// Cut after its generation, whose length depends on the number, and after its state, which is two bytes.
+	generation := proto.Size(&fsmv1.StorageFormat{Generation: storageGeneration})
+	parses := []string{whole[:generation], whole[:generation+2]}
 	for name, body := range bodies {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -1135,7 +1130,7 @@ func TestSecondManagerStartsOnTheRecord(t *testing.T) {
 }
 
 // TestInitializationIsLogged: initializing is logged once, with where, because a mistyped prefix is
-// a new and empty store. Every start on an unreleased generation warns.
+// a new and empty store.
 func TestInitializationIsLogged(t *testing.T) {
 	t.Parallel()
 
@@ -1149,18 +1144,14 @@ func TestInitializationIsLogged(t *testing.T) {
 		return strings.Join(logs.lines(), "\n")
 	}
 
-	const initialized, unreleased = `level=INFO msg="initialized storage format"`, `level=WARN msg="unreleased storage format`
+	const initialized = `level=INFO msg="initialized storage format"`
 	first := logged()
-	for _, want := range []string{initialized, "bucket=test-bucket prefix=fsm/", unreleased} {
+	for _, want := range []string{initialized, "bucket=test-bucket prefix=fsm/"} {
 		if !strings.Contains(first, want) {
 			t.Errorf("the first start did not log %q:\n%s", want, first)
 		}
 	}
-	second := logged()
-	if strings.Contains(second, initialized) {
+	if second := logged(); strings.Contains(second, initialized) {
 		t.Errorf("a start on an existing record logged an initialization:\n%s", second)
-	}
-	if !strings.Contains(second, unreleased) {
-		t.Errorf("a later start did not warn:\n%s", second)
 	}
 }
