@@ -10,23 +10,15 @@ The reference already decides the shape: offline, in place, one executor, a back
 and the conversion table. This note does not repeat it. It says what the tool is, and where the
 reference no longer fits `main`, which has changed since it was written.
 
-**Five places the reference has to change.** The first two were run, against `testdata/format1.json`
-and `main`'s archive pass; the others are from reading.
+**Where the reference no longer fits `main`.** Each row is a requirement on `convert`.
 
-1. **A finished run converted as the table says can never be archived.** `main` holds the FINISH event to the manifest's
-   `final_state`, which format 1 did not have: "finish event records another final state". Its `History` fails the
-   same way if its history record is missing. The table says the event and the history are not read. They have to be.
-2. **Nor can a run whose manifest and FINISH differ on its response**: "records another response" (question 2). v0.1.x
-   writes two such: a halted run that had recorded one, which its FINISH leaves out; and a run whose last COMPLETE storage
-   refused, which v0.1.x logged and went on from, so that only the FINISH has the response.
-3. **`main` cannot read an exclusion record.** Cause 3 is reserved in the proto and refused by
-   `checkAbort`. The library needs a change before anything can be converted (question 1).
-4. **A late format 1 roster write is no longer harmless.** The reference has it lapse by the roster's own
-   timeout, which #148 removed. An entry that names no registration now holds its slot until an
-   operator removes it. And a drained format 1 roster is byte for byte what the table's conversion writes, so its ETag can
-   match and the late write can land. Conversion must raise `revision`, which makes the two differ.
-5. **A history record's date is the day in the writer's time zone** (`historyDate`, on both lines). A worker in UTC does
-   not find what one elsewhere filed under another day, and there can be two records of one run (question 8).
+| | The reference | `main` | The conversion must | Shown by |
+|---|---|---|---|---|
+| a | A finished run's FINISH event and history are not read | Refuses to archive a run whose FINISH has another `final_state` than its manifest. Format 1 has none. `History` fails too if the history record is missing | Read the FINISH event, or history if that is gone, and set `final_state` | Test: `testdata/format1.json` through `ensureHistory` |
+| b | The outcome, response included, is left as it is | Refuses the same when the two differ on the response. v0.1.x writes two such runs: a halted one, whose FINISH leaves its response out; and a success whose last COMPLETE storage refused, whose manifest lacks it | Give the manifest its FINISH's response (question 2) | Test: the first through `ensureHistory`; the second written by v0.1.1 |
+| c | A START that left objects and no run gets an exclusion record | Reserves cause 3, and `checkAbort` refuses it | Wait for the library to read one (question 1) | Reading |
+| d | A late format 1 roster write lapses by the roster's own timeout | Has no such timeout since #148: an entry that names no registration holds its slot until an operator removes it. A drained format 1 roster is byte for byte what the reference's conversion writes, so its ETag can match and the write can land | Raise `revision`, so that the two differ | Reading |
+| e | History is unchanged | Looks for it under the day in the reader's time zone, as v0.1.x wrote it under the day in the writer's (`historyDate`). A worker elsewhere does not find it, and there can be two records of one run | Create the copy under the UTC date (question 8) | Reading |
 
 ## 1. Inventory: what format 1 writes, and what becomes of it
 
@@ -197,6 +189,19 @@ finds it. v0.1.1 can still end it, tried against the fake:
 **The cost:** v0.1.1 looks for a cancel at its next heartbeat, not when it takes the run. The step the run was in begins
 again first. Of two trials, the run whose step went on was canceled, and the one whose step returned at once finished as a success.
 
+**The offline settle is not built** (question 3). Row 10's (#178) cannot do it: it is a format 2 operation, and `New` refuses a
+format 1 prefix. The hand-over needs a v0.1.x worker that still registers the run's FSM. If there is none, the way left is a `fsmmigrate settle -version <v> -reason <text>`,
+under these rules:
+
+- The fleet is stopped, its keys are revoked, there is no `format` record, and the run's `lease_expiry` has passed.
+- One run, named by the operator, PENDING or RUNNING. Its finalizers do not run, and the operator says so.
+- It writes only what a format 1 FINISH does: the event, one CAS of the manifest to COMPLETE with a cancellation and `completed_at`, history, and the delete
+  of the lock if the lock names this run. No entry and no marker: the prefix is still format 1.
+- A run that had halted keeps the outcome it recorded.
+
+**What verification expects of a settled run, either way: nothing special.** It was settled before the backup and the inventory were taken, or they
+are taken again. So it is a finished run like any other, and the other run holds the lock.
+
 **Reported, not stopping:** excluded versions; finished runs with neither FINISH event nor history; locks to be
 deleted; runs whose manifest and FINISH differ on the response (question 2).
 
@@ -256,9 +261,10 @@ Work goes on along the recommendations. **1 to 3 and 8 must be answered before `
    the run otherwise. *Recommend yes.* It is what v0.1.1 answers once it has archived the run, from the history record. A
    halted run then loses the response only its manifest had; a success whose COMPLETE was lost gets its real one. The other
    way is to relax `main`'s check for these runs for good.
-3. **Two live runs: is ending one on v0.1.1 enough (section 5), without row 10's `settle`?** The reference
-   counts on `settle` for a run with no owner. It is not built, and it would have to write format 1.
-   *Recommend yes*, accepting that the unwanted run's current step may run again.
+3. **Two live runs: is ending one on v0.1.1 enough, with no offline settle built (section 5)?** The reference's step 6
+   counts on a settle for a run with no owner, and row 10's is not one. *Recommend yes*, accepting that the unwanted
+   run's current step may run again. `fsmmigrate settle`, about 150 lines, is built only if `inventory` finds such a run on the real bucket whose
+   FSM no v0.1.x worker can still run.
 4. **Refuse a bucket with `nodes/` or `nodes-epoch` in it?** The reference converts and fences them, for buckets
    that ran the liveness experiment. That was never released. *Recommend refusing*, unless such a bucket exists.
 5. **Step 0 by `ArchiveDisabled` and not by a long `ArchiveRetention`?** v0.1.x has the switch, and there is no value to
