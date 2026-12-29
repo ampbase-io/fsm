@@ -563,8 +563,12 @@ func TestKeyDeletedMeanwhile(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := f.brief(newReport(b, src, time.Now(), time.Now(), nil)); !slices.Equal(got, []string{"deleted_while_read locks/req/loop/loop"}) {
+	r := newReport(b, src, time.Now(), time.Now(), nil)
+	if got := f.brief(r); !slices.Equal(got, []string{"deleted_while_read locks/req/loop/loop"}) {
 		t.Errorf("found %q", got)
+	}
+	if !slices.Contains(r.Left, "locks/req/loop/loop, which cannot be read") {
+		t.Errorf("left to run: %q", r.Left)
 	}
 }
 

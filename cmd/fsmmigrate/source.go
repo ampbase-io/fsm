@@ -71,6 +71,7 @@ type source struct {
 	runs     map[ulid.ULID]runRecord
 	unread   map[ulid.ULID]bool   // versions with a manifest or a history that could not be used
 	locks    map[string]ulid.ULID // holder, by key
+	queued   []string             // entries of the rosters
 	findings []finding
 }
 
@@ -312,6 +313,11 @@ func (s *source) readOther(ctx context.Context, b *bucketReader, key string) err
 	if p.kind == kindRoster {
 		var q format1v1.QueueFile
 		_, err := s.read(ctx, b, key, &q, func() error { return nil })
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		for _, job := range q.GetJobs() {
+			s.queued = append(s.queued, key+" with run "+string(job.GetRunVersion()))
+		}
 		return err
 	}
 
@@ -427,4 +433,24 @@ func (s *source) relateVersions() {
 			s.found(markerOrphaned, key, "nothing else is stored of run %s", p.version)
 		}
 	}
+}
+
+// left is what keeps the store from being drained. A run's lease needs no mention: only an unfinished one has any.
+func (s *source) left() []string {
+	left := slices.Clone(s.queued)
+	for version, r := range s.runs {
+		if r.class == classUnfinished {
+			left = append(left, "runs/"+version.String())
+		}
+	}
+	for key := range s.locks {
+		left = append(left, key)
+	}
+	for _, f := range s.findings {
+		if f.Problem == unknownKey || f.Problem == unusable || f.Problem == changed {
+			left = append(left, f.Key+", which cannot be read")
+		}
+	}
+	slices.Sort(left)
+	return slices.Compact(left)
 }

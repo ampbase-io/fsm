@@ -1,10 +1,11 @@
-// Command fsmmigrate is for the one move of a bucket from storage format 1, which v0.1.x wrote, to
-// format 2. docs/notes/row-11-migration.md is its design. So far it has the read-only half:
+// Command fsmmigrate reads a store of storage format 1, which v0.1.x wrote, before its users move to format 2
+// on another prefix. docs/notes/row-11-migration.md is the procedure.
 //
-//	fsmmigrate inventory -bucket b [-prefix fsm/] [-report file]
+//	fsmmigrate inventory -bucket b [-prefix fsm/] [-report file] [-drained]
 //
-// inventory reads every key under the prefix, reports what a migration would meet and what stops it, and
-// changes nothing. It may run beside a live fleet, whose leases it then reports.
+// inventory reads every key under the prefix, says whether the store is drained and what converting it in place
+// would meet, and changes nothing. It may run beside a live fleet. With -drained it succeeds only over a store
+// with nothing left to run, and whatever else it found does not count.
 //
 // Credentials and the endpoint come from the AWS SDK's environment. A read-only key is enough.
 package main
@@ -46,6 +47,8 @@ func newClient(ctx context.Context, region string) (*s3.Client, error) {
 	return s3.NewFromConfig(cfg, func(o *s3.Options) { o.UsePathStyle = true }), nil
 }
 
+var errNotDrained = errors.New("the store is not drained")
+
 // errRefused is a run that got to its end and found something that stops the migration.
 var errRefused = errors.New("the migration cannot go on from here")
 
@@ -59,6 +62,7 @@ func run(ctx context.Context, args []string, out io.Writer, client func(context.
 		bucket   = flags.String("bucket", "", "the bucket (required)")
 		prefix   = flags.String("prefix", "fsm/", "the store's key prefix")
 		region   = flags.String("region", "auto", "the bucket's region")
+		drained  = flags.Bool("drained", false, "succeed only if nothing is left to run, whatever a conversion would meet")
 		reportTo = flags.String("report", "", "where to write the JSON report (default: a file named for the time)")
 	)
 	if err := flags.Parse(args[1:]); err != nil {
@@ -94,7 +98,9 @@ func run(ctx context.Context, args []string, out io.Writer, client func(context.
 	switch {
 	case scanErr != nil:
 		return fmt.Errorf("the store could not be read whole: %w", scanErr)
-	case r.Result != resultClean:
+	case *drained && !r.Drained:
+		return errNotDrained
+	case !*drained && r.Result != resultClean:
 		return errRefused
 	}
 	return nil

@@ -32,6 +32,11 @@ type report struct {
 	Keys map[kind]int  `json:"keys"`
 	Runs map[class]int `json:"runs"`
 
+	// Drained says that nothing is left to run. Left is what is: unfinished runs, locks, queue entries, and
+	// whatever could not be read, which may be any of them.
+	Drained bool     `json:"drained"`
+	Left    []string `json:"left,omitempty"`
+
 	// Destination is how many keys a conversion of this source leaves under each prefix it writes.
 	Destination map[string]int `json:"destination"`
 
@@ -66,6 +71,8 @@ func newReport(b *bucketReader, s *source, started, finished time.Time, scanErr 
 	for _, p := range s.parsed {
 		r.Keys[p.kind]++
 	}
+	r.Left = s.left()
+	r.Drained = len(r.Left) == 0
 	children, live := 0, 0
 	for _, run := range s.runs {
 		r.Runs[run.class]++
@@ -120,6 +127,11 @@ func (r *report) summarize(w io.Writer) {
 	if r.Result == resultIncomplete {
 		return
 	}
+	verdict := "DRAINED: no unfinished run, no lock and no queue entry"
+	if !r.Drained {
+		verdict = fmt.Sprintf("NOT DRAINED: %d left, such as %s", len(r.Left), r.Left[0])
+	}
+	fmt.Fprintln(w, verdict)
 	for _, c := range []class{classUnfinished, classFinished, classArchived, classExcluded} {
 		fmt.Fprintf(w, "  %-10s runs %d\n", c, r.Runs[c])
 	}
