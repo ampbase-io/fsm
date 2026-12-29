@@ -640,7 +640,7 @@ line naming the operator's reason. Neither is ever invoked by the migration or b
 | Operation | For | Does | The operator asserts |
 |---|---|---|---|
 | **release** | a manifest in a protocol-violation ownership state | sets `generation`, clears the owner. `lease_epoch` is left alone: only an acquisition increments it | no process is executing that run. One that is, is refused at its next manifest mutation, which checks the owner tuple it captured; the next claimant acquires at a higher token |
-| **settle** | a run that cannot be reached to cancel | records a FINISH with a cancellation outcome through the winner rule | the run's finalizers **will not run**; external state they would have released is cleaned up by hand |
+| **settle** | a run that cannot be reached to cancel | records a FINISH with a cancellation outcome through the winner rule | settle itself **skips the run's finalizers**. A previous owner may have performed some or all of their work: external state and current resource ownership are checked before any cleanup by hand |
 
 ## Migration
 
