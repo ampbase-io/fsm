@@ -239,7 +239,7 @@ JP's rule for the numbers, 2026-12-22:
 | 1015 | #116, history reconstruction |
 | 1016 | #124, permanent occupation |
 | 1017 | #148, queue entries tied to their node's registration |
-| 1018 | #168, the retry count of the step a run is in, with its name. |
+| 1018 | #168, the retry count of the step a run is in, with its name |
 | 1019 | #182, history filed by the date in UTC. **What `main` runs** |
 | 1020 | the next unused |
 
