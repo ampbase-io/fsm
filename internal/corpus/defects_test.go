@@ -889,7 +889,19 @@ func (e *UnrecordableError) Error() string {`,
 		},
 	},
 	{
-		id: "R56", from: "#168", what: "a resumed run begins every later transition at the retries of the one it was resumed in",
+		id: "R56", from: "#157", what: "a cancel that ends the stand-in for a removed transition is recorded as a plain error",
+		edits: []edit{{
+			file: "fsm.go",
+			old:  `canceller(m.store, m.instruments, f.wCodec), cancelReason}`,
+			new:  `canceller(m.store, m.instruments, f.wCodec)}`,
+		}},
+		caught: []witness{
+			{"TestCancelMeetsARemovedTransition/bolt", "the finalizers: expected *CancelError, got context canceled"},
+			{"TestCancelMeetsARemovedTransition/object", "the finalizers: expected *CancelError, got context canceled"},
+		},
+	},
+	{
+		id: "R57", from: "#168", what: "a resumed run begins every later transition at the retries of the one it was resumed in",
 		edits: []edit{{
 			file: "fsm.go",
 			old:  `			if t.name != ri.retried {`,
@@ -901,7 +913,7 @@ func (e *UnrecordableError) Error() string {`,
 		},
 	},
 	{
-		id: "R57", from: "#168", what: "the record keeps the retries of an iteration that has completed",
+		id: "R58", from: "#168", what: "the record keeps the retries of an iteration that has completed",
 		edits: []edit{{
 			file: "interceptor.go",
 			old: `fsmv1.EventType_EVENT_TYPE_CANCEL:
@@ -917,7 +929,7 @@ func (e *UnrecordableError) Error() string {`,
 		},
 	},
 	{
-		id: "R58", from: "#168", what: "a resumed run counts one failed attempt too few",
+		id: "R59", from: "#168", what: "a resumed run counts one failed attempt too few",
 		edits: []edit{{
 			file: "interceptor.go",
 			old:  `		*count, *of = event.GetRetryCount()+1, event.GetState()`,
@@ -929,7 +941,7 @@ func (e *UnrecordableError) Error() string {`,
 		},
 	},
 	{
-		id: "R59", from: "#168", what: "BoltDB: a dispatch made before attempts failed under another one goes on at the retries it was made from",
+		id: "R60", from: "#168", what: "BoltDB: a dispatch made before attempts failed under another one goes on at the retries it was made from",
 		edits: []edit{{
 			file: "store.go",
 			old:  `		if event.GetType() != fsmv1.EventType_EVENT_TYPE_START {`,
@@ -941,7 +953,7 @@ func (e *UnrecordableError) Error() string {`,
 		},
 	},
 	{
-		id: "R60", from: "#168", what: "a first failed attempt whose error says what a placeholder does is not recorded",
+		id: "R61", from: "#168", what: "a first failed attempt whose error says what a placeholder does is not recorded",
 		edits: []edit{{
 			file: "interceptor.go",
 			old:  `return lastErr != nil && lastErr.Error() == err.Error() }`,
@@ -953,7 +965,7 @@ func (e *UnrecordableError) Error() string {`,
 		},
 	},
 	{
-		id: "R61", from: "#168", what: "BoltDB: a process whose clock is behind records events that sort before the run's earlier ones, and the run cannot go on or repeats what it completed",
+		id: "R62", from: "#168", what: "BoltDB: a process whose clock is behind records events that sort before the run's earlier ones, and the run cannot go on or repeats what it completed",
 		edits: []edit{{
 			file: "store.go",
 			old:  `			return s.versions.mintAfter(ulid.MustParseStrict(string(bytes.TrimPrefix(k, prefix))))`,
@@ -969,7 +981,7 @@ func (e *UnrecordableError) Error() string {`,
 		},
 	},
 	{
-		id: "R62", from: "#168", what: "BoltDB: a run whose events are not in order goes on from what a resume makes of them, and repeats what it completed",
+		id: "R63", from: "#168", what: "BoltDB: a run whose events are not in order goes on from what a resume makes of them, and repeats what it completed",
 		edits: []edit{{
 			file: "store.go",
 			old: `		for k, v := c.Seek(prefix); k != nil && bytes.HasPrefix(k, prefix); k, v = c.Next() {
@@ -1080,11 +1092,12 @@ R52 #159
 R53 #152
 R54 #152
 R55 #167
-R56 #168
+R56 #157
 R57 #168
 R58 #168
 R59 #168
 R60 #168
 R61 #168
 R62 #168
+R63 #168
 `
