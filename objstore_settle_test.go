@@ -522,6 +522,29 @@ func TestUnansweredSettle(t *testing.T) {
 	}
 }
 
+// TestSettleWithNoETag: a manifest that was read without its ETag is read again, and one that has none then either is
+// not written: the run is left as it was, and settled by the next to be asked.
+func TestSettleWithNoETag(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	h := newNodeHarness(t)
+	run := h.stranded("subject")
+	for n := range 2 {
+		h.nth(getRun(run), n+1, withoutETag)
+	}
+	var err error
+	sent := h.sentBy(func() { _, err = h.self.settleRun(ctx, settleRequest(run)) })
+	if !errors.Is(err, errNoETag) || count(sent, putRun(run)) != 0 {
+		t.Errorf("settle: %v, having sent %q; want errNoETag and no write of the manifest", err, sent)
+	}
+	if manifestTerminal(mustManifest(t, h.peer, run.StartVersion)) {
+		t.Error("the run was finished")
+	}
+	if _, err := h.self.settleRun(ctx, settleRequest(run)); err != nil {
+		t.Errorf("asked again: %v", err)
+	}
+}
+
 // TestSettleThatStops: the process ends before any one of its writes and all after it. The run is then as it was,
 // and settled by the next to be asked, or finished; and a peer's scan and archive pass leave the same bucket.
 func TestSettleThatStops(t *testing.T) {
