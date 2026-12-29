@@ -1,11 +1,13 @@
 // Command fsmmigrate is for the one move of a bucket from storage format 1, which v0.1.x wrote, to
 // format 2. docs/notes/row-11-migration.md is its design.
 //
-//	fsmmigrate inventory -bucket b [-prefix fsm/] [-report file]
-//	fsmmigrate convert -bucket b -migration ulid [-prefix fsm/] [-apply [-resume]]
+//	fsmmigrate inventory -bucket b [-prefix fsm/] [-report file] [-migration ulid -out file] [-compare file]
+//	fsmmigrate convert -bucket b -migration ulid [-prefix fsm/] [-apply -inventory file | -apply -resume]
 //
 // inventory reads every key under the prefix, reports what a migration would meet and what stops it, and
-// changes nothing. It may run beside a live fleet, whose leases it then reports.
+// changes nothing. It may run beside a live fleet, whose leases it then reports. With -out it writes the source
+// inventory that the conversion is held to, and only of a store with nothing left to resolve. With -compare it holds
+// the store to an inventory written before: a copy of it, in another bucket, may be compared too.
 //
 // convert lists what it would write, and with -apply writes it, with every process of the store stopped. From
 // its first write on there is no way back but a backup. It leaves the store marked as being migrated, which no
@@ -16,6 +18,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"flag"
@@ -113,6 +116,7 @@ func runConvert(ctx context.Context, args []string, out io.Writer, client newCli
 		name        = flags.String("migration", "", "the migration's identifier, a ULID (required)")
 		apply       = flags.Bool("apply", false, "write: without it nothing is")
 		resume      = flags.Bool("resume", false, "go on with this migration, whose process has exited")
+		heldTo      = flags.String("inventory", "", "the source inventory; -apply needs it to begin")
 		development = flags.Bool("development", false, "accept a result no release will read, to be thrown away")
 	)
 	b, err := flags.open(ctx, args, client)
@@ -125,9 +129,19 @@ func runConvert(ctx context.Context, args []string, out io.Writer, client newCli
 		return fmt.Errorf("-migration: %w", err)
 	case *apply && targetGeneration >= firstDevelopmentGeneration && !*development:
 		return fmt.Errorf("this build writes development generation %d, which no release reads and nothing converts: -development accepts that", targetGeneration)
+	case *apply && !*resume && *heldTo == "":
+		return errors.New("-apply begins a migration only from its source inventory: -inventory")
 	}
 
 	c := &conversion{bucketWriter: &bucketWriter{bucketReader: b, dry: !*apply}, migration: migration}
+	if *heldTo != "" {
+		if c.inventory, err = readInventory(*heldTo); err != nil {
+			return err
+		}
+		if of := c.inventory.header; of.Migration != *name || of.Bucket != b.name {
+			return fmt.Errorf("the inventory is of migration %s and bucket %s", of.Migration, of.Bucket)
+		}
+	}
 	if err := c.begin(ctx, *resume); err != nil {
 		return err
 	}
@@ -152,29 +166,90 @@ func runConvert(ctx context.Context, args []string, out io.Writer, client newCli
 // runInventory reads the store and writes its report.
 func runInventory(ctx context.Context, args []string, out io.Writer, client newClientFunc) error {
 	flags := newStoreFlags("inventory")
-	reportTo := flags.String("report", "", "where to write the JSON report (default: a file named for the time)")
+	var (
+		reportTo  = flags.String("report", "", reportUsage)
+		outTo     = flags.String("out", "", "where to write the source inventory")
+		migration = flags.String("migration", "", "the identifier of the migration the inventory is for, a ULID")
+		compareTo = flags.String("compare", "", "an inventory the store has to be the same as")
+	)
 	b, err := flags.open(ctx, args, client)
 	if err != nil {
 		return err
 	}
+	if (*outTo == "") != (*migration == "") {
+		return errors.New("-out and -migration go together")
+	}
+	if *migration != "" {
+		version, err := canonicalVersion(*migration)
+		if err != nil {
+			return fmt.Errorf("-migration: %w", err)
+		}
+		if at := ulid.Time(version.Time()); at.After(time.Now()) {
+			return fmt.Errorf("-migration: %s is of %s, which is yet to come", *migration, at.UTC().Format(time.RFC3339))
+		}
+	}
+	if err := areNew(*outTo, *reportTo); err != nil {
+		return err
+	}
+	var held *inventory
+	if *compareTo != "" {
+		if held, err = readInventory(*compareTo); err != nil {
+			return err
+		}
+	}
 
 	started := time.Now()
-	if *reportTo == "" {
-		*reportTo = "fsmmigrate-inventory-" + ulid.MustNew(ulid.Timestamp(started), ulid.DefaultEntropy()).String() + ".json"
-	}
 	src, scanErr := scan(ctx, b, started)
-	r := newReport(b, src, started, time.Now(), scanErr)
-	if err := writeNew(*reportTo, r.write); err != nil {
-		return errors.Join(scanErr, fmt.Errorf("write the report: %w", err))
+	if scanErr == nil && held != nil {
+		src.compare(b, held)
 	}
-	r.summarize(out)
-	fmt.Fprintln(out, "report:", *reportTo)
+	r := newReport(b, src, started, time.Now(), scanErr)
+	if err := keepReport(out, *reportTo, "inventory", r); err != nil {
+		return errors.Join(scanErr, err)
+	}
 
 	switch {
 	case scanErr != nil:
 		return fmt.Errorf("the store could not be read whole: %w", scanErr)
 	case r.Result != resultClean:
 		return errRefused
+	case *outTo == "":
+		return nil
+	}
+	if err := writeNew(*outTo, src.inventory(b, *migration).write); err != nil {
+		return fmt.Errorf("write the inventory: %w", err)
+	}
+	fmt.Fprintln(out, "inventory:", *outTo)
+	return nil
+}
+
+const reportUsage = "where to write the JSON report (default: a file named for the time)"
+
+// keepReport stores a report before it says anything of it.
+func keepReport(out io.Writer, path, command string, r interface {
+	write(io.Writer) error
+	summarize(io.Writer)
+}) error {
+	if path == "" {
+		path = "fsmmigrate-" + command + "-" + ulid.Make().String() + ".json"
+	}
+	if err := writeNew(path, r.write); err != nil {
+		return fmt.Errorf("write the report: %w", err)
+	}
+	r.summarize(out)
+	fmt.Fprintln(out, "report:", path)
+	return nil
+}
+
+// areNew says before the work that a file is there already, which writeNew would only after it.
+func areNew(paths ...string) error {
+	for _, path := range paths {
+		if path == "" {
+			continue
+		}
+		if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("%s is there already, and is not written over: %w", path, cmp.Or(err, os.ErrExist))
+		}
 	}
 	return nil
 }

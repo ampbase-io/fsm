@@ -33,6 +33,11 @@ type runRecord struct {
 	queue     string
 	exclusive bool
 
+	// Of a manifest only: its fencing token, its completion time, a digest of what a conversion leaves alone, and
+	// how it ended, by the event that ended it if that is left.
+	leaseEpoch, completedAt    int64
+	kept, finalState, response string
+
 	// about is for whoever has to choose between two runs.
 	about string
 }
@@ -195,6 +200,11 @@ func manifestRecord(version string, m *format1v1.RunManifest) runRecord {
 		parent:    string(m.GetParent()),
 		queue:     m.GetQueue(),
 		exclusive: m.GetExclusive(),
+
+		leaseEpoch:  m.GetLeaseEpoch(),
+		completedAt: m.GetCompletedAt(),
+		kept:        keptOf(m),
+		response:    digestOf(m.LatestResponse),
 	}
 	if m.GetStatus() == format1v1.RunState_RUN_STATE_COMPLETE {
 		r.class = classFinished

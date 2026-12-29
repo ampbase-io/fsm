@@ -179,6 +179,15 @@
   "LIST, no such bucket": [
     "404 NoSuchBucket"
   ],
+  "LIST, what it says of an object empty": [
+    "the size and ETag of its last PUT"
+  ],
+  "LIST, what it says of an object replaced": [
+    "the size and ETag of its last PUT"
+  ],
+  "LIST, what it says of an object written": [
+    "the size and ETag of its last PUT"
+  ],
   "PUT If-Match, deleted": [
     "404 NoSuchKey"
   ],

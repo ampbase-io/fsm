@@ -41,7 +41,9 @@ func (f *S3) list(w http.ResponseWriter, bucket string, query url.Values) {
 	slices.Sort(keys)
 
 	type contents struct {
-		Key string `xml:"Key"`
+		Key  string `xml:"Key"`
+		ETag string `xml:"ETag"`
+		Size int    `xml:"Size"`
 	}
 	result := struct {
 		XMLName               xml.Name   `xml:"ListBucketResult"`
@@ -65,7 +67,7 @@ func (f *S3) list(w http.ResponseWriter, bucket string, query url.Values) {
 	}
 	result.KeyCount = len(keys)
 	for _, k := range keys {
-		result.Contents = append(result.Contents, contents{Key: k})
+		result.Contents = append(result.Contents, contents{Key: k, ETag: f.etag(k), Size: len(f.objects[k])})
 	}
 	w.Header().Set("Content-Type", "application/xml")
 	xml.NewEncoder(w).Encode(result)

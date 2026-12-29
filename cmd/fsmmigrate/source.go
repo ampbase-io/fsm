@@ -28,14 +28,15 @@ type problem string
 
 // What stops the migration, until an operator has resolved it.
 const (
-	unknownKey  problem = "unknown_key"
-	unusable    problem = "unusable_record"
-	contradicts problem = "contradiction"
-	strayEnd    problem = "another_end_left"
-	conflicting problem = "two_unfinished_runs"
-	leased      problem = "unexpired_lease"
-	changed     problem = "deleted_while_read"
-	keyTooLong  problem = "key_too_long"
+	unknownKey     problem = "unknown_key"
+	unusable       problem = "unusable_record"
+	contradicts    problem = "contradiction"
+	strayEnd       problem = "another_end_left"
+	conflicting    problem = "two_unfinished_runs"
+	leased         problem = "unexpired_lease"
+	changed        problem = "deleted_while_read"
+	keyTooLong     problem = "key_too_long"
+	notInventoried problem = "not_as_inventoried"
 )
 
 // What does not stop it.
@@ -65,14 +66,16 @@ type source struct {
 	prefix string
 	now    time.Time
 
-	keys   []string
-	parsed map[string]parsedKey
+	objects []object
+	keys    []string
+	parsed  map[string]parsedKey
 
-	mu       sync.Mutex
-	runs     map[ulid.ULID]runRecord
-	unread   map[ulid.ULID]bool   // versions with a manifest or a history that could not be used
-	locks    map[string]ulid.ULID // holder, by key
-	findings []finding
+	mu         sync.Mutex
+	runs       map[ulid.ULID]runRecord
+	capacities map[string]int32     // of each roster
+	unread     map[ulid.ULID]bool   // versions with a manifest or a history that could not be used
+	locks      map[string]ulid.ULID // holder, by key
+	findings   []finding
 }
 
 func (s *source) found(p problem, key, format string, args ...any) {
@@ -91,10 +94,15 @@ func scan(ctx context.Context, b *bucketReader, now time.Time) (*source, error) 
 		runs:   map[ulid.ULID]runRecord{},
 		unread: map[ulid.ULID]bool{},
 		locks:  map[string]ulid.ULID{},
+
+		capacities: map[string]int32{},
 	}
 	var err error
-	if s.keys, err = b.list(ctx); err != nil {
+	if s.objects, err = b.objects(ctx); err != nil {
 		return s, err
+	}
+	for _, o := range s.objects {
+		s.keys = append(s.keys, o.Key)
 	}
 
 	if len(s.keys) == 0 {
@@ -246,6 +254,7 @@ func (s *source) readFinish(ctx context.Context, b *bucketReader, manifestKey st
 // the FINISH of a halted run, whose manifest may have one. A run that succeeded may have a later one on its
 // FINISH: v0.1.x went on past a COMPLETE that storage refused, and only that would have put it in the manifest.
 func (s *source) checkEnd(key string, m *format1v1.RunManifest, e *format1v1.StateEvent) {
+	s.endedAs(m, e)
 	halted := m.GetError() != "" || m.GetHaltKind() != format1v1.HaltKind_HALT_KIND_UNSPECIFIED
 	switch {
 	case !sameEnd(m, e):
@@ -257,6 +266,16 @@ func (s *source) checkEnd(key string, m *format1v1.RunManifest, e *format1v1.Sta
 	case (e.Response == nil) != (m.LatestResponse == nil) || string(e.GetResponse()) != string(m.GetLatestResponse()):
 		s.found(responseNewer, key, "run %s ended with a response its manifest does not have", m.GetRunVersion())
 	}
+}
+
+// endedAs notes how a finished run ended, which its converted manifest has to say.
+func (s *source) endedAs(m *format1v1.RunManifest, e *format1v1.StateEvent) {
+	version := ulid.MustParse(string(m.GetRunVersion())) // checkManifest has parsed it
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	run := s.runs[version]
+	run.finalState, run.response = e.GetState(), digestOf(e.Response)
+	s.runs[version] = run
 }
 
 // readHistories reads a run's history record, of which there may be one under each of two dates: nodes in
@@ -337,6 +356,9 @@ func (s *source) readOther(ctx context.Context, b *bucketReader, key string) err
 	if p.kind == kindRoster {
 		var q format1v1.QueueFile
 		_, err := s.read(ctx, b, key, &q, func() error { return nil })
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		s.capacities[key] = q.GetCapacity()
 		return err
 	}
 

@@ -25,14 +25,31 @@ func leaderRouted(o *s3.Options) {
 	o.APIOptions = append(o.APIOptions, smithyhttp.SetHeaderValue("X-Tigris-Consistent", "true"))
 }
 
-// list is every key under the prefix, in order and without the prefix. The client reads any 200 as a page, an empty
+// object is one listed key, without the prefix, and what the listing says of it.
+type object struct {
+	Key  string `json:"key"`
+	Size int64  `json:"size"`
+	ETag string `json:"etag"`
+}
+
+// list is every key under the prefix, in order.
+func (b *bucketReader) list(ctx context.Context) ([]string, error) {
+	objects, err := b.objects(ctx)
+	keys := make([]string, len(objects))
+	for i, o := range objects {
+		keys[i] = o.Key
+	}
+	return keys, err
+}
+
+// objects is every object under the prefix, in the order of their keys. The client reads any 200 as a page, an empty
 // document included, so a page that does not show itself to be a whole part of this listing is an error:
 // a key that is not seen here is a run that is lost.
-func (b *bucketReader) list(ctx context.Context) ([]string, error) {
+func (b *bucketReader) objects(ctx context.Context) ([]object, error) {
 	var (
-		keys  []string
-		last  string
-		token *string
+		objects []object
+		last    string
+		token   *string
 	)
 	for {
 		page, err := b.client.ListObjectsV2(ctx, &s3.ListObjectsV2Input{Bucket: &b.name, Prefix: &b.prefix, ContinuationToken: token}, leaderRouted)
@@ -53,11 +70,14 @@ func (b *bucketReader) list(ctx context.Context) ([]string, error) {
 			if !ours || full <= last {
 				return nil, fmt.Errorf("the listing holds %q after %q", full, last)
 			}
+			if o.Size == nil || aws.ToString(o.ETag) == "" {
+				return nil, fmt.Errorf("the listing gives %q no size or no ETag", full)
+			}
 			last = full
-			keys = append(keys, key)
+			objects = append(objects, object{Key: key, Size: *o.Size, ETag: *o.ETag})
 		}
 		if !*page.IsTruncated {
-			return keys, nil
+			return objects, nil
 		}
 		token = page.NextContinuationToken
 	}
