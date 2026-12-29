@@ -589,6 +589,32 @@ func TestResumeOverTwoLiveRuns(t *testing.T) {
 	}
 }
 
+// TestResumeRepairs: whatever a converted store has lost of what the conversion made, a resume puts back.
+// But for an exclusion, whose evidence may have gone with the lock: verification finds that one missing.
+func TestResumeRepairs(t *testing.T) {
+	t.Parallel()
+	for _, name := range []string{"archived", "finished", "unfinished"} {
+		f := load(t, name)
+		stored := converted(t, f)
+		want := dump(t, stored)
+		for key := range want {
+			if _, source := f.Objects["fsm/"+key]; source && !strings.HasPrefix(key, "locks/") && !strings.HasPrefix(key, "children/") || key == formatKey {
+				continue
+			}
+			if _, err := stored.Client().DeleteObject(t.Context(), &s3.DeleteObjectInput{Bucket: aws.String(stored.Bucket()), Key: aws.String("fsm/" + key)}); err != nil {
+				t.Fatal(err)
+			}
+			if err := convertWith(t, stored, stored.Client(), "-apply", "-resume"); err != nil {
+				t.Fatal(err)
+			}
+			if got := dump(t, stored); !maps.EqualFunc(got, want, bytes.Equal) {
+				t.Errorf("%s: %s was lost, and a resume leaves %d keys of %d", name, key, len(got), len(want))
+				stored = converted(t, f)
+			}
+		}
+	}
+}
+
 // TestHistoryIsFoundByUTCDate: a record filed under another day than the one in UTC gets a copy there, of a
 // retained run and an archived one, and stays where it was.
 func TestHistoryIsFoundByUTCDate(t *testing.T) {
