@@ -3,7 +3,7 @@
 |              |                                                                                  |
 |--------------|----------------------------------------------------------------------------------|
 | **For**      | Row 10 of the [commit and discovery RFC](../rfc-object-storage-commit-and-discovery.md)'s implementation plan; reference section *Administrative operations* |
-| **Status**   | Proposed, with the code in the pull request stacked on this one |
+| **Status**   | Decided by JP on 2026-12-29 (§9). The code is pull request 180 |
 | **Read at**  | `main` at `f764fc5`, storage generation 1017. Pull requests 158, 168, 176 and 177 by their file lists |
 
 "Reference" is `docs/rfc-object-storage-commit-and-discovery-reference.md`.
@@ -91,7 +91,7 @@ A run that has been claimed since is caught by the write itself (§2).
 
 - *A run between two owners* is unowned for a moment, during a deploy say, and could still be reached. Its cancel
   stands, so it is ending either way, and what is lost is its finalizers. The runbook says to wait two claim intervals
-  after the cancel. Question 3.
+  after the cancel. Decision 3.
 - *A run whose ownership is invalid may still have a handler at work*, begun before the damage. Its node would stop it
   at its next write today, with or without `settle`. The cancel has reached that handler, too.
 
@@ -192,7 +192,7 @@ gets that line.
 
 A run that has **recorded a halt already**, and only its FINISH is missing, keeps that outcome, as it would if it were
 resumed. Its CANCEL event tells it too, and the archive pass keeps a run whose events and manifest tell two ends if the
-FINISH event is lost (`checkLeftEvents`). Question 2.
+FINISH event is lost (`checkLeftEvents`). Decision 2.
 
 **The operator's own reason goes to the audit line**, at Warn with the run's identity: *run settled by an operator, its
 finalizers did not run*, with the reason, the state, the owner and lease epoch it was found with, and what was invalid
@@ -293,21 +293,18 @@ left out has to say so when the code lands.
 Pull requests 158, 168, 176 and 177 are open on some of these files. None changes `appendFinish`, `commitFinish` or
 `claimable`.
 
-## 9. Open questions
+## 9. Decided
 
-None holds up the code: each is a small change afterwards, if the answer is another.
+JP agreed with all four on 2026-12-29, as this note had recommended them.
 
-1. **Where is it served?** *Recommended:* as a service of its own on the admin unix socket only, and as
-   `Manager.Settle`. The alternative is a method of `FSMService`, simpler by a service, and on every consumer's
-   network listener from the day they upgrade.
-2. **Which outcome does a run get that is past canceling?** The decision says "a cancellation outcome". There are two such
-   runs. *Recommended:* one that has recorded a halt keeps it, for the reason in §3. One whose transitions are all
-   complete gets the cancellation, as decided, although a cancel is too late for it otherwise: its finalizers did not
-   run, and `ok` would hide that. Its response is kept either way.
-3. **Is a standing cancel enough to say that a run cannot be reached?** *Recommended:* yes, with the wait in the
-   runbook. The alternative is to refuse until the cancel is of some age, which a run whose ownership is invalid would
-   wait out for nothing.
-4. **A run of another generation**: *recommended,* it is ended, and `generation` set, as the decision has it for every
-   invalid ownership. The caution against it: compaction then drops whatever fields this version does not know. The
-   format record keeps other versions off the prefix, so such a run is damage, and its lock or START event has to agree
-   with it.
+1. **Where it is served:** as a service of its own on the admin unix socket only, and as `Manager.Settle`. Not as a
+   method of `FSMService`, which would be on every consumer's network listener from the day they upgrade.
+2. **The outcome of a run that is past canceling.** One that has recorded a halt keeps it, for the reason in §3: the one
+   exception to "a cancellation outcome". One whose transitions are all complete gets the cancellation, although a
+   cancel is too late for it otherwise: its finalizers did not run, and `ok` would hide that. Its response is kept
+   either way.
+3. **A cancel that stands is enough to say that a run cannot be reached**, with the wait in the runbook. The cancel need
+   not be of any age, which a run whose ownership is invalid would wait out for nothing.
+4. **A run of another generation is ended**, and `generation` set, as for every invalid ownership. Compaction then drops
+   whatever fields this version does not know. That is accepted: the format record keeps other versions off the prefix,
+   so such a run is damage, and its lock or START event has to agree with it.
