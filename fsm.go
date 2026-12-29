@@ -600,12 +600,11 @@ func (m *Manager) resumeOne[R, W any](f *fsm) func(ctx context.Context, resource
 
 		steps, err := m.remaining[R, W](ctx, f, resource)
 		if err != nil {
-			// Nothing says which of its steps are left. A run that was halted or canceled runs none of them, and goes
-			// to its finisher.
 			r.fsmErr = m.recordedHalt(ctx, r)
-			if r.fsmErr.Err != nil {
-				steps, err = immutable.NewList[*transition](), nil
-			}
+		}
+		if r.fsmErr.Err != nil {
+			// A run that was halted or canceled has only its finisher left, whatever its record says of its steps.
+			steps, err = immutable.NewList[*transition](), nil
 		}
 		if err != nil {
 			m.logger.ErrorContext(ctx, "run's record does not tell where it is, unable to resume", "error", err, versionAttr(r.StartVersion))

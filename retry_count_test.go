@@ -526,6 +526,51 @@ func TestFinisherTakesNoStepsRetries(t *testing.T) {
 	})
 }
 
+// TestHaltedFinisherKeepsItsRetries verifies the finalizers of a run that halted go on at the retries recorded of
+// them, though a step that the run skips has the name of the definition's End.
+func TestHaltedFinisherKeepsItsRetries(t *testing.T) {
+	runBackends(t, func(t *testing.T, b *backend) {
+		before, stop := b.newManager(nil)
+		run := Run{ID: "order-1", Action: "renamed", TypeName: "orderReq", StartVersion: ulid.Make()}
+		started := &startRecord{Resource: []byte("{}"), Transitions: []string{"first", "second", "done"}}
+		record := func(event *fsmv1.StateEvent) *fsmv1.StateEvent {
+			event.Id, event.ResourceType, event.Action = run.ID, run.TypeName, run.Action
+			return event
+		}
+		if _, err := before.store.Start(context.Background(), run, record(&fsmv1.StateEvent{Type: fsmv1.EventType_EVENT_TYPE_START}), started); err != nil {
+			t.Fatal(err)
+		}
+		run.token = started.token
+		if err := before.store.SetRunning(context.Background(), run); err != nil {
+			t.Fatal(err)
+		}
+		for _, event := range []*fsmv1.StateEvent{
+			{Type: fsmv1.EventType_EVENT_TYPE_CANCEL, State: "first", ErrorState: "first", Error: "no more", HaltKind: fsmv1.HaltKind_HALT_KIND_ABORT},
+			{Type: fsmv1.EventType_EVENT_TYPE_ERROR, State: "second", Error: "refused", RetryCount: 2},
+		} {
+			if _, err := before.store.Append(context.Background(), run, record(event)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		stop()
+
+		after, _ := b.newManager(nil)
+		found := make(chan uint64, 1)
+		_, resume, err := after.Register[orderReq, orderResp]("renamed").Start("first", noOp[orderReq, orderResp]).
+			End("second", WithFinalizers(func(ctx context.Context, _ *Request[orderReq, orderResp], _ RunErr) { found <- RetryFromContext(ctx) })).
+			Build(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := resume(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		if got := within(t, found, 10*time.Second, "the finalizers"); got != 3 {
+			t.Errorf("the finalizers found %d retries, want the 3 of their own", got)
+		}
+	})
+}
+
 // stopCanceled stops m with a cancel recorded of a run that it executes, and leaves that to the next dispatch to
 // apply. On the object backend another node records it once m has stopped, since m's sweep would apply it. BoltDB
 // has one process, which records it before it stops.
