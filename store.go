@@ -838,7 +838,7 @@ func (s *boltStore) foldEvents(eventB *bbolt.Bucket, ae *fsmv1.ActiveEvent) (act
 type stepOrder struct {
 	transitions []string
 	canceling   bool   // a cancel was accepted, so the finisher may come next with no event that says so
-	at          int    // the transition the run is in, or comes to next; an ERROR of it says that it got there
+	at          int    // the transition the run is in, or comes to next
 	ended       string // the last one it ended
 	iterations  uint32 // completed in that one
 }
@@ -861,19 +861,18 @@ func (o *stepOrder) place(event *fsmv1.StateEvent) placing {
 
 	switch n := event.GetIterationsCompleted(); event.GetType() {
 	case fsmv1.EventType_EVENT_TYPE_ERROR:
+		// The finisher's name is that of the End of the definition it ran under, and may be any.
 		switch {
-		case ahead:
-			o.moveTo(i)
-		case o.at >= finisher:
-			// The finisher's, whose name is that of the End of the definition it ran under, and may be any.
+		case ahead && i == o.at, o.at >= finisher:
+			return inPlace
 		case state == o.ended:
 			return repeated
 		case o.canceling:
 			o.moveTo(finisher)
-		default:
-			return outOfPlace
+			return inPlace
 		}
-		return inPlace
+		// The steps before a later one had run, though nothing says so, or a cancel had the run skip them.
+		return outOfPlace
 	case fsmv1.EventType_EVENT_TYPE_CANCEL:
 		if !ahead && state != o.ended {
 			return outOfPlace

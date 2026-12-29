@@ -80,9 +80,9 @@ func TestWhatARecordTells(t *testing.T) {
 		"ERROR, the step it is in":                    {before: "COMPLETE a", event: "ERROR r 1", want: "r 2"},
 		"ERROR, the step it is in, an earlier one":    {before: "COMPLETE a,ERROR r 2", event: "ERROR r 1", want: "r 3"},
 		"ERROR, an iteration of the step it is in":    {before: "COMPLETE a,COMPLETE r 1", event: "ERROR r 1", want: "r 2"},
-		"ERROR, a step after":                         {before: "COMPLETE a", event: "ERROR b 1", want: "r 0"},
+		"ERROR, a step after":                         {before: "COMPLETE a", event: "ERROR b 1", want: corrupt},
 		"ERROR, the finisher":                         {before: "COMPLETE a,COMPLETE r,COMPLETE b", event: "ERROR end 1", want: "end 2"},
-		"ERROR, the finisher, steps left":             {before: "COMPLETE a", event: "ERROR end 1", want: "r 0"},
+		"ERROR, the finisher, steps left":             {before: "COMPLETE a", event: "ERROR end 1", want: corrupt},
 		"ERROR, the finisher, canceled":               {before: "COMPLETE a", event: "ERROR end 1", canceled: true, want: "r 0"},
 		"ERROR, the finisher, halted":                 {before: "CANCEL a", event: "ERROR end 1", want: "end 2"},
 		"ERROR, a renamed end":                        {before: "COMPLETE a,COMPLETE r,COMPLETE b", event: "ERROR closed 1", want: "end 0 closed 2"},
@@ -90,6 +90,8 @@ func TestWhatARecordTells(t *testing.T) {
 		"ERROR, a renamed end, canceled":              {before: "COMPLETE a", event: "ERROR closed 1", canceled: true, want: "r 0"},
 		"ERROR, an end with a step's old name":        {before: "COMPLETE a,COMPLETE r,COMPLETE b", event: "ERROR a 1", want: "end 0 a 2"},
 		"ERROR, an end with the last step's name":     {before: "COMPLETE a,COMPLETE r,COMPLETE b", event: "ERROR b 1", want: "end 0 b 2"},
+		"ERROR, a step after, canceled":               {before: "COMPLETE a", event: "ERROR b 1", canceled: true, want: "r 0"},
+		"ERROR, a step after, iterating":              {before: "COMPLETE a,COMPLETE r 1", event: "ERROR b 1", want: corrupt},
 		"ERROR, unknown, steps left":                  {before: "COMPLETE a", event: "ERROR closed 1", want: corrupt},
 
 		// A COMPLETE of a transition, a repeated one's last included.

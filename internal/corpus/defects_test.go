@@ -1001,11 +1001,8 @@ func (e *UnrecordableError) Error() string {`,
 		id: "R64", from: "#168", what: "BoltDB: a transition's failed attempts say nothing of the ones before it, and a COMPLETE out of order has it resumed at no retries",
 		edits: []edit{{
 			file: "store.go",
-			old: `		case ahead:
-			o.moveTo(i)
-		case o.at >= finisher:`,
-			new: `		case ahead:
-		case o.at >= finisher:`,
+			old:  `		case ahead && i == o.at, o.at >= finisher:`,
+			new:  `		case ahead, o.at >= finisher:`,
 		}},
 		caught: []witness{
 			{"TestWhatARecordTells/COMPLETE,_before_one_that_failed", "want corrupt"},
