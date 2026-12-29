@@ -227,7 +227,7 @@ func (s *objectStore) casOwned(ctx context.Context, token *acquisition, mutate f
 		if errors.Is(err, errManifestUnusable) {
 			return err
 		}
-		if errors.Is(err, ErrStartAborted) {
+		if startOver(err) {
 			return backoff.Permanent(fmt.Errorf("%w: %w", ErrLeaseLost, err))
 		}
 		if err != nil {
@@ -740,7 +740,7 @@ func (s *objectStore) recorded(ctx context.Context, run Run, event *fsmv1.StateE
 	token := acquisitionFor(run)
 	m, _, err := s.getManifest(ctx, run.StartVersion)
 	switch {
-	case errors.Is(err, errManifestUnusable), errors.Is(err, ErrFsmNotFound), errors.Is(err, ErrStartAborted):
+	case errors.Is(err, errManifestUnusable), errors.Is(err, ErrFsmNotFound), startOver(err):
 		return false, nil
 	case err != nil:
 		return false, err
@@ -767,7 +767,7 @@ func (s *objectStore) appendMidRun(ctx context.Context, run Run, event *fsmv1.St
 		// behind, and again in the CAS, which decides between the two.
 		replaced = s.eventKey(event.GetId(), event.GetAction(), run.StartVersion, p.replaces)
 		switch m, _, err := s.getManifest(ctx, run.StartVersion); {
-		case errors.Is(err, errManifestUnusable), errors.Is(err, ErrFsmNotFound), errors.Is(err, ErrStartAborted):
+		case errors.Is(err, errManifestUnusable), errors.Is(err, ErrFsmNotFound), startOver(err):
 			// The CAS meets it too, and answers it.
 		case err != nil:
 			return err

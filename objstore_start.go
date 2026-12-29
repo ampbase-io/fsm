@@ -208,6 +208,10 @@ func (s *objectStore) startCommitted(ctx context.Context, a *startAttempt, manif
 // returns that. The marker comes first: without it the lock is what brings the next reader to write
 // it, and with it the archive pass deletes what is left here.
 func (s *objectStore) abortedStart(ctx context.Context, a *startAttempt, aborted *startAborted) error {
+	if excluded(aborted.record) {
+		// It has no marker, and what is stored of it is kept. A claim scan frees the lock.
+		return aborted
+	}
 	if err := s.bounded(ctx, func(ctx context.Context) error { return s.markAbort(ctx, a.run.StartVersion, aborted.record) }); err != nil {
 		s.logger.ErrorContext(ctx, "failed to mark an aborted start, leaving its lock", "error", err, "key", a.lockKey)
 		return aborted

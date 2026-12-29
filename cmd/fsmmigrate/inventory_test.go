@@ -268,6 +268,15 @@ func removeFinish(run string) func(*testing.T, *fixture) {
 	return func(t *testing.T, f *fixture) { delete(f.Objects, f.finishKey(t, run)) }
 }
 
+// strayFinish leaves a run whose FINISH and history are gone another FINISH, as a fenced owner's can be.
+func strayFinish(run string) func(*testing.T, *fixture) {
+	return func(t *testing.T, f *fixture) {
+		key := f.finishKey(t, run)
+		f.Objects[key[:strings.LastIndex(key, "/")+1]+"01E5VRJ4G000000000000000A1"] = f.Objects[key]
+		all(removeFinish(run), remove("history/", run))(t, f)
+	}
+}
+
 func all(changes ...func(*testing.T, *fixture)) func(*testing.T, *fixture) {
 	return func(t *testing.T, f *fixture) {
 		for _, change := range changes {
@@ -329,9 +338,13 @@ func TestOneRecordChanged(t *testing.T) {
 			func(t *testing.T, f *fixture) {
 				alter(t, f, f.finishKey(t, "parent"), &format1v1.StateEvent{}, func(e *format1v1.StateEvent) { e.Response = nil })
 			}), []problem{contradicts, responseLost}},
-		"no completion time":   {"finished", alterManifest("parent", func(m *format1v1.RunManifest) { m.CompletedAt = 0 }), []problem{noCompletion, responseLost}},
-		"no finish event":      {"finished", removeFinish("parent"), []problem{noFinishEvent, responseLost}},
-		"nor a history":        {"finished", all(removeFinish("parent"), remove("history/", "parent")), []problem{noFinishEvent, unrecorded, responseLost}},
+		"no completion time":                {"finished", alterManifest("parent", func(m *format1v1.RunManifest) { m.CompletedAt = 0 }), []problem{noCompletion, responseLost}},
+		"no finish event":                   {"finished", removeFinish("parent"), []problem{noFinishEvent, responseLost}},
+		"nor a history":                     {"finished", all(removeFinish("parent"), remove("history/", "parent")), []problem{noFinishEvent, unrecorded, responseLost}},
+		"nor a history, and a stray finish": {"finished", strayFinish("parent"), []problem{strayEnd, noFinishEvent, unrecorded, responseLost}},
+		"nor a history, halted":             {"finished", all(removeFinish("halted"), remove("history/", "halted")), []problem{noFinishEvent, unrecorded}},
+		"nor a history, halted otherwise": {"finished", all(removeFinish("halted"), remove("history/", "halted"),
+			alterManifest("halted", func(m *format1v1.RunManifest) { m.Error = "x" })), []problem{strayEnd, noFinishEvent, unrecorded}},
 		"another start":        {"finished", alterHistory("parent", func(h *format1v1.HistoryEvent) { h.ActiveEvent.Resource = nil }), []problem{contradicts, responseLost}},
 		"another finish":       {"finished", alterHistory("parent", func(h *format1v1.HistoryEvent) { h.LastEvent.State = "x" }), []problem{contradicts, responseLost}},
 		"a history of another": {"archived", alterHistory("child", func(h *format1v1.HistoryEvent) { h.ActiveEvent.StartVersion = []byte(stray) }), []problem{unusable}},

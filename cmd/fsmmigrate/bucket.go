@@ -67,6 +67,12 @@ func (b *bucketReader) list(ctx context.Context) ([]string, error) {
 var errGone = errors.New("deleted since it was listed")
 
 func (b *bucketReader) get(ctx context.Context, listed string) ([]byte, error) {
+	body, _, err := b.fetch(ctx, listed)
+	return body, err
+}
+
+// fetch is get, with the ETag to replace or delete the object by.
+func (b *bucketReader) fetch(ctx context.Context, listed string) (body []byte, etag string, err error) {
 	key := b.prefix + listed
 	got, err := b.client.GetObject(ctx, &s3.GetObjectInput{Bucket: &b.name, Key: &key}, leaderRouted)
 	if err != nil {
@@ -75,16 +81,16 @@ func (b *bucketReader) get(ctx context.Context, listed string) ([]byte, error) {
 			error
 			ErrorCode() string
 		}](err); ok && coded.ErrorCode() == "NoSuchKey" {
-			return nil, errGone
+			return nil, "", errGone
 		}
-		return nil, fmt.Errorf("get %s: %w", key, err)
+		return nil, "", fmt.Errorf("get %s: %w", key, err)
 	}
 	defer got.Body.Close()
-	body, err := io.ReadAll(got.Body)
+	body, err = io.ReadAll(got.Body)
 	if err != nil {
-		return nil, fmt.Errorf("read %s: %w", key, err)
+		return nil, "", fmt.Errorf("read %s: %w", key, err)
 	}
-	return body, nil
+	return body, aws.ToString(got.ETag), nil
 }
 
 // readers bounds the objects read at once.
