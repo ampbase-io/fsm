@@ -89,7 +89,7 @@ func TestFinishFreesTheQueueSlotWhenHistoryFails(t *testing.T) {
 		t.Fatal("the run was not admitted to its queue")
 	}
 
-	date := ulid.Time(run.StartVersion.Time()).Format(time.DateOnly)
+	date := historyDate(run.StartVersion)
 	h.s3.SetFailPut(s.historyKey(date, run.StartVersion))
 
 	bus.read = func() int {
