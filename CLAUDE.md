@@ -334,7 +334,10 @@ backend's distributed-execution design is the active work.
   context derived from one that a caller returned starts behind `context.WithoutCancel`), and transition
   interceptors (retry, cancel, finish). `Start`/`To` only record declarations; `End` builds every
   chain in one place (`build`): canceller, retry, the repeat gate, `InterceptAll`'s interceptors,
-  the transition's own. **A context given to Start or Resume may be that of another run's step**: `asRun`
+  the transition's own. **What an interceptor gives `next` is its contract, not the library's to enforce**
+  (`TransitionInterceptorFunc`): #165 held a handler to its run whatever an interceptor passed on, and cost far more than
+  the defect. Do not build it again without the owner's word. **A context given to Start or Resume may be that of
+  another run's step**: `asRun`
   (context.go) replaces what the library put in it for that run (retries, restart), where every run begins, so a new such
   value goes there. An initializer may return a context that does not derive from the run's: `rejoin`
   (context.go) gives it the run's end and the values the library reads back, so a new one goes there. The context
