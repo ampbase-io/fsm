@@ -122,15 +122,17 @@ func TestInventoryIsReadWhole(t *testing.T) {
 	lines = lines[:len(lines)-1]
 	join := func(parts ...[][]byte) []byte { return bytes.Join(slices.Concat(parts...), nil) }
 	for name, body := range map[string][]byte{
-		"empty":           nil,
-		"no end":          join(lines[:len(lines)-1]),
-		"cut in a line":   whole[:len(whole)/2],
-		"a line less":     join(lines[:5], lines[6:]),
-		"a line twice":    join(lines[:6], lines[5:]),
-		"more after it":   join(lines, lines[1:2]),
-		"no header":       join(lines[1:]),
-		"another schema":  bytes.Replace(whole, []byte(inventorySchema), []byte("other/1"), 1),
-		"an unknown word": bytes.Replace(whole, []byte(`"kind"`), []byte(`"kinds"`), 1),
+		"empty":            nil,
+		"no end":           join(lines[:len(lines)-1]),
+		"cut in a line":    whole[:len(whole)/2],
+		"a line less":      join(lines[:5], lines[6:]),
+		"a line twice":     join(lines[:6], lines[5:]),
+		"more after it":    join(lines, lines[1:2]),
+		"no header":        join(lines[1:]),
+		"another schema":   bytes.Replace(whole, []byte(inventorySchema), []byte("other/1"), 1),
+		"a number changed": bytes.Replace(whole, []byte(`"lease_epoch":1`), []byte(`"lease_epoch":2`), 1),
+		"a key on the end": bytes.Replace(whole, []byte(`{"keys":`), []byte(`{"key":"z","keys":`), 1),
+		"an unknown word":  bytes.Replace(whole, []byte(`"kind"`), []byte(`"kinds"`), 1),
 	} {
 		if err := os.WriteFile(path, body, 0o600); err != nil {
 			t.Fatal(err)

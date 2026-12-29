@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"cmp"
 	"crypto/sha256"
 	"encoding/hex"
@@ -21,10 +22,13 @@ const inventorySchema = "fsmmigrate/inventory/1"
 
 // inventory is what the source held before it was converted, written with none of the conversion's code: what
 // verification holds the result to. On disk it is a header, a line for each key in order, and a line that
-// says the file is whole.
+// says the file is whole and as it was written.
 type inventory struct {
 	header inventoryHeader
 	lines  []inventoryLine
+
+	// digest is of all that was read, by which a report says which inventory it went by.
+	digest string
 }
 
 type inventoryHeader struct {
@@ -70,7 +74,8 @@ type inventoryRun struct {
 }
 
 type inventoryEnd struct {
-	Keys *int `json:"keys"`
+	Keys   int    `json:"keys"`
+	SHA256 string `json:"sha256"` // of every byte before this line
 }
 
 func (s *source) inventory(b *bucketReader, migration string) *inventory {
@@ -121,8 +126,11 @@ func digestOf(b []byte) string {
 }
 
 func (i *inventory) write(w io.Writer) error {
-	buffered := bufio.NewWriter(w)
-	enc := json.NewEncoder(buffered)
+	var (
+		buffered = bufio.NewWriter(w)
+		sum      = sha256.New()
+		enc      = json.NewEncoder(io.MultiWriter(buffered, sum))
+	)
 	if err := enc.Encode(i.header); err != nil {
 		return err
 	}
@@ -131,50 +139,62 @@ func (i *inventory) write(w io.Writer) error {
 			return err
 		}
 	}
-	keys := len(i.lines)
-	return errors.Join(enc.Encode(inventoryEnd{Keys: &keys}), buffered.Flush())
+	end := inventoryEnd{Keys: len(i.lines), SHA256: hex.EncodeToString(sum.Sum(nil))}
+	return errors.Join(json.NewEncoder(buffered).Encode(end), buffered.Flush())
 }
 
-// readInventory reads an inventory whole or not at all: what one cut short leaves out would not be missed.
+// readInventory reads an inventory whole and as it was written, or not at all: what one cut short leaves out
+// would not be missed.
 func readInventory(path string) (*inventory, error) {
-	f, err := os.Open(path)
+	file, err := os.ReadFile(path)
 	if err != nil {
 		return nil, err
 	}
-	defer f.Close()
+	i, err := parseInventory(file)
+	if err != nil {
+		return nil, fmt.Errorf("inventory %s: %w", path, err)
+	}
+	return i, nil
+}
 
-	dec := json.NewDecoder(bufio.NewReader(f))
-	dec.DisallowUnknownFields()
-	var i inventory
-	if err := dec.Decode(&i.header); err != nil {
-		return nil, fmt.Errorf("inventory %s: header: %w", path, err)
+func parseInventory(file []byte) (*inventory, error) {
+	last := bytes.LastIndexByte(bytes.TrimSuffix(file, []byte("\n")), '\n') + 1
+	lines := file[:last]
+	var end inventoryEnd
+	if err := decodeStrictly(file[last:], &end); err != nil {
+		return nil, fmt.Errorf("it has no end: %w", err)
 	}
-	if i.header.Schema != inventorySchema {
-		return nil, fmt.Errorf("inventory %s: schema %q is not %s", path, i.header.Schema, inventorySchema)
+	if end.SHA256 != digestOf(lines) {
+		return nil, errors.New("it is not as it was written")
 	}
-	for {
-		var line struct {
-			inventoryLine
-			inventoryEnd
-		}
-		if err := dec.Decode(&line); err != nil {
-			return nil, fmt.Errorf("inventory %s is not whole: %w", path, err)
-		}
-		if line.Keys != nil {
-			if *line.Keys != len(i.lines) {
-				return nil, fmt.Errorf("inventory %s is not whole: it has %d keys and counts %d", path, len(i.lines), *line.Keys)
+
+	i := &inventory{digest: digestOf(file)}
+	for line := range bytes.Lines(lines) {
+		if i.header.Schema == "" {
+			if err := decodeStrictly(line, &i.header); err != nil || i.header.Schema != inventorySchema {
+				return nil, fmt.Errorf("its header is not one of %s: %w", inventorySchema, err)
 			}
-			break
+			continue
 		}
-		if n := len(i.lines); line.Key == "" || n > 0 && line.Key <= i.lines[n-1].Key {
-			return nil, fmt.Errorf("inventory %s: key %q is out of order", path, line.Key)
+		var l inventoryLine
+		if err := decodeStrictly(line, &l); err != nil {
+			return nil, err
 		}
-		i.lines = append(i.lines, line.inventoryLine)
+		if n := len(i.lines); l.Key == "" || n > 0 && l.Key <= i.lines[n-1].Key {
+			return nil, fmt.Errorf("key %q is out of order", l.Key)
+		}
+		i.lines = append(i.lines, l)
 	}
-	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
-		return nil, fmt.Errorf("inventory %s goes on after its end", path)
+	if i.header.Schema == "" || end.Keys != len(i.lines) {
+		return nil, fmt.Errorf("it has %d keys and counts %d", len(i.lines), end.Keys)
 	}
-	return &i, nil
+	return i, nil
+}
+
+func decodeStrictly(line []byte, into any) error {
+	dec := json.NewDecoder(bytes.NewReader(line))
+	dec.DisallowUnknownFields()
+	return dec.Decode(into)
 }
 
 // compare reports every key that is not as the inventory has it. The bucket may be another: a copy.
