@@ -121,6 +121,7 @@ func testRPCTellsNoStorageWords(t *testing.T, b *backend) {
 	version := ulid.Make()
 	behind := func(known error) error { return fmt.Errorf("%w: %w", known, words) }
 	aborted := &fsmv1.RunManifest{RunVersion: versionBytes(version), Error: storageWords}
+	excludedRecord := &fsmv1.RunManifest{RunVersion: versionBytes(version), Error: storageWords, AbortCause: fsmv1.StartAbortCause_START_ABORT_CAUSE_EXCLUDED}
 
 	failures := map[string]struct {
 		err  error
@@ -138,6 +139,7 @@ func testRPCTellsNoStorageWords(t *testing.T, b *backend) {
 		"resource held":       {behind(errResourceHeld), map[string]connect.Code{"Wait": connect.CodeUnavailable}},
 		"too large":           {fmt.Errorf("%w: %w", bbolt.ErrKeyTooLarge, words), map[string]connect.Code{"Start": connect.CodeInvalidArgument, "Wait": connect.CodeUnavailable}},
 		"start aborted":       {&startAborted{record: aborted, cause: words}, answeredBy(connect.CodeAborted, "Start", "Wait")},
+		"start excluded":      {&startAborted{record: excludedRecord, cause: words}, answeredBy(connect.CodeDataLoss, "Start", "Wait")},
 	}
 	for name, failure := range failures {
 		var logged bytes.Buffer

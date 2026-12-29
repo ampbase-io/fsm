@@ -238,8 +238,10 @@ JP's rule for the numbers, 2026-12-22:
 | 1014 | #111, archive |
 | 1015 | #116, history reconstruction |
 | 1016 | #124, permanent occupation |
-| 1017 | #148, queue entries tied to their node's registration. **What `main` runs** |
-| 1018 | the next unused |
+| 1017 | #148, queue entries tied to their node's registration |
+| 1018 | #168 |
+| 1019 | exclusion records, which the migration writes. **What `main` runs** |
+| 1020 | the next unused |
 
 The numbers left out were given to layouts that changed in review, before they merged. None of them is
 used again.
@@ -321,7 +323,8 @@ Shapes of `runs/<version>`:
   time, and `generation`, `queue` and `exclusive` (decided on 2026-12-22). Status is the existing
   `ARCHIVED`.
 - **Abort record.** Identity and parent from the lock, a stamped error, and a cause: *by its
-  starter*, *by a scan*, or *excluded at migration*.
+  starter*, *by a scan*, or *excluded at migration*. An exclusion has no completion time and so no
+  marker, `Wait` answers it `ErrStartExcluded`, and the archive pass deletes nothing of its version.
 
 ### Ownership
 
