@@ -238,6 +238,9 @@ func runVerify(ctx context.Context, args []string, out io.Writer, client newClie
 	if err != nil {
 		return err
 	}
+	if err := areNew(*reportTo); err != nil {
+		return err
+	}
 	inv, err := readInventory(*heldTo)
 	if err != nil {
 		return fmt.Errorf("without its source inventory a store cannot be verified: %w", err)
