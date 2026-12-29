@@ -31,6 +31,7 @@ const (
 	unknownKey  problem = "unknown_key"
 	unusable    problem = "unusable_record"
 	contradicts problem = "contradiction"
+	strayEnd    problem = "another_end_left"
 	conflicting problem = "two_unfinished_runs"
 	leased      problem = "unexpired_lease"
 	changed     problem = "deleted_while_read"
@@ -263,6 +264,9 @@ func (s *source) checkEnd(key string, m *format1v1.RunManifest, e *format1v1.Sta
 func (s *source) readHistories(ctx context.Context, b *bucketReader, version ulid.ULID, histories []string, of *ended) error {
 	if of != nil && of.finish == nil && len(histories) == 0 {
 		s.found(unrecorded, of.key, "nothing but the manifest tells how the run ended")
+		if err := s.checkLeft(ctx, b, version, of.manifest); err != nil {
+			return err
+		}
 	}
 
 	var first *format1v1.HistoryEvent
@@ -302,6 +306,27 @@ func (s *source) readHistories(ctx context.Context, b *bucketReader, version uli
 	defer s.mu.Unlock()
 	if _, known := s.runs[version]; !known && first != nil && !s.unread[version] {
 		s.runs[version] = historyRecord(version.String(), first)
+	}
+	return nil
+}
+
+// checkLeft goes over the events of a finished run that lost its FINISH and its history. Format 2 rebuilds the
+// history from the manifest, and does not while another FINISH is there, or the CANCEL of another outcome: it
+// cannot tell whose is right, and would keep the run unarchived for good.
+func (s *source) checkLeft(ctx context.Context, b *bucketReader, version ulid.ULID, m *format1v1.RunManifest) error {
+	for _, key := range s.keys {
+		if p := s.parsed[key]; p.kind != kindEvent || p.version != version {
+			continue
+		}
+		var e format1v1.StateEvent
+		usable, err := s.read(ctx, b, key, &e, func() error { return nil })
+		if err != nil {
+			return err
+		}
+		finish, cancel := e.GetType() == format1v1.EventType_EVENT_TYPE_FINISH, e.GetType() == format1v1.EventType_EVENT_TYPE_CANCEL
+		if usable && (finish || cancel && !sameEnd(m, &e)) {
+			s.found(strayEnd, key, "run %s lost the event that ended it and its history, and this one tells an end too", version)
+		}
 	}
 	return nil
 }
