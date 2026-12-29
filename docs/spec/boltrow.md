@@ -20,10 +20,9 @@ dispatch waits for its turn while the run goes on, ends, or is canceled. `resume
 | `WaitingHasItsRow` | A run that a dispatch waits with or executes has a row, by which `Wait` and `Cancel` know it |
 | `AcceptedIsKept` | A dispatch that waited, and begins after a cancel was accepted, runs no transition |
 
-**`StaleRunsNothing` does not hold on `main` as compared here.** `SetRunning` counts the ends that are recorded, and not
-the failed attempts (`attempts-uncounted`). A dispatch made before an attempt failed executes the run after it, from the
-older retry index. No transition runs again for it. This was confirmed with the code. The configurations below have the
-rule that #168 is to bring.
+**`StaleRunsNothing` holds in the code since #168.** Before that `SetRunning` counted the ends that are recorded, and not
+the failed attempts (`attempts-uncounted`). A dispatch made before an attempt failed executed the run after it, from the
+older retry index. No transition ran again for it. This was confirmed with the code of that time.
 
 **One thing does not hold with every rule kept** (`at-once-is-not-asked`). A run that its own `Start` dispatches at once
 is not asked for a recorded cancel, since a cancel of it settles it or finds it registered. That is not so if a Resume
@@ -50,7 +49,7 @@ violation. A pull request runs them. Nothing is said beyond these bounds.
 | `Scan` | `Active`, `resumedState` | The entry names the run. A row that is there stands, and gets one more holder | `row-is-seeded-again` |
 | `Forget` | `ForgetRun` | Its Resume could not dispatch the run. The row goes with the last holder | `forget-drops-the-row` |
 | `Register` | `register` | No other dispatch of the run is registered | `two-at-once` |
-| `SetRunning` | `SetRunning`, `activeIn`, `endsRecorded` | The row is not of a settled run, the entry names the run, and nothing was recorded since | `settled-row-is-not-asked`, `entry-is-not-asked`, `dispatch-is-never-stale`, `attempts-uncounted` |
+| `SetRunning` | `SetRunning`, `activeIn`, `progressOf` | The row is not of a settled run, the entry names the run, and nothing was recorded since | `settled-row-is-not-asked`, `entry-is-not-asked`, `dispatch-is-never-stale`, `attempts-uncounted` |
 | `Ask` | `applyRecordedCancel`, `recordedCancel` | A dispatch that waited asks before its first transition | `does-not-ask` |
 | `GiveUp` | `giveUp` | Storage refuses what the execution records. The row stays, as of a run that has started | |
 | `Finish` | `record` | The entry names the run | |
@@ -65,7 +64,7 @@ outlives its entry here. In the code the question stays: it costs nothing, and g
 
 | Left out | So this is not checked here |
 |---|---|
-| The order of events, and the clock | That what is recorded is read back. A START that sorts after a later event hides it from a Resume |
+| The order of events, and the clock | That what is recorded is read back in the order it was recorded in, whatever the clock says (`mintEvent`) |
 | Entries, rows and events that cannot be read | `errRunUnverified`, which refuses the run |
 | Runs that wait for a time, for another run, or in a queue | They wait as any dispatch does |
 | The archive, signals and children | |
@@ -73,5 +72,5 @@ outlives its entry here. In the code the question stays: it costs nothing, and g
 
 ## Keeping it in step
 
-**Compared with the Go code at `f764fc5ad8db33e6922a78215f0d5641262305bb`** (29 December 2026). The rest of
+**Compared with the Go code at `5c7373e984d4d7bd3698640b30f05aec39a51ae7`** (29 December 2026). The rest of
 *Keeping it in step* in `README.md` holds here as well.

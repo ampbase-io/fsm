@@ -122,8 +122,9 @@ backend's distributed-execution design is the active work.
 - `store.go` — the BoltDB implementation. `boltStore` is memdb-backed and private; the object
   impl is `objectStore`. A dispatch can be stale — a Resume's scan outlived the run — so `SetRunning`
   and FINISH both ask whether the run is still the one its ACTIVE entry names (`activeIn`), read
-  under the index writer: `SetRunning` refuses any other run, and one that recorded more ends of transitions
-  than the dispatch was made from (`Run.ends`, `errDispatchStale`), and a FINISH from one writes nothing
+  under the index writer: `SetRunning` refuses any other run, and one that has recorded an event since the
+  read the dispatch was made from (`Run.progress`, `errDispatchStale`: a count of the events but for signals, so it moves with
+  whatever a dispatch carries), and a FINISH from one writes nothing
   and drops only an incomplete row. A missing row is never the evidence. **A row stands while its run's ACTIVE entry
   does**: a settled run's is COMPLETE before its FINISH is recorded, and without it the dispatch that waits would
   execute a canceled run. So START evicts only the rows of finished runs, `Active` seeds only a run that has none, and
@@ -140,6 +141,9 @@ backend's distributed-execution design is the active work.
   and `History` and `RunResult` answer the error. Read a record only through `recordedHistory`.
   An id or action may hold the key separator, so another run's events can sort among a run's own and share its
   prefix: walk a run's events only through `runEvents`, which yields the prefix and one event version, nothing longer.
+  **A run's events are read in key order, so each is minted after the last one there** (`mintEvent`, in the
+  transaction that writes it), whatever the clock says: a new kind of event is minted there too. `resumeAt` answers a
+  position in the run's transitions or the one past them, whatever the record says, since its callers index by it.
 - `objstore_store.go` / `objstore_lease.go` / `objstore_cancel.go` / `objstore.go` — the object
   backend: Append + queries + WaitRun; leases and `lease_epoch` fencing (a run that failed to
   resume keeps a `leaseReleasing` slot, which `reserveClaim` refuses until a timer clears it —
@@ -170,7 +174,9 @@ backend's distributed-execution design is the active work.
   the owner the read before a write. **It is only ever written over**: `casKnown` takes from it a write and
   never an answer, so whatever the mutator says but "write" is asked of storage again. It is taken before the write is sent and
   known again only once storage acknowledged it. The body is kept with its ETag, so a match says the bytes are
-  those the write was worked out from. It goes with the acquisition: a claim starts with none. The lock's delete
+  those the write was worked out from. It goes with the acquisition: a claim starts with none, and an acquisition whose lease is over (`retire`, in
+  `advanceLocked`) knows no manifest again, since a caller may keep its `Run`. A conditional write or delete with no ETag to
+  go by sends nothing (`errNoETag`), in `putConditional` and `deleteMatching`. The lock's delete
   (`releaseKnownLock`) reads the lock once it is refused.
 - `objstore_archive.go` — the archive pass. It never lists `runs/`: FINISH writes an empty marker,
   `archive-due/<stamp>/<version>`, beside its event and before the flip, and the CAS records the
@@ -350,7 +356,10 @@ backend's distributed-execution design is the active work.
   the defect. Do not build it again without the owner's word. **A context given to Start or Resume may be that of
   another run's step**: `asRun`
   (context.go) replaces what the library put in it for that run (retries, restart), where every run begins, so a new such
-  value goes there. An initializer may return a context that does not derive from the run's: `rejoin`
+  value goes there. **A retry count is of the step a run is in** (a transition, an iteration of a repeated one, the
+  finisher) and no other: `recordRetries` alone says what an event makes of the recorded one, with the step's name, on
+  both backends, and the run loop gives it to the step of that name and none to the rest (`runInstance.retried`, `iterate`).
+  Never work out from the run's position whose it is: a recorded cancel moves a run to its finisher without an event. An initializer may return a context that does not derive from the run's: `rejoin`
   (context.go) gives it the run's end and the values the library reads back, so a new one goes there. The context
   that comes of it, and a finalizer's, is a child of the run's with the values of another (`joined`): nothing a step
   decides by may follow the run through a goroutine, or a step begins after `Cancel` has returned. **A run's finisher is not one of its steps**

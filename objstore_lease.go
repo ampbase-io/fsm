@@ -184,6 +184,9 @@ func (s *objectStore) advanceLocked(token *acquisition, ev leaseEvent) bool {
 	if !ok {
 		return false
 	}
+	if next == leaseFree || next == leaseUnwinding {
+		token.retire()
+	}
 	if next == leaseFree {
 		delete(s.leases, token.version)
 		return true

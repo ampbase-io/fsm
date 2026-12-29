@@ -1310,7 +1310,7 @@ Of `boltrow.tla`, which `boltrow.md` describes. The steps name the run, and then
 
 ## dispatch-is-never-stale: NoneRunAgain
 
-**R39 of the corpus.** `SetRunning` does not ask what was recorded since the dispatch was made (`endsRecorded`).
+**R39 of the corpus.** `SetRunning` does not ask what was recorded since the dispatch was made (`progressOf`).
 
 | Step | In the code | |
 |---|---|---|
@@ -1328,7 +1328,7 @@ Of `boltrow.tla`, which `boltrow.md` describes. The steps name the run, and then
 
 ## attempts-uncounted: StaleRunsNothing
 
-**What the code did when this was written.** `SetRunning` counts the ends of transitions, and not the attempts that failed.
+**What the code did before #168.** `SetRunning` counts the ends of transitions, and not the attempts that failed.
 
 | Step | In the code | |
 |---|---|---|
