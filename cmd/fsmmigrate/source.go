@@ -443,8 +443,8 @@ func (s *source) left() []string {
 			left = append(left, "runs/"+version.String())
 		}
 	}
-	for key := range s.locks {
-		left = append(left, key)
+	for key, holder := range s.locks {
+		left = append(left, key+" with run "+holder.String())
 	}
 	for _, f := range s.findings {
 		if f.Problem == unknownKey || f.Problem == unusable || f.Problem == changed {

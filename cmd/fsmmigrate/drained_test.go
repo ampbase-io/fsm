@@ -33,7 +33,7 @@ func TestDrained(t *testing.T) {
 	}{
 		"finished":          {fixture: "finished", result: resultClean},
 		"finished, refused": {fixture: "finished", change: alterManifest("parent", func(m *format1v1.RunManifest) { m.Error = "x" }), result: resultRefused},
-		"a lock":            {fixture: "finished", change: put("locks/req/queued/job", run), result: resultClean, left: []string{"locks/req/queued/job"}},
+		"a lock":            {fixture: "finished", change: put("locks/req/queued/job", run), result: resultClean, left: []string{"locks/req/queued/job with run " + run}},
 		"a queue entry":     {fixture: "finished", change: put("queues/other", string(entry)), result: resultClean, left: []string{"queues/other with run " + run}},
 		"an unusable lock":  {fixture: "finished", change: put("locks/req/a/job", "x"), result: resultRefused, left: []string{"locks/req/a/job, which cannot be read"}},
 		"an unknown key":    {fixture: "finished", change: put("runs/x", "x"), result: resultRefused, left: []string{"runs/x, which cannot be read"}},
