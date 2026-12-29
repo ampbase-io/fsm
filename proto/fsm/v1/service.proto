@@ -126,8 +126,8 @@ message HistoryRequest {
 // SettleConfirmation is what whoever settles a run says they know of it.
 enum SettleConfirmation {
   SETTLE_CONFIRMATION_UNSPECIFIED = 0;
-  // SETTLE_CONFIRMATION_FINALIZERS_WILL_NOT_RUN: what the run's finalizers would have released is cleaned up
-  // by hand.
+  // SETTLE_CONFIRMATION_FINALIZERS_WILL_NOT_RUN: Settle runs none of the run's finalizers. An earlier owner may
+  // have run some or all of them, so what is still held has to be found out before it is cleaned up by hand.
   SETTLE_CONFIRMATION_FINALIZERS_WILL_NOT_RUN = 1;
 }
 
@@ -148,6 +148,6 @@ message SettleRequest {
 }
 
 message SettleResponse {
-  // state is the transition the run had come to, or halted in: where to begin cleaning up after it.
+  // state is the transition the run had come to, or halted in: where to begin looking at what it left.
   string state = 1;
 }

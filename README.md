@@ -605,10 +605,14 @@ Error once, and keeps the run and its marker, so `fsm.archive.oldest_due` goes o
 **Settling a run that a cancel does not reach.** On object storage no node takes a run whose manifest names an invalid
 owner, or one that has begun and lost its lock, and nobody can resume one whose FSM is registered nowhere. A cancel
 of it is recorded and never applied. `Manager.Settle`, or `Settle` on the admin unix socket, ends such a run where it
-stands. **Its finalizers never run**: what they would have released is cleaned up by hand, beginning with what the
-state in the answer does.
+stands.
 
-1. Cancel the run. Its cause becomes the run's outcome.
+**`Settle` runs none of the run's finalizers, and an earlier owner may have run some or all of them.** They run before
+the run's end is recorded, so an owner that died in between left nothing that says so. Before cleaning up by hand, look
+at what is there: what the run had already released, or a compensation it had already started, is not to be done again,
+and a resource may be another's by now. Begin with what the state in the answer does.
+
+1. Cancel the run. Its cause becomes the run's outcome, unless the run had halted already: then that halt stands.
 2. Wait two claim intervals, and longer if the run may be waiting for a slot of its queue. A run that a node can take
    ends by itself, with its finalizers.
 3. Settle it, naming its version, type, id and action. The reason goes to the worker's log.

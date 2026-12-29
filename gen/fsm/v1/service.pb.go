@@ -26,8 +26,8 @@ type SettleConfirmation int32
 
 const (
 	SettleConfirmation_SETTLE_CONFIRMATION_UNSPECIFIED SettleConfirmation = 0
-	// SETTLE_CONFIRMATION_FINALIZERS_WILL_NOT_RUN: what the run's finalizers would have released is cleaned up
-	// by hand.
+	// SETTLE_CONFIRMATION_FINALIZERS_WILL_NOT_RUN: Settle runs none of the run's finalizers. An earlier owner may
+	// have run some or all of them, so what is still held has to be found out before it is cleaned up by hand.
 	SettleConfirmation_SETTLE_CONFIRMATION_FINALIZERS_WILL_NOT_RUN SettleConfirmation = 1
 )
 
@@ -972,7 +972,7 @@ func (x *SettleRequest) GetConfirmation() SettleConfirmation {
 
 type SettleResponse struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
-	// state is the transition the run had come to, or halted in: where to begin cleaning up after it.
+	// state is the transition the run had come to, or halted in: where to begin looking at what it left.
 	State         string `protobuf:"bytes,1,opt,name=state,proto3" json:"state,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache

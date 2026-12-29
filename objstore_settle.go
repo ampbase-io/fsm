@@ -77,7 +77,7 @@ func (s *objectStore) settleRun(ctx context.Context, req SettleRequest) (string,
 	}
 
 	// Said before the first write, so that no settled run is without its line.
-	s.logger.WarnContext(ctx, "settling a run for an operator, its finalizers will not run",
+	s.logger.WarnContext(ctx, "settling a run for an operator, finalizers skipped",
 		"reason", req.Reason, "state", run.fsmErr.State, "owner_node", from.GetOwnerNode(), "owner_epoch", from.GetOwnerEpoch(),
 		"lease_epoch", from.GetLeaseEpoch(), "invalid", invalidOwnership(from), runAttr(run))
 	// As for any other event, what is begun is not cut off by the caller's going away.

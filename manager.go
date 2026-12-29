@@ -704,7 +704,7 @@ func (r SettleRequest) check() error {
 	case r.Reason == "":
 		return fmt.Errorf("%w: it has to give a reason", errInvalidSettle)
 	case r.Confirmation != fsmv1.SettleConfirmation_SETTLE_CONFIRMATION_FINALIZERS_WILL_NOT_RUN:
-		return fmt.Errorf("%w: it has to confirm that the run's finalizers will not run", errInvalidSettle)
+		return fmt.Errorf("%w: it has to confirm that settle runs no finalizers", errInvalidSettle)
 	}
 	return nil
 }
@@ -719,8 +719,9 @@ type settler interface {
 // its lock, or that no worker can resume. The object storage backend alone has it; on BoltDB the error is
 // errors.ErrUnsupported.
 //
-// The run's finalizers do not run, here or anywhere. What they would have released is cleaned up by hand,
-// beginning with what the returned transition does.
+// Settle runs none of the run's finalizers. An earlier owner may have run some or all of them: they run before the
+// run's end is recorded, and one that died in between left nothing that says so. Look at what is there, and at
+// whose it is by now, before cleaning up by hand, beginning with what the returned transition does.
 //
 // Cancel the run first, and give that time to reach it: a run that a node executes, or can take, then ends with
 // its finalizers. The run gets that cancel's outcome, unless it had halted already, and Reason is only logged. A
