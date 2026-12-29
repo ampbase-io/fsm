@@ -165,7 +165,9 @@ backend's distributed-execution design is the active work.
   the owner the read before a write. **It is only ever written over**: `casKnown` takes from it a write and
   never an answer, so whatever the mutator says but "write" is asked of storage again. It is taken before the write is sent and
   known again only once storage acknowledged it. The body is kept with its ETag, so a match says the bytes are
-  those the write was worked out from. It goes with the acquisition: a claim starts with none. The lock's delete
+  those the write was worked out from. It goes with the acquisition: a claim starts with none, and an acquisition whose lease is over (`retire`, in
+  `advanceLocked`) knows no manifest again, since a caller may keep its `Run`. A conditional write or delete with no ETag to
+  go by sends nothing (`errNoETag`), in `putConditional` and `deleteMatching`. The lock's delete
   (`releaseKnownLock`) reads the lock once it is refused.
 - `objstore_archive.go` — the archive pass. It never lists `runs/`: FINISH writes an empty marker,
   `archive-due/<stamp>/<version>`, beside its event and before the flip, and the CAS records the
