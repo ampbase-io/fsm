@@ -307,106 +307,81 @@ func TestIgnoredStatementIsSaid(t *testing.T) {
 
 func TestUnaffected(t *testing.T) {
 	const line = "Model: unaffected — a comment"
-	counts := map[string]string{
-		"a line of its own":            "One.\n\n" + line + "\n\nTwo.",
-		"as the web form sends it":     "One.\r\n\r\n" + line + "\r\n",
-		"a hyphen for the dash":        "Model: unaffected - a comment",
-		"after a code block":           "```\nx\n```\n\n" + line,
-		"after a longer fence":         "````\n```\n````\n\n" + line,
-		"after an odd backtick":        "a ` b\n\n" + line,
-		"after a quotation":            "> One.\n\n" + line,
-		"below a comment":              "<!-- One. -->\n" + line,
-		"after a comment over lines":   "<!-- One.\n\n```\n<pre>\n-->\n\n" + line,
-		"after a comment in a line":    "One <!-- two --> three.\n\n" + line,
-		"over two lines":               line + "\nand no more",
-		"after an element":             "<details>\n<summary>s</summary>\n\n```\nx\n```\n\n</details>\n\n" + line,
-		"after elements of one name":   "<details><details></details>\n</DETAILS>\n\n" + line,
-		"after an element of no such":  "<div>\n\nchan<T>, a < b\n\n" + line,
-		"after a comment mark in code": "~~~html\n<!--\n~~~\n\n" + line,
-		"after a fence of a list":      "- a\n\n  ```go\n  x\n\n  y\n  ```\n\n" + line,
-		"after code with a tag":        "The `List<T>` of it.\n\n" + line,
-		"after an element in text":     "One <kbd>k</kbd> two.\n\n" + line,
-		"after one that does not":      "> " + line + "\n\n" + line,
+	const markup, noBlank, noReason = "markup above it", "no blank line", "no reason"
+	tests := map[string]struct {
+		body    string
+		ignored string // why the line in it does not count, or empty when it does
+	}{
+		"a line of its own":             {"One.\n\n" + line + "\n\nTwo.", ""},
+		"as the web form sends it":      {"One.\r\n\r\n" + line + "\r\n", ""},
+		"a hyphen for the dash":         {"Model: unaffected - a comment", ""},
+		"over two lines":                {line + "\nand no more", ""},
+		"after a code block":            {"```go\nx < y\n\n<pre>\n```\n\n" + line, ""},
+		"after a block of tildes":       {"~~~\n```\n~~~\n\n" + line, ""},
+		"after two blocks":              {"```\n```\n\n```\n```\n\n" + line, ""},
+		"after a comment mark in code":  {"~~~html\n<!--\n~~~\n\n" + line, ""},
+		"below a comment":               {"<!-- One. -->\n" + line, ""},
+		"after a comment over lines":    {"One.\n<!-- Two -> three.\n\n```\n<pre>\n-->\n\n" + line, ""},
+		"after signs that mark nothing": {"a ` b, a < b, x <- y, ~~z~~\n\n" + line, ""},
+		"after a quotation of it":       {"> " + line + "\n\n" + line, ""},
+		"with one that is ignored":      {"One.\n" + line + "\n\n" + line, ""},
+
+		"below other text":                 {"One.\n" + line, noBlank},
+		"below a quotation":                {"> One:\n" + line, noBlank},
+		"in code over lines":               {"`\n" + line + "\n`", noBlank},
+		"in a code block":                  {"```\n\n" + line + "\n```", markup},
+		"in the third block":               {"```\n```\n\n```\n\n" + line, markup},
+		"in a longer fence":                {"````\n```\n\n" + line, markup},
+		"in one that goes on":              {"```\n ```\n\n```\n\n" + line, markup}, // the second ends it
+		"after a fence with text":          {"```\n``` x\n\n" + line, markup},
+		"after a split fence":              {"~~~text\n~~~ ~~~\n\n" + line, markup},
+		"in a fence of a list":             {"- ```\n\n" + line, markup},
+		"in a comment":                     {"<!-- write\n\n" + line + "\n-->", markup},
+		"in a second comment":              {"<!-- a --> <!-- b\n\n" + line, markup},
+		"after no end of one":              {"<!-- a -- b\n--!>\n<pre>\n-->\n\n" + line, markup},
+		"after one that ends as it begins": {"<!-->\n```\n-->\n\n" + line, markup},
+		"after a comment in text":          {"One <!-- two --> three.\n\n" + line, markup},
+		"in an element":                    {"<details>\n\n" + line + "\n\n</details>", markup},
+		"after the end of one":             {"</del>\n\n" + line, markup},
+		"in CDATA":                         {"<![CDATA[\n\n" + line, markup},
+		"in an instruction":                {"<?x\n\n" + line, markup},
+
+		"a reason without a word": {"Model: unaffected — ...", noReason},
+		"a blank one":             {"Model: unaffected —  ", noReason},
+		"the form not filled in":  {"Model: unaffected — The reason.", noReason},
+		"its placeholder":         {"Model: unaffected — `<why>`", noReason},
+		"and escaped":             {"Model: unaffected — &lt;why&gt;", noReason},
+		"a reason in a comment":   {"Model: unaffected — <!-- A -> B is only an example -->", noReason},
 	}
-	for name, body := range counts {
+	for name, tt := range tests {
 		t.Run(name, func(t *testing.T) {
-			if got, ignored := unaffected(body); got != "a comment" || ignored != "" {
-				t.Errorf("got %q and %q, want the reason", got, ignored)
+			got, ignored := unaffected(tt.body)
+			if tt.ignored == "" && (got != "a comment" || ignored != "") {
+				t.Errorf("got %q, ignored for %q, want the reason", got, ignored)
+			}
+			if tt.ignored != "" && (got != "" || !strings.Contains(ignored, tt.ignored)) {
+				t.Errorf("got %q, ignored for %q, want none, for %q", got, ignored, tt.ignored)
+			}
+		})
+	}
+
+	for name, body := range map[string]string{
+		"quoted":            "> " + line,
+		"in a list":         "- " + line,
+		"indented":          "One.\n\n    " + line,
+		"as inline code":    "`" + line + "`",
+		"within a sentence": "I say " + line,
+		"something else":    "Model: affected — a comment",
+		"empty":             "",
+	} {
+		t.Run(name, func(t *testing.T) {
+			if got, ignored := unaffected(body); got != "" || ignored != "" {
+				t.Errorf("got %q, ignored for %q, want no such line", got, ignored)
 			}
 		})
 	}
 	if got, _ := unaffected("Model: unaffected — $(touch x); `y` \"z\""); got != "$(touch x); `y` \"z\"" {
 		t.Errorf("got %q, want the reason as it was written", got)
-	}
-
-	// Each has the line, and says why it does not count.
-	ignored := map[string]struct{ body, why string }{
-		"a blank reason":                    {"Model: unaffected —   \n", ""}, // no such line, once its end is trimmed
-		"a reason without a word":           {"Model: unaffected — ...", "gives no reason"},
-		"the form not filled in":            {"Model: unaffected — the reason", "gives no reason"},
-		"and with a full stop":              {"Model: unaffected — The reason.", "gives no reason"},
-		"its placeholder":                   {"Model: unaffected — <reason>", "gives no reason"},
-		"that of CLAUDE.md":                 {"Model: unaffected — <why>", "gives no reason"},
-		"and escaped":                       {"Model: unaffected — &lt;why&gt;", "gives no reason"},
-		"and as code":                       {"Model: unaffected — `<why>`", "gives no reason"},
-		"a reason in a comment":             {"Model: unaffected — <!-- a comment", "gives no reason"},
-		"in a comment":                      {"<!-- write\n" + line + "\n-->", "stands in a comment"},
-		"in one with a blank line":          {"<!-- write\n\n" + line + "\n-->", "stands in a comment"},
-		"in an open comment":                {"<!-- write\n" + line, "stands in a comment"},
-		"in one after another":              {"<!-- a --> <!-- b\n\n" + line + "\n-->", "cannot follow"},
-		"in a code block":                   {"```\n" + line + "\n```", "stands in a code block"},
-		"in a block of tildes":              {"~~~text\n```\n\n" + line + "\n~~~", "stands in a code block"},
-		"in an open code block":             {"```\n\n" + line, "stands in a code block"},
-		"in a longer fence":                 {"````\n```\n\n" + line, "stands in a code block"},
-		"after a fence with text":           {"```\n``` x\n\n" + line, "stands in a code block"},
-		"after inline code":                 {"``` `x`\n```\n\n" + line, "stands in a code block"}, // the first is no fence
-		"in code over lines":                {"`\n" + line + "\n`", "no blank line"},
-		"in code of two backticks":          {"see ``a ` b\n" + line + "\n``", "no blank line"},
-		"below other text":                  {"One.\n" + line, "no blank line"},
-		"below a quotation":                 {"> One:\n" + line, "no blank line"},
-		"below an escape":                   {"a \\` b\n" + line, "no blank line"},
-		"below text and a comment":          {"One <!-- a\n-->\n" + line, "cannot follow"},
-		"below a comment and text":          {"<!-- a --> One.\n" + line, "no blank line"},
-		"a comment that ends at once":       {"<!-->\n```\n<!-->\n" + line, "cannot follow"},
-		"in an instruction":                 {"<?x\n\n" + line, "cannot follow"},
-		"in CDATA":                          {"<![CDATA[\n\n" + line, "cannot follow"},
-		"after half an end":                 {"<pre>\n</pre\n\n" + line, "cannot follow"},
-		"after an end within text":          {"<del>\n\nx </del> y\n\n" + line, "stands in <del>"},
-		"after a fence in a list":           {"- ```\n  ```\n\n````\n\n" + line, "cannot follow"},
-		"after a list that ends in a fence": {"- a\n  ```\n```\n\n" + line, "cannot follow"},
-		"after another end of a comment":    {"<!--\n--!>\n<pre>\n-->\n\n" + line, "cannot follow"},
-		"in one of two elements":            {"<code>\n<details>\n</code>\n\n" + line, "stands in <details>"},
-		"in pre":                            {"<pre>\n\n" + line + "\n</pre>", "stands in <pre>"},
-		"in PRE with a class":               {"One <PRE class=x>\n\n" + line, "stands in <pre>"},
-		"in details":                        {"<details>\n\n" + line + "\n\n</details>", "stands in <details>"},
-		"in a struck text":                  {"<del>\n\n" + line + "\n\n</del>", "stands in <del>"},
-		"in a nested quotation":             {"<blockquote><blockquote>\n</blockquote>\n\n" + line, "stands in <blockquote>"},
-		"in pre, with a fence":              {"<pre>\n```\n</pre>\n```\n\n" + line, "cannot follow"},
-		"after an end in code":              {"<del>\n\n`</del>`\n\n" + line, "stands in <del>"},
-		"its end in code beside it":         {"<del> `</del>`\n\n" + line, "stands in <del>"},
-		"after an end in a block":           {"<del>\n\n    </del>\n\n" + line, "stands in <del>"},
-		"after an end in a fence":           {"<del>\n\n```\n</del>\n```\n\n" + line, "stands in <del>"},
-		"a fence in HTML":                   {"<div>\n```\n</div>\n\n```\n\n" + line, "cannot follow"},
-		"a fence below a tag":               {"One\n<b>\n```\n\n" + line + "\n```", "cannot follow"},
-		"a comment that is none":            {"One <!-- a\n\n<pre>\n-->\n\n" + line, "cannot follow"},
-		"a comment mark in code":            {"`<!--`\n\n<pre>\n-->\n\n" + line, "cannot follow"},
-		"a comment in a block":              {"    <!--\n\n<pre>\n-->\n\n" + line, "cannot follow"},
-		"no reason":                         {"Model: unaffected —", ""},
-		"as inline code":                    {"`" + line + "`", ""},
-		"quoted":                            {"> " + line, ""},
-		"in a list":                         {"- " + line, ""},
-		"indented":                          {"One.\n\n    " + line, ""},
-		"within a sentence":                 {"I say " + line, ""},
-		"something else":                    {"Model: affected — a comment", ""},
-		"empty":                             {"", ""},
-	}
-	for name, tt := range ignored {
-		t.Run(name, func(t *testing.T) {
-			got, why := unaffected(tt.body)
-			if got != "" || (why == "") != (tt.why == "") || !strings.Contains(why, tt.why) {
-				t.Errorf("got %q, ignored for %q, want none, ignored for %q", got, why, tt.why)
-			}
-		})
 	}
 }
 

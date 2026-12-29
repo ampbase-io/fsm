@@ -13,7 +13,6 @@ import (
 	"errors"
 	"fmt"
 	"html"
-	"maps"
 	"os"
 	"os/exec"
 	"regexp"
@@ -75,6 +74,10 @@ type staleError struct {
 }
 
 func (e *staleError) Error() string {
+	ignored := ""
+	if e.ignored != "" {
+		ignored = "\nThe description has such a line, which does not count: " + e.ignored + ".\n"
+	}
 	return fmt.Sprintf(`This pull request changes files that the TLA+ models describe (%s):
   %s
 
@@ -86,12 +89,11 @@ It needs one of two things, and has neither:
    Here: %s.
 
 2. If the change means nothing to the models, write a line of this form in the pull request's description,
-   with your reason. It has to be a paragraph of its own, with a blank line before it, outside code blocks,
-   comments and HTML elements. At the top of the description it is outside all of them:
+   with your reason, best at the top. It has to be a paragraph of its own, with a blank line before it:
 
 Model: unaffected — the reason
 %s
-Editing the description runs this check again.`, watchedFile, strings.Join(e.touched, "\n  "), readmeFile, e.why, e.ignored)
+Editing the description runs this check again.`, watchedFile, strings.Join(e.touched, "\n  "), readmeFile, e.why, ignored)
 }
 
 // check says why the pull request passes, or answers a staleError.
@@ -211,151 +213,51 @@ func compared(r repo, watched, from []string, head string) (at, stale string, er
 	return at, "", nil
 }
 
-// elements show their text as an example or a quotation, take it back, or hide it.
-const elements = `pre|code|samp|kbd|blockquote|q|del|s|strike|details|template|script|style|textarea`
-
 var (
-	fence     = regexp.MustCompile("^ {0,3}(```+|~~~+)")
-	half      = regexp.MustCompile(`</?[A-Za-z][^<>]*$`)
-	statement = regexp.MustCompile(`^Model: unaffected (?:—|–|-) (.*)$`)
+	statement = regexp.MustCompile(`(?m)^Model: unaffected (?:—|–|-) (.*)$`)
 	letter    = regexp.MustCompile(`\pL`)
-	bracketed = regexp.MustCompile(`<[^>]*(>|$)`)
-	markup    = regexp.MustCompile(`^ {0,3}</?[A-Za-z]`)
-	other     = regexp.MustCompile(`<(\?|![^-]|!---?>)`) // instructions, declarations, CDATA, and comments that end as they begin
-	indented  = regexp.MustCompile("^( {4}| {0,3}\t)")
-	element   = regexp.MustCompile(`(?i)<(` + elements + `)\b|</(` + elements + `)\s*>`)
+	blank     = regexp.MustCompile(`(?:\A|\n)[ \t]*\n\z|\A\z`) // a text that ends in a blank line, or is empty
+
+	// A code block or a comment in its plainest form: lines of its own, with nothing beside its marks.
+	aside = regexp.MustCompile("(?ms)^(?:```[\\w-]*\n.*?^```|~~~[\\w-]*\n.*?^~~~|<!--\\s(?:[^-]|-[^-])*-->)[ \t]*$")
+	// What else may show a line as an example, or hide it.
+	markup = regexp.MustCompile("```|~~~|<[A-Za-z/!?]")
 
 	placeholders = []string{"the reason", "your reason", "reason", "why"}
 )
 
-// description reads a text line by line, and knows what the line it is at stands in. It is no Markdown parser. Where it
-// may differ from one it takes the line to be in something, or gives up (lost): it may miss a statement, and is not to
-// find one that nobody made.
-type description struct {
-	paragraph bool   // there is text since the last blank line
-	fence     string // the fence of the code block that is open
-	indent    int    // of that fence, which may be of a list. A line further left ends the list, and the block with it
-	comment   bool
-	markup    bool           // the paragraph began as HTML, in which a fence may be one or not
-	open      map[string]int // the HTML elements that are open, by name
-	lost      bool
-}
-
-// in says what the line stands in, or is "".
-func (d *description) in() string {
-	switch {
-	case d.lost:
-		return "it stands below markup that this check cannot follow"
-	case d.fence != "":
-		return "it stands in a code block that is not closed above it"
-	case d.comment:
-		return "it stands in a comment that is not closed above it"
-	case len(d.open) > 0:
-		return "it stands in <" + slices.Min(slices.Collect(maps.Keys(d.open))) + ">, which is not closed above it"
-	}
-	return ""
-}
-
-// read takes the next line, and opens and closes what it does.
-func (d *description) read(line string) {
-	if d.fence != "" {
-		d.lost = d.lost || strings.TrimSpace(line) != "" && indent(line) < d.indent
-		m := fence.FindStringSubmatch(line)
-		if m != nil && strings.HasPrefix(m[1], d.fence) && strings.Trim(line, " \t"+d.fence[:1]) == "" {
-			d.fence, d.paragraph = "", true
-		}
-		return
-	}
-	if strings.TrimSpace(line) == "" {
-		d.paragraph, d.markup = d.paragraph && d.comment, false
-		return
-	}
-	if d.comment {
-		d.lost = d.lost || strings.Contains(line, "--!>") // which ends it for a browser
-		if _, after, ended := strings.Cut(line, "-->"); ended {
-			d.comment = false
-			d.text(line, after)
-		}
-		return
-	}
-	if m := fence.FindStringSubmatch(line); m != nil && (m[1][0] == '~' || strings.Count(line, "`") == len(m[1])) {
-		d.fence, d.indent, d.lost = m[1], indent(line), d.lost || d.markup
-		return
-	}
-	d.markup = d.markup || markup.MatchString(line)
-	d.lost = d.lost || other.MatchString(line) || half.MatchString(line)
-	d.text(line, line)
-}
-
-func indent(line string) int { return len(line) - len(strings.TrimLeft(line, " ")) }
-
-// text takes what is left of a line outside comments. An element that is open ends where a line begins with its end,
-// or on the line it began on. HTML passes over an end within a paragraph that the element is not of.
-func (d *description) text(line, left string) {
-	here := map[string]int{}
-	code := indented.MatchString(line) || strings.ContainsAny(line, "`\\")
-	for {
-		before, after, begins := strings.Cut(left, "<!--")
-		for _, m := range element.FindAllStringSubmatch(before, -1) {
-			switch name := strings.ToLower(m[1] + m[2]); {
-			case m[1] != "":
-				d.open[name]++
-				here[name]++
-			case code || d.open[name] == 0 || here[name] == 0 && !markup.MatchString(line):
-			default:
-				here[name]--
-				if d.open[name]--; d.open[name] == 0 {
-					delete(d.open, name)
-				}
-			}
-		}
-		d.paragraph = d.paragraph || strings.TrimSpace(before) != ""
-		if !begins {
-			return
-		}
-		_, rest, ends := strings.Cut(after, "-->")
-		// Only at the start of a line is it surely a comment, to Markdown and to HTML, wherever it ends. In code
-		// it is none.
-		d.lost = d.lost || code || !ends && (d.paragraph || left != line)
-		if d.comment = !ends; d.comment {
-			return
-		}
-		left = rest
-	}
-}
-
-// unaffected returns the reason a description gives for the models being unaffected. The line has to begin a
-// paragraph, after a blank line: below other text it may be part of a quotation or of inline code. In a comment, a code
-// block or an HTML element it is somebody showing the form, and so is the form with nothing filled in. With no reason
-// it returns what is wrong with the last such line, if there is one.
+// unaffected returns the reason a description gives for the models being unaffected, or why the last such line in it
+// does not count. This reads no Markdown and refuses what it would have to read: a line counts at the start of a
+// paragraph, with nothing above it but text, and code blocks and comments in their plainest form.
 func unaffected(body string) (reason, ignored string) {
-	d := description{open: map[string]int{}}
-	for line := range strings.SplitSeq(strings.ReplaceAll(body, "\r\n", "\n"), "\n") {
-		if m := statement.FindStringSubmatch(strings.TrimRight(line, " \t")); m != nil {
-			why := ""
-			switch in := d.in(); {
-			case in != "":
-				why = in
-			case d.paragraph:
-				why = "it has no blank line before it"
-			case !isReason(m[1]):
-				why = "it gives no reason"
-			default:
-				return strings.TrimSpace(m[1]), ""
+	body = strings.ReplaceAll(body, "\r\n", "\n")
+	for _, m := range statement.FindAllStringSubmatchIndex(body, -1) {
+		above := aside.ReplaceAllStringFunc(body[:m[0]], func(block string) string {
+			if strings.Count(block, "```") > 2 || strings.Count(block, "~~~") > 2 {
+				return block // another mark in it may be its end
 			}
-			ignored = fmt.Sprintf("\nThe description has such a line, which does not count: %s.\n", why)
+			return ""
+		})
+		reason := strings.TrimSpace(body[m[2]:m[3]])
+		switch found := markup.FindString(above); {
+		case found != "":
+			ignored = fmt.Sprintf("there is markup above it that this check does not read (%s). At the top of the description it counts", found)
+		case !blank.MatchString(above):
+			ignored = "it has no blank line before it"
+		case !isReason(reason):
+			ignored = "it gives no reason in plain words, without a <"
+		default:
+			return reason, ""
 		}
-		d.read(line)
 	}
 	return "", ignored
 }
 
-// isReason reports whether something was put in the place of the form's reason.
+// isReason reports whether something that can be seen was put in the place of the form's reason.
 func isReason(text string) bool {
-	text = strings.TrimSpace(bracketed.ReplaceAllString(html.UnescapeString(text), ""))
-	return letter.MatchString(text) && !slices.ContainsFunc(placeholders, func(p string) bool {
-		return strings.EqualFold(strings.Trim(text, " .…"), p)
-	})
+	text = html.UnescapeString(text)
+	return letter.MatchString(text) && !strings.Contains(text, "<") &&
+		!slices.ContainsFunc(placeholders, func(p string) bool { return strings.EqualFold(strings.Trim(text, " .…"), p) })
 }
 
 // repo is a clone, by its directory.

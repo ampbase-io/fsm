@@ -199,9 +199,10 @@ renewal and a mid-run event make of an answer. No action or property of the mode
 - **A pull request that changes a file in `watched.txt` has to say what that means for the model**, or the `fresh`
   check fails. Either the commit above is moved, to one that has those files as the pull request has them. Or the
   description has a line `Model: unaffected — ` and the reason, in a paragraph of its own with a blank line before it.
-  It does not count in a code block, a comment or an element such as `<details>`, nor with the form's own words for a
-  reason. Below markup that the check cannot follow it does not count either: the top of the description is always
-  safe, and the failure says what is wrong. Only pull requests are checked, drafts and forks included.
+  The reason is in plain words: no `<`, and not the form's own. **The top of the description is the place for it.**
+  Further down it counts only if nothing above it is markup that could hide it or make it an example. The check reads
+  no Markdown: it knows code blocks and comments that stand on lines of their own, and refuses any other fence or HTML
+  tag. The failure says so. Only pull requests are checked, drafts and forks included.
   - **The list is the one of the branch, of where it left `main`, and of `main` as it is**, all taken together. So a
     branch that is older than a file's place on it is held to it. With no list at any of them the check fails.
   - **A file that is put back counts as changed**, though the commit above may have it so already.
@@ -211,7 +212,6 @@ renewal and a mid-run event make of an answer. No action or property of the mode
     which is for its reviewer to see.
   - **A result is of the day it was made.** Nothing runs the check again when `main` moves or gets a longer list. And
     on a pull request that conflicts with `main` GitHub runs no check at all.
-  - It is no Markdown parser. HTML elements that are wrongly nested can mislead it, either way.
 - `StorageGeneration` is the generation the model was last compared with, and `TestSpecIsOfThisGeneration` fails
   when `storageGeneration` is another.
 - The claim is the one on `main` since #104, which sends one write. The code before it is `second-claim`.

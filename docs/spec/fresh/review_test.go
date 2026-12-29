@@ -2,7 +2,7 @@ package main
 
 import "testing"
 
-// The tests of a review of this check, as they came.
+// The tests of two reviews of this check.
 
 func TestWatchedOnTheBaseSinceTheBranch(t *testing.T) {
 	h := newHistory(t)
@@ -41,6 +41,19 @@ func TestDescriptionsOfTheReview(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			if got, _ := unaffected(tc.body); got != tc.want {
 				t.Errorf("got %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestHiddenDeclaration(t *testing.T) {
+	for name, body := range map[string]string{
+		"comment with arrow":  "Model: unaffected — <!-- A -> B is only an example -->",
+		"split closing fence": "~~~text\n~~~ ~~~\n\nModel: unaffected — example\n~~~",
+	} {
+		t.Run(name, func(t *testing.T) {
+			if got, _ := unaffected(body); got != "" {
+				t.Errorf("accepted %q without a visible declaration and reason", got)
 			}
 		})
 	}
