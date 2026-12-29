@@ -12,9 +12,10 @@ enum StartAbortCause {
   START_ABORT_CAUSE_STARTER = 1;
   // START_ABORT_CAUSE_READER is a reader of the lock of a START that stopped before it committed.
   START_ABORT_CAUSE_READER = 2;
-
-  // 3 is kept for a version excluded when its bucket is migrated, whose run may have executed.
-  reserved 3;
+  // START_ABORT_CAUSE_EXCLUDED is a version of storage format 1 that left objects of a START and no record
+  // of a run. Its run may have executed, and its history expired since. The migration alone writes it,
+  // with no completion_stamp: it has no marker, and what is left of the version is kept.
+  START_ABORT_CAUSE_EXCLUDED = 3;
 }
 
 // RunManifest is the per-run coordination object for the object storage backend. It is the

@@ -225,6 +225,9 @@ backend's distributed-execution design is the active work.
   `lockHolder` tells it whose lock it is, over an abort record by the resource and parent the record names. A
   record this version cannot go by (`checkAbort`: another generation, no marker, a parent that is
   none) is `errManifestUnusable` to every reader. Age is why an abort is tried and never the verdict: a refused create goes by what is stored.
+  An excluded version (`START_ABORT_CAUSE_EXCLUDED`) is an abort record only the migration writes, with no stamp and no marker. Every
+  internal reader takes it as an abort by asking `startOver`, never `ErrStartAborted`: its run may have executed, so `Wait` answers
+  `ErrStartExcluded` and the archive pass deletes nothing of it.
   An abort that fails is logged by the scan and returned to the START. The archive pass deletes the
   START's events and link (`archiveAbort`); the record stays. `claimable` names the states a claim
   takes a run in (`runnable`): never write that as the states it does not.
