@@ -1,7 +1,6 @@
 package fsm
 
 import (
-	"bytes"
 	"context"
 	"crypto/rand"
 	"errors"
@@ -116,7 +115,7 @@ func TestClockSetBackAcrossRestarts(t *testing.T) {
 }
 
 // TestSignalWithTheClockSetBack verifies a signal that a process with its clock behind records does not sort among
-// the run's earlier events, where it would make the run's record corrupt.
+// the run's earlier events.
 func TestSignalWithTheClockSetBack(t *testing.T) {
 	s := boltStoreOf(t)
 	s.versions = newOrderedIDs(func() uint64 { return 10_000 })
@@ -128,46 +127,6 @@ func TestSignalWithTheClockSetBack(t *testing.T) {
 	}
 	if active, err := s.Active(context.Background(), fsmKey{typeName: run.TypeName, action: run.Action}); err != nil || len(active) != 1 {
 		t.Errorf("Active = %d runs, %v", len(active), err)
-	}
-}
-
-// TestCorruptRunKeepsItsCancel verifies a run that was canceled before its record was found to be corrupt
-// ends with that cancel once it is resumed, without another, and by the next Resume if its FINISH was refused.
-func TestCorruptRunKeepsItsCancel(t *testing.T) {
-	ctx := context.Background()
-	b := newBoltBackend(t)
-	before, stop := b.newManager(nil)
-	second := make(chan struct{}, 1)
-	start, _ := startedFSM(t, before, "canceled", make(chan struct{}, 1), second, make(chan RunErr, 1))
-	version := startStaged(t, start)
-	within(t, second, 5*time.Second, "the second transition")
-	s := before.store.(*boltStore)
-	if _, err := s.requestCancel(ctx, version, &CancelError{Reason: "operator"}); err != nil {
-		t.Fatal(err)
-	}
-	stop()
-
-	after, _ := b.newManager(nil)
-	if err := after.store.(*boltStore).db.Update(func(tx *bbolt.Tx) error {
-		return tx.Bucket(eventsBucket).Put(append(eventPrefix("order-1", "canceled", versionBytes(version)), ulid.Make().String()...), []byte{0xff})
-	}); err != nil {
-		t.Fatal(err)
-	}
-	_, resume := startedFSM(t, after, "canceled", nil, nil, nil)
-	allow := refuseFinish(t, after.store.(*boltStore), version)
-	if err := resume(ctx); !errors.Is(err, ErrRunRecordCorrupt) || !errors.Is(err, bbolt.ErrIncompatibleValue) {
-		t.Errorf("Resume = %v, want the run and why it was not settled", err)
-	}
-	allow()
-	if err := resume(ctx); !errors.Is(err, ErrRunRecordCorrupt) {
-		t.Errorf("Resume = %v", err)
-	}
-	mustCancelError(t, waitFor(after, version), "operator", "Wait")
-	if _, err := after.History(ctx, version); err != nil {
-		t.Errorf("History = %v, want the run finished", err)
-	}
-	if err := after.Cancel(ctx, version, "another"); !errors.Is(err, ErrFsmNotFound) {
-		t.Errorf("Cancel of the finished run = %v", err)
 	}
 }
 
@@ -226,153 +185,96 @@ func TestSlowClockOnTheObjectBackend(t *testing.T) {
 	}
 }
 
-// TestCorruptRecordIsNotExecuted verifies what a BoltDB file reads as that an earlier version wrote with its
-// clock set back. A run whose events do not tell where it is is reported by Resume and not executed, since what
-// they hide may be a transition that has completed, and the other runs are resumed. It stays known: Wait and a run
-// that starts after it wait, its resource is held, and a cancel ends it. One that they do tell goes on.
-func TestCorruptRecordIsNotExecuted(t *testing.T) {
-	const (
-		failed   = fsmv1.EventType_EVENT_TYPE_ERROR
-		complete = fsmv1.EventType_EVENT_TYPE_COMPLETE
-		canceled = fsmv1.EventType_EVENT_TYPE_CANCEL
-		signal   = fsmv1.EventType_EVENT_TYPE_SIGNAL
-	)
-	type event struct {
-		kind       fsmv1.EventType
-		state      string
-		iterations uint32
-		early      bool // sorts before the START
-		garbled    bool // does not decode
-	}
-	for name, tc := range map[string]struct {
-		events []event // in the order that they sort in
-		next   string  // where the run goes on, empty if it does not
+// TestResumeReadsWhatSortsBeforeTheStart verifies a resume goes on from every event of a run that a BoltDB file has,
+// one that an earlier version recorded with its clock behind the START's included: what completed does not run
+// again, and a halted run stays halted.
+func TestResumeReadsWhatSortsBeforeTheStart(t *testing.T) {
+	for _, tc := range []struct {
+		event *fsmv1.StateEvent
+		ran   []string
 	}{
-		"a COMPLETE before the START":              {events: []event{{kind: complete, state: "a", early: true}}},
-		"a CANCEL before the START":                {events: []event{{kind: canceled, state: "a", early: true}}},
-		"an ERROR before the START":                {events: []event{{kind: failed, state: "a", early: true}}},
-		"a signal before the START":                {events: []event{{kind: signal, early: true}, {kind: complete, state: "a"}}, next: "b"},
-		"two COMPLETEs the wrong way round":        {events: []event{{kind: complete, state: "b"}, {kind: complete, state: "a"}}},
-		"a CANCEL before an earlier COMPLETE":      {events: []event{{kind: canceled, state: "b"}, {kind: complete, state: "a"}}},
-		"an ERROR of an earlier step, all through": {events: []event{{kind: complete, state: "a"}, {kind: complete, state: "b"}, {kind: failed, state: "a"}}, next: "done"},
-		"two iterations the wrong way round":       {events: []event{{kind: complete, state: "a"}, {kind: complete, state: "b", iterations: 2}, {kind: complete, state: "b", iterations: 1}}},
-		"an iteration after the last one":          {events: []event{{kind: complete, state: "a"}, {kind: complete, state: "b"}, {kind: complete, state: "b", iterations: 1}}},
-		"a COMPLETE of the step that was canceled": {events: []event{{kind: canceled, state: "a"}, {kind: complete, state: "a"}}, next: "done"},
-		"a CANCEL twice":                           {events: []event{{kind: canceled, state: "a"}, {kind: canceled, state: "a"}}, next: "done"},
-		"a CANCEL of the step that completed":      {events: []event{{kind: complete, state: "a"}, {kind: canceled, state: "a"}}, next: "done"},
-		"a COMPLETE that does not decode":          {events: []event{{kind: complete, state: "a", garbled: true}}},
-		"in order":                                 {events: []event{{kind: signal}, {kind: failed, state: "a"}, {kind: complete, state: "a"}, {kind: failed, state: "b"}}, next: "b"},
-		"iterations in order":                      {events: []event{{kind: complete, state: "a"}, {kind: complete, state: "b", iterations: 1}, {kind: complete, state: "b", iterations: 2}}, next: "b"},
-		"a COMPLETE twice":                         {events: []event{{kind: complete, state: "a"}, {kind: complete, state: "a"}}, next: "b"},
-		"an ERROR after the COMPLETE it was for":   {events: []event{{kind: complete, state: "a"}, {kind: failed, state: "a"}}, next: "b"},
-		"failed finishes after a CANCEL":           {events: []event{{kind: canceled, state: "a"}, {kind: failed, state: "done"}}, next: "done"},
+		{&fsmv1.StateEvent{Type: fsmv1.EventType_EVENT_TYPE_COMPLETE, State: "first"}, []string{"second", "end done"}},
+		{&fsmv1.StateEvent{Type: fsmv1.EventType_EVENT_TYPE_CANCEL, State: "first", ErrorState: "first", Error: "no more", HaltKind: fsmv1.HaltKind_HALT_KIND_ABORT}, []string{"end done"}},
 	} {
-		t.Run(name, func(t *testing.T) {
+		t.Run(tc.event.GetType().String(), func(t *testing.T) {
 			b := newBoltBackend(t)
-			before, stop := b.newManager(map[string]int{"never": 0})
-			build := func(m *Manager, ran *steps) (Start[orderReq, orderResp], Resume) {
-				body := func(ctx context.Context, req *Request[orderReq, orderResp]) (*Response[orderResp], error) {
-					ran.add(req.Run().ID + " " + req.Run().CurrentState)
-					return nil, nil
-				}
-				start, resume, err := m.Register[orderReq, orderResp]("followed").Start("a", body).To("b", body).
-					End("done", WithFinalizers(func(_ context.Context, req *Request[orderReq, orderResp], _ RunErr) { ran.add(req.Run().ID + " done") })).
-					Build(context.Background())
-				if err != nil {
-					t.Fatal(err)
-				}
-				return start, resume
-			}
-			start, _ := build(before, &steps{})
-			waiting := func(id string, opt StartOptionsFn) ulid.ULID {
-				version, err := start(context.Background(), id, NewRequest(&orderReq{}, &orderResp{}), opt)
-				if err != nil {
-					t.Fatal(err)
-				}
-				return version
-			}
-			version, sound := waiting("order-1", WithExclusiveQueue("never")), waiting("order-2", WithQueue("never"))
-			follower := waiting("order-3", WithRunAfter(version))
-			db := before.store.(*boltStore).db
-			if err := db.Update(func(tx *bbolt.Tx) error {
-				prefix := eventPrefix("order-1", "followed", versionBytes(version))
-				for i, e := range tc.events {
-					at := ulid.Now() + 1000 + uint64(i)
-					if e.early {
-						at = 1000 + uint64(i)
-					}
-					recorded := &fsmv1.StateEvent{
-						Type: e.kind, Id: "order-1", Action: "followed", State: e.state, IterationsCompleted: e.iterations, RunVersion: versionBytes(version),
-					}
-					if e.kind == canceled {
-						recorded.HaltKind, recorded.Error, recorded.ErrorState = fsmv1.HaltKind_HALT_KIND_ABORT, "no more", e.state
-					}
-					key := append(bytes.Clone(prefix), ulid.MustNew(at, rand.Reader).String()...)
-					if e.garbled {
-						if err := tx.Bucket(eventsBucket).Put(key, []byte{0xff}); err != nil {
-							return err
-						}
-						continue
-					}
-					if err := putProto(tx.Bucket(eventsBucket), key, recorded); err != nil {
-						return err
-					}
-				}
-				return nil
+			before, stop := b.newManager(nil)
+			same := definition{steps: []string{"first", "second"}, end: "done"}
+			built := same.build(t, before, &steps{}, "first")
+			version := startStaged(t, built.start)
+			within(t, built.entered, 5*time.Second, "the first step")
+			stop()
+
+			after, _ := b.newManager(nil)
+			early := ulid.MustNew(1000, rand.Reader).String()
+			if err := after.store.(*boltStore).db.Update(func(tx *bbolt.Tx) error {
+				return putProto(tx.Bucket(eventsBucket), append(eventPrefix("order-1", "reshaped", versionBytes(version)), early...), tc.event)
 			}); err != nil {
 				t.Fatal(err)
 			}
-			stop()
-
-			after, _ := b.newManager(map[string]int{"never": 1})
 			ran := &steps{}
-			start, resume := build(after, ran)
-			if err := resume(context.Background()); errors.Is(err, ErrRunRecordCorrupt) != (tc.next == "") || (err != nil) != (tc.next == "") {
-				t.Errorf("Resume = %v", err)
+			if err := same.build(t, after, ran, "").resume(context.Background()); err != nil {
+				t.Fatal(err)
 			}
-			if err := waitFor(after, sound); err != nil {
-				t.Errorf("the other run: %v", err)
+			waitFor(after, version)
+			if got := ran.all(); !slices.Equal(got, tc.ran) {
+				t.Errorf("ran %q, want %q", got, tc.ran)
 			}
-			first := func(id string) string { // the step a run went on at
-				for _, step := range ran.all() {
-					if state, ours := strings.CutPrefix(step, id+" "); ours {
-						return state
-					}
-				}
-				return ""
-			}
-			if tc.next != "" {
-				waitFor(after, version)
-				if got := first("order-1"); got != tc.next {
-					t.Errorf("the run went on at %q, want %q", got, tc.next)
-				}
-				return
-			}
+		})
+	}
+}
 
-			time.Sleep(100 * time.Millisecond) // for what must not execute
-			if got := first("order-1"); got != "" {
-				t.Errorf("the run went on at %q, want %q", got, "")
-			}
-			if first("order-3") != "" {
-				t.Error("the run that starts after it did not wait for it")
-			}
-			if _, err := startExclusive(start, "order-1", "never"); err == nil {
-				t.Error("another run of its resource started")
-			}
-			run := Run{ID: "order-1", Action: "followed", TypeName: "orderReq", Queue: "never", Exclusive: true, StartVersion: version}
-			if err := after.store.SetRunning(context.Background(), run); !errors.Is(err, errRunUnverified) {
-				t.Errorf("SetRunning = %v, want %v", err, errRunUnverified)
-			}
-			if err := after.Cancel(context.Background(), version, "operator"); err != nil {
-				t.Errorf("Cancel = %v", err)
-			}
-			mustCancelError(t, waitFor(after, version), "operator", "Wait")
-			if err := waitFor(after, follower); err != nil {
-				t.Errorf("the run that starts after it: %v", err)
-			}
-			if _, err := startExclusive(start, "order-1", "never"); err != nil {
-				t.Errorf("a start after the cancel: %v", err)
-			}
+// TestResumeAtIsAPosition verifies resumeAt answers a position in the run's transitions or the one past them,
+// whatever the record says, since its callers index by it.
+func TestResumeAtIsAPosition(t *testing.T) {
+	transitions := []string{"a", "r", "done"}
+	for completed, want := range map[string]int{"": 0, "a": 1, "r": 1, "done": 3, "x": 0, "xs": 0} {
+		if got := resumeAt(transitions, strings.Fields(completed), map[string]uint32{"r": 1, "xs": 1}); got != want {
+			t.Errorf("with %q completed resumeAt = %d, want %d", completed, got, want)
+		}
+	}
+	if got := resumeAt(nil, []string{"a"}, nil); got != 0 {
+		t.Errorf("of a run with no transitions resumeAt = %d, want 0", got)
+	}
+}
+
+// TestResumeOfAStepItDoesNotHave verifies a record whose last completed transition is none of the run's breaks no
+// caller of resumeAt: the listing answers, and the run begins again.
+func TestResumeOfAStepItDoesNotHave(t *testing.T) {
+	for name, iterations := range map[string]uint32{"a transition": 0, "an iteration": 1} {
+		t.Run(name, func(t *testing.T) {
+			runBackends(t, func(t *testing.T, b *backend) {
+				ctx := context.Background()
+				before, stop := b.newManager(nil)
+				run := Run{ID: "order-1", Action: "reshaped", TypeName: "orderReq", StartVersion: ulid.Make()}
+				event := func(kind fsmv1.EventType) *fsmv1.StateEvent {
+					return &fsmv1.StateEvent{Type: kind, Id: run.ID, ResourceType: run.TypeName, Action: run.Action}
+				}
+				started := &startRecord{Resource: []byte("{}"), Transitions: []string{"first", "done"}}
+				if _, err := before.store.Start(ctx, run, event(fsmv1.EventType_EVENT_TYPE_START), started); err != nil {
+					t.Fatal(err)
+				}
+				run.token = started.token
+				unknown := event(fsmv1.EventType_EVENT_TYPE_COMPLETE)
+				unknown.State, unknown.IterationsCompleted = "x", iterations
+				if _, err := before.store.Append(ctx, run, unknown); err != nil {
+					t.Fatal(err)
+				}
+				if listed, err := before.store.ListActive(ctx); err != nil || len(listed) != 1 || listed[0].CurrentState != "first" {
+					t.Errorf("ListActive = %+v, %v, want the run in its first transition", listed, err)
+				}
+				stop()
+
+				after, _ := b.newManager(nil)
+				ran := &steps{}
+				if err := (definition{steps: []string{"first"}, end: "done"}).build(t, after, ran, "").resume(ctx); err != nil {
+					t.Fatal(err)
+				}
+				waitRun(t, after, run.StartVersion)
+				if got, want := ran.all(), []string{"first", "end done"}; !slices.Equal(got, want) {
+					t.Errorf("ran %q, want %q", got, want)
+				}
+			})
 		})
 	}
 }

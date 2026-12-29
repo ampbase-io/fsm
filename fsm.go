@@ -598,19 +598,7 @@ func (m *Manager) resumeOne[R, W any](f *fsm) func(ctx context.Context, resource
 		}
 		m.logger.DebugContext(ctx, "pruning completed transitions", "completed", resource.completedTransitions)
 
-		steps, err := m.remaining[R, W](ctx, f, resource)
-		if err != nil {
-			r.fsmErr = m.recordedHalt(ctx, r)
-		}
-		if r.fsmErr.Err != nil {
-			// A run that was halted or canceled has only its finisher left, whatever its record says of its steps.
-			steps, err = immutable.NewList[*transition](), nil
-		}
-		if err != nil {
-			m.logger.ErrorContext(ctx, "run's record does not tell where it is, unable to resume", "error", err, versionAttr(r.StartVersion))
-			clearRun(r)
-			return fmt.Errorf("run %s: %w", r.StartVersion, err)
-		}
+		steps := m.remaining[R, W](ctx, f, resource)
 
 		ctx = asRun(ctx, true, resource.retryCount)
 
@@ -638,34 +626,14 @@ func (m *Manager) resumeOne[R, W any](f *fsm) func(ctx context.Context, resource
 	}
 }
 
-// recordedHalt is what halted run before this dispatch: what its record says or, if that has nothing, a cancel
-// recorded beside it. A cancel that cannot be read is none here, and the run is asked about again when it is next
-// claimed.
-func (m *Manager) recordedHalt(ctx context.Context, run Run) RunErr {
-	if run.fsmErr.Err != nil {
-		return run.fsmErr
-	}
-	canceled, err := m.store.recordedCancel(ctx, run)
-	if err != nil {
-		m.logger.WarnContext(ctx, "failed to read whether the run was canceled", "error", err, runAttr(run))
-	}
-	if canceled == nil {
-		return RunErr{}
-	}
-	return RunErr{Err: halt(canceled), State: cancelBeforeExecState}
-}
-
 // remaining is the steps a resumed run has left before its finisher: those its START recorded, from resumeAt
 // on, each as this definition registers it. The last name recorded is the End's of the definition the run was
 // started with, and names no step, whatever this one has under it: the run ends in this definition's End. And
 // only the End finishes a run, so a step whose name this definition gives its End is one it no longer has.
-func (m *Manager) remaining[R, W any](ctx context.Context, f *fsm, resource *activeResource) (*immutable.List[*transition], error) {
+func (m *Manager) remaining[R, W any](ctx context.Context, f *fsm, resource *activeResource) *immutable.List[*transition] {
 	recorded := resource.active.Transitions
 	steps := recorded[:max(len(recorded)-1, 0)]
-	next, err := resumeAt(recorded, resource.completedTransitions, resource.iterations)
-	if err != nil {
-		return nil, err
-	}
+	next := resumeAt(recorded, resource.completedTransitions, resource.iterations)
 
 	remaining := immutable.NewList[*transition]()
 	for _, name := range steps[min(next, len(steps)):] {
@@ -680,7 +648,7 @@ func (m *Manager) remaining[R, W any](ctx context.Context, f *fsm, resource *act
 		m.logger.WarnContext(ctx, "definition has another end than the run was started with, finishing it with this one",
 			"recorded", recorded[len(steps):], slog.Group("fsm", "version", resource.version.String(), "state", f.endState))
 	}
-	return remaining, nil
+	return remaining
 }
 
 // missing stands in for a recorded transition this definition no longer has: it runs nothing
@@ -958,17 +926,6 @@ type runInstance struct {
 	retried string
 }
 
-// finisherRetried reports whether those retries are the finisher's. A step that is left has them if it has the
-// name: the End of a definition that changed can have the name that a step had.
-func (ri *runInstance) finisherRetried() bool {
-	for i := range ri.steps.Len() {
-		if ri.steps.Get(i).name == ri.retried {
-			return false
-		}
-	}
-	return ri.finisher.name == ri.retried
-}
-
 func run(ctx context.Context, request AnyRequest, m *Manager, r runner, ri *runInstance) {
 	// We create a new context that is not cancelable so that we can control the lifecycle of the FSM
 	// separately from the context that is passed in.
@@ -1119,7 +1076,7 @@ func run(ctx context.Context, request AnyRequest, m *Manager, r runner, ri *runI
 			}
 		}
 		// The one way out of the steps that is not a stop. The run has its outcome past this, or was stopped.
-		if !ri.finisherRetried() {
+		if ri.finisher.name != ri.retried {
 			finalizerCtx = withRetry(finalizerCtx, 0)
 		}
 		if execute(runCtx, own, finalizerCtx, request, ri.finisher, 0, false) == stepStop {

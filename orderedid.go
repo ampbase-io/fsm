@@ -2,7 +2,6 @@ package fsm
 
 import (
 	"crypto/rand"
-	"fmt"
 	"sync"
 
 	"github.com/oklog/ulid/v2"
@@ -48,20 +47,15 @@ func (s *orderedIDs) mint() ulid.ULID {
 }
 
 // mintAfter mints an ID that sorts after floor too, which another process may have minted by a clock ahead of this
-// one. The millisecond after floor's is then the least this one goes on from, so the entropy begins afresh under it
-// as at any new millisecond, and is not asked to follow floor's.
-func (s *orderedIDs) mintAfter(floor ulid.ULID) (ulid.ULID, error) {
-	if floor.Time() >= ulid.MaxTime() {
-		return ulid.ULID{}, fmt.Errorf("no id sorts after %s", floor)
-	}
-	id := s.mint()
-	if id.Compare(floor) > 0 {
-		return id, nil
+// one: this one then goes on from the millisecond after floor's.
+func (s *orderedIDs) mintAfter(floor ulid.ULID) ulid.ULID {
+	if id := s.mint(); id.Compare(floor) > 0 {
+		return id
 	}
 	s.mu.Lock()
 	s.last = max(s.last, floor.Time()+1)
 	s.mu.Unlock()
-	return s.mint(), nil
+	return s.mint()
 }
 
 // setClock replaces the clock mint reads. The seam a consumer's test uses to

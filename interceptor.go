@@ -361,19 +361,13 @@ func retry(tracer trace.Tracer, instruments *instruments, store appender) Transi
 
 // recordRetries makes of the recorded retries what event does: count is the retry index a resumed run goes on at in
 // the transition named of, an iteration of a repeated one, or the finisher. The next step has none. An ERROR has
-// the index of the attempt that it is of, and that never falls within a step: one with a lower index is out of
-// order, and leaves the count. The end of a step ends the count of that step, and of no other.
+// the index of the attempt that it is of.
 func recordRetries(count *uint64, of *string, event *fsmv1.StateEvent) {
-	same := *of == event.GetState()
 	switch event.GetType() {
 	case fsmv1.EventType_EVENT_TYPE_ERROR:
-		if next := event.GetRetryCount() + 1; !same || next > *count {
-			*count, *of = next, event.GetState()
-		}
+		*count, *of = event.GetRetryCount()+1, event.GetState()
 	case fsmv1.EventType_EVENT_TYPE_COMPLETE, fsmv1.EventType_EVENT_TYPE_CANCEL:
-		if same {
-			*count, *of = 0, ""
-		}
+		*count, *of = 0, ""
 	}
 }
 

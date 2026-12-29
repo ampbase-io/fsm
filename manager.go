@@ -639,9 +639,7 @@ func (m *Manager) ActiveChildren(ctx context.Context, parent ulid.ULID) ([]Run, 
 // A run that has not started anywhere is settled here instead: it records the cause, frees its
 // resource and releases its waiters without running, since nothing else would apply the cancel
 // until it begins — and a run queued behind a full queue may never begin. Its finalizers do not
-// run; nothing has happened that needs finalizing. On BoltDB a run that is not executed because its record
-// is corrupt (ErrRunRecordCorrupt) is settled in the same way, although it may have started: what it did
-// is then the caller's to finalize.
+// run; nothing has happened that needs finalizing.
 //
 // A nil error means the request is taken, not that the run will end canceled. The cancel takes effect when
 // it reaches the run: at once in the process that runs it, else at the owner's next heartbeat or the bus

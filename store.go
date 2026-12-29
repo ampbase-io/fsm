@@ -109,29 +109,28 @@ func historyRunErr(ctx context.Context, s Store, version ulid.ULID) (RunErr, err
 // resumeAt is the index in transitions a run executes next, and resumes at: the one after the
 // last transition it completed, or that one again when it recorded iterations, since only its
 // predicate knows whether another follows. A run completes its transitions in order and both
-// backends list them in completion order, so the last one listed is the furthest reached. It is
-// len(transitions) for a run that is through them, and ErrRunRecordCorrupt if the last one is none of
-// them: then nothing says how much the run has done.
-func resumeAt(transitions, completed []string, iterations map[string]uint32) (int, error) {
+// backends list them in completion order, so the last one listed is the furthest reached. Callers index
+// by it, so a record whose last one is none of the run's has the run begin again.
+func resumeAt(transitions, completed []string, iterations map[string]uint32) int {
 	if len(completed) == 0 {
-		return 0, nil
+		return 0
 	}
 	last := completed[len(completed)-1]
 	i := slices.Index(transitions, last)
 	if i < 0 {
-		return 0, fmt.Errorf("%w: it completed %q, which is not one of its transitions", ErrRunRecordCorrupt, last)
+		return 0
 	}
 	if _, repeats := iterations[last]; repeats {
-		return i, nil
+		return i
 	}
-	return i + 1, nil
+	return i + 1
 }
 
 // nextState is the transition a run is executing or will execute next; empty once every
-// transition ran, and for a run whose record does not tell.
+// transition ran.
 func nextState(transitions, completed []string, iterations map[string]uint32) string {
-	i, err := resumeAt(transitions, completed, iterations)
-	if err != nil || i >= len(transitions) {
+	i := resumeAt(transitions, completed, iterations)
+	if i >= len(transitions) {
 		return ""
 	}
 	return transitions[i]
@@ -565,11 +564,10 @@ func isEventUnder(prefix, k []byte) bool {
 }
 
 // mintEvent mints the version of a new event of the run prefix is of. A run's events are read in the order of
-// their keys, by whichever process has the file then, so it sorts after the last one there, whatever the clock says.
-func (s *boltStore) mintEvent(b *bbolt.Bucket, prefix []byte) (ulid.ULID, error) {
+// their keys, so it sorts after the last one there, which a process with its clock ahead may have recorded.
+func (s *boltStore) mintEvent(b *bbolt.Bucket, prefix []byte) ulid.ULID {
 	c := b.Cursor()
-	past := append(bytes.Clone(prefix), 0xff) // no version begins so
-	k, _ := c.Seek(past)
+	k, _ := c.Seek(append(bytes.Clone(prefix), 0xff)) // past every version
 	if k == nil {
 		k, _ = c.Last()
 	} else {
@@ -580,7 +578,7 @@ func (s *boltStore) mintEvent(b *bbolt.Bucket, prefix []byte) (ulid.ULID, error)
 			return s.versions.mintAfter(ulid.MustParseStrict(string(bytes.TrimPrefix(k, prefix))))
 		}
 	}
-	return s.versions.mint(), nil
+	return s.versions.mint()
 }
 
 // runEvents walks the events of ae's run in the order of their versions, passing over those of other runs
@@ -620,23 +618,16 @@ type activeResource struct {
 
 	fsmError RunErr
 
-	// progress counts the events that moved the run on: any but its START and the signals sent to it, which change
-	// nothing that a dispatch carries. Only the BoltDB fold sets it; the object
-	// backend's manifest has a status, and a claim reads what it takes the run with.
+	// progress counts the events that moved the run on, any but its START and the signals sent to it, so a run
+	// that has some has started. Only the BoltDB fold sets it; the object backend's manifest has a status.
 	progress int
-
-	// corrupt is a run whose record does not tell where it is (ErrRunRecordCorrupt), so only what its
-	// ACTIVE entry says is here.
-	corrupt bool
 }
 
 // resumedState is the state a resumed run's row starts in: running once it has progressed, as the
 // object backend's manifest records it, so a cancel leaves it to its own context and finalizers
 // instead of settling it as never started. BoltDB does not record a start durably, so a run that
 // crashed in its first transition before recording anything resumes pending, unless it was canceled
-// there: only a run that has started carries a requested halt (requestCancel). A run whose
-// record is corrupt has no progress to tell of, and is pending: no execution will be there for a cancel to
-// reach, so the cancel settles it, which is the only end it can have.
+// there: only a run that has started carries a requested halt (requestCancel).
 func resumedState(r *activeResource) fsmv1.RunState {
 	if r.progress > 0 || r.active.GetRequestedHalt() != fsmv1.HaltKind_HALT_KIND_UNSPECIFIED {
 		return fsmv1.RunState_RUN_STATE_RUNNING
@@ -648,8 +639,6 @@ func (s *boltStore) Active(ctx context.Context, key fsmKey) ([]*activeResource, 
 	var (
 		resourceType = key.typeName
 		activeEvents []*activeResource
-		corrupt      []*activeResource // runs that are known and not resumed
-		unusable     error             // what is wrong with them
 		// "<resource_name>#"
 		resourcePrefixKey = bytes.Join([][]byte{[]byte(resourceType), emptyPrefix}, keySeparator)
 	)
@@ -692,13 +681,7 @@ func (s *boltStore) Active(ctx context.Context, key fsmKey) ([]*activeResource, 
 				continue
 			}
 
-			resource, err := s.foldEvents(eventB, &ae)
-			if err != nil {
-				logger.ErrorContext(ctx, "run's record is corrupt, not resuming it", "error", err, versionAttr(version))
-				unusable = errors.Join(unusable, fmt.Errorf("run %s: %w", version, err))
-				corrupt = append(corrupt, &activeResource{active: &ae, version: version, corrupt: true})
-				continue
-			}
+			resource := s.foldEvents(ctx, eventB, &ae)
 			resource.version = version
 			activeEvents = append(activeEvents, &resource)
 		}
@@ -709,8 +692,7 @@ func (s *boltStore) Active(ctx context.Context, key fsmKey) ([]*activeResource, 
 		return nil, err
 	}
 
-	var canceled []Run
-	for _, ae := range slices.Concat(activeEvents, corrupt) {
+	for _, ae := range activeEvents {
 		// A row that is there stands, since it knows more than the entry. One that records an outcome is of a
 		// run that was settled — takePending records the outcome before the FINISH that deletes the
 		// entry — so seeding it PENDING here would undo the settle and let the resume run a
@@ -728,9 +710,6 @@ func (s *boltStore) Active(ctx context.Context, key fsmKey) ([]*activeResource, 
 			row.holders++
 			if err := txn.Insert(fsmTable, row); err != nil {
 				return nil, err
-			}
-			if ae.corrupt && row.State == fsmv1.RunState_RUN_STATE_COMPLETE {
-				canceled = append(canceled, row.Run) // its FINISH was refused before
 			}
 			continue
 		}
@@ -759,61 +738,30 @@ func (s *boltStore) Active(ctx context.Context, key fsmKey) ([]*activeResource, 
 			State:   resumedState(ae),
 			holders: 1,
 		}
-		if ae.corrupt && ae.active.GetRequestedHalt() == fsmv1.HaltKind_HALT_KIND_CANCELED {
-			// Its cancel was taken, and no dispatch will come to apply it.
-			rs.State = fsmv1.RunState_RUN_STATE_COMPLETE
-			rs.Error = RunErr{Err: halt(&CancelError{Reason: ae.active.GetRequestedHaltReason()}), State: cancelBeforeExecState}
-			rs.Run.fsmErr = rs.Error
-			canceled = append(canceled, rs.Run)
-		}
 		if err := txn.Insert(fsmTable, rs); err != nil {
 			return nil, err
 		}
 	}
 	txn.Commit()
 
-	for _, run := range canceled {
-		// Its row says it is canceled, so another cancel or Resume records what this does not.
-		if err := s.settle(ctx, run); err != nil && !errors.Is(err, ErrFsmNotFound) {
-			unusable = errors.Join(unusable, fmt.Errorf("settle the canceled run %s: %w", run.StartVersion, err))
-		}
-	}
-	return activeEvents, unusable
+	return activeEvents, nil
 }
 
-// foldEvents walks a run's recorded events and returns what resume needs from them: the transitions
-// completed, the latest response, the retry count and any halt.
-func (s *boltStore) foldEvents(eventB *bbolt.Bucket, ae *fsmv1.ActiveEvent) (activeResource, error) {
+// foldEvents walks a run's recorded events and returns what resume needs from
+// them: the transitions completed, the latest response, the retry count and any halt.
+func (s *boltStore) foldEvents(ctx context.Context, eventB *bbolt.Bucket, ae *fsmv1.ActiveEvent) activeResource {
+	s.logger.DebugContext(ctx, "iterating events", "start_event", string(ae.StartEvent))
+
 	folded := activeResource{active: ae}
-	steps := stepOrder{
-		transitions: ae.GetTransitions(),
-		canceling:   ae.GetRequestedHalt() != fsmv1.HaltKind_HALT_KIND_UNSPECIFIED,
-	}
-	started := false
 	for eventKey, eventValue := range runEvents(eventB, ae) {
 		var event fsmv1.StateEvent
 		if err := proto.Unmarshal(eventValue, &event); err != nil {
-			return activeResource{}, fmt.Errorf("%w: event %q: %w", ErrRunRecordCorrupt, eventKey, err)
-		}
-		if event.GetType() == fsmv1.EventType_EVENT_TYPE_SIGNAL {
-			continue // wherever it sorts: it does not move the run, and its pending entry is what delivers it
-		}
-		if bytes.Equal(eventKey, ae.GetStartEvent()) {
-			started = true
+			s.logger.ErrorContext(ctx, "failed to unmarshal event", "error", err, "key", string(eventKey))
 			continue
 		}
-		if !started {
-			return activeResource{}, fmt.Errorf("%w: %q sorts before its start", ErrRunRecordCorrupt, eventKey)
-		}
-		folded.progress++
-		switch steps.place(&event) {
-		case outOfPlace:
-			return activeResource{}, fmt.Errorf("%w: %q is a %s of %q, where the run records none", ErrRunRecordCorrupt, eventKey, event.GetType(), event.GetState())
-		case repeated:
-			if event.GetResponse() != nil {
-				folded.response = event.GetResponse()
-			}
-			continue
+
+		if t := event.GetType(); t != fsmv1.EventType_EVENT_TYPE_START && t != fsmv1.EventType_EVENT_TYPE_SIGNAL {
+			folded.progress++
 		}
 		switch event.Type {
 		case fsmv1.EventType_EVENT_TYPE_COMPLETE:
@@ -828,83 +776,7 @@ func (s *boltStore) foldEvents(eventB *bbolt.Bucket, ae *fsmv1.ActiveEvent) (act
 		}
 		recordRetries(&folded.retryCount, &folded.retried, &event)
 	}
-	if !started {
-		return activeResource{}, fmt.Errorf("%w: its start %q is not there", ErrRunRecordCorrupt, ae.GetStartEvent())
-	}
-	return folded, nil
-}
-
-// stepOrder follows a run through the transitions its START recorded, event by event.
-type stepOrder struct {
-	transitions []string
-	canceling   bool   // a cancel was accepted, so the finisher may come next with no event that says so
-	at          int    // the transition the run is in, or comes to next
-	ended       string // the last one it ended
-	iterations  uint32 // completed in that one
-}
-
-// placing is what an event is to the ones before it.
-type placing int
-
-const (
-	outOfPlace placing = iota // no run records it there
-	inPlace
-	repeated // one more of what the run was through with, by a stale dispatch of an earlier version: it moves nothing
-)
-
-// place says what event is, of a run that ends its transitions in order, and goes on to the next.
-func (o *stepOrder) place(event *fsmv1.StateEvent) placing {
-	state, finisher := event.GetState(), len(o.transitions)-1
-	i := slices.Index(o.transitions[min(o.at, len(o.transitions)):], state)
-	ahead := i >= 0
-	i += o.at
-
-	switch n := event.GetIterationsCompleted(); event.GetType() {
-	case fsmv1.EventType_EVENT_TYPE_ERROR:
-		// The finisher's name is that of the End of the definition it ran under, and may be any.
-		switch {
-		case ahead && i == o.at, o.at >= finisher:
-			return inPlace
-		case state == o.ended:
-			return repeated
-		case o.canceling:
-			o.moveTo(finisher)
-			return inPlace
-		}
-		// The steps before a later one had run, though nothing says so, or a cancel had the run skip them.
-		return outOfPlace
-	case fsmv1.EventType_EVENT_TYPE_CANCEL:
-		if !ahead && state != o.ended {
-			return outOfPlace
-		}
-		o.moveTo(max(o.at, finisher))
-		o.ended = state
-		return inPlace
-	case fsmv1.EventType_EVENT_TYPE_COMPLETE:
-		switch {
-		case !ahead && n == 0 && state == o.ended:
-			return repeated
-		case !ahead, n > 0 && i == o.at && n < o.iterations:
-			return outOfPlace
-		case n > 0 && i == o.at && n == o.iterations:
-			return repeated
-		case n > 0:
-			o.moveTo(i)
-			o.iterations = n
-			return inPlace
-		}
-		o.moveTo(i + 1)
-		o.ended = state
-		return inPlace
-	}
-	return outOfPlace // a run that is not finished has no other
-}
-
-// moveTo has the run at transition i, with no iteration of it completed unless it was there.
-func (o *stepOrder) moveTo(i int) {
-	if i != o.at {
-		o.at, o.iterations = i, 0
-	}
+	return folded
 }
 
 // currentState is the transition a run is executing or will execute next, read off its record
@@ -923,11 +795,7 @@ func (s *boltStore) currentState(ctx context.Context, tx *bbolt.Tx, run Run) str
 		s.logger.ErrorContext(ctx, "failed to unmarshal active event", "error", err, "key", string(key))
 		return ""
 	}
-	folded, err := s.foldEvents(tx.Bucket(eventsBucket), &ae)
-	if err != nil {
-		s.logger.ErrorContext(ctx, "failed to read where a run is", "error", err, versionAttr(run.StartVersion))
-		return ""
-	}
+	folded := s.foldEvents(ctx, tx.Bucket(eventsBucket), &ae)
 	return nextState(ae.GetTransitions(), folded.completedTransitions, folded.iterations)
 }
 
@@ -1090,13 +958,17 @@ func (s *boltStore) SetRunning(ctx context.Context, run Run) error {
 	if rs.State == fsmv1.RunState_RUN_STATE_COMPLETE {
 		return errRunSettled
 	}
-	// Another dispatch may have executed part of the run while this one waited, and given it up. No other
-	// does from here on: this one is registered.
-	switch active, progress, err := s.progressOf(run); {
+	switch active, err := s.active(run); {
 	case err != nil:
 		return fmt.Errorf("%w: %w", errRunUnverified, err)
 	case !active:
 		return errRunSettled
+	}
+	// Another dispatch may have executed part of the run while this one waited, and given it up. No other
+	// does from here on: this one is registered.
+	switch progress, err := s.progressOf(ctx, run); {
+	case err != nil:
+		return fmt.Errorf("%w: %w", errRunUnverified, err)
 	case progress != run.progress:
 		return errDispatchStale
 	}
@@ -1386,11 +1258,7 @@ func (s *boltStore) record(ctx context.Context, run Run, event *fsmv1.StateEvent
 		// Minted inside the transaction, so a run's event keys sort in the order
 		// bolt commits them: a version minted before another writer's commit would
 		// sort before an event committed ahead of it.
-		// And after every event the run has, one of a process whose clock was ahead included.
-		var err error
-		if eventVersion, err = s.mintEvent(eventB, eventPrefix(event.GetId(), event.GetAction(), event.GetRunVersion())); err != nil {
-			return err
-		}
+		eventVersion = s.mintEvent(eventB, eventPrefix(event.GetId(), event.GetAction(), event.GetRunVersion()))
 		if p := run.pending; p != nil {
 			p.version = eventVersion
 		}
@@ -1596,19 +1464,15 @@ func dropIncompleteRow(txn *memdb.Txn, run Run) error {
 	return nil
 }
 
-// progressOf reports whether run is still the one its ACTIVE entry names, and how many events have moved it on,
-// folded from that entry as Active folds them.
-func (s *boltStore) progressOf(run Run) (active bool, progress int, err error) {
+// progressOf counts the events in the run's record that moved it on, as Active folds them.
+func (s *boltStore) progressOf(ctx context.Context, run Run) (progress int, err error) {
 	err = s.db.View(func(tx *bbolt.Tx) error {
-		ae, err := activeEntry(tx, run)
-		if err != nil || ae == nil {
-			return err
-		}
-		folded, err := s.foldEvents(tx.Bucket(eventsBucket), ae)
-		active, progress = true, folded.progress
-		return err
+		progress = s.foldEvents(ctx, tx.Bucket(eventsBucket), &fsmv1.ActiveEvent{
+			ResourceId: run.ID, Action: run.Action, StartVersion: versionBytes(run.StartVersion),
+		}).progress
+		return nil
 	})
-	return active, progress, err
+	return progress, err
 }
 
 // History answers from the run's ARCHIVE entry until the archive loop has moved the run, and from

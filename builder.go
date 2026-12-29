@@ -430,9 +430,6 @@ type Start[R, W any] func(ctx context.Context, id string, req *Request[R, W], op
 // Resume starts every interrupted run of the FSM this node may take. On the object storage
 // backend a run this node failed to resume before is skipped until its retry interval has
 // passed, and that is not an error.
-//
-// An error is of the runs that could not be resumed; the others were. A caller that stops on one never
-// gets to cancel the run it is of, which Cancel knows once Resume has found it (ErrRunRecordCorrupt).
 type Resume func(context.Context) error
 
 // Build returns a function that can be used to run the FSM as well as resume any previously

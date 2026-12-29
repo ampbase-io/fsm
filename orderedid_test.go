@@ -131,9 +131,9 @@ func TestMintAfter(t *testing.T) {
 			ids := newOrderedIDs(func() uint64 { return 1000 })
 			last := floor
 			for range 3 {
-				id, err := ids.mintAfter(last)
-				if err != nil || id.Compare(last) <= 0 {
-					t.Fatalf("minted %s after %s, %v", id, last, err)
+				id := ids.mintAfter(last)
+				if id.Compare(last) <= 0 {
+					t.Fatalf("minted %s after %s", id, last)
 				}
 				last = id
 			}
@@ -141,8 +141,5 @@ func TestMintAfter(t *testing.T) {
 				t.Errorf("minted %s after %s", id, last)
 			}
 		})
-	}
-	if id, err := newOrderedIDs(ulid.Now).mintAfter(ulid.MustNew(ulid.MaxTime(), rand.Reader)); err == nil {
-		t.Errorf("minted %s after the last millisecond there is", id)
 	}
 }

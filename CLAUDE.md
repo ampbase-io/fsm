@@ -137,13 +137,8 @@ backend's distributed-execution design is the active work.
   An id or action may hold the key separator, so another run's events can sort among a run's own and share its
   prefix: walk a run's events only through `runEvents`, which yields the prefix and one event version, nothing longer.
   **A run's events are read in key order, so each is minted after the last one there** (`mintEvent`, in the
-  transaction that writes it), whatever the clock says: a new kind of event is minted there too. A record that does
-  not tell where the run is (`ErrRunRecordCorrupt`: an event that does not decode, one before the START, or one that no run records
-  there, as an earlier version could write with its clock set back) has the run reported and not executed. `stepOrder.place`
-  alone says which event may follow which, by the transitions the START recorded and never the definition's; only an ERROR may be of
-  another state, the finisher's under a renamed End. `resumeAt`, on both backends, answers the same error for a run that completed a
-  transition it does not have: never index by a position without asking for it. It keeps a row, pending, so that
-  its waiters wait and a cancel can settle it.
+  transaction that writes it), whatever the clock says: a new kind of event is minted there too. `resumeAt` answers a
+  position in the run's transitions or the one past them, whatever the record says, since its callers index by it.
 - `objstore_store.go` / `objstore_lease.go` / `objstore_cancel.go` / `objstore.go` — the object
   backend: Append + queries + WaitRun; leases and `lease_epoch` fencing (a run that failed to
   resume keeps a `leaseReleasing` slot, which `reserveClaim` refuses until a timer clears it —
