@@ -290,9 +290,9 @@ func (c *conversion) convertManifest(ctx context.Context, version ulid.ULID, fin
 	case unfinished == finished:
 		return nil, nil
 	case m.GetGeneration() == targetGeneration && unfinished:
-		return &m, nil
+		return &m, c.createLink(ctx, version, &m)
 	case m.GetGeneration() == targetGeneration:
-		return nil, nil
+		return nil, c.completeOver(ctx, version, &m)
 	}
 
 	var old format1v1.RunManifest
@@ -307,10 +307,8 @@ func (c *conversion) convertManifest(ctx context.Context, version ulid.ULID, fin
 		if err := c.prepareFinished(ctx, version, &m, old.GetCompletedAt()); err != nil {
 			return nil, err
 		}
-	} else if parent := string(m.GetParent()); parent != "" {
-		if err := c.create(ctx, "children/"+parent+"/"+version.String(), []byte(version.String())); err != nil {
-			return nil, err
-		}
+	} else if err := c.createLink(ctx, version, &m); err != nil {
+		return nil, err
 	}
 	converted, err := marshal(&m)
 	if err != nil {
@@ -340,10 +338,27 @@ func (c *conversion) prepareFinished(ctx context.Context, version ulid.ULID, m *
 	if completedAt == 0 {
 		m.CompletionStamp = seconds(c.migration)
 	}
-	if err := c.createEntries(ctx, version, m); err != nil {
+	return c.completeOver(ctx, version, m)
+}
+
+// completeOver makes sure of what the record of a version that is over promises. A resume does it again for one
+// that is converted: nothing says otherwise that all of it is still there.
+func (c *conversion) completeOver(ctx context.Context, version ulid.ULID, m *fsmv1.RunManifest) error {
+	if m.GetStatus() == fsmv1.RunState_RUN_STATE_ABORTED {
+		return nil
+	}
+	if err := c.createEntries(ctx, version, m); err != nil || m.GetStatus() != fsmv1.RunState_RUN_STATE_COMPLETE {
 		return err
 	}
 	return c.create(ctx, fmt.Sprintf("archive-due/%010d/%s", m.GetCompletionStamp(), version), nil)
+}
+
+// createLink makes sure of the link that leads from an unfinished run's parent to it.
+func (c *conversion) createLink(ctx context.Context, version ulid.ULID, m *fsmv1.RunManifest) error {
+	if len(m.GetParent()) == 0 {
+		return nil
+	}
+	return c.create(ctx, "children/"+string(m.GetParent())+"/"+version.String(), []byte(version.String()))
 }
 
 // finishOf is the event that ended a run, from its history record if the event is gone, or nil if both are.
