@@ -248,15 +248,18 @@ func move(run string, days int) func(*testing.T, *fixture) {
 	}
 }
 
-// removeFinish deletes the event that ended a run.
-func removeFinish(run string) func(*testing.T, *fixture) {
-	return func(t *testing.T, f *fixture) {
-		var m format1v1.RunManifest
-		if err := proto.Unmarshal(f.Objects[f.key(t, "runs/", run)], &m); err != nil {
-			t.Fatal(err)
-		}
-		delete(f.Objects, string(m.GetEndEventKey()))
+// finishKey is the event that ended a run.
+func (f *fixture) finishKey(t *testing.T, run string) string {
+	t.Helper()
+	var m format1v1.RunManifest
+	if err := proto.Unmarshal(f.Objects[f.key(t, "runs/", run)], &m); err != nil {
+		t.Fatal(err)
 	}
+	return string(m.GetEndEventKey())
+}
+
+func removeFinish(run string) func(*testing.T, *fixture) {
+	return func(t *testing.T, f *fixture) { delete(f.Objects, f.finishKey(t, run)) }
 }
 
 func all(changes ...func(*testing.T, *fixture)) func(*testing.T, *fixture) {
@@ -311,9 +314,14 @@ func TestOneRecordChanged(t *testing.T) {
 		"a lone event":        {"unfinished", put("events/a/b/"+stray+"/"+stray, "x"), []problem{excludedStart}},
 		"a lone link":         {"unfinished", put("children/"+stray+"/"+stray, stray), []problem{excludedStart}},
 
-		"another outcome":      {"finished", alterManifest("parent", func(m *format1v1.RunManifest) { m.Error = "x" }), []problem{contradicts, responseLost}},
-		"another response":     {"finished", alterManifest("parent", func(m *format1v1.RunManifest) { m.LatestResponse = []byte("x") }), []problem{contradicts, responseLost}},
-		"no response":          {"finished", alterManifest("parent", func(m *format1v1.RunManifest) { m.LatestResponse = nil }), []problem{contradicts, responseLost}},
+		"another outcome":  {"finished", alterManifest("parent", func(m *format1v1.RunManifest) { m.Error = "x" }), []problem{contradicts, responseLost}},
+		"another response": {"finished", alterManifest("parent", func(m *format1v1.RunManifest) { m.LatestResponse = []byte("x") }), []problem{contradicts, responseLost}},
+		"no response":      {"finished", alterManifest("parent", func(m *format1v1.RunManifest) { m.LatestResponse = nil }), []problem{contradicts, responseLost}},
+		"a success's response gone": {"finished", all(
+			alterHistory("parent", func(h *format1v1.HistoryEvent) { h.LastEvent.Response = nil }),
+			func(t *testing.T, f *fixture) {
+				alter(t, f, f.finishKey(t, "parent"), &format1v1.StateEvent{}, func(e *format1v1.StateEvent) { e.Response = nil })
+			}), []problem{contradicts, responseLost}},
 		"no finish event":      {"finished", removeFinish("parent"), []problem{noFinishEvent, responseLost}},
 		"nor a history":        {"finished", all(removeFinish("parent"), remove("history/", "parent")), []problem{noFinishEvent, unrecorded, responseLost}},
 		"another start":        {"finished", alterHistory("parent", func(h *format1v1.HistoryEvent) { h.ActiveEvent.Resource = nil }), []problem{contradicts, responseLost}},
