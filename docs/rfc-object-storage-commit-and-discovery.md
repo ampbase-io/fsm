@@ -111,6 +111,9 @@ million records a future format change gets slow, and that is the point to plan 
 
 ## Migration
 
+**Replaced on 2026-12-29.** No store is converted in place. The v0.1.x fleet is drained, and format 2 starts on a fresh, empty
+prefix: [row 11's note](notes/row-11-migration.md). What follows is the design that this replaced, kept for a user who has data to keep.
+
 One offline operation, in place, with every worker stopped. No binary runs both formats, and
 there is no rollback other than restoring a backup.
 
@@ -225,11 +228,11 @@ are merged.
 | 8 | Bounded `Runs` | Merged: #105 |
 | 9 | Archive | Merged: #97, #103, #111, #116, #117, #120 |
 | 10 | Administrative `settle` (`release` accepted, may be left out) | |
-| 11 | Migration tool, verification, runbook. Must leave no format 1 lock behind, and say how to remove one that lands later | |
+| 11 | The move from v0.1.x: drain the old fleet to a fresh prefix, with a read-only `inventory` that says whether it is drained. Was: a migration tool, verification and a runbook, replaced on 2026-12-29 | #179 (note), #181 (`inventory`). The conversion in place is parked: #183 to #187 |
 | 12 | Release: the format 2 generation becomes 2. Approved jointly | |
 
 **Two lines.** v0.1.0 was cut from `main` with rows 1 to 3 in it, except #84. v0.1.0 is what
-anyone with data on object storage runs until the migration tool exists. `release/v0.1` is there
+anyone with data on object storage runs until format 2 is released. `release/v0.1` is there
 for fixes to it; no further release is planned. `main` is format 2 under construction.
 
 **One store, changed in place.** From row 4 on, `main` refuses a format 1 bucket. Until the
@@ -247,8 +250,8 @@ record, and a check for it is deferred to the design of the cutover (#102, close
 
 ## Decisions
 
-Decided: offline in-place migration shared with node liveness; backup as the only way back;
-permanent records; archived runs converted; conflicts resolved by an operator; the offline
+Decided: offline in-place migration shared with node liveness, and backup as the only way back (both
+replaced on 2026-12-29, below); permanent records; archived runs converted; conflicts resolved by an operator; the offline
 `settle` command; late deletes from the old fleet accepted with a quiet period of about an hour;
 no queue order promised after cutover; administrative `release` accepted and optional in the
 first delivery; key revocation and LIST completeness probed before implementation starts; no
@@ -286,7 +289,12 @@ Answered on 2026-12-22: Tigris answers a listing with every field the start-up c
 measured on one bucket (`docs/notes/bucket-answers.md`).
 
 Decided on 2026-12-23: no rule is built for a format 1 lock that lands after activation. Row 11's
-runbook has an operator find and remove it.
+runbook has an operator find and remove it. (Moot since 2026-12-29: no v0.1.x process writes to a format 2 prefix.)
+
+Decided on 2026-12-29: **no in-place conversion.** The move to format 2 is by draining the v0.1.x fleet and starting
+format 2 on a fresh, empty prefix. There is one known user and no production customer, and the conversion tool is out of
+proportion to that. This replaces the offline in-place migration above, with what was decided about its backup, its converted
+runs, its late requests and its verification. *Procedure: [row 11's note](notes/row-11-migration.md).*
 
 Answered on 2026-12-23: Tigris steps over delete markers in a listing. The
 reference's *Open* list is now empty.
