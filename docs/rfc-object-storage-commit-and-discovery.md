@@ -209,7 +209,7 @@ Risks that remain and are accepted or need a decision:
 
 ## Implementation Plan
 
-Each row is one or more pull requests, separate from the others. As of 2026-12-24, rows 1 to 9
+Each row is one or more pull requests, separate from the others. As of 2026-12-25, rows 1 to 9
 are merged.
 
 | # | Row | State |
@@ -219,8 +219,8 @@ are merged.
 | 3 | FINISH outcome and recovery | Merged: #72 (design note), #80, #81, #83, #85, #86, #88, #89 |
 | 4 | The format record | Merged: #91 (design note), #92 |
 | 5 | Node-epoch ownership (liveness workstream) | Merged: #104, without the rule for format 1 locks, and #121 |
-| 5b | Durable queue admission identity (liveness workstream) | Merged: #110 |
-| 6 | Permanent occupation and START arbitration | Merged: #124, #125. Design note: #122, open |
+| 5b | Durable queue admission identity (liveness workstream) | Merged: #110, #148 |
+| 6 | Permanent occupation and START arbitration | Merged: #124, #125. Design note #122 closed unmerged |
 | 7 | Committed discovery | Merged: #96, #126 |
 | 8 | Bounded `Runs` | Merged: #105 |
 | 9 | Archive | Merged: #97, #103, #111, #116, #117, #120 |
