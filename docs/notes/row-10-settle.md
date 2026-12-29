@@ -9,7 +9,9 @@
 "Reference" is `docs/rfc-object-storage-commit-and-discovery-reference.md`.
 
 **Summary.** `settle` ends one unfinished run on the object backend that a cancel does not reach. It records
-the FINISH itself, with the outcome of the cancel that stands, and the run's finalizers never run.
+the FINISH itself, with the outcome of the cancel that stands, and runs none of the run's finalizers. **An earlier owner
+may have run some or all of them**: they run before the FINISH is recorded, so one that died in between left no trace of
+it. The operator has to look at what is there before cleaning anything up.
 
 - **It takes no lease.** One compare-and-swap takes the manifest from the state it was read in to finished. So a
   `settle` that stops part way leaves the run as it was, and never a run that a worker may take up (§2).
@@ -150,7 +152,7 @@ service FSMOperatorService {
 
 enum SettleConfirmation {
   SETTLE_CONFIRMATION_UNSPECIFIED = 0;
-  // The finalizers will not run. What they would have released is cleaned up by hand.
+  // Settle runs no finalizers. An earlier owner may have: what is still held is found out, and cleaned up, by hand.
   SETTLE_CONFIRMATION_FINALIZERS_WILL_NOT_RUN = 1;
 }
 
@@ -165,7 +167,7 @@ message SettleRequest {
 }
 
 message SettleResponse {
-  // The transition the run had come to: where to begin cleaning up by hand.
+  // The transition the run had come to: where to begin looking at what it left.
   string state = 1;
 }
 ```
@@ -195,7 +197,7 @@ resumed. Its CANCEL event tells it too, and the archive pass keeps a run whose e
 FINISH event is lost (`checkLeftEvents`). Decision 2.
 
 **The operator's own reason goes to the audit line**, at Warn with the run's identity: *run settled by an operator, its
-finalizers did not run*, with the reason, the state, the owner and lease epoch it was found with, and what was invalid
+finalizers skipped*, with the reason, the state, the owner and lease epoch it was found with, and what was invalid
 about them. Every refusal is logged as well. The run is not counted in `fsm.run.completed`, like one that is settled
 before it begins.
 
@@ -301,7 +303,7 @@ JP agreed with all four on 2026-12-29, as this note had recommended them.
    method of `FSMService`, which would be on every consumer's network listener from the day they upgrade.
 2. **The outcome of a run that is past canceling.** One that has recorded a halt keeps it, for the reason in §3: the one
    exception to "a cancellation outcome". One whose transitions are all complete gets the cancellation, although a
-   cancel is too late for it otherwise: its finalizers did not run, and `ok` would hide that. Its response is kept
+   cancel is too late for it otherwise: nothing says that its finalizers ran, and `ok` would hide that. Its response is kept
    either way.
 3. **A cancel that stands is enough to say that a run cannot be reached**, with the wait in the runbook. The cancel need
    not be of any age, which a run whose ownership is invalid would wait out for nothing.
