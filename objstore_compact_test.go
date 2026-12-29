@@ -239,12 +239,12 @@ func finishElsewhere(t *testing.T, s *objectStore, version ulid.ULID) {
 func TestCompactRecord_IsNoWinToConfirm(t *testing.T) {
 	for _, tc := range []struct {
 		name string
-		// archiveAt is the manifest read the archival comes before; each one between the flip's
-		// own and it is refused.
+		// archiveAt is the manifest read the archival comes before, all of them after the flip; each one
+		// before it is refused.
 		archiveAt int
 	}{
-		{"read by the CAS", 2},
-		{"read by the reconcile", 3},
+		{"read by the CAS", 1},
+		{"read by the reconcile", 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h := newLeaseHarness(t)
@@ -253,15 +253,18 @@ func TestCompactRecord_IsNoWinToConfirm(t *testing.T) {
 			run := startRun(t, s, "confirmed-late")
 			archived := false
 
-			reads.arm(func(n int) bool {
-				switch {
-				case n == 1:
+			h.s3.SetPrePut(func(key string) {
+				if key == s.manifestKey(run.StartVersion) {
+					h.s3.SetPrePut(nil)
 					h.s3.ErroredPuts = 1 // the flip, whose event is already written
-				case n == tc.archiveAt:
+				}
+			})
+			reads.arm(func(n int) bool {
+				if n == tc.archiveAt {
 					compactRun(t, peer, run.StartVersion)
 					archived = true
 				}
-				return n > 1 && n < tc.archiveAt
+				return n < tc.archiveAt
 			})
 			err := appendFinished(s, run)
 			reads.armed.Store(false)

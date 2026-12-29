@@ -76,8 +76,8 @@ var defects = []defect{
 		id: "R4", from: "#57", what: "a 409 on the lock's delete fails the START",
 		edits: []edit{{
 			file: "objstore.go",
-			old:  `isPreconditionFailed(err), isConditionalConflict(err), isNoSuchKey(err):`,
-			new:  `isPreconditionFailed(err), isNoSuchKey(err):`,
+			old:  `case isPreconditionFailed(err), isConditionalConflict(err):`,
+			new:  `case isPreconditionFailed(err):`,
 		}},
 		caught: []witness{
 			{"TestStartRetriesALockDeleteRefusedByAConflict", "after a refused reap, got failed to delete orphaned lock"},
@@ -452,8 +452,8 @@ var defects = []defect{
 		id: "R29", from: "#111", what: "a cancel settles a run from a manifest that its lock contradicts",
 		edits: []edit{{
 			file: "objstore_cancel.go",
-			old:  `switch err := s.checkOwnLock(ctx, version, manifest); {`,
-			new:  `switch err := error(nil); {`,
+			old:  `lock, err := s.checkOwnLock(ctx, version, manifest)`,
+			new:  `lock := lockHold{}`,
 		}},
 		caught: []witness{
 			{"TestReview111CancelParent/cleared", "archived=true after cleared parent"},
@@ -693,8 +693,8 @@ func (e *UnrecordableError) Error() string {`,
 		id: "R45", from: "#118", what: "a conditional delete that a missing bucket refuses counts as done",
 		edits: []edit{{
 			file: "objstore.go",
-			old:  `isConditionalConflict(err), isNoSuchKey(err):`,
-			new:  `isConditionalConflict(err), isNotFound(err):`,
+			old:  `case err == nil, isNoSuchKey(err):`,
+			new:  `case err == nil, isNotFound(err):`,
 		}},
 		caught: []witness{
 			{"TestConditionalWriteOnMissingKey", "<nil>, want the storage error"},
@@ -901,7 +901,60 @@ func (e *UnrecordableError) Error() string {`,
 		},
 	},
 	{
-		id: "R57", from: "#168", what: "a resumed run begins every later transition at the retries of the one it was resumed in",
+		id: "R57", from: "#171", what: "a run whose end the definition has renamed or removed ends with no FINISH",
+		edits: []edit{{
+			file: "fsm.go",
+			old:  `			finisher:        f.finisher(),`,
+			new: `			finisher: func() *transition {
+				end := resource.active.Transitions[len(resource.active.Transitions)-1]
+				if t, ok := f.registeredTransitions[f.transitionKey(end)]; ok {
+					return t
+				}
+				return m.missing[R, W](f, end)
+			}(),`,
+		}},
+		caught: []witness{
+			{"TestResumeUnderAnotherDefinition/end_renamed/bolt", "the run ended with no outcome: Wait timed out and it is not executing"},
+			{"TestResumeUnderAnotherDefinition/end_renamed,_its_old_name_is_a_step/bolt", "the run ended with no outcome: Wait timed out and it is not executing"},
+			{"TestCancelUnderARenamedEnd/as_the_run_begins/bolt", "the run ended with no outcome: Wait timed out and it is not executing"},
+			{"TestRenamedEndGivesTheQueueBack/bolt", "the run ended with no outcome: Wait timed out and it is not executing"},
+			{"TestResumeUnderAnotherDefinition/end_renamed/object", "the run ended with no outcome: Wait timed out and it is not executing"},
+			{"TestResumeUnderAnotherDefinition/end_renamed,_its_old_name_is_a_step/object", "the run ended with no outcome: Wait timed out and it is not executing"},
+			{"TestCancelUnderARenamedEnd/as_the_run_begins/object", "the run ended with no outcome: Wait timed out and it is not executing"},
+			{"TestRenamedEndGivesTheQueueBack/object", "the run ended with no outcome: Wait timed out and it is not executing"},
+		},
+	},
+	{
+		id: "R58", from: "#171", what: "a run finishes in the middle of its steps, at one whose name is the definition's end now, and executes the rest",
+		edits: []edit{{
+			file: "fsm.go",
+			old:  `		if !ok || t.finishes {`,
+			new:  `		if !ok {`,
+		}},
+		caught: []witness{
+			{"TestResumeUnderAnotherDefinition/a_step's_old_name_is_the_end/bolt", `ran ["end second" "third"`},
+			{"TestResumeUnderAnotherDefinition/a_step's_old_name_is_the_end/object", `ran ["end second" "third"`},
+		},
+	},
+	{
+		id: "R59", from: "#171", what: "a run whose finisher failed for good counts as finished, and its node keeps its lease",
+		edits: []edit{{
+			file: "builder.go",
+			old: `			finishOrGiveUp(s.m.store),
+`,
+			new: ``,
+		}, {
+			file: "fsm.go",
+			old:  `		return stepStop // only its nil, above, is an outcome`,
+			new:  `		return stepNext`,
+		}},
+		caught: []witness{
+			{"TestFinisherThatFailsForGoodGivesTheRunUp/bolt", "1 runs counted as completed, and there is no FINISH"},
+			{"TestFinisherThatFailsForGoodGivesTheRunUp/object", "a live node owns the run and does not run it"},
+		},
+	},
+	{
+		id: "R60", from: "#168", what: "a resumed run begins every later transition at the retries of the one it was resumed in",
 		edits: []edit{{
 			file: "fsm.go",
 			old:  `			if t.name != ri.retried {`,
@@ -913,7 +966,7 @@ func (e *UnrecordableError) Error() string {`,
 		},
 	},
 	{
-		id: "R58", from: "#168", what: "the record keeps the retries of an iteration that has completed",
+		id: "R61", from: "#168", what: "the record keeps the retries of an iteration that has completed",
 		edits: []edit{{
 			file: "interceptor.go",
 			old: `fsmv1.EventType_EVENT_TYPE_CANCEL:
@@ -929,7 +982,7 @@ func (e *UnrecordableError) Error() string {`,
 		},
 	},
 	{
-		id: "R59", from: "#168", what: "a resumed run counts one failed attempt too few",
+		id: "R62", from: "#168", what: "a resumed run counts one failed attempt too few",
 		edits: []edit{{
 			file: "interceptor.go",
 			old:  `		*count, *of = event.GetRetryCount()+1, event.GetState()`,
@@ -941,11 +994,11 @@ func (e *UnrecordableError) Error() string {`,
 		},
 	},
 	{
-		id: "R60", from: "#168", what: "BoltDB: a dispatch made before attempts failed under another one goes on at the retries it was made from",
+		id: "R63", from: "#168", what: "BoltDB: a dispatch made before attempts failed under another one goes on at the retries it was made from",
 		edits: []edit{{
 			file: "store.go",
-			old:  `		if event.GetType() != fsmv1.EventType_EVENT_TYPE_START {`,
-			new:  `		if event.GetType() != fsmv1.EventType_EVENT_TYPE_START && event.GetType() != fsmv1.EventType_EVENT_TYPE_ERROR {`,
+			old:  `t != fsmv1.EventType_EVENT_TYPE_START && t != fsmv1.EventType_EVENT_TYPE_SIGNAL {`,
+			new:  `t != fsmv1.EventType_EVENT_TYPE_START && t != fsmv1.EventType_EVENT_TYPE_SIGNAL && t != fsmv1.EventType_EVENT_TYPE_ERROR {`,
 		}},
 		caught: []witness{
 			{"TestStaleDispatchRestoresNoRetries", "attempts at retries [0 1 2 3 0"},
@@ -953,7 +1006,7 @@ func (e *UnrecordableError) Error() string {`,
 		},
 	},
 	{
-		id: "R61", from: "#168", what: "a first failed attempt whose error says what a placeholder does is not recorded",
+		id: "R64", from: "#168", what: "a first failed attempt whose error says what a placeholder does is not recorded",
 		edits: []edit{{
 			file: "interceptor.go",
 			old:  `return lastErr != nil && lastErr.Error() == err.Error() }`,
@@ -965,39 +1018,32 @@ func (e *UnrecordableError) Error() string {`,
 		},
 	},
 	{
-		id: "R62", from: "#168", what: "BoltDB: a process whose clock is behind records events that sort before the run's earlier ones, and the run cannot go on or repeats what it completed",
+		id: "R65", from: "#168", what: "BoltDB: a process whose clock is behind records events that sort before the run's earlier ones, and a resume repeats what the run completed",
 		edits: []edit{{
 			file: "store.go",
 			old:  `			return s.versions.mintAfter(ulid.MustParseStrict(string(bytes.TrimPrefix(k, prefix))))`,
-			new:  `			return s.versions.mint(), nil`,
+			new:  `			return s.versions.mint()`,
 		}},
 		caught: []witness{
-			{"TestClockSetBackAcrossRestarts/a_COMPLETE,_by_hours", "Resume in process 3 = "},
-			{"TestClockSetBackAcrossRestarts/a_CANCEL,_by_hours", "Resume in process 3 = "},
-			{"TestClockSetBackAcrossRestarts/failed_attempts,_by_hours", "Resume in process 3 = "},
-			{"TestClockSetBackAcrossRestarts/one_after_a_slow_one,_by_less_than_the_run_took", "Resume in process 3 = "},
+			{"TestClockSetBackAcrossRestarts/one_after_another,_by_hours", `ran ["b 0" "c 0" "finalizer 0"], want ["c 0"`},
+			{"TestClockSetBackAcrossRestarts/one_after_a_slow_one,_by_less_than_the_run_took", `ran ["b 0" "c 0" "finalizer 0"], want ["c 0"`},
+			{"TestClockSetBackAcrossRestarts/failed_attempts,_by_hours", `ran ["a 2" `},
 			{"TestSignalWithTheClockSetBack", "events in key order are [EVENT_TYPE_SIGNAL EVENT_TYPE_START]"},
 			{"TestBoltSequences/seeds_from_1", "sorts before its start"},
 		},
 	},
 	{
-		id: "R63", from: "#168", what: "BoltDB: a run whose events are not in order goes on from what a resume makes of them, and repeats what it completed",
+		id: "R66", from: "#168", what: "a listing or a resume of a run whose last completed transition is none of its own breaks the process",
 		edits: []edit{{
 			file: "store.go",
-			old: `		for k, v := c.Seek(prefix); k != nil && bytes.HasPrefix(k, prefix); k, v = c.Next() {
-			if isEventUnder(prefix, k) && !yield(k, v) {`,
-			new: `		for k, v := c.Seek(ae.GetStartEvent()); k != nil && bytes.HasPrefix(k, prefix); k, v = c.Next() {
-			if isEventUnder(prefix, k) && !yield(k, v) {`,
-		}, {
-			file: "store.go",
-			old:  `		if !steps.follows(&event) {`,
-			new:  `		if !steps.follows(&event) && false {`,
+			old: `	if i < 0 {
+		return 0
+	}
+	if _, repeats`,
+			new: `	if _, repeats`,
 		}},
 		caught: []witness{
-			{"TestCorruptRecordIsNotExecuted/a_COMPLETE_before_the_START", `the run went on at "a", want ""`},
-			{"TestCorruptRecordIsNotExecuted/a_CANCEL_before_the_START", `the run went on at "a", want ""`},
-			{"TestCorruptRecordIsNotExecuted/two_COMPLETEs_the_wrong_way_round", `the run went on at "b", want ""`},
-			{"TestCorruptRecordIsNotExecuted/two_iterations_the_wrong_way_round", `the run went on at "b", want ""`},
+			{"TestResumeAtIsAPosition", "resumeAt = -1"},
 		},
 	},
 }
@@ -1093,11 +1139,14 @@ R53 #152
 R54 #152
 R55 #167
 R56 #157
-R57 #168
-R58 #168
-R59 #168
+R57 #171
+R58 #171
+R59 #171
 R60 #168
 R61 #168
 R62 #168
 R63 #168
+R64 #168
+R65 #168
+R66 #168
 `

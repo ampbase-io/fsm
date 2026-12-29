@@ -69,11 +69,7 @@ func (s *boltStore) recordSignal(_ context.Context, run Run, sig *fsmv1.Signal) 
 		// Minted here, as record does, so the SIGNAL sorts before a FINISH
 		// committed after it.
 		prefix := eventPrefix(run.ID, run.Action, event.GetRunVersion())
-		eventVersion, err := s.mintEvent(tx.Bucket(eventsBucket), prefix)
-		if err != nil {
-			return err
-		}
-		eventKey := append(prefix, eventVersion.String()...)
+		eventKey := append(prefix, s.mintEvent(tx.Bucket(eventsBucket), prefix).String()...)
 		if err := tx.Bucket(eventsBucket).Put(eventKey, eventBytes); err != nil {
 			return err
 		}

@@ -17,6 +17,10 @@ backend's distributed-execution design is the active work.
   backend, and of queue admission (`queue.tla`) and a run's progress (`resume.tla`), checked by
   `docs/spec/check.sh` (needs Java). Each action names the function it is of: compare a change to one of those with it.
   A raised `storageGeneration` fails `TestSpecIsOfThisGeneration` until the model has been looked at and says the same.
+  A pull request that changes a file in `docs/spec/watched.txt` moves the README's "Last compared with" commit,
+  or says `Model: unaffected — <why>` in its description, in a paragraph of its own; the `fresh` check
+  (docs/spec/fresh) fails otherwise. It is a gate: whatever it cannot tell is a failure, so a new way for it to pass
+  needs a test that nothing passes that way unchecked.
 
 ## Hard constraints
 - **Object storage is the only required dependency.** No broker/queue/DB in `go.mod`. The
@@ -137,10 +141,8 @@ backend's distributed-execution design is the active work.
   An id or action may hold the key separator, so another run's events can sort among a run's own and share its
   prefix: walk a run's events only through `runEvents`, which yields the prefix and one event version, nothing longer.
   **A run's events are read in key order, so each is minted after the last one there** (`mintEvent`, in the
-  transaction that writes it), whatever the clock says: a new kind of event is minted there too. A record that does
-  not tell where the run is (`ErrRunRecordCorrupt`: an event that does not decode, one before the START, or one of a step the run was past,
-  as an earlier version could write with its clock set back) has the run reported and not executed. It keeps a row, pending, so that
-  its waiters wait and a cancel can settle it.
+  transaction that writes it), whatever the clock says: a new kind of event is minted there too. `resumeAt` answers a
+  position in the run's transitions or the one past them, whatever the record says, since its callers index by it.
 - `objstore_store.go` / `objstore_lease.go` / `objstore_cancel.go` / `objstore.go` — the object
   backend: Append + queries + WaitRun; leases and `lease_epoch` fencing (a run that failed to
   resume keeps a `leaseReleasing` slot, which `reserveClaim` refuses until a timer clears it —
@@ -167,6 +169,12 @@ backend's distributed-execution design is the active work.
   completion stamp and `generation`. The archive pass writes it (`compactRecord`), and it is kept for good: it is
   terminal, `checkFence` answers it `errRunSettled` before looking for an owner, it is nobody's win to
   confirm (`reconcileFinish`), and what it leaves out is in history or nowhere.
+- `objstore_known.go` — what an acquisition knows of its run's manifest and lock (`knownObjects`), which spares
+  the owner the read before a write. **It is only ever written over**: `casKnown` takes from it a write and
+  never an answer, so whatever the mutator says but "write" is asked of storage again. It is taken before the write is sent and
+  known again only once storage acknowledged it. The body is kept with its ETag, so a match says the bytes are
+  those the write was worked out from. It goes with the acquisition: a claim starts with none. The lock's delete
+  (`releaseKnownLock`) reads the lock once it is refused.
 - `objstore_archive.go` — the archive pass. It never lists `runs/`: FINISH writes an empty marker,
   `archive-due/<stamp>/<version>`, beside its event and before the flip, and the CAS records the
   same `completion_stamp`, so a finished run names its marker. The stamp is taken once per FINISH,
@@ -340,7 +348,10 @@ backend's distributed-execution design is the active work.
   context derived from one that a caller returned starts behind `context.WithoutCancel`), and transition
   interceptors (retry, cancel, finish). `Start`/`To` only record declarations; `End` builds every
   chain in one place (`build`): canceller, retry, the repeat gate, `InterceptAll`'s interceptors,
-  the transition's own. **A context given to Start or Resume may be that of another run's step**: `asRun`
+  the transition's own. **What an interceptor gives `next` is its contract, not the library's to enforce**
+  (`TransitionInterceptorFunc`): #165 held a handler to its run whatever an interceptor passed on, and cost far more than
+  the defect. Do not build it again without the owner's word. **A context given to Start or Resume may be that of
+  another run's step**: `asRun`
   (context.go) replaces what the library put in it for that run (retries, restart), where every run begins, so a new such
   value goes there. **A retry count is of the step a run is in** (a transition, an iteration of a repeated one, the
   finisher) and no other: `recordRetries` alone says what an event makes of the recorded one, with the step's name, on
@@ -348,7 +359,12 @@ backend's distributed-execution design is the active work.
   Never work out from the run's position whose it is: a recorded cancel moves a run to its finisher without an event. An initializer may return a context that does not derive from the run's: `rejoin`
   (context.go) gives it the run's end and the values the library reads back, so a new one goes there. The context
   that comes of it, and a finalizer's, is a child of the run's with the values of another (`joined`): nothing a step
-  decides by may follow the run through a goroutine, or a step begins after `Cancel` has returned. A run's outcome is persisted as the `error` /
+  decides by may follow the run through a goroutine, or a step begins after `Cancel` has returned. **A run's finisher is not one of its steps**
+  (`runInstance.finisher`): `remaining` (fsm.go) resolves the steps its START recorded against the definition it is
+  resumed under, the last recorded name is the End's and is never looked up, and what runs last is always the
+  current definition's End. So a run comes to the end of its steps only into a finisher, whatever was renamed or
+  removed, and the loop goes past the finisher only on its nil: one that failed for good gives the run up
+  (`finishOrGiveUp`). Nothing else may finish a run: a step whose name is an End now is one that is gone. A run's outcome is persisted as the `error` /
   `halt_kind` / `error_state` triple on the CANCEL and FINISH events and the manifest, through
   one writer and one reader: `RunErr.stamp` puts it on an event (`recordOutcome` projects the
   event onto the manifest), `recordedRunErr` rebuilds the typed halt from either (fsm.go), with

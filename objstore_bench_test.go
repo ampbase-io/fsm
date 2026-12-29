@@ -45,8 +45,6 @@ func (r requests) minus(o requests) requests {
 
 func (r requests) writes() int64 { return r.puts + r.deletes }
 
-func (r requests) reads() int64 { return r.gets + r.lists }
-
 // requestCounter counts every request an S3 client sends, the SDK's resent attempts included.
 type requestCounter struct {
 	next http.RoundTripper
@@ -167,11 +165,11 @@ func milliseconds(d time.Duration) float64 {
 	return float64(d) / float64(time.Millisecond)
 }
 
-// reportLatency reports the median and 90th percentile of took, in milliseconds.
+// reportLatency reports the median and 95th percentile of took, in milliseconds.
 func reportLatency(b *testing.B, name string, took []time.Duration) {
 	slices.Sort(took)
 	b.ReportMetric(milliseconds(took[len(took)/2]), name+"-p50-ms")
-	b.ReportMetric(milliseconds(took[len(took)*9/10]), name+"-p90-ms")
+	b.ReportMetric(milliseconds(took[len(took)*95/100]), name+"-p95-ms")
 }
 
 // phase is one store operation of a run's life, measured across a benchmark's iterations.
@@ -195,8 +193,10 @@ func (p *phase) measure(counter *requestCounter, run *Run) error {
 func (p *phase) report(b *testing.B) {
 	reportLatency(b, p.name, p.took)
 	n := float64(len(p.took))
-	b.ReportMetric(float64(p.sent.writes())/n, p.name+"-writes/op")
-	b.ReportMetric(float64(p.sent.reads())/n, p.name+"-reads/op")
+	b.ReportMetric(float64(p.sent.puts)/n, p.name+"-puts/op")
+	b.ReportMetric(float64(p.sent.gets)/n, p.name+"-gets/op")
+	b.ReportMetric(float64(p.sent.lists)/n, p.name+"-lists/op")
+	b.ReportMetric(float64(p.sent.deletes)/n, p.name+"-deletes/op")
 }
 
 // BenchmarkObjectStoreRun times each store operation of an unqueued run's life against a real
@@ -214,17 +214,58 @@ func BenchmarkObjectStoreRun(b *testing.B) {
 	}
 
 	b.ResetTimer()
+	var whole []time.Duration
 	for range b.N {
-		run := benchRun()
+		run, begin := benchRun(), time.Now()
 		for _, p := range phases {
 			if err := p.measure(counter, &run); err != nil {
 				b.Fatalf("%s: %v", p.name, err)
 			}
 		}
+		whole = append(whole, time.Since(begin))
 	}
 	for _, p := range phases {
 		p.report(b)
 	}
+	reportLatency(b, "start-to-finish", whole)
+}
+
+// BenchmarkObjectStoreQueuedRun times the FINISH of a queued run, which returns once the run's slot in
+// its queue is free for the next, with the requests it sends.
+func BenchmarkObjectStoreQueuedRun(b *testing.B) {
+	cfg, counter := openBenchBucket(b)
+	store, err := newObjectStore(context.Background(), slog.New(slog.DiscardHandler), testInstruments(b), cfg, "bench", nil, map[string]int{"bench": 1}, defaultDrainTimeout)
+	if err != nil {
+		b.Fatalf("failed to create object store: %v", err)
+	}
+	sweepBenchPrefix(b, store)
+	b.Cleanup(func() { store.Close() })
+	ctx := context.Background()
+
+	finish := &phase{name: "finish-to-slot-free", op: func(run *Run) error { return appendFinished(store, *run) }}
+	b.ResetTimer()
+	for range b.N {
+		run := benchRun()
+		run.Queue = "bench"
+		if err := appendStartedWith(store, &run, &startRecord{Resource: []byte("{}"), Transitions: []string{"created", "done"}, Unowned: true}); err != nil {
+			b.Fatalf("start: %v", err)
+		}
+		claimed, err := store.claimRuns(ctx, []fsmKey{deployKey})
+		if err != nil || len(claimed) != 1 {
+			b.Fatalf("claimed %d runs: %v", len(claimed), err)
+		}
+		run.token = claimed[0].resource.token
+		if err := store.SetRunning(ctx, run); err != nil {
+			b.Fatalf("set running: %v", err)
+		}
+		if err := appendComplete(store, run); err != nil {
+			b.Fatalf("transition: %v", err)
+		}
+		if err := finish.measure(counter, &run); err != nil {
+			b.Fatalf("finish: %v", err)
+		}
+	}
+	finish.report(b)
 }
 
 // BenchmarkObjectStoreFinishVisible times a finish as a waiter sees it: from the FINISH append

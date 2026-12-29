@@ -183,6 +183,20 @@ func WithInitializers[R, W any](i ...Initializer[R, W]) StartOption[R, W] {
 	return initializerOption[R, W](i)
 }
 
+// TransitionInterceptorFunc wraps what comes after it in a transition, next: the interceptors further in, and the
+// handler. It is called once, as the FSM is built, and what it returns is called for each attempt.
+//
+// The context it gives next is what the handler runs under. It has to derive from the one the interceptor was
+// given, and may add values, a deadline or a cancellation of its own. Unlike what an Initializer returns it is
+// taken as it is: context.WithoutCancel, context.Background or a stored context takes the run's end away.
+//
+// Give next the request that you were given, which you may change. Call next only within the attempt, one call at a
+// time, and return only once it has returned. After that it may be called again.
+//
+// The library does not check this. Otherwise the handler may not hear that its run was canceled, that the Manager
+// shuts down, or that the node lost the run's lease. It then goes on while another node executes the same run, a
+// queue has more runs executing than its capacity, and a canceled run may end as succeeded. A handler may also run
+// beside a later attempt, or for another run.
 type TransitionInterceptorFunc func(TransitionFunc) TransitionFunc
 
 type interceptorOption[R, W any] []TransitionInterceptorFunc
@@ -197,7 +211,8 @@ func (o interceptorOption[R, W]) applyStart(cfg *TransitionConfig[R, W]) *Transi
 }
 
 // WithInterceptors adds the provided TransitionInterceptorFunc to the list of interceptors to
-// be executed with the transition and should take care to call the next function in the chain.
+// be executed with the transition. Each should take care to call the next function in the chain, as
+// TransitionInterceptorFunc says.
 func WithInterceptors[R, W any](i ...TransitionInterceptorFunc) StartOption[R, W] {
 	return interceptorOption[R, W](i)
 }
@@ -212,6 +227,7 @@ func (o everyOption[R, W]) applyEnd(cfg *TransitionConfig[R, W]) *TransitionConf
 // InterceptAll adds interceptors to every transition declared with Start or To, passed once to
 // End instead of to each. They run as WithInterceptors do, once per attempt inside the retry,
 // and outside the transition's own interceptors. The finisher is not intercepted.
+// TransitionInterceptorFunc says what an interceptor must keep to.
 func InterceptAll[R, W any](i ...TransitionInterceptorFunc) EndOption[R, W] {
 	return everyOption[R, W](i)
 }
@@ -231,7 +247,8 @@ func (o finalizerOption[R, W]) applyEnd(cfg *TransitionConfig[R, W]) *Transition
 // finalizer may wait as long as that work takes. The context ends only when the run is stopped
 // short of finishing: on a shutdown, with cause ErrShutdown, or under the object storage backend
 // on a lost lease, with cause ErrLeaseLost. A finalizer runs again if the run is resumed before
-// its FINISH is recorded.
+// its FINISH is recorded. A run resumed under a definition that has changed since it was started runs the
+// finalizers the definition has then, even if its End has another name.
 type Finalizer[R, W any] func(context.Context, *Request[R, W], RunErr)
 
 type exclusiveOption[R, W any] string
@@ -361,6 +378,7 @@ func (s *fsmTransition[R, W]) End(name string, opts ...EndOption[R, W]) *fsmEnd[
 
 	cfg := TransitionConfig[R, W]{
 		interceptors: []TransitionInterceptorFunc{
+			finishOrGiveUp(s.m.store),
 			retry(s.m.tracer, s.m.instruments, s.m.store),
 		},
 	}
@@ -412,9 +430,6 @@ type Start[R, W any] func(ctx context.Context, id string, req *Request[R, W], op
 // Resume starts every interrupted run of the FSM this node may take. On the object storage
 // backend a run this node failed to resume before is skipped until its retry interval has
 // passed, and that is not an error.
-//
-// An error is of the runs that could not be resumed; the others were. A caller that stops on one never
-// gets to cancel the run it is of, which Cancel knows once Resume has found it (ErrRunRecordCorrupt).
 type Resume func(context.Context) error
 
 // Build returns a function that can be used to run the FSM as well as resume any previously

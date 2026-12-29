@@ -33,7 +33,7 @@ if err != nil {
 
 // Resume any runs that were interrupted before completing.
 if err := resume(ctx); err != nil {
-    // Some runs could not be resumed; the others were. Report it and go on.
+    // ...
 }
 
 version, err := start(ctx, "resource-id", fsm.NewRequest(&CreateReq{Name: "widget"}, &CreateResp{}))
@@ -71,6 +71,12 @@ End("done", fsm.InterceptAll[Req, Resp](audit)).
   returns is retried like the handler's.
 - **FSM-wide interceptors run outside a transition's own.** In the example, `audit` sees
   `create_flag`'s request before `timing` does.
+- **Pass on what you were given.** Call `next` with the request you got and a context derived from the one
+  you got: values, a deadline or a cancellation are fine, `context.WithoutCancel` and
+  `context.Background()` are not. Make one call at a time, and return only once it has returned. The library does not
+  check this, and does not mend it as it does for an initializer. Otherwise the handler may not hear of a
+  cancel, a shutdown or a lost lease: it can go on while another node executes the same run, and a queue
+  can have more runs executing than its capacity.
 - **The finisher runs none of them,** and neither does a `RepeatDone`.
 
 ## Repeating a transition
