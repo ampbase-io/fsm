@@ -1,7 +1,7 @@
 # What a Tigris bucket answers
 
 The object backend rests on how storage answers a request that the in-memory S3 answers
-only by our own choice. These are the answers of a real bucket, measured from 2026-12-22 to 24.
+only by our own choice. These are the answers of a real bucket, measured from 2026-12-22 to 24, and of a second one on 2026-12-29.
 
 | | |
 |---|---|
@@ -12,6 +12,7 @@ only by our own choice. These are the answers of a real bucket, measured from 20
 | **What only the last two runs checked** | That each request left with the routing header, or without it, as was meant: the transport is asked what it wrote. That the 16 requests of a race were under way together: they were, all 16, in each of 36 races. That a body passes the SDK's checksum, if the answer has one. That every listed key is in full |
 | **Checked since, on the fake alone** | That the listings of the cleanup are ones to believe, by the rule that the questions about LIST go by: the count, whether there is more, the token, bucket and prefix. That no 429 or 409 passes for an answer about the settings. The requests sent are the same as in the last two runs, so the bucket was not asked again |
 | **Volume** | In each run: each question 3 times with the leader-routing header and 3 times without; each read-back 50 times with and 50 without |
+| **The second bucket** | One run on 2026-12-29, of another bucket in `iad`, without snapshots, from a machine in its region and with no proxy between. It asked every question above again, and for the first time what a listing says of an object. It made the recording: the new answers are added, and every other one is the same as before. `GetBucketLocation` answers `iad`; the location type was not looked up. It wrote and deleted 349 objects |
 | **Left behind** | Nothing: from 236 to about 330 objects in each run, under a prefix of its own, deleted, and a listing of it is empty. The bucket was empty before, and is not versioned. A versioned one was asked separately (*A versioned bucket*) |
 
 **Result.** Every answer is one that `main` expects, as of 5a461d4 on 2026-12-24. One mismatch is left, on `release/v0.1`: a PUT with `If-Match` to a key that is gone
@@ -26,6 +27,7 @@ Each was the same every time, with the header and without.
 |---|---|
 | LIST, 120 pages a run: an empty prefix, a prefix just emptied, one key, five keys at `max-keys` 1, 2, 5 and the default, and `start-after` a key, between keys and past the last | 200. `KeyCount` and `IsTruncated` on every page. `KeyCount` is the number of keys on the page |
 | The same, the continuation token | Present exactly when `IsTruncated` is true. Never repeated in a listing. Every key once, in order |
+| LIST, the `Size` and `ETag` of an object just written, one written over, and an empty one. 6 listings, of the second bucket alone | Those of its last PUT |
 | PUT `If-Match`, key never written, or deleted and sent its last ETag | **404 `NoSuchKey`** |
 | PUT `If-Match`, key exists with another ETag | 412 `PreconditionFailed` |
 | PUT `If-None-Match: *`, key exists | 412 `PreconditionFailed` |
@@ -102,6 +104,7 @@ to both kinds of ETag.
 | DELETE `If-Match`, key missing | 412 | 404 `NoSuchKey` |
 | Any request for a bucket that does not exist | As if for a key of the one it has | 404 `NoSuchBucket`. A HEAD was not asked of Tigris |
 | A condition that fails | 412 with no code | 412 `PreconditionFailed` |
+| LIST, the `Size` and `ETag` of an object | Not given | Those of its last PUT |
 | HEAD of an object, or of the bucket | 501 | 200, or 404 with no body |
 
 **`If-Match` proves what an object holds, not that nobody wrote it since.** This is the rule for
