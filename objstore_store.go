@@ -487,7 +487,8 @@ func (s *objectStore) checkOwnLock(ctx context.Context, version ulid.ULID, m *fs
 
 // checkUnlocked holds the manifest of an unfinished run that no lock names to what else its START
 // wrote. Nothing here leaves such a run, since the lock of a START goes only once its version is
-// aborted; one whose lock was deleted by hand is found by no claim, and only a cancel can end it. Its
+// aborted; one whose lock was deleted by hand is found by no claim, and only a cancel, or once it has
+// started an operator's settle, can end it. Its
 // START event says which run it is, and the parent it names, if any, has it as a child. A parent the
 // manifest has lost shows in neither.
 func (s *objectStore) checkUnlocked(ctx context.Context, version ulid.ULID, m *fsmv1.RunManifest) error {
@@ -897,17 +898,22 @@ func (s *objectStore) appendFinish(ctx context.Context, run Run, event *fsmv1.St
 
 	s.advance(token, leaseLost)
 
-	// The run is finished from the flip: a waiter is released here, here and on any node, not
-	// after the cleanup. The distributed-execution addendum first published done after it; what a
-	// released waiter can meet instead is repaired where it is met — a start reaps a terminal
-	// run's lock (acquireRunLock), and History answers from the terminal manifest.
+	s.endFinished(ctx, finish, run, manifest, event)
+	return nil
+}
+
+// endFinished does what follows the flip, for the FINISH that won.
+//
+// The run is finished from the flip: a waiter is released here, here and on any node, not
+// after the cleanup. The distributed-execution addendum first published done after it; what a
+// released waiter can meet instead is repaired where it is met — a start reaps a terminal
+// run's lock (acquireRunLock), and History answers from the terminal manifest.
+func (s *objectStore) endFinished(ctx context.Context, finish *runFinish, run Run, manifest *fsmv1.RunManifest, event *fsmv1.StateEvent) {
 	s.completeFinish(finish, run.fsmErr)
 	if busIsLive(s.bus) {
 		s.publishControl(doneSubject(run.StartVersion), fsmv1.RunEventKind_RUN_EVENT_KIND_DONE, run.StartVersion, "")
 	}
-
 	s.cleanUpFinished(ctx, run, manifest, event)
-	return nil
 }
 
 // unrecordable disposes of an event that does not serialize, and returns the error its append
@@ -933,14 +939,8 @@ func (s *objectStore) unrecordable(ctx context.Context, run Run, event *fsmv1.St
 // It returns the terminal manifest when this event is the one that settled the run, whether this
 // call's write did it or an earlier send of the same write.
 func (s *objectStore) commitFinish(ctx context.Context, run Run, token *acquisition, event *fsmv1.StateEvent, eventKey string, eventBytes []byte) (*fsmv1.RunManifest, error) {
-	entryKey := s.runEntryKey(event.GetResourceType(), event.GetId(), event.GetAction(), run.StartVersion)
-	// Taken once, outside the CAS's retries: the marker and the manifest must name the same second.
-	stamp := time.Now().Unix()
-	if err := together(
-		func() error { return s.putIdempotent(ctx, eventKey, eventBytes) },
-		func() error { return s.putIdempotent(ctx, entryKey, nil) },
-		func() error { return s.putIdempotent(ctx, s.archiveDueKey(stamp, run.StartVersion), nil) },
-	); err != nil {
+	stamp, err := s.recordFinish(ctx, run, event, eventKey, eventBytes)
+	if err != nil {
 		return nil, err
 	}
 
@@ -959,22 +959,39 @@ func (s *objectStore) commitFinish(ctx context.Context, run Run, token *acquisit
 		case run.unstarted && m.Status != fsmv1.RunState_RUN_STATE_PENDING:
 			return errRunStarted
 		}
-		m.Status = fsmv1.RunState_RUN_STATE_COMPLETE
-		m.EndEventKey = []byte(eventKey)
-		m.LatestEventKey = []byte(eventKey)
-		m.EventCount++
-		m.CompletionStamp = stamp
-		m.FinalState = event.GetState()
-		// The one the last COMPLETE recorded here: a run does not reach its FINISH without that
-		// (recordEnd). Taken from the event all the same, so RunResult and History answer alike.
-		if event.GetResponse() != nil {
-			m.LatestResponse = event.GetResponse()
-		}
-		if run.fsmErr.Err != nil {
-			recordOutcome(m, event)
-		}
+		finishManifest(m, run, event, eventKey, stamp)
 		return nil
 	})
+}
+
+// recordFinish writes what has to be there before the flip, and returns the stamp the flip records. That is
+// taken once, outside the CAS's retries: the marker and the manifest must name the same second.
+func (s *objectStore) recordFinish(ctx context.Context, run Run, event *fsmv1.StateEvent, eventKey string, eventBytes []byte) (stamp int64, err error) {
+	entryKey := s.runEntryKey(event.GetResourceType(), event.GetId(), event.GetAction(), run.StartVersion)
+	stamp = time.Now().Unix()
+	return stamp, together(
+		func() error { return s.putIdempotent(ctx, eventKey, eventBytes) },
+		func() error { return s.putIdempotent(ctx, entryKey, nil) },
+		func() error { return s.putIdempotent(ctx, s.archiveDueKey(stamp, run.StartVersion), nil) },
+	)
+}
+
+// finishManifest makes m that of a run which event ended.
+func finishManifest(m *fsmv1.RunManifest, run Run, event *fsmv1.StateEvent, eventKey string, stamp int64) {
+	m.Status = fsmv1.RunState_RUN_STATE_COMPLETE
+	m.EndEventKey = []byte(eventKey)
+	m.LatestEventKey = []byte(eventKey)
+	m.EventCount++
+	m.CompletionStamp = stamp
+	m.FinalState = event.GetState()
+	// The one the last COMPLETE recorded here: a run does not reach its FINISH without that
+	// (recordEnd). Taken from the event all the same, so RunResult and History answer alike.
+	if event.GetResponse() != nil {
+		m.LatestResponse = event.GetResponse()
+	}
+	if run.fsmErr.Err != nil {
+		recordOutcome(m, event)
+	}
 }
 
 // together runs independent writes at once and waits for every one, whichever fail.

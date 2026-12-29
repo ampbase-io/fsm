@@ -28,6 +28,14 @@ service FSMService {
   rpc History(HistoryRequest) returns (HistoryEvent) {}
 }
 
+// FSMOperatorService is for what an operator does to a run the library cannot end by itself. It is a service
+// of its own so that whoever serves FSMService on a network does not serve this with it.
+service FSMOperatorService {
+  // Settle ends an unfinished run that a cancel does not reach. The run has been canceled before, and gets
+  // that cancel's outcome.
+  rpc Settle(SettleRequest) returns (SettleResponse) {}
+}
+
 message ListRegisteredRequest {}
 
 message ListRegisteredResponse {
@@ -113,4 +121,33 @@ message RunsResponse {
 
 message HistoryRequest {
   string run_version = 1;
+}
+
+// SettleConfirmation is what whoever settles a run says they know of it.
+enum SettleConfirmation {
+  SETTLE_CONFIRMATION_UNSPECIFIED = 0;
+  // SETTLE_CONFIRMATION_FINALIZERS_WILL_NOT_RUN: what the run's finalizers would have released is cleaned up
+  // by hand.
+  SETTLE_CONFIRMATION_FINALIZERS_WILL_NOT_RUN = 1;
+}
+
+message SettleRequest {
+  string version = 1;
+
+  // type_name, id and action are the run's own, as its START had them: a guard against settling another run
+  // than the one that was meant. All are required but an empty action of an FSM registered under one.
+  string type_name = 2;
+  string id = 3;
+  string action = 4;
+
+  // reason is the operator's, for the worker's log. The run's outcome carries its cancel's. Required.
+  string reason = 5;
+
+  // confirmation is required.
+  SettleConfirmation confirmation = 6;
+}
+
+message SettleResponse {
+  // state is the transition the run had come to, or halted in: where to begin cleaning up after it.
+  string state = 1;
 }

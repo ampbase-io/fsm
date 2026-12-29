@@ -45,7 +45,8 @@ func (s failingStore) cancelPending(context.Context, ulid.ULID, error) error { r
 func (s failingStore) requestCancel(context.Context, ulid.ULID, error) (*CancelError, error) {
 	return nil, s.err
 }
-func (s failingStore) liveRun(context.Context, ulid.ULID) (Run, error) { return Run{}, s.err }
+func (s failingStore) settleRun(context.Context, SettleRequest) (string, error) { return "", s.err }
+func (s failingStore) liveRun(context.Context, ulid.ULID) (Run, error)          { return Run{}, s.err }
 func (s failingStore) Runs(context.Context, string, string, int) ([]ulid.ULID, error) {
 	return nil, s.err
 }
@@ -73,6 +74,9 @@ func rpcs(admin *adminServer) map[string]func(context.Context) (fmt.Stringer, er
 		},
 		"Cancel": func(ctx context.Context) (fmt.Stringer, error) {
 			return msgOf(admin.Cancel(ctx, connect.NewRequest(&fsmv1.CancelRequest{Version: version})))
+		},
+		"Settle": func(ctx context.Context) (fmt.Stringer, error) {
+			return msgOf(admin.Settle(ctx, connect.NewRequest(&fsmv1.SettleRequest{Version: version, TypeName: "orderReq", Id: "order-1", Reason: "why", Confirmation: confirmed})))
 		},
 		"Signal": func(ctx context.Context) (fmt.Stringer, error) {
 			return msgOf(admin.Signal(ctx, connect.NewRequest(&fsmv1.SignalRequest{Version: version, Name: "s"})))
@@ -128,13 +132,14 @@ func testRPCTellsNoStorageWords(t *testing.T, b *backend) {
 	}{
 		"nothing known":       {words, map[string]connect.Code{"Wait": connect.CodeUnavailable}},
 		"canceled before":     {behind(errCanceledBefore), answeredBy(connect.CodeUnavailable, "Cancel", "Wait")},
-		"no run":              {behind(ErrFsmNotFound), answeredBy(connect.CodeNotFound, "Wait", "Cancel", "Signal", "History")},
+		"no run":              {behind(ErrFsmNotFound), answeredBy(connect.CodeNotFound, "Wait", "Cancel", "Settle", "Signal", "History")},
 		"history unavailable": {behind(ErrHistoryUnavailable), map[string]connect.Code{"History": connect.CodeFailedPrecondition, "Wait": connect.CodeUnavailable}},
 		"another's record":    {behind(errRecordMismatch), answeredBy(connect.CodeDataLoss, "Wait", "History")},
-		"shut down":           {behind(ErrShutdown), withCode(answeredBy(connect.CodeUnavailable, "Start", "Cancel", "Signal"), "Wait", connect.CodeUnavailable)},
-		"superseded":          {behind(ErrNodeSuperseded), withCode(answeredBy(connect.CodeUnavailable, "Start", "Cancel", "Signal"), "Wait", connect.CodeUnavailable)},
+		"shut down":           {behind(ErrShutdown), withCode(answeredBy(connect.CodeUnavailable, "Start", "Cancel", "Settle", "Signal"), "Wait", connect.CodeUnavailable)},
+		"superseded":          {behind(ErrNodeSuperseded), withCode(answeredBy(connect.CodeUnavailable, "Start", "Cancel", "Settle", "Signal"), "Wait", connect.CodeUnavailable)},
 		"already running":     {behind(&AlreadyRunningError{Version: version}), map[string]connect.Code{"Start": connect.CodeAlreadyExists, "Wait": connect.CodeUnavailable}},
 		"start unknown":       {&StartUnknownError{Version: version, Err: words}, map[string]connect.Code{"Start": connect.CodeUnknown, "Wait": connect.CodeUnavailable}},
+		"settle refused":      {&settleRefusal{reason: "a reason", cause: words}, map[string]connect.Code{"Settle": connect.CodeFailedPrecondition, "Wait": connect.CodeUnavailable}},
 		"resource held":       {behind(errResourceHeld), map[string]connect.Code{"Wait": connect.CodeUnavailable}},
 		"too large":           {fmt.Errorf("%w: %w", bbolt.ErrKeyTooLarge, words), map[string]connect.Code{"Start": connect.CodeInvalidArgument, "Wait": connect.CodeUnavailable}},
 		"start aborted":       {&startAborted{record: aborted, cause: words}, answeredBy(connect.CodeAborted, "Start", "Wait")},

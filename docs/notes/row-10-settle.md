@@ -3,7 +3,7 @@
 |              |                                                                                  |
 |--------------|----------------------------------------------------------------------------------|
 | **For**      | Row 10 of the [commit and discovery RFC](../rfc-object-storage-commit-and-discovery.md)'s implementation plan; reference section *Administrative operations* |
-| **Status**   | Proposed. No code yet |
+| **Status**   | Proposed, with the code in the pull request stacked on this one |
 | **Read at**  | `main` at `f764fc5`, storage generation 1017. Pull requests 158, 168, 176 and 177 by their file lists |
 
 "Reference" is `docs/rfc-object-storage-commit-and-discovery-reference.md`.

@@ -284,6 +284,8 @@ mux.Handle(path, handler)
   so guard a network listener, with an interceptor or in front of it.
 - **`Wait` holds its request open until the run finishes.** Give the server write and idle
   timeouts long enough for your longest run, or have clients retry `Wait`.
+- **An operator's `Settle` is not in it.** It is `FSMOperatorService`, which only the admin unix socket serves. See
+  *Settling a run that a cancel does not reach*.
 
 ## Storage backends
 
@@ -339,7 +341,8 @@ a node whose own record is not there does not start. `fsm.object_storage.violati
 no version of the library writes, which it leaves alone for an operator. A run whose manifest is
 one is stopped with `fsm.ErrLeaseLost` by the node executing it, and no
 node takes it until the object is repaired: until then it stays active, waits on it do not end, a
-cancel is not applied, and a run that holds its id goes on holding it.
+cancel is not applied, and a run that holds its id goes on holding it. An operator can settle such a run (*Settling a
+run that a cancel does not reach*).
 
 An id's finished runs, and a parent's finished children, are listed from the objects under
 `runs-by-resource/` and `runs-by-parent/`. The library never deletes them, and no S3 lifecycle rule
@@ -598,6 +601,27 @@ signal is passed over; `Children` and `ActiveChildren` of that parent fail.
 `run_record` is a finished run whose own records contradict each other, such as a history record that is
 not of the FINISH its manifest names. Each archive pass that visits the run counts it and logs it at
 Error once, and keeps the run and its marker, so `fsm.archive.oldest_due` goes on growing.
+
+**Settling a run that a cancel does not reach.** On object storage no node takes a run whose manifest names an invalid
+owner, or one that has begun and lost its lock, and nobody can resume one whose FSM is registered nowhere. A cancel
+of it is recorded and never applied. `Manager.Settle`, or `Settle` on the admin unix socket, ends such a run where it
+stands. **Its finalizers never run**: what they would have released is cleaned up by hand, beginning with what the
+state in the answer does.
+
+1. Cancel the run. Its cause becomes the run's outcome.
+2. Wait two claim intervals, and longer if the run may be waiting for a slot of its queue. A run that a node can take
+   ends by itself, with its finalizers.
+3. Settle it, naming its version, type, id and action. The reason goes to the worker's log.
+
+```
+curl --unix-socket /var/lib/myapp/fsm.sock http://fsm/fsm.v1.FSMOperatorService/Settle \
+  -H 'Content-Type: application/json' -d '{"version": "01…", "typeName": "orderReq", "id": "order-1", "action": "deploy",
+    "reason": "…", "confirmation": "SETTLE_CONFIRMATION_FINALIZERS_WILL_NOT_RUN"}'
+```
+
+A run that is refused is left as it was, and the answer says why. If a live node owns it, and its handler ignores the
+cancel, stop that node. If its lock contradicts its manifest, see below. A run that has finished is not found. After an
+internal error ask again: the run may have been ended. `History` of a settled run ends in the state `settled`.
 
 **Clearing a contradictory `lock`.** The Error line gives the lock's key and what disagrees; the lock's
 body and `runs/<version>` are protobuf (`fsmv1.ResourceLock`, `fsmv1.RunManifest`). Copy both before

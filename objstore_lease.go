@@ -424,8 +424,12 @@ func (s *objectStore) claimable(version ulid.ULID, m *fsmv1.RunManifest, reg *re
 	if m.GetLeaseEpoch() == maxLeaseEpoch {
 		return &errOwnershipInvalid{run: lockedRun(version, m), reason: fmt.Sprintf("lease epoch %d is the last there is", maxLeaseEpoch)}
 	}
+	return s.ownerOver(ownerOf(m), reg, seen)
+}
 
-	o := ownerOf(m)
+// ownerOver is claimable's answer to whether anyone alive owns a run, going by the owner its manifest
+// names, which is a valid one.
+func (s *objectStore) ownerOver(o owner, reg *registration, seen verdicts) error {
 	switch {
 	case o == owner{}:
 		return nil
