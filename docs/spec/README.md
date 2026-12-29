@@ -200,6 +200,22 @@ renewal and a mid-run event make of an answer. No action or property of the mode
 
 - Each action names the function it is of. A change to one of those is compared with the action, and the commit
   above is moved on.
+- **A pull request that changes a file in `watched.txt` has to say what that means for the model**, or the `fresh`
+  check fails. Either the commit above is moved, to one that has those files as the pull request has them. Or the
+  description has a line `Model: unaffected — ` and the reason, in a paragraph of its own with a blank line before it.
+  The reason is in plain words: no `<`, and not the form's own. **The top of the description is the place for it.**
+  Further down it counts only if nothing above it is markup that could hide it or make it an example. The check reads
+  no Markdown: it knows code blocks and comments that stand on lines of their own, and refuses any other fence or HTML
+  tag. The failure says so. Only pull requests are checked, drafts and forks included.
+  - **The list is the one of the branch, of where it left `main`, and of `main` as it is**, all taken together. So a
+    branch that is older than a file's place on it is held to it. With no list at any of them the check fails.
+  - **A file that is put back counts as changed**, though the commit above may have it so already.
+  - **It cannot tell whether anyone compared**: a moved line and a reason are both taken at their word. It sees
+    nothing of a change in a file that is not listed, and a function named in the table above is only held to have
+    one of the files that declare its name on the list. A pull request may change the check itself, or what is listed,
+    which is for its reviewer to see.
+  - **A result is of the day it was made.** Nothing runs the check again when `main` moves or gets a longer list. And
+    on a pull request that conflicts with `main` GitHub runs no check at all.
 - `StorageGeneration` is the generation the model was last compared with, and `TestSpecIsOfThisGeneration` fails
   when `storageGeneration` is another.
 - The claim is the one on `main` since #104, which sends one write. The code before it is `second-claim`.
