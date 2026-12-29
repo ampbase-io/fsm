@@ -268,7 +268,7 @@ func (s *source) readHistories(ctx context.Context, b *bucketReader, version uli
 	var first *format1v1.HistoryEvent
 	for _, key := range histories {
 		if date := s.parsed[key].date; date != historyDates(version)[0] {
-			s.found(historyZone, key, "only a process in the time zone of the one that wrote it finds it")
+			s.found(historyZone, key, "format 2 looks under the UTC date, where a conversion copies it")
 		}
 		var h format1v1.HistoryEvent
 		usable, err := s.read(ctx, b, key, &h, func() error { return checkHistory(s.prefix, version.String(), &h) })

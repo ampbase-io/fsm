@@ -303,6 +303,9 @@ func TestConversionStoppedAnywhere(t *testing.T) {
 	// The other fixtures take the same writes.
 	for _, name := range []string{"archived", "finish_stopped", "start_stopped", "unfinished"} {
 		f := load(t, name)
+		if name == "archived" {
+			move("child", 1)(t, f) // for a history copy to be stopped at
+		}
 		want := dump(t, converted(t, f))
 		writes := 0
 		counting := f.store(t)
@@ -515,7 +518,6 @@ func TestConvertRefuses(t *testing.T) {
 	}{
 		"two unfinished runs":       {"conflict", all(), []string{"-apply"}},
 		"the same, dry":             {"conflict", all(), nil},
-		"history of another day":    {"archived", move("child", 1), []string{"-apply"}},
 		"a migration under way":     {"finished", mark(migrating, targetGeneration, testMigration), []string{"-apply"}},
 		"another's migration":       {"finished", mark(migrating, targetGeneration, "01MB0000000000000000000001"), []string{"-apply", "-resume"}},
 		"another generation's":      {"finished", mark(migrating, targetGeneration-1, testMigration), []string{"-apply", "-resume"}},
@@ -538,6 +540,71 @@ func TestConvertRefuses(t *testing.T) {
 				t.Error("the store was changed")
 			}
 		})
+	}
+}
+
+// TestLockHeldByADeadStart: an unfinished run without its lock, which a START that then died took, gets it
+// back. An operator who ends one of two unfinished runs can leave a store like this.
+func TestLockHeldByADeadStart(t *testing.T) {
+	t.Parallel()
+	const dead = "01E5VRJ4G000000000000000A1"
+	f := load(t, "unfinished")
+	f.Objects["fsm/locks/req/loop/loop"] = []byte(dead)
+	stored := dump(t, converted(t, f))
+	var lock fsmv1.ResourceLock
+	if err := proto.Unmarshal(stored["locks/req/loop/loop"], &lock); err != nil || string(lock.GetRunVersion()) != f.Runs["loop"] {
+		t.Errorf("the lock is %q (%v), want run %s's", stored["locks/req/loop/loop"], err, f.Runs["loop"])
+	}
+	if stored["runs/"+dead] == nil {
+		t.Error("the dead START's version is free")
+	}
+}
+
+// TestResumeOverTwoLiveRuns: a manifest that landed late can make a second unfinished run on a resource after
+// the scan. A resume must say so, whichever of the two it meets first, and touch no lock.
+func TestResumeOverTwoLiveRuns(t *testing.T) {
+	t.Parallel()
+	f := load(t, "conflict")
+	body, err := proto.Marshal(&fsmv1.StorageFormat{State: fsmv1.StorageFormat_STATE_MIGRATING, Generation: targetGeneration, Migration: testMigration})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.Objects["fsm/format"] = body
+	// Nor is a lock taken from an unfinished run that should not have it.
+	mistaken := load(t, "unfinished")
+	mistaken.Objects["fsm/format"] = body
+	mistaken.Objects["fsm/locks/req/loop/loop"] = []byte(mistaken.Runs["running"])
+	stored := mistaken.store(t)
+	if err := convertWith(t, stored, stored.Client(), "-apply", "-resume"); err == nil || string(dump(t, stored)["locks/req/loop/loop"]) != mistaken.Runs["running"] {
+		t.Errorf("the resume over a mistaken lock = %v", err)
+	}
+	for range 10 {
+		stored := f.store(t)
+		if err := convertWith(t, stored, stored.Client(), "-apply", "-resume"); err == nil || !strings.Contains(err.Error(), f.Runs["holder"]) || !strings.Contains(err.Error(), f.Runs["lockless"]) {
+			t.Fatalf("the resume = %v, want both runs named", err)
+		}
+		if lock := dump(t, stored)["locks/req/contended/job"]; string(lock) != f.Runs["holder"] {
+			t.Fatalf("the lock was changed to %q", lock)
+		}
+	}
+}
+
+// TestHistoryIsFoundByUTCDate: a record filed under another day than the one in UTC gets a copy there, of a
+// retained run and an archived one, and stays where it was.
+func TestHistoryIsFoundByUTCDate(t *testing.T) {
+	t.Parallel()
+	for of, run := range map[string]string{"finished": "parent", "archived": "child"} {
+		for _, days := range []int{-1, 1} {
+			f := load(t, of)
+			utc := strings.TrimPrefix(f.key(t, "history/", run), "fsm/")
+			record := f.Objects["fsm/"+utc]
+			move(run, days)(t, f)
+			elsewhere := strings.TrimPrefix(f.key(t, "history/", run), "fsm/")
+			stored := dump(t, converted(t, f))
+			if !bytes.Equal(stored[utc], record) || !bytes.Equal(stored[elsewhere], record) {
+				t.Errorf("%s of %s: %s has %d bytes and %s has %d, want %d in both", run, of, utc, len(stored[utc]), elsewhere, len(stored[elsewhere]), len(record))
+			}
+		}
 	}
 }
 

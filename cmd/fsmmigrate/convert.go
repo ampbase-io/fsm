@@ -52,7 +52,7 @@ type conversion struct {
 // startLeft is what a START left. event is a key, of whichever of its events was listed first.
 type startLeft struct {
 	resource
-	parent ulid.ULID
+	parent string
 	event  string
 }
 
@@ -101,10 +101,6 @@ func (c *conversion) claim(ctx context.Context) error {
 		if f.stops() {
 			return fmt.Errorf("%w: %s %s: %s. Run inventory for the rest", errRefused, f.Problem, f.Key, f.Detail)
 		}
-		if f.Problem == historyZone {
-			// What becomes of one is undecided: question 8 of the design note.
-			return fmt.Errorf("%w: %s %s: %s", errRefused, f.Problem, f.Key, f.Detail)
-		}
 	}
 
 	body, err := proto.Marshal(&fsmv1.StorageFormat{
@@ -124,6 +120,10 @@ func (c *conversion) claim(ctx context.Context) error {
 
 func (c *conversion) run(ctx context.Context) error {
 	if err := c.enumerate(ctx); err != nil {
+		return err
+	}
+
+	if err := each(ctx, slices.Collect(maps.Keys(c.histories)), c.copyHistory); err != nil {
 		return err
 	}
 
@@ -167,6 +167,7 @@ func (c *conversion) enumerate(ctx context.Context) error {
 		case "runs":
 			err = c.version(parts, 1, func(v ulid.ULID) { c.manifests[v] = key })
 		case "history":
+			// Of two, the last. They are the same: scan has compared them, or the second is this migration's copy.
 			err = c.version(parts, 2, func(v ulid.ULID) { c.histories[v] = key })
 		case "events":
 			err = c.version(parts, 3, func(v ulid.ULID) {
@@ -176,7 +177,10 @@ func (c *conversion) enumerate(ctx context.Context) error {
 			})
 		case "children":
 			c.links = append(c.links, key)
-			err = c.version(parts, 2, func(v ulid.ULID) { c.left(v).parent, err = ulid.ParseStrict(parts[1]) })
+			err = c.version(parts, 2, func(child ulid.ULID) {
+				// Only an exclusion goes by it.
+				c.left(child).parent = parts[1]
+			})
 		case "locks":
 			c.locks = append(c.locks, key)
 		case "queues":
@@ -363,6 +367,20 @@ func (c *conversion) history(ctx context.Context, key string) (*format1v1.Histor
 	return &h, decode(body, &h)
 }
 
+// copyHistory files a run's history under its date in UTC, where format 2 looks for it. v0.1.x filed it under
+// the date in the writer's time zone.
+func (c *conversion) copyHistory(ctx context.Context, version ulid.ULID) error {
+	utc := "history/" + ulid.Time(version.Time()).UTC().Format(time.DateOnly) + "/" + version.String()
+	if c.histories[version] == utc {
+		return nil
+	}
+	body, _, err := c.fetch(ctx, c.histories[version])
+	if err != nil {
+		return err
+	}
+	return c.create(ctx, utc, body)
+}
+
 // createEntries writes the permanent entries of a run that is over: its resource's, and its parent's.
 func (c *conversion) createEntries(ctx context.Context, version ulid.ULID, m *fsmv1.RunManifest) error {
 	inverted := version
@@ -441,8 +459,8 @@ func (c *conversion) exclude(ctx context.Context, version ulid.ULID) error {
 		Error:        "migration " + c.migration.String() + " found objects of a start and no record of a run",
 		Generation:   targetGeneration,
 	}
-	if left.parent != (ulid.ULID{}) {
-		record.Parent = []byte(left.parent.String())
+	if left.parent != "" {
+		record.Parent = []byte(left.parent)
 	}
 	return c.createRecord(ctx, version, record)
 }
@@ -459,6 +477,10 @@ func (c *conversion) createRecord(ctx context.Context, version ulid.ULID, record
 func (c *conversion) convertLocks(ctx context.Context, live map[ulid.ULID]liveRun) error {
 	owed := map[string]*fsmv1.ResourceLock{}
 	for version, run := range live {
+		if other := owed[run.lock]; other != nil {
+			// A scan refuses two such runs, so the manifest of one landed since.
+			return fmt.Errorf("runs %s and %s have not finished and both need %s", other.GetRunVersion(), version, run.lock)
+		}
 		lock := &fsmv1.ResourceLock{RunVersion: []byte(version.String())}
 		if run.parent != "" {
 			lock.Parent = []byte(run.parent)
@@ -471,11 +493,12 @@ func (c *conversion) convertLocks(ctx context.Context, live map[ulid.ULID]liveRu
 			keys = append(keys, key)
 		}
 	}
-	return each(ctx, keys, func(ctx context.Context, key string) error { return c.convertLock(ctx, key, owed[key]) })
+	return each(ctx, keys, func(ctx context.Context, key string) error { return c.convertLock(ctx, key, owed[key], live) })
 }
 
-// convertLock makes one lock what is owed under its key, nil for nothing.
-func (c *conversion) convertLock(ctx context.Context, key string, owed *fsmv1.ResourceLock) error {
+// convertLock makes one lock what is owed under its key, nil for nothing. It takes a lock from a run that is
+// over or never was, and never from an unfinished one.
+func (c *conversion) convertLock(ctx context.Context, key string, owed *fsmv1.ResourceLock, live map[ulid.ULID]liveRun) error {
 	var want []byte
 	if owed != nil {
 		var err error
@@ -495,8 +518,13 @@ func (c *conversion) convertLock(ctx context.Context, key string, owed *fsmv1.Re
 		return c.remove(ctx, key, etag)
 	case bytes.Equal(body, want):
 		return nil
-	case string(body) != string(owed.GetRunVersion()):
-		return fmt.Errorf("lock %s is run %s's and names %q", key, owed.GetRunVersion(), body)
+	}
+	holder, err := ulid.ParseStrict(string(body))
+	if err != nil {
+		return fmt.Errorf("lock %s: %w", key, err)
+	}
+	if _, unfinished := live[holder]; unfinished && holder.String() != string(owed.GetRunVersion()) {
+		return fmt.Errorf("lock %s is run %s's and names %s, which has not finished either", key, owed.GetRunVersion(), holder)
 	}
 	return c.replace(ctx, key, want, etag)
 }
