@@ -59,13 +59,6 @@ func abortRecordOf(run Run) *fsmv1.RunManifest {
 	}
 }
 
-// exclusionOf is what a migration stores under the version of a START that left no record of a run.
-func exclusionOf(run Run) *fsmv1.RunManifest {
-	record := abortRecordOf(run)
-	record.AbortCause, record.CompletionStamp = fsmv1.StartAbortCause_START_ABORT_CAUSE_EXCLUDED, 0
-	return record
-}
-
 // becomeAborted puts the abort record of a run's version where its manifest was.
 func (h *nodeHarness) becomeAborted(run Run) {
 	h.t.Helper()
@@ -169,31 +162,20 @@ func TestClaimTakesOnlyRunnableStates(t *testing.T) {
 	}
 }
 
-// TestAbortedStartIsNoRun asks everything that reads a run's version about one with an abort record, a
-// migration's exclusion included, under a lock that is still there. A queued run's lock names its version, and the record does not
+// TestAbortedStartIsNoRun asks everything that reads a run's version about one with an abort record,
+// under a lock that is still there. A queued run's lock names its version, and the record does not
 // say it was queued.
 func TestAbortedStartIsNoRun(t *testing.T) {
 	t.Parallel()
-	for _, tc := range []struct {
-		queue          string
-		record         func(Run) *fsmv1.RunManifest
-		verdict, other error
-		markers        int
-	}{
-		{"", abortRecordOf, ErrStartAborted, ErrStartExcluded, 1},
-		{"deploys", abortRecordOf, ErrStartAborted, ErrStartExcluded, 1},
-		{"", exclusionOf, ErrStartExcluded, ErrStartAborted, 0},
-		{"deploys", exclusionOf, ErrStartExcluded, ErrStartAborted, 0},
-	} {
-		queue := tc.queue
-		t.Run(fmt.Sprintf("queue=%s,%v", queue, tc.verdict), func(t *testing.T) {
+	for _, queue := range []string{"", "deploys"} {
+		t.Run("queue="+queue, func(t *testing.T) {
 			t.Parallel()
 			h := newNodeHarness(t)
 			ctx := context.Background()
 			run := oldRun(t, "aborted")
 			run.Parent, run.Queue = ulid.Make(), queue
 			h.abandon(run)
-			h.storeRecord(run, tc.record(run))
+			h.storeRecord(run, abortRecordOf(run))
 
 			sent := h.sentBy(func() {
 				for _, q := range queries(h.self, run) {
@@ -205,8 +187,8 @@ func TestAbortedStartIsNoRun(t *testing.T) {
 				}
 				waitCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 				defer cancel()
-				if err := h.self.WaitRun(waitCtx, run.StartVersion); !errors.Is(err, tc.verdict) || errors.Is(err, tc.other) || errors.Is(err, ErrFsmNotFound) {
-					t.Errorf("WaitRun = %v, want %v alone", err, tc.verdict)
+				if err := h.self.WaitRun(waitCtx, run.StartVersion); !errors.Is(err, ErrStartAborted) || errors.Is(err, ErrFsmNotFound) {
+					t.Errorf("WaitRun = %v, want ErrStartAborted", err)
 				}
 				for name, ask := range map[string]func() error{
 					"cancel":          func() error { _, err := h.self.requestCancel(ctx, run.StartVersion, errors.New("stop")); return err },
@@ -215,11 +197,11 @@ func TestAbortedStartIsNoRun(t *testing.T) {
 					"RunResult":       func() error { _, err := h.self.RunResult(ctx, run.StartVersion); return err },
 					"recordedOutcome": func() error { _, err := h.self.recordedOutcome(ctx, run.StartVersion); return err },
 				} {
-					if err := ask(); !errors.Is(err, ErrFsmNotFound) || errors.Is(err, tc.verdict) {
+					if err := ask(); !errors.Is(err, ErrFsmNotFound) || errors.Is(err, ErrStartAborted) {
 						t.Errorf("%s = %v, want ErrFsmNotFound alone", name, err)
 					}
 				}
-				if _, err := h.self.casManifest(ctx, run.StartVersion, func(*fsmv1.RunManifest) error { return nil }); !errors.Is(err, tc.verdict) {
+				if _, err := h.self.casManifest(ctx, run.StartVersion, func(*fsmv1.RunManifest) error { return nil }); !errors.Is(err, ErrStartAborted) {
 					t.Errorf("a manifest write = %v, want it refused", err)
 				}
 			})
@@ -232,9 +214,6 @@ func TestAbortedStartIsNoRun(t *testing.T) {
 			}
 			if !objectGone(t, h.peer, h.peer.lockKey(run)) {
 				t.Error("the scan left the lock of an aborted start")
-			}
-			if got := len(h.markers()); got != tc.markers {
-				t.Errorf("%d markers, want %d", got, tc.markers)
 			}
 			if h.violations(violationOwnership)+h.violations(violationLock) != 0 {
 				t.Error("an abort record is reported as a violation")
@@ -568,10 +547,9 @@ func TestContradictoryLockAbortsNothing(t *testing.T) {
 		{"a record of another parent", record(func(m *fsmv1.RunManifest) { m.Parent = versionBytes(ulid.Make()) })},
 		{"a record of another generation", record(func(m *fsmv1.RunManifest) { m.Generation-- })},
 		{"a record without a cause", record(func(m *fsmv1.RunManifest) { m.AbortCause = 0 })},
-		{"a record of an unknown cause", record(func(m *fsmv1.RunManifest) { m.AbortCause = 4 })},
+		{"a record of an unknown cause", record(func(m *fsmv1.RunManifest) { m.AbortCause = 3 })},
 		{"a record of a parent that is none", record(func(m *fsmv1.RunManifest) { m.Parent = []byte("x") })},
 		{"a record that names no marker", record(func(m *fsmv1.RunManifest) { m.CompletionStamp = 0 })},
-		{"an exclusion that names a marker", record(func(m *fsmv1.RunManifest) { m.AbortCause = fsmv1.StartAbortCause_START_ABORT_CAUSE_EXCLUDED })},
 		{"a record that names a start event", record(func(m *fsmv1.RunManifest) { m.StartEventKey = []byte("event") })},
 		{"a record that names an owner", record(func(m *fsmv1.RunManifest) { m.OwnerNode, m.OwnerEpoch, m.LeaseEpoch = "self", 1, 1 })},
 		{"a record of a pending run", record(func(m *fsmv1.RunManifest) { m.Status = fsmv1.RunState_RUN_STATE_PENDING })},
@@ -933,43 +911,6 @@ func TestArchivePassLeavesAnUnusableAbort(t *testing.T) {
 				t.Errorf("the pass left %d objects of %d", len(after), len(before))
 			}
 		})
-	}
-}
-
-// TestArchivePassKeepsWhatAnExcludedVersionLeft: an exclusion has no marker. Under one all the same, the
-// pass deletes nothing: the events are all there is of a run that may have been.
-func TestArchivePassKeepsWhatAnExcludedVersionLeft(t *testing.T) {
-	t.Parallel()
-	for _, stamp := range []int64{0, 1700000000} {
-		h := newNodeHarness(t)
-		run := oldRun(t, "excluded")
-		h.abandon(run)
-		h.storeRecord(run, exclusionOf(run))
-		marker := h.peer.archiveDueKey(stamp, run.StartVersion)
-		seed(t, h.s3, marker, nil)
-		before := objects(t, h.s3)
-		if got, err := visit(h.self, marker); got != archiveUnknown || err == nil {
-			t.Errorf("the pass made %q of a marker at %d (%v), want unknown and an error", got, stamp, err)
-		}
-		if after := objects(t, h.s3); !maps.EqualFunc(before, after, bytes.Equal) {
-			t.Errorf("the pass left %d objects of %d", len(after), len(before))
-		}
-	}
-}
-
-// TestStartOverAnExclusion: no START shares its version with one, but one that did must neither mark the
-// version, which has no marker, nor delete what may be all there is of a run. A scan frees the lock.
-func TestStartOverAnExclusion(t *testing.T) {
-	t.Parallel()
-	h := newNodeHarness(t)
-	run := childRun("excluded")
-	h.storeRecord(run, exclusionOf(run))
-	if err := startOutcome(h.self, &run, false); !errors.Is(err, ErrStartExcluded) || errors.Is(err, ErrStartAborted) {
-		t.Errorf("the START = %v, want ErrStartExcluded alone", err)
-	}
-	h.claim()
-	if left := h.leftOf(run); len(h.markers()) != 0 || h.lockHeld(run) || len(left) != 2 {
-		t.Errorf("markers %q, and left %q; want no marker, and the event and the link", h.markers(), left)
 	}
 }
 

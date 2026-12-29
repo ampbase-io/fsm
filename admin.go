@@ -81,7 +81,7 @@ func (s *adminServer) Start(ctx context.Context, req *connect.Request[fsmv1.Star
 	if err != nil {
 		answer := startError(err)
 		switch connect.CodeOf(answer) {
-		case connect.CodeUnknown, connect.CodeAborted, connect.CodeInternal, connect.CodeDataLoss:
+		case connect.CodeUnknown, connect.CodeAborted, connect.CodeInternal:
 			s.m.logger.ErrorContext(ctx, "failed to start a run over the RPC", "error", err, "type", msg.GetTypeName(), "action", msg.GetAction(), "id", msg.GetId())
 		}
 		return nil, answer
@@ -148,24 +148,15 @@ func (s *adminServer) waitError(ctx context.Context, version ulid.ULID, err erro
 	switch {
 	case errors.Is(err, ErrFsmNotFound):
 		return connect.NewError(connect.CodeNotFound, ErrFsmNotFound)
-	case errors.Is(err, ErrStartAborted), errors.Is(err, ErrStartExcluded):
+	case errors.Is(err, ErrStartAborted):
 		// The record's reason may be what storage said, which is not for the caller.
-		s.m.logger.InfoContext(ctx, "waited on a version with no run", "error", err, versionAttr(version))
-		return startOverError(version.String(), err)
+		s.m.logger.InfoContext(ctx, "waited on an aborted start", "error", err, versionAttr(version))
+		return connect.NewError(connect.CodeAborted, fmt.Errorf("run %s: %w", version, ErrStartAborted))
 	case errors.Is(err, errRecordMismatch):
 		return s.recordError(ctx, version, err)
 	}
 	s.m.logger.WarnContext(ctx, "wait poll failed", "error", err, versionAttr(version))
 	return connect.NewError(connect.CodeUnavailable, errors.New("run status temporarily unavailable"))
-}
-
-// startOverError answers for a version whose START is over with no run. Aborted says that the work can be
-// started again, which is not known of an excluded version.
-func startOverError(version string, err error) error {
-	if errors.Is(err, ErrStartExcluded) {
-		return connect.NewError(connect.CodeDataLoss, fmt.Errorf("run %s: %w", version, ErrStartExcluded))
-	}
-	return connect.NewError(connect.CodeAborted, fmt.Errorf("run %s: %w", version, ErrStartAborted))
 }
 
 // recordError answers for a finished run whose record could not be read. One that is not the run's
@@ -314,7 +305,7 @@ func startError(err error) error {
 		return withVersion(connect.NewError(connect.CodeUnknown, msg), unknown.Version)
 	}
 	if aborted, ok := errors.AsType[*startAborted](err); ok {
-		return startOverError(string(aborted.record.GetRunVersion()), aborted)
+		return connect.NewError(connect.CodeAborted, fmt.Errorf("run %s: %w", aborted.record.GetRunVersion(), ErrStartAborted))
 	}
 	switch {
 	case errors.Is(err, errFSMNotRegistered):

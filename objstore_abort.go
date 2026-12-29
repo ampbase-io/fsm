@@ -21,9 +21,7 @@ import (
 // ensures the record's marker, which brings the archive pass to what the START left, and only then
 // deletes the lock.
 
-// startAborted is what is under a run version that no START can use any more: ErrStartAborted for one that
-// never had a run, and ErrStartExcluded for one a migration knows too little of. Whatever goes by a version
-// having no run to act on asks for the type (startOver), and only what tells a caller asks which.
+// startAborted is ErrStartAborted for a run version with an abort record.
 type startAborted struct {
 	record *fsmv1.RunManifest
 
@@ -32,31 +30,14 @@ type startAborted struct {
 }
 
 func (e *startAborted) Error() string {
-	return fmt.Sprintf("run %s: %v: %s", e.record.GetRunVersion(), e.verdict(), e.record.GetError())
+	return fmt.Sprintf("run %s: %v: %s", e.record.GetRunVersion(), ErrStartAborted, e.record.GetError())
 }
 
 func (e *startAborted) Unwrap() []error {
 	if e.cause == nil {
-		return []error{e.verdict()}
+		return []error{ErrStartAborted}
 	}
-	return []error{e.verdict(), e.cause}
-}
-
-func (e *startAborted) verdict() error {
-	if excluded(e.record) {
-		return ErrStartExcluded
-	}
-	return ErrStartAborted
-}
-
-// startOver reports whether err is that of a version whose START is over with no run to act on.
-func startOver(err error) bool {
-	_, over := errors.AsType[*startAborted](err)
-	return over
-}
-
-func excluded(record *fsmv1.RunManifest) bool {
-	return record.GetAbortCause() == fsmv1.StartAbortCause_START_ABORT_CAUSE_EXCLUDED
+	return []error{ErrStartAborted, e.cause}
 }
 
 // errAbortUnfinished reports an abort that stopped part way. The lock is still there, and the next
@@ -91,13 +72,11 @@ func checkAbort(m *fsmv1.RunManifest) error {
 		return fmt.Errorf("%w: %s is aborted in storage generation %d", errManifestUnusable, m.GetRunVersion(), m.GetGeneration())
 	case badParent != nil:
 		return fmt.Errorf("%w: %w", errManifestUnusable, badParent)
-	case cause != fsmv1.StartAbortCause_START_ABORT_CAUSE_STARTER && cause != fsmv1.StartAbortCause_START_ABORT_CAUSE_READER && !excluded(m):
+	case cause != fsmv1.StartAbortCause_START_ABORT_CAUSE_STARTER && cause != fsmv1.StartAbortCause_START_ABORT_CAUSE_READER:
 		return fmt.Errorf("%w: %s is aborted by cause %s", errManifestUnusable, m.GetRunVersion(), cause)
 	case !onlyAbort(m):
 		return fmt.Errorf("%w: %s is aborted and has what no abort record has", errManifestUnusable, m.GetRunVersion())
-	case excluded(m) && m.GetCompletionStamp() != 0:
-		return fmt.Errorf("%w: %s is excluded and names a marker", errManifestUnusable, m.GetRunVersion())
-	case !excluded(m) && m.GetCompletionStamp() <= 0:
+	case m.GetCompletionStamp() <= 0:
 		return fmt.Errorf("%w: %s is aborted and names no marker", errManifestUnusable, m.GetRunVersion())
 	}
 	return &startAborted{record: m}
@@ -181,12 +160,10 @@ func (s *objectStore) markAbort(ctx context.Context, version ulid.ULID, record *
 }
 
 // finishAbort does what the lock of an aborted version stands for. The lock is known to be that of
-// the START the record aborted (lockHolder). An excluded version has no marker to write.
+// the START the record aborted (lockHolder).
 func (s *objectStore) finishAbort(ctx context.Context, hold lockHold, record *fsmv1.RunManifest) error {
-	if !excluded(record) {
-		if err := s.markAbort(ctx, hold.version, record); err != nil {
-			return fmt.Errorf("%w: %w", errAbortUnfinished, err)
-		}
+	if err := s.markAbort(ctx, hold.version, record); err != nil {
+		return fmt.Errorf("%w: %w", errAbortUnfinished, err)
 	}
 	if err := s.deleteUnchanged(ctx, hold.key, hold.etag); err != nil {
 		return fmt.Errorf("%w: %w", errAbortUnfinished, err)
@@ -210,8 +187,8 @@ func checkAbortOf(hold lockHold, record *fsmv1.RunManifest) error {
 // aborted may be storage's own words, and a caller's error can reach an RPC, so it is only logged.
 func (s *objectStore) getRun(ctx context.Context, version ulid.ULID) (*fsmv1.RunManifest, error) {
 	manifest, _, err := s.getManifest(ctx, version)
-	if startOver(err) {
-		// Without the verdict, which only a Start and a Wait report.
+	if errors.Is(err, ErrStartAborted) {
+		// Without ErrStartAborted, which only a Start and a Wait report.
 		s.logger.DebugContext(ctx, "asked after a run whose start was aborted", "reason", err, versionAttr(version))
 		return nil, ErrFsmNotFound
 	}
@@ -221,10 +198,6 @@ func (s *objectStore) getRun(ctx context.Context, version ulid.ULID) (*fsmv1.Run
 // archiveAbort deletes what an aborted START left behind, once its marker is due. The record stays
 // for good: it is what keeps the version from being used.
 func (s *objectStore) archiveAbort(ctx context.Context, m archiveMarker, record *fsmv1.RunManifest) (archiveResult, error) {
-	if excluded(record) {
-		// Nothing writes one, and what it would have deleted is all that is left of a run that may have been.
-		return archiveUnknown, fmt.Errorf("run %s was excluded at migration and has a marker", m.version)
-	}
 	if record.GetCompletionStamp() != m.stamp {
 		return s.dropMarker(ctx, m, archiveRedundant)
 	}

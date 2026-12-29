@@ -47,11 +47,6 @@ var (
 	// a new Start has a version of its own. From Wait it means there is nothing to wait for.
 	ErrStartAborted = errors.New("start aborted")
 
-	// ErrStartExcluded reports a run version that a migration from v0.1.x found objects of and no record
-	// of a run. Unlike ErrStartAborted it does not say that the run never was: it may have run, and its
-	// history expired before the migration. It comes from Wait.
-	ErrStartExcluded = errors.New("run excluded at migration, whether it ran is not known")
-
 	// ErrIDTooLong reports that a Start was refused because the object storage backend could never
 	// finish the run: a key it would come to write, built from the bucket prefix and the run's type,
 	// id, action or queue, would be longer than storage allows. Nothing was written, and trying again

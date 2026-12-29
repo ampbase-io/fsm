@@ -180,7 +180,7 @@ func (s *objectStore) readLock(ctx context.Context, lockKey string) (*heldLock, 
 
 	manifest, err := s.lockHolder(ctx, hold)
 	switch {
-	case startOver(err):
+	case errors.Is(err, ErrStartAborted):
 		return nil, nil
 	case errors.Is(err, ErrFsmNotFound):
 		return &heldLock{action: hold.action, version: hold.version}, nil

@@ -942,7 +942,7 @@ func (s *objectStore) clearOwner(ctx context.Context, token *acquisition) releas
 	})
 	rel := release{began: true}
 	switch {
-	case errors.Is(err, ErrLeaseLost), errors.Is(err, ErrFsmNotFound), startOver(err):
+	case errors.Is(err, ErrLeaseLost), errors.Is(err, ErrFsmNotFound), errors.Is(err, ErrStartAborted):
 	case err != nil:
 		s.logger.ErrorContext(ctx, "failed to release lease, trying again later", "error", err, versionAttr(token.version))
 		rel.unconfirmed = true
