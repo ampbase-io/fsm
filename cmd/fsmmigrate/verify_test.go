@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/ampbase-io/fsm/fsmtest/fake"
@@ -167,7 +168,11 @@ func record(run string, change func(*fsmv1.RunManifest)) broken {
 func TestVerifyFindsOneThingWrong(t *testing.T) {
 	t.Parallel()
 	const stray = "01E5VRJ4G000000000000000A1"
-	unknown := protowire.AppendVarint(protowire.AppendTag(nil, 99, protowire.VarintType), 2)
+	field := func(n protowire.Number) func(*fsmv1.RunManifest) {
+		return func(m *fsmv1.RunManifest) {
+			m.ProtoReflect().SetUnknown(protowire.AppendVarint(protowire.AppendTag(nil, n, protowire.VarintType), 1900000000))
+		}
+	}
 	type m = fsmv1.RunManifest
 	for name, tc := range map[string]struct {
 		of    string
@@ -185,7 +190,9 @@ func TestVerifyFindsOneThingWrong(t *testing.T) {
 		"an owner":                   {"unfinished", record("loop", func(m *m) { m.OwnerNode = "node-1" }), checkUnfinished},
 		"an owner's epoch":           {"finished", record("loop", func(m *m) { m.OwnerEpoch = 1 }), checkFinished},
 		"a token reset":              {"unfinished", record("loop", func(m *m) { m.LeaseEpoch = 0 }), checkUnfinished},
-		"a field of format 1 left":   {"unfinished", record("loop", func(m *m) { m.ProtoReflect().SetUnknown(unknown) }), checkUnfinished},
+		"a field of format 1 left":   {"unfinished", record("loop", field(23)), checkUnfinished},
+		"format 1's completion time": {"finished", record("loop", field(27)), checkFinished},
+		"a field of neither format":  {"finished", record("loop", field(99)), checkFinished},
 		"transitions lost":           {"unfinished", record("loop", func(m *m) { m.CompletedStates = nil }), checkUnfinished},
 		"iterations lost":            {"unfinished", record("loop", func(m *m) { m.Iterations = nil }), checkUnfinished},
 		"an unfinished run's answer": {"unfinished", record("loop", func(m *m) { m.LatestResponse = nil }), checkUnfinished},
@@ -250,6 +257,18 @@ func TestVerifyFindsOneThingWrong(t *testing.T) {
 // TestVerifyCopiedHistory: the copy under the UTC date is held to the original.
 func TestVerifyCopiedHistory(t *testing.T) {
 	t.Parallel()
+	// One of each date is what a finish and an archive pass in two time zones leave.
+	for _, of := range []string{"archived", "finished"} {
+		f := load(t, of)
+		key := f.key(t, "history/", "child")
+		body := f.Objects[key]
+		move("child", -1)(t, f)
+		f.Objects[key] = body
+		stored, inventory := convertedFrom(t, f)
+		if out, err := command(t, stored, "verify", "-inventory", inventory, "-report", filepath.Join(t.TempDir(), "r")); err != nil {
+			t.Errorf("%s with two histories of a run: %v\n%s", of, err, out)
+		}
+	}
 	for name, body := range map[string][]byte{"missing": nil, "another": []byte("x")} {
 		f := load(t, "archived")
 		utc := strings.TrimPrefix(f.key(t, "history/", "child"), "fsm/")
@@ -294,7 +313,32 @@ func TestVerifyCannotPassUnread(t *testing.T) {
 		}
 	}
 
+	// A key that comes or goes once the store has been listed.
+	for name, change := range map[string]func(){
+		"a late lock":    func() { extra("locks/a/b/c", "01E5VRJ4G000000000000000A1")(t, f, stored) },
+		"an entry taken": func() { gone("runs-by-resource/", "child")(t, f, stored) },
+	} {
+		b := readerOf(stored)
+		var once sync.Once
+		b.client = transport(func(r *http.Request) (*http.Response, error) {
+			if !r.URL.Query().Has("list-type") {
+				once.Do(change)
+			}
+			return http.DefaultClient.Do(r)
+		}).client(b.client)
+		if r := result(b, inv); r.Result == resultVerified {
+			t.Errorf("%s during the verification, and the result is %s", name, r.Result)
+		}
+		stored, inventory = convertedFrom(t, f)
+		if inv, err = readInventory(inventory); err != nil {
+			t.Fatal(err)
+		}
+	}
+
 	for name, change := range map[string]func(*inventoryFile){
+		"an archived run left out": func(i *inventoryFile) {
+			i.lines[slices.IndexFunc(i.lines, func(l inventoryLine) bool { return l.Kind == kindHistory && l.Run != nil })].Run = nil
+		},
 		"another prefix": func(i *inventoryFile) { i.header.Prefix = "other/" },
 		"another bucket": func(i *inventoryFile) { i.header.Bucket = "other" },
 		"no migration":   func(i *inventoryFile) { i.header.Migration = "" },

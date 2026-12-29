@@ -72,6 +72,7 @@ type verifyReport struct {
 	Bucket    string `json:"bucket"`
 	Prefix    string `json:"prefix"`
 	Migration string `json:"migration"`
+	Inventory string `json:"inventory_sha256"`
 	Started   string `json:"started"`
 	Finished  string `json:"finished"`
 
@@ -104,7 +105,7 @@ func verify(ctx context.Context, b *bucketReader, inv *inventory) *verifyReport 
 	started := time.Now()
 	r := &verifyReport{
 		Schema: verifySchema, Result: resultIncomplete, Tool: toolCommit(), Bucket: b.name, Prefix: b.prefix,
-		Migration: inv.header.Migration, Started: started.UTC().Format(time.RFC3339),
+		Migration: inv.header.Migration, Inventory: inv.digest, Started: started.UTC().Format(time.RFC3339),
 	}
 	examined, owes, findings, err := (&verification{bucketReader: b, inventory: inv}).run(ctx)
 	r.Finished = time.Now().UTC().Format(time.RFC3339)
@@ -205,6 +206,15 @@ func (v *verification) run(ctx context.Context) (examined []check, owes map[stri
 	}); err != nil {
 		return nil, nil, nil, err
 	}
+	// What was read is the store only if it stood still. A write after this one is what revoked keys are for.
+	again, err := v.objects(ctx)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	if !slices.Equal(objects, again) {
+		return nil, nil, nil, errors.New("the store changed while it was read")
+	}
+
 	for _, o := range outcomes {
 		if o.check != "" {
 			examined = append(examined, o.check)
@@ -238,7 +248,7 @@ func (v *verification) workOut() error {
 	v.owes = map[string]owed{}
 	steps := []error{v.owe("format", owed{check: checkFormat, body: v.isMigrating})}
 
-	known, named := map[string]bool{}, map[string]bool{}
+	known, named := map[string]inventoryRun{}, map[string]bool{}
 	histories := map[ulid.ULID][]string{}
 	for _, line := range v.inventory.lines {
 		p, err := parseKey(line.Key)
@@ -246,8 +256,14 @@ func (v *verification) workOut() error {
 			return fmt.Errorf("the inventory has key %s of kind %s: %w", line.Key, line.Kind, err)
 		}
 		if line.Run != nil {
-			known[line.Run.Version] = true
-			steps = append(steps, v.oweRun(line))
+			// An archived run may have a history under each of two dates, and is owed once.
+			switch other, twice := known[line.Run.Version]; {
+			case !twice:
+				known[line.Run.Version] = *line.Run
+				steps = append(steps, v.oweRun(line))
+			case other != *line.Run:
+				return fmt.Errorf("the inventory has two accounts of run %s", line.Run.Version)
+			}
 		}
 		switch line.Kind {
 		case kindManifest, kindHistory:
@@ -276,11 +292,14 @@ func (v *verification) workOut() error {
 		}
 	}
 	for version := range named {
-		if !known[version] {
+		if _, ok := known[version]; !ok {
 			steps = append(steps, v.owe("runs/"+version, owed{check: checkExcluded, body: func(_ context.Context, body []byte) error { return v.isExclusion(version, body) }}))
 		}
 	}
 	for version, keys := range histories {
+		if _, ok := known[version.String()]; !ok {
+			return fmt.Errorf("the inventory says nothing of the run of %s", keys[0])
+		}
 		utc := "history/" + historyDates(version)[0] + "/" + version.String()
 		if slices.Contains(keys, utc) {
 			continue
@@ -391,7 +410,14 @@ func decodeFormat2(body []byte, into proto.Message) error {
 	if len(body) == 0 {
 		return errors.New("the object is empty")
 	}
-	return proto.Unmarshal(body, into)
+	if err := proto.Unmarshal(body, into); err != nil {
+		return err
+	}
+	// Asked before anything is read back as format 1's: there a field that format left behind is a known one.
+	if hasUnknown(into.ProtoReflect()) {
+		return errors.New("it has a field format 2 does not define")
+	}
+	return nil
 }
 
 // isManifest holds a converted manifest to the source's. What is not named here is under the digest.
