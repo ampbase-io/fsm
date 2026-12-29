@@ -110,7 +110,7 @@ func TestInventoryOfWhatV011Wrote(t *testing.T) {
 		"finished": {
 			result: resultClean,
 			runs:   map[class]int{classFinished: 9},
-			dest:   map[string]int{"runs/": 9, "runs-by-resource/": 9, "runs-by-parent/": 1, "archive-due/": 9, "locks/": 0, "children/": 0},
+			dest:   map[string]int{"runs/": 9, "runs-by-resource/": 9, "runs-by-parent/": 1, "archive-due/": 9, "locks/": 0, "children/": 0, "queues/": 2},
 			findings: []string{
 				"response_not_on_finish events/halted/job/<halted>/*",
 			},
@@ -119,17 +119,17 @@ func TestInventoryOfWhatV011Wrote(t *testing.T) {
 			after:  expired,
 			result: resultClean,
 			runs:   map[class]int{classArchived: 6, classUnfinished: 1},
-			dest:   map[string]int{"runs/": 7, "runs-by-resource/": 6, "runs-by-parent/": 2, "archive-due/": 0, "locks/": 1, "children/": 1},
+			dest:   map[string]int{"runs/": 7, "runs-by-resource/": 6, "runs-by-parent/": 2, "archive-due/": 0, "locks/": 1, "children/": 1, "queues/": 1},
 		},
 		"unfinished": {
 			result: resultClean,
 			runs:   map[class]int{classUnfinished: 11},
-			dest:   map[string]int{"runs/": 11, "runs-by-resource/": 0, "runs-by-parent/": 0, "archive-due/": 0, "locks/": 11, "children/": 1},
+			dest:   map[string]int{"runs/": 11, "runs-by-resource/": 0, "runs-by-parent/": 0, "archive-due/": 0, "locks/": 11, "children/": 1, "queues/": 2},
 		},
 		"owned": {
 			result: resultRefused,
 			runs:   map[class]int{classUnfinished: 11},
-			dest:   map[string]int{"runs/": 11, "runs-by-resource/": 0, "runs-by-parent/": 0, "archive-due/": 0, "locks/": 11, "children/": 1},
+			dest:   map[string]int{"runs/": 11, "runs-by-resource/": 0, "runs-by-parent/": 0, "archive-due/": 0, "locks/": 11, "children/": 1, "queues/": 2},
 			findings: []string{
 				"unexpired_lease runs/<after>", "unexpired_lease runs/<canceled>", "unexpired_lease runs/<child>",
 				"unexpired_lease runs/<delayed>", "unexpired_lease runs/<loop>", "unexpired_lease runs/<queued>",
@@ -139,7 +139,7 @@ func TestInventoryOfWhatV011Wrote(t *testing.T) {
 		"start_stopped": {
 			result: resultClean,
 			runs:   map[class]int{classExcluded: 4},
-			dest:   map[string]int{"runs/": 4, "runs-by-resource/": 0, "runs-by-parent/": 0, "archive-due/": 0, "locks/": 0, "children/": 0},
+			dest:   map[string]int{"runs/": 4, "runs-by-resource/": 0, "runs-by-parent/": 0, "archive-due/": 0, "locks/": 0, "children/": 0, "queues/": 0},
 			findings: []string{
 				"lock_to_delete locks/req/event/job", "lock_to_delete locks/req/index/job",
 				"lock_to_delete locks/req/link/job", "lock_to_delete locks/req/lock/job",
@@ -151,15 +151,21 @@ func TestInventoryOfWhatV011Wrote(t *testing.T) {
 			after:  expired,
 			result: resultClean,
 			runs:   map[class]int{classFinished: 3, classUnfinished: 1},
-			dest:   map[string]int{"runs/": 4, "runs-by-resource/": 3, "runs-by-parent/": 0, "archive-due/": 3, "locks/": 1, "children/": 0},
+			dest:   map[string]int{"runs/": 4, "runs-by-resource/": 3, "runs-by-parent/": 0, "archive-due/": 3, "locks/": 1, "children/": 0, "queues/": 1},
 			findings: []string{
 				"lock_to_delete locks/req/lock/job",
 			},
 		},
+		"complete_lost": {
+			result:   resultClean,
+			runs:     map[class]int{classFinished: 1},
+			dest:     map[string]int{"runs/": 1, "runs-by-resource/": 1, "runs-by-parent/": 0, "archive-due/": 1, "locks/": 0, "children/": 0, "queues/": 0},
+			findings: []string{"response_newer_on_finish events/lost/job/<lost>/*"},
+		},
 		"conflict": {
 			result:   resultRefused,
 			runs:     map[class]int{classUnfinished: 2},
-			dest:     map[string]int{"runs/": 2, "runs-by-resource/": 0, "runs-by-parent/": 0, "archive-due/": 0, "locks/": 2, "children/": 0},
+			dest:     map[string]int{"runs/": 2, "runs-by-resource/": 0, "runs-by-parent/": 0, "archive-due/": 0, "locks/": 2, "children/": 0, "queues/": 0},
 			findings: []string{"two_unfinished_runs locks/req/contended/job"},
 		},
 	} {
@@ -305,23 +311,25 @@ func TestOneRecordChanged(t *testing.T) {
 		"a lock of no run":    {"unfinished", put("locks/a/b/c", "\n\x1a"+stray), []problem{unusable}},
 		"a lock of two":       {"unfinished", put("locks/a/b/c/"+stray, "01E5VRJ4G000000000000000A2"), []problem{unusable}},
 
-		"a missing lock":      {"unfinished", func(_ *testing.T, f *fixture) { delete(f.Objects, "fsm/locks/req/loop/loop") }, []problem{lockMissing}},
-		"a lock elsewhere":    {"unfinished", alterManifest("sole", func(m *format1v1.RunManifest) { m.Exclusive = false }), []problem{contradicts, lockMissing}},
-		"a lock of another":   {"unfinished", func(_ *testing.T, f *fixture) { f.Objects["fsm/locks/req/new/job"] = []byte(f.Runs["loop"]) }, []problem{contradicts}},
-		"a lost parent":       {"unfinished", alterManifest("child", func(m *format1v1.RunManifest) { m.Parent = nil }), []problem{contradicts}},
-		"an event of another": {"unfinished", func(_ *testing.T, f *fixture) { f.Objects["fsm/events/other/loop/"+f.Runs["loop"]+"/"+stray] = nil }, []problem{contradicts}},
-		"a lone cancel":       {"unfinished", put("cancel/"+stray, "x"), []problem{markerOrphaned}},
-		"a lone event":        {"unfinished", put("events/a/b/"+stray+"/"+stray, "x"), []problem{excludedStart}},
-		"a lone link":         {"unfinished", put("children/"+stray+"/"+stray, stray), []problem{excludedStart}},
+		"a missing lock":                {"unfinished", func(_ *testing.T, f *fixture) { delete(f.Objects, "fsm/locks/req/loop/loop") }, []problem{lockMissing}},
+		"a lock left to a finished run": {"finish_stopped", func(_ *testing.T, f *fixture) { f.Objects["fsm/locks/req/flip/job"] = []byte(f.Runs["lock"]) }, []problem{contradicts, lockMissing, lockToDelete}},
+		"a lock elsewhere":              {"unfinished", alterManifest("sole", func(m *format1v1.RunManifest) { m.Exclusive = false }), []problem{contradicts, lockMissing}},
+		"a lock of another":             {"unfinished", func(_ *testing.T, f *fixture) { f.Objects["fsm/locks/req/new/job"] = []byte(f.Runs["loop"]) }, []problem{contradicts}},
+		"a lost parent":                 {"unfinished", alterManifest("child", func(m *format1v1.RunManifest) { m.Parent = nil }), []problem{contradicts}},
+		"an event of another":           {"unfinished", func(_ *testing.T, f *fixture) { f.Objects["fsm/events/other/loop/"+f.Runs["loop"]+"/"+stray] = nil }, []problem{contradicts}},
+		"a lone cancel":                 {"unfinished", put("cancel/"+stray, "x"), []problem{markerOrphaned}},
+		"a lone event":                  {"unfinished", put("events/a/b/"+stray+"/"+stray, "x"), []problem{excludedStart}},
+		"a lone link":                   {"unfinished", put("children/"+stray+"/"+stray, stray), []problem{excludedStart}},
 
 		"another outcome":  {"finished", alterManifest("parent", func(m *format1v1.RunManifest) { m.Error = "x" }), []problem{contradicts, responseLost}},
-		"another response": {"finished", alterManifest("parent", func(m *format1v1.RunManifest) { m.LatestResponse = []byte("x") }), []problem{contradicts, responseLost}},
-		"no response":      {"finished", alterManifest("parent", func(m *format1v1.RunManifest) { m.LatestResponse = nil }), []problem{contradicts, responseLost}},
+		"another response": {"finished", alterManifest("parent", func(m *format1v1.RunManifest) { m.LatestResponse = []byte("x") }), []problem{responseNewer, responseLost}},
+		"no response":      {"finished", alterManifest("parent", func(m *format1v1.RunManifest) { m.LatestResponse = nil }), []problem{responseNewer, responseLost}},
 		"a success's response gone": {"finished", all(
 			alterHistory("parent", func(h *format1v1.HistoryEvent) { h.LastEvent.Response = nil }),
 			func(t *testing.T, f *fixture) {
 				alter(t, f, f.finishKey(t, "parent"), &format1v1.StateEvent{}, func(e *format1v1.StateEvent) { e.Response = nil })
 			}), []problem{contradicts, responseLost}},
+		"no completion time":   {"finished", alterManifest("parent", func(m *format1v1.RunManifest) { m.CompletedAt = 0 }), []problem{noCompletion, responseLost}},
 		"no finish event":      {"finished", removeFinish("parent"), []problem{noFinishEvent, responseLost}},
 		"nor a history":        {"finished", all(removeFinish("parent"), remove("history/", "parent")), []problem{noFinishEvent, unrecorded, responseLost}},
 		"another start":        {"finished", alterHistory("parent", func(h *format1v1.HistoryEvent) { h.ActiveEvent.Resource = nil }), []problem{contradicts, responseLost}},
@@ -556,6 +564,43 @@ func TestKeyDeletedMeanwhile(t *testing.T) {
 		t.Fatal(err)
 	}
 	if got := f.brief(newReport(b, src, time.Now(), time.Now(), nil)); !slices.Equal(got, []string{"deleted_while_read locks/req/loop/loop"}) {
+		t.Errorf("found %q", got)
+	}
+}
+
+// TestNothingUnderThePrefix: a prefix mistyped is not a store with nothing in the way.
+func TestNothingUnderThePrefix(t *testing.T) {
+	t.Parallel()
+	b := readerOf(load(t, "conflict").store(t))
+	b.prefix = "fms/"
+	if _, err := scan(t.Context(), b, time.Now()); err == nil {
+		t.Fatal("an empty prefix was taken for a store")
+	}
+}
+
+// TestRunFinishesMeanwhile: beside a live fleet, the event a manifest names may have been written since the listing.
+func TestRunFinishesMeanwhile(t *testing.T) {
+	t.Parallel()
+	f := load(t, "complete_lost")
+	event := f.finishKey(t, "lost")
+	body, history := f.Objects[event], f.key(t, "history/", "lost")
+	delete(f.Objects, event)
+	delete(f.Objects, history)
+	stored := f.store(t)
+	b := readerOf(stored)
+	b.client = transport(func(r *http.Request) (*http.Response, error) {
+		if strings.Contains(r.URL.Path, "/runs/") {
+			if _, err := stored.Client().PutObject(t.Context(), &s3.PutObjectInput{Bucket: aws.String(stored.Bucket()), Key: &event, Body: bytes.NewReader(body)}); err != nil {
+				t.Error(err)
+			}
+		}
+		return http.DefaultClient.Do(r)
+	}).client(b.client)
+	src, err := scan(t.Context(), b, time.UnixMilli(f.Taken))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := f.brief(newReport(b, src, time.Now(), time.Now(), nil)); !slices.Equal(got, []string{"response_newer_on_finish events/lost/job/<lost>/*"}) {
 		t.Errorf("found %q", got)
 	}
 }

@@ -40,6 +40,8 @@ const (
 // What does not stop it.
 const (
 	responseLost   problem = "response_not_on_finish"
+	responseNewer  problem = "response_newer_on_finish"
+	noCompletion   problem = "no_completion_time"
 	noFinishEvent  problem = "finish_event_gone"
 	unrecorded     problem = "finish_and_history_gone"
 	lockMissing    problem = "lock_missing"
@@ -49,7 +51,7 @@ const (
 	historyZone    problem = "history_not_under_utc_date"
 )
 
-var reportedOnly = []problem{responseLost, noFinishEvent, unrecorded, lockMissing, lockToDelete, markerOrphaned, excludedStart, historyZone}
+var reportedOnly = []problem{responseLost, responseNewer, noCompletion, noFinishEvent, unrecorded, lockMissing, lockToDelete, markerOrphaned, excludedStart, historyZone}
 
 // stops says whether a finding stops the migration. One nobody has listed does.
 func (f finding) stops() bool { return !slices.Contains(reportedOnly, f.Problem) }
@@ -92,6 +94,10 @@ func scan(ctx context.Context, b *bucketReader, now time.Time) (*source, error) 
 	var err error
 	if s.keys, err = b.list(ctx); err != nil {
 		return s, err
+	}
+
+	if len(s.keys) == 0 {
+		return s, fmt.Errorf("nothing is stored under %s in %s: is that the store's prefix?", b.prefix, b.name)
 	}
 
 	manifests := map[ulid.ULID]string{}
@@ -185,6 +191,9 @@ func (s *source) readManifest(ctx context.Context, b *bucketReader, version ulid
 	r := manifestRecord(version.String(), &m)
 	s.keep(version, r)
 
+	if r.class == classFinished && m.GetCompletedAt() == 0 {
+		s.found(noCompletion, key, "it does not say when the run ended, which v0.1.x always does")
+	}
 	if r.class == classUnfinished {
 		if expiry := time.UnixMilli(m.GetLeaseExpiry()); m.GetOwnerNode() != "" && expiry.After(s.now) {
 			s.found(leased, key, "node %q holds it until %s", m.GetOwnerNode(), expiry.UTC().Format(time.RFC3339))
@@ -211,9 +220,15 @@ type ended struct {
 
 func (s *source) readFinish(ctx context.Context, b *bucketReader, manifestKey string, m *format1v1.RunManifest) (*format1v1.StateEvent, error) {
 	key := strings.TrimPrefix(string(m.GetEndEventKey()), s.prefix)
-	if _, ok := s.parsed[key]; !ok {
-		s.found(noFinishEvent, manifestKey, "%s does not exist", m.GetEndEventKey())
-		return nil, nil
+	if _, listed := s.parsed[key]; !listed {
+		// Beside a live fleet the run may have finished since the listing, so storage is asked.
+		switch _, err := b.get(ctx, key); {
+		case errors.Is(err, errGone):
+			s.found(noFinishEvent, manifestKey, "%s does not exist", m.GetEndEventKey())
+			return nil, nil
+		case err != nil:
+			return nil, err
+		}
 	}
 	var e format1v1.StateEvent
 	usable, err := s.read(ctx, b, key, &e, func() error {
@@ -227,7 +242,8 @@ func (s *source) readFinish(ctx context.Context, b *bucketReader, manifestKey st
 }
 
 // checkEnd holds the FINISH of an event or a history record to the manifest. v0.1.x puts no response on
-// the FINISH of a halted run, whose manifest may have one.
+// the FINISH of a halted run, whose manifest may have one. A run that succeeded may have a later one on its
+// FINISH: v0.1.x went on past a COMPLETE that storage refused, and only that would have put it in the manifest.
 func (s *source) checkEnd(key string, m *format1v1.RunManifest, e *format1v1.StateEvent) {
 	halted := m.GetError() != "" || m.GetHaltKind() != format1v1.HaltKind_HALT_KIND_UNSPECIFIED
 	switch {
@@ -235,8 +251,10 @@ func (s *source) checkEnd(key string, m *format1v1.RunManifest, e *format1v1.Sta
 		s.found(contradicts, key, "it ends run %s otherwise than the manifest does", m.GetRunVersion())
 	case halted && e.Response == nil && m.LatestResponse != nil:
 		s.found(responseLost, key, "run %s halted after a response of %d bytes, which only its manifest has", m.GetRunVersion(), len(m.GetLatestResponse()))
+	case e.Response == nil && m.LatestResponse != nil:
+		s.found(contradicts, key, "run %s succeeded, and only its manifest has the response", m.GetRunVersion())
 	case (e.Response == nil) != (m.LatestResponse == nil) || string(e.GetResponse()) != string(m.GetLatestResponse()):
-		s.found(contradicts, key, "it gives run %s another response than the manifest does", m.GetRunVersion())
+		s.found(responseNewer, key, "run %s ended with a response its manifest does not have", m.GetRunVersion())
 	}
 }
 
@@ -338,7 +356,7 @@ func (s *source) relateLocks() {
 		}
 	}
 	for key, runs := range unfinished {
-		_, held := s.locks[key]
+		holder, held := s.locks[key]
 		switch {
 		case len(runs) > 1:
 			slices.SortFunc(runs, func(a, b runRecord) int { return cmp.Compare(a.version, b.version) })
@@ -346,12 +364,12 @@ func (s *source) relateLocks() {
 			for _, r := range runs {
 				about = append(about, r.about)
 			}
-			holder := "nobody"
+			by := "nobody"
 			if held {
-				holder = s.locks[key].String()
+				by = holder.String()
 			}
-			s.found(conflicting, key, "held by %s. %s", holder, strings.Join(about, "; "))
-		case !held && s.parsed[key].kind == "":
+			s.found(conflicting, key, "held by %s. %s", by, strings.Join(about, "; "))
+		case held && holder.String() != runs[0].version, !held && s.parsed[key].kind == "":
 			s.found(lockMissing, key, "run %s has not finished and holds no lock", runs[0].version)
 		}
 	}

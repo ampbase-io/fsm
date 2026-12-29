@@ -85,6 +85,7 @@ func newReport(b *bucketReader, s *source, started, finished time.Time, scanErr 
 		"archive-due/":      r.Runs[classFinished],
 		"locks/":            r.Runs[classUnfinished],
 		"children/":         live,
+		"queues/":           r.Keys[kindRoster],
 	}
 	if slices.ContainsFunc(s.findings, finding.stops) {
 		r.Result = resultRefused

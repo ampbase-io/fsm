@@ -1,6 +1,7 @@
 package generate
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -55,6 +56,7 @@ func TestGenerate(t *testing.T) {
 		"start_stopped":  startStopped,
 		"finish_stopped": finishStopped,
 		"conflict":       conflict,
+		"complete_lost":  completeLost,
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -516,3 +518,42 @@ func conflict(b *bucket) {
 	n.stop()
 	b.take()
 }
+
+// completeLost is a run whose last COMPLETE storage refused: v0.1.1 logs that and goes on, so the run
+// succeeds with a response its FINISH has and its manifest does not.
+func completeLost(b *bucket) {
+	var mu sync.Mutex
+	refused := "" // the event refused, however often it is sent
+	client := b.s3.Client()
+	options := client.Options()
+	options.HTTPClient = doer(func(r *http.Request) (*http.Response, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		if r.Method == http.MethodPut && strings.Contains(r.URL.Path, "/events/lost/") {
+			body, err := io.ReadAll(r.Body)
+			if err != nil {
+				return nil, err
+			}
+			r.Body = io.NopCloser(bytes.NewReader(body))
+			if refused == "" && bytes.Contains(body, []byte(`{"Step":"second"}`)) {
+				refused = r.URL.Path
+			}
+			if r.URL.Path == refused {
+				return &http.Response{StatusCode: http.StatusServiceUnavailable, Header: http.Header{}, Body: http.NoBody, Request: r}, nil
+			}
+		}
+		return http.DefaultClient.Do(r)
+	})
+	n := b.node("node-1", func(cfg *fsm.ObjectStorageConfig) { cfg.Client = s3.New(options) })
+	lost := n.start("lost", n.job, "lost", "")
+	n.wait(lost)
+	n.stop()
+	if refused == "" {
+		b.t.Fatal("no COMPLETE was refused")
+	}
+	b.take()
+}
+
+type doer func(*http.Request) (*http.Response, error)
+
+func (f doer) Do(r *http.Request) (*http.Response, error) { return f(r) }
