@@ -615,6 +615,24 @@ func TestResumeRepairs(t *testing.T) {
 	}
 }
 
+// TestResumeKeepsARunThatLostItsRecord: a converted lock says that its run was an unfinished one. If its record
+// is gone, a resume must not take the run for a START that left none, and close its version.
+func TestResumeKeepsARunThatLostItsRecord(t *testing.T) {
+	t.Parallel()
+	f := load(t, "unfinished")
+	stored := converted(t, f)
+	if _, err := stored.Client().DeleteObject(t.Context(), &s3.DeleteObjectInput{Bucket: aws.String(stored.Bucket()), Key: aws.String("fsm/runs/" + f.Runs["child"])}); err != nil {
+		t.Fatal(err)
+	}
+	before := dump(t, stored)
+	if err := convertWith(t, stored, stored.Client(), "-apply", "-resume"); err == nil || !strings.Contains(err.Error(), f.Runs["child"]) {
+		t.Errorf("the resume = %v, want the run named", err)
+	}
+	if !maps.EqualFunc(before, dump(t, stored), bytes.Equal) {
+		t.Error("the resume changed the store")
+	}
+}
+
 // TestHistoryIsFoundByUTCDate: a record filed under another day than the one in UTC gets a copy there, of a
 // retained run and an archived one, and stays where it was.
 func TestHistoryIsFoundByUTCDate(t *testing.T) {

@@ -212,7 +212,8 @@ func (c *conversion) left(version ulid.ULID) *startLeft {
 	return c.starts[version]
 }
 
-// startOfLock notes whose lock a format 1 one is. One that is converted already is an unfinished run's.
+// startOfLock notes whose lock a format 1 one is. One that is converted already is an unfinished run's, whose record
+// has to be there: without it the run would look like a START that left none.
 func (c *conversion) startOfLock(ctx context.Context, key string) error {
 	body, _, err := c.fetch(ctx, key)
 	if err != nil {
@@ -220,6 +221,16 @@ func (c *conversion) startOfLock(ctx context.Context, key string) error {
 	}
 	holder, err := ulid.ParseStrict(string(body))
 	if err != nil {
+		var lock fsmv1.ResourceLock
+		if err := proto.Unmarshal(body, &lock); err != nil {
+			return fmt.Errorf("lock %s: %w", key, err)
+		}
+		if holder, err = ulid.ParseStrict(string(lock.GetRunVersion())); err != nil {
+			return fmt.Errorf("lock %s: %w", key, err)
+		}
+		if c.manifests[holder] == "" {
+			return fmt.Errorf("run %s was converted, by its lock %s, and its record is gone: restore the store", holder, key)
+		}
 		return nil
 	}
 	parts := strings.Split(key, "/")
