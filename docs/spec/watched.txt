@@ -3,6 +3,7 @@
 # function that a guard table names, or a file that a model names, is not here.
 fsm.go
 interceptor.go
+manager.go
 objstore.go
 objstore_abort.go
 objstore_archive.go
@@ -17,3 +18,4 @@ objstore_store.go
 record_end.go
 repeat.go
 store.go
+store_signal.go
