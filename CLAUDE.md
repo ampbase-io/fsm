@@ -374,7 +374,8 @@ backend's distributed-execution design is the active work.
   through those, so `Wait` is typed cross-node. An error's message reaches an event or an RPC
   response only through `errorText` (`stamp`, retry's ERROR event, the Wait and ListActive replies
   in admin.go): a string that is not valid UTF-8 does not marshal.
-  A run's response is the last one a transition supplied: the COMPLETE event's `response` carries
+  A run's response is the last one a transition supplied, and `W` in memory is that too
+  (`keepReturned`): the COMPLETE event's `response` carries
   presence (`optional bytes`), as does the manifest's `latest_response`, so a response that
   marshals to no bytes replaces an earlier one and a transition that supplies none leaves it
   standing. The finisher puts it on every FINISH, a halted run's included, and the FINISH CAS copies
