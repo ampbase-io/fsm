@@ -1133,7 +1133,14 @@ func TestReadThatFailsRefusesNothing(t *testing.T) {
 				m.mu.RLock()
 				version := slices.Collect(maps.Keys(m.running))[0]
 				m.mu.RUnlock()
-				read := "GET " + m.store.(*faultyObject).manifestKey(version)
+				s := m.store.(*faultyObject)
+				read := "GET " + s.manifestKey(version)
+				if !refuses {
+					s.leaseMu.Lock()
+					token := s.leases[version].token
+					s.leaseMu.Unlock()
+					token.takeManifest() // or the append would have no need to read
+				}
 				sent := count(wire.requests(), read)
 				for n := range 3 {
 					wire.on(read, sent+n+1, func(req *http.Request, send sender) (*http.Response, error) {
@@ -1549,8 +1556,8 @@ type statusError struct{ code int }
 func (e *statusError) Error() string       { return http.StatusText(e.code) }
 func (e *statusError) HTTPStatusCode() int { return e.code }
 
-// TestCompleteRequests holds what recording a transition costs on the happy path: its event, a read of
-// the manifest, and the manifest.
+// TestCompleteRequests holds what recording a transition costs on the happy path: its event and the
+// manifest, which the run's owner knows and does not read.
 func TestCompleteRequests(t *testing.T) {
 	t.Parallel()
 	s, wire := newLeaseHarness(t).wiredStore("node-a")
@@ -1560,7 +1567,7 @@ func TestCompleteRequests(t *testing.T) {
 	if err := appendComplete(s, run); err != nil {
 		t.Fatalf("COMPLETE: %v", err)
 	}
-	if got, want := countRequests(wire.since(sent)), (requests{puts: 2, gets: 1}); got != want {
+	if got, want := countRequests(wire.since(sent)), (requests{puts: 2}); got != want {
 		t.Errorf("COMPLETE sent %+v, want %+v: %q", got, want, wire.since(sent))
 	}
 }

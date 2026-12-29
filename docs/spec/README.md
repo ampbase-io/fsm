@@ -193,6 +193,10 @@ renewal and a mid-run event make of an answer. No action or property of the mode
   node that closes sets the expiry of its fenced record to 0 (`fenceSelf`, `clearExpiry`), and the model has no expiry.
   A lost record is put back before that wait (`awaitRuns`), and the model loses none.
 - What follows a mid-run event that storage did not confirm (#143) is `resume.tla`'s, which has it.
+- The owner of a run writes its manifest from what it remembers of it (`knownObjects`), and reads it once refused. That
+  is the same compare-and-swap: `Flip` and `ClearOwner` compare the manifest's value as they write, and in `resume.tla`
+  `Record`, `Finish` and `Reconcile` do. What it remembers is only written over: an answer such as `FoundRecorded` comes
+  of a read, and after a write that was not answered nothing is remembered.
 
 - Each action names the function it is of. A change to one of those is compared with the action, and the commit
   above is moved on.
