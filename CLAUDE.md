@@ -351,7 +351,12 @@ backend's distributed-execution design is the active work.
   Never work out from the run's position whose it is: a recorded cancel moves a run to its finisher without an event. An initializer may return a context that does not derive from the run's: `rejoin`
   (context.go) gives it the run's end and the values the library reads back, so a new one goes there. The context
   that comes of it, and a finalizer's, is a child of the run's with the values of another (`joined`): nothing a step
-  decides by may follow the run through a goroutine, or a step begins after `Cancel` has returned. A run's outcome is persisted as the `error` /
+  decides by may follow the run through a goroutine, or a step begins after `Cancel` has returned. **A run's finisher is not one of its steps**
+  (`runInstance.finisher`): `remaining` (fsm.go) resolves the steps its START recorded against the definition it is
+  resumed under, the last recorded name is the End's and is never looked up, and what runs last is always the
+  current definition's End. So a run comes to the end of its steps only into a finisher, whatever was renamed or
+  removed, and the loop goes past the finisher only on its nil: one that failed for good gives the run up
+  (`finishOrGiveUp`). Nothing else may finish a run: a step whose name is an End now is one that is gone. A run's outcome is persisted as the `error` /
   `halt_kind` / `error_state` triple on the CANCEL and FINISH events and the manifest, through
   one writer and one reader: `RunErr.stamp` puts it on an event (`recordOutcome` projects the
   event onto the manifest), `recordedRunErr` rebuilds the typed halt from either (fsm.go), with

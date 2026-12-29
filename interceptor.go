@@ -46,6 +46,22 @@ func (m *Manager) finisher[R, W any](finalizers []FinalizerFunc) func(context.Co
 	}
 }
 
+// finishOrGiveUp is the finisher's outermost interceptor. A finisher that failed for good, other than because the
+// run is stopped or another's, has recorded no FINISH, and nothing comes after it: the run is given up, to be
+// resumed later, and not left to a node that is done with it.
+func finishOrGiveUp(store endRecorder) TransitionInterceptorFunc {
+	return func(next TransitionFunc) TransitionFunc {
+		return func(ctx context.Context, req AnyRequest) (AnyResponse, error) {
+			resp, err := next(ctx, req)
+			switch {
+			case err == nil, errors.Is(err, ErrLeaseLost), errors.Is(err, errRunSettled), req.runContext().Err() != nil:
+				return resp, err
+			}
+			return resp, giveUp(ctx, store, req, err)
+		}
+	}
+}
+
 // finishEvent builds a run's terminal FINISH event, recorded in the given state. It is the one
 // shape completion is driven through: the run loop's finisher for a normal end, and a
 // pre-execution cancel (cancelOwnedRun) for a run terminated before it ran.

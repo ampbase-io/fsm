@@ -282,7 +282,11 @@ func TestCompleteOfNoStepIsNotResumed(t *testing.T) {
 // completed a transition the run does not have, nor breaks on it: Resume reports the run and gives it back, and
 // the listing answers for it and the others.
 func TestManifestOfNoStepIsNotResumed(t *testing.T) {
-	for name, iterations := range map[string]map[string]uint32{"a COMPLETE": nil, "an iteration": {"x": 1}} {
+	for name, damage := range map[string]func(*fsmv1.RunManifest){
+		"a COMPLETE":     func(m *fsmv1.RunManifest) {},
+		"an iteration":   func(m *fsmv1.RunManifest) { m.Iterations = map[string]uint32{"x": 1} },
+		"no transitions": func(m *fsmv1.RunManifest) { m.Transitions = nil },
+	} {
 		t.Run(name, func(t *testing.T) {
 			ctx := context.Background()
 			b := newObjectBackendWith(t, quietLeases)
@@ -299,7 +303,8 @@ func TestManifestOfNoStepIsNotResumed(t *testing.T) {
 			damaged, sound := waiting("order-1"), waiting("order-2")
 			s := before.store.(*faultyObject).objectStore
 			if _, err := s.casManifest(ctx, damaged, func(m *fsmv1.RunManifest) error {
-				m.Status, m.CompletedStates, m.Iterations = fsmv1.RunState_RUN_STATE_RUNNING, []string{"first", "x"}, iterations
+				m.Status, m.CompletedStates = fsmv1.RunState_RUN_STATE_RUNNING, []string{"first", "x"}
+				damage(m)
 				return nil
 			}); err != nil {
 				t.Fatal(err)

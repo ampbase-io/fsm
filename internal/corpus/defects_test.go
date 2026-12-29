@@ -898,7 +898,60 @@ func (e *UnrecordableError) Error() string {`,
 		},
 	},
 	{
-		id: "R57", from: "#168", what: "a resumed run begins every later transition at the retries of the one it was resumed in",
+		id: "R57", from: "#171", what: "a run whose end the definition has renamed or removed ends with no FINISH",
+		edits: []edit{{
+			file: "fsm.go",
+			old:  `			finisher:        f.finisher(),`,
+			new: `			finisher: func() *transition {
+				end := resource.active.Transitions[len(resource.active.Transitions)-1]
+				if t, ok := f.registeredTransitions[f.transitionKey(end)]; ok {
+					return t
+				}
+				return m.missing[R, W](f, end)
+			}(),`,
+		}},
+		caught: []witness{
+			{"TestResumeUnderAnotherDefinition/end_renamed/bolt", "the run ended with no outcome: Wait timed out and it is not executing"},
+			{"TestResumeUnderAnotherDefinition/end_renamed,_its_old_name_is_a_step/bolt", "the run ended with no outcome: Wait timed out and it is not executing"},
+			{"TestCancelUnderARenamedEnd/as_the_run_begins/bolt", "the run ended with no outcome: Wait timed out and it is not executing"},
+			{"TestRenamedEndGivesTheQueueBack/bolt", "the run ended with no outcome: Wait timed out and it is not executing"},
+			{"TestResumeUnderAnotherDefinition/end_renamed/object", "the run ended with no outcome: Wait timed out and it is not executing"},
+			{"TestResumeUnderAnotherDefinition/end_renamed,_its_old_name_is_a_step/object", "the run ended with no outcome: Wait timed out and it is not executing"},
+			{"TestCancelUnderARenamedEnd/as_the_run_begins/object", "the run ended with no outcome: Wait timed out and it is not executing"},
+			{"TestRenamedEndGivesTheQueueBack/object", "the run ended with no outcome: Wait timed out and it is not executing"},
+		},
+	},
+	{
+		id: "R58", from: "#171", what: "a run finishes in the middle of its steps, at one whose name is the definition's end now, and executes the rest",
+		edits: []edit{{
+			file: "fsm.go",
+			old:  `		if !ok || t.finishes {`,
+			new:  `		if !ok {`,
+		}},
+		caught: []witness{
+			{"TestResumeUnderAnotherDefinition/a_step's_old_name_is_the_end/bolt", `ran ["end second" "third"`},
+			{"TestResumeUnderAnotherDefinition/a_step's_old_name_is_the_end/object", `ran ["end second" "third"`},
+		},
+	},
+	{
+		id: "R59", from: "#171", what: "a run whose finisher failed for good counts as finished, and its node keeps its lease",
+		edits: []edit{{
+			file: "builder.go",
+			old: `			finishOrGiveUp(s.m.store),
+`,
+			new: ``,
+		}, {
+			file: "fsm.go",
+			old:  `		return stepStop // only its nil, above, is an outcome`,
+			new:  `		return stepNext`,
+		}},
+		caught: []witness{
+			{"TestFinisherThatFailsForGoodGivesTheRunUp/bolt", "1 runs counted as completed, and there is no FINISH"},
+			{"TestFinisherThatFailsForGoodGivesTheRunUp/object", "a live node owns the run and does not run it"},
+		},
+	},
+	{
+		id: "R60", from: "#168", what: "a resumed run begins every later transition at the retries of the one it was resumed in",
 		edits: []edit{{
 			file: "fsm.go",
 			old:  `			if t.name != ri.retried {`,
@@ -910,7 +963,7 @@ func (e *UnrecordableError) Error() string {`,
 		},
 	},
 	{
-		id: "R58", from: "#168", what: "the record keeps the retries of an iteration that has completed",
+		id: "R61", from: "#168", what: "the record keeps the retries of an iteration that has completed",
 		edits: []edit{{
 			file: "interceptor.go",
 			old: `fsmv1.EventType_EVENT_TYPE_CANCEL:
@@ -924,7 +977,7 @@ func (e *UnrecordableError) Error() string {`,
 		},
 	},
 	{
-		id: "R59", from: "#168", what: "a resumed run counts one failed attempt too few",
+		id: "R62", from: "#168", what: "a resumed run counts one failed attempt too few",
 		edits: []edit{{
 			file: "interceptor.go",
 			old:  `		if next := event.GetRetryCount() + 1; `,
@@ -936,7 +989,7 @@ func (e *UnrecordableError) Error() string {`,
 		},
 	},
 	{
-		id: "R60", from: "#168", what: "BoltDB: a dispatch made before attempts failed under another one goes on at the retries it was made from",
+		id: "R63", from: "#168", what: "BoltDB: a dispatch made before attempts failed under another one goes on at the retries it was made from",
 		edits: []edit{{
 			file: "store.go",
 			old: `		folded.progress++
@@ -951,7 +1004,7 @@ func (e *UnrecordableError) Error() string {`,
 		},
 	},
 	{
-		id: "R61", from: "#168", what: "a first failed attempt whose error says what a placeholder does is not recorded",
+		id: "R64", from: "#168", what: "a first failed attempt whose error says what a placeholder does is not recorded",
 		edits: []edit{{
 			file: "interceptor.go",
 			old:  `return lastErr != nil && lastErr.Error() == err.Error() }`,
@@ -963,7 +1016,7 @@ func (e *UnrecordableError) Error() string {`,
 		},
 	},
 	{
-		id: "R62", from: "#168", what: "BoltDB: a process whose clock is behind records events that sort before the run's earlier ones, and the run cannot go on or repeats what it completed",
+		id: "R65", from: "#168", what: "BoltDB: a process whose clock is behind records events that sort before the run's earlier ones, and the run cannot go on or repeats what it completed",
 		edits: []edit{{
 			file: "store.go",
 			old:  `			return s.versions.mintAfter(ulid.MustParseStrict(string(bytes.TrimPrefix(k, prefix))))`,
@@ -978,7 +1031,7 @@ func (e *UnrecordableError) Error() string {`,
 		},
 	},
 	{
-		id: "R63", from: "#168", what: "BoltDB: a run whose events are not in order goes on from what a resume makes of them, and repeats what it completed",
+		id: "R66", from: "#168", what: "BoltDB: a run whose events are not in order goes on from what a resume makes of them, and repeats what it completed",
 		edits: []edit{{
 			file: "store.go",
 			old: `		for k, v := c.Seek(prefix); k != nil && bytes.HasPrefix(k, prefix); k, v = c.Next() {
@@ -998,7 +1051,7 @@ func (e *UnrecordableError) Error() string {`,
 		},
 	},
 	{
-		id: "R64", from: "#168", what: "BoltDB: a transition's failed attempts say nothing of the ones before it, and a COMPLETE out of order has it resumed at no retries",
+		id: "R67", from: "#168", what: "BoltDB: a transition's failed attempts say nothing of the ones before it, and a COMPLETE out of order has it resumed at no retries",
 		edits: []edit{{
 			file: "store.go",
 			old:  `		case ahead && i == o.at, o.at >= finisher:`,
@@ -1010,7 +1063,7 @@ func (e *UnrecordableError) Error() string {`,
 		},
 	},
 	{
-		id: "R65", from: "#168", what: "a run whose record has completed a transition that it does not have begins again, or breaks the process",
+		id: "R68", from: "#168", what: "a run whose record has completed a transition that it does not have begins again, or breaks the process",
 		edits: []edit{{
 			file: "store.go",
 			old:  `		switch steps.place(&event) {`,
@@ -1121,13 +1174,16 @@ R53 #152
 R54 #152
 R55 #167
 R56 #157
-R57 #168
-R58 #168
-R59 #168
+R57 #171
+R58 #171
+R59 #171
 R60 #168
 R61 #168
 R62 #168
 R63 #168
 R64 #168
 R65 #168
+R66 #168
+R67 #168
+R68 #168
 `
