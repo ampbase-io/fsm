@@ -881,7 +881,19 @@ func (e *UnrecordableError) Error() string {`,
 		},
 	},
 	{
-		id: "R56", from: "#159", what: "an interceptor gives next a context that does not end with the run, and the handler hears of no cancel, stop or lost lease",
+		id: "R56", from: "#157", what: "a cancel that ends the stand-in for a removed transition is recorded as a plain error",
+		edits: []edit{{
+			file: "fsm.go",
+			old:  `canceller(m.store, m.instruments, f.wCodec), cancelReason}`,
+			new:  `canceller(m.store, m.instruments, f.wCodec)}`,
+		}},
+		caught: []witness{
+			{"TestCancelMeetsARemovedTransition/bolt", "the finalizers: expected *CancelError, got context canceled"},
+			{"TestCancelMeetsARemovedTransition/object", "the finalizers: expected *CancelError, got context canceled"},
+		},
+	},
+	{
+		id: "R57", from: "#159", what: "an interceptor gives next a context that does not end with the run, and the handler hears of no cancel, stop or lost lease",
 		edits: []edit{{
 			file: "interceptor.go",
 			old: `		ctx, release := holdTo(a.ctx, given)
@@ -904,7 +916,7 @@ func (e *UnrecordableError) Error() string {`,
 		},
 	},
 	{
-		id: "R57", from: "#159", what: "a tracer returns a context that does not end with the run for a transition's span, and what runs under it hears of no end",
+		id: "R58", from: "#159", what: "a tracer returns a context that does not end with the run for a transition's span, and what runs under it hears of no end",
 		edits: []edit{{
 			file: "interceptor.go",
 			old: `	spanCtx, release = holdTo(ctx, spanCtx)
@@ -924,14 +936,15 @@ func (e *UnrecordableError) Error() string {`,
 		},
 	},
 	{
-		id: "R58", from: "#165", what: "two interceptors, one replacing the request and one the context, lose the run between them, and the handler its end",
+		id: "R59", from: "#165", what: "two interceptors, one replacing the request and one the context, lose the run between them, and the handler its end",
 		edits: []edit{{
 			file: "interceptor.go",
-			old: `			req = own.issue(a, a.nextCall())
-			defer func() { own.takeBack(req, resp, err) }()
-			err = errNotReturned
+			old: `		issued := req.issue(a)
+		resp, err := next(ctx, issued)
+		req.takeBack(issued, resp)
+		return resp, err
 `,
-			new: `			req = own
+			new: `		return next(ctx, req)
 `,
 		}, {
 			file: "interceptor.go",
@@ -941,53 +954,67 @@ func (e *UnrecordableError) Error() string {`,
 `,
 		}},
 		caught: []witness{
-			{"TestReview165SplitReplacement", "handler began after cancellation"},
-			{"TestReview165SplitCancel/bolt", "handler began after Cancel returned"},
-			{"TestReview165SplitCancel/object", "handler began after Cancel returned"},
-			{"TestReview165SplitTakeover", "the peer executes the run while the first handler has yet to be told"},
+			{"TestSplitReplacementBeginsNothingAfterTheEnd", "handler began after cancellation"},
+			{"TestSplitReplacementAfterCancel/bolt", "handler began after Cancel returned"},
+			{"TestSplitReplacementAfterCancel/object", "handler began after Cancel returned"},
+			{"TestSplitReplacementIsNotRunByTwoNodes", "the peer executes the run while the first handler has yet to be told"},
 		},
 	},
 	{
-		id: "R59", from: "#165", what: "a next called when its run is over runs the handler for a later run that has the same request",
+		id: "R60", from: "#165", what: "a next called when its run is over runs the handler for a later run that has the same request",
 		edits: []edit{{
 			file: "fsm.go",
 			old: `	return &Request[R, W]{
 		Msg: r.Msg, W: r.W, base`,
-			new: `	if call == 0 {
-		r.lent = &lent[R, W]{to: a}
+			new: `	if r.attempt == nil {
+		r.attempt = a
 		return r
 	}
 	return &Request[R, W]{
 		Msg: r.Msg, W: r.W, base`,
 		}, {
 			file: "fsm.go",
-			old: `	a.over.Store(copied.lent.call == 0)
+			old: `	copied := issued.(*Request[R, W])
 `,
-			new: `	a.over.Store(copied.lent.call == 0)
+			new: `	copied := issued.(*Request[R, W])
 	if copied == r {
-		r.lent = nil
+		r.attempt = nil
 		return
 	}
 `,
 		}},
 		caught: []witness{
-			{"TestReview165LateNextAfterReuse/bolt", "first run's late next entered handler as second"},
-			{"TestReview165LateNextAfterReuse/object", "first run's late next entered handler as second"},
+			{"TestLateNextIsNotOfALaterRun/bolt", "first run's late next entered handler as second"},
+			{"TestLateNextIsNotOfALaterRun/object", "first run's late next entered handler as second"},
 			{"TestLateNextBeginsNothing/later_run=false/kept/Background/same_goroutine", "the late next ran the handler"},
 			{"TestLateNextBeginsNothing/later_run=true/kept/Background/another", "the late next ran the handler"},
 		},
 	},
 	{
-		id: "R60", from: "#165", what: "handlers that one attempt runs at once share a request, which each response is written to",
+		id: "R61", from: "#165", what: "handlers that one attempt runs at once share a request, which each response is written to",
 		edits: []edit{{
 			file: "interceptor.go",
-			old:  `		if req != nil && req.itself() == req {`,
-			new:  `		if req != nil && req.issuedFor() == nil && req.itself() == req {`,
+			old:  `		if req == nil || req.itself() != req {`,
+			new:  `		if req == nil || req.issuedFor() != nil || req.itself() != req {`,
 		}},
 		caught: []witness{
 			{"TestConcurrentCallsOfNext/its_own/2", "a handler finds what another left"},
 			{"TestConcurrentCallsOfNext/wrapped,_its_own/8", "a handler finds what another left"},
-			{"TestWhichAnswerStays/another_response_is_returned/[1_0]", "the run has"},
+		},
+	},
+	{
+		id: "R62", from: "#165", what: "the next transition gets the handler's response where an interceptor returned one of its own, which is recorded",
+		edits: []edit{{
+			file: "fsm.go",
+			old: `	if res, ok := resp.(*Response[W]); ok && res != nil {
+		w = *res
+	}
+`,
+		}},
+		caught: []witness{
+			{"TestNextTransitionGetsTheReturnedResponse/bolt", "before the restart it has the handler's"},
+			{"TestNextTransitionGetsTheReturnedResponse/object", "before the restart it has the handler's"},
+			{"TestReturnedResponseStands/the_first/[0_1]", "the run has"},
 		},
 	},
 }
@@ -1082,9 +1109,11 @@ R52 #159
 R53 #152
 R54 #152
 R55 #167
-R56 #159
+R56 #157
 R57 #159
-R58 #165
+R58 #159
 R59 #165
 R60 #165
+R61 #165
+R62 #165
 `

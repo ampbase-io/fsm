@@ -368,6 +368,18 @@ func haltOnCancel(ctx context.Context, err error) error {
 	return halt(cerr)
 }
 
+// cancelReason does for a transition without retry what retry does at its end: a cancel that ended it is
+// recorded with the operator's reason.
+func cancelReason(next TransitionFunc) TransitionFunc {
+	return func(ctx context.Context, req AnyRequest) (AnyResponse, error) {
+		resp, err := next(ctx, req)
+		if endedByContext(ctx, err) {
+			err = haltOnCancel(ctx, err)
+		}
+		return resp, err
+	}
+}
+
 // attempt is one try at a transition, as the caller's interceptors see it. Each call of next is for one: the
 // request says which, or the context if the request is an interceptor's own. An interceptor may replace either, so
 // next is given both with the attempt on them again (heldToAttempt), and no two interceptors lose it between them.
@@ -381,20 +393,16 @@ type attempt struct {
 	// over is set once the attempt has returned. Later calls of next begin nothing.
 	over atomic.Bool
 
-	// mu guards what follows, and Msg and W of a request as copies of it are made and taken back: an interceptor may
-	// call next with one several times at once.
+	// mu guards Msg and W of a request as copies of it are made and taken back: an interceptor may call next with
+	// one several times at once.
 	mu sync.Mutex
-
-	// calls counts the calls of next.
-	calls int
 }
 
-// nextCall numbers a call of next.
-func (a *attempt) nextCall() int {
+// end has later calls of next begin nothing, and those still going leave nothing.
+func (a *attempt) end() {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	a.calls++
-	return a.calls
+	a.over.Store(true)
 }
 
 // callerChain is what the calls of next of one transition have in common.
@@ -414,14 +422,15 @@ func callers(interceptors []TransitionInterceptorFunc) []TransitionInterceptorFu
 	}
 	at := &callerChain{}
 	chain := []TransitionInterceptorFunc{func(next TransitionFunc) TransitionFunc {
-		return func(ctx context.Context, req AnyRequest) (resp AnyResponse, err error) {
+		return func(ctx context.Context, req AnyRequest) (AnyResponse, error) {
 			if err := endOf(ctx); err != nil {
 				return nil, err
 			}
 			a := newAttempt(ctx, at)
-			issued := req.issue(a, 0)
-			defer func() { req.takeBack(issued, resp, err) }()
-			resp, err = next(a.ctx, issued)
+			issued := req.issue(a)
+			defer a.end()
+			resp, err := next(a.ctx, issued)
+			req.takeBack(issued, resp)
 			return resp, a.misused(err)
 		}
 	}}
@@ -435,7 +444,7 @@ func callers(interceptors []TransitionInterceptorFunc) []TransitionInterceptorFu
 // the step's (holdTo), and with a request that is the attempt's. It runs nothing if either context has ended or the
 // attempt has returned.
 func (at *callerChain) heldToAttempt(next TransitionFunc) TransitionFunc {
-	return func(given context.Context, req AnyRequest) (resp AnyResponse, err error) {
+	return func(given context.Context, req AnyRequest) (AnyResponse, error) {
 		a, err := at.attemptOf(given, req)
 		if err != nil {
 			return nil, err
@@ -450,20 +459,17 @@ func (at *callerChain) heldToAttempt(next TransitionFunc) TransitionFunc {
 			return nil, errAttemptOver
 		}
 		// One wrapped in an interceptor's own type is given on as it is, for one further in to take out again.
-		if req != nil && req.itself() == req {
-			own := req
-			req = own.issue(a, a.nextCall())
-			defer func() { own.takeBack(req, resp, err) }()
-			err = errNotReturned
+		if req == nil || req.itself() != req {
+			return next(ctx, req)
 		}
-		return next(ctx, req)
+		issued := req.issue(a)
+		resp, err := next(ctx, issued)
+		req.takeBack(issued, resp)
+		return resp, err
 	}
 }
 
 var (
-	// errNotReturned stands for the error of a call of next whose handler panics.
-	errNotReturned = errors.New("next did not return")
-
 	errNoAttempt = errors.New("an interceptor called next with a request of its own and a context that has none of the values of its own context: the library cannot tell which run that is for")
 
 	errOtherTransition = errors.New("an interceptor called next with the request or the context of another transition")

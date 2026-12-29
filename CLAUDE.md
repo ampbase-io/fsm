@@ -14,9 +14,9 @@ backend's distributed-execution design is the active work.
 - `docs/rfc-addendum-signals.md` — signals: typed handles, at-least-once delivery consumed at
   COMPLETE, the `signals/` markers, and the sender-never-writes-the-manifest rule.
 - `docs/spec/` — the TLA+ model of START, claims, fencing, FINISH and the archive pass on the object
-  backend, and of queue admission (`queue.tla`), checked by `docs/spec/check.sh` (needs Java). Each action
-  names the function it is of: compare a change to one of those with it. A raised `storageGeneration` fails `TestSpecIsOfThisGeneration` until the
-  model has been looked at and says the same.
+  backend, and of queue admission (`queue.tla`) and a run's progress (`resume.tla`), checked by
+  `docs/spec/check.sh` (needs Java). Each action names the function it is of: compare a change to one of those with it.
+  A raised `storageGeneration` fails `TestSpecIsOfThisGeneration` until the model has been looked at and says the same.
 
 ## Hard constraints
 - **Object storage is the only required dependency.** No broker/queue/DB in `go.mod`. The
@@ -345,7 +345,8 @@ backend's distributed-execution design is the active work.
   **Which attempt a `next` is for is on its request and on its context, and never changes there**: a caller may replace
   either, so `heldToAttempt` gives both on with the attempt on them again. A request is copied for each attempt and
   each call of `next` (`issue`), since the run's own is reused and calls may be made at once: never write to one that
-  a handler has, and a call that names no attempt is refused, never guessed. A run's outcome is persisted as the `error` /
+  a handler has, and a call that names no attempt is refused, never guessed. The response that stands is the one the
+  chain returns (`takeBack`): keep nothing per call of `next`, since an interceptor may poll for hours. A run's outcome is persisted as the `error` /
   `halt_kind` / `error_state` triple on the CANCEL and FINISH events and the manifest, through
   one writer and one reader: `RunErr.stamp` puts it on an event (`recordOutcome` projects the
   event onto the manifest), `recordedRunErr` rebuilds the typed halt from either (fsm.go), with

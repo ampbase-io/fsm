@@ -7,7 +7,7 @@ import (
 	"time"
 )
 
-func TestReview165SplitCancel(t *testing.T) {
+func TestSplitReplacementAfterCancel(t *testing.T) {
 	runBackends(t, func(t *testing.T, b *backend) {
 		m, _ := b.newManager(nil)
 		replace := func(next TransitionFunc) TransitionFunc {
@@ -47,7 +47,7 @@ func TestReview165SplitCancel(t *testing.T) {
 	})
 }
 
-func TestReview165LateNextAfterReuse(t *testing.T) {
+func TestLateNextIsNotOfALaterRun(t *testing.T) {
 	runBackends(t, func(t *testing.T, b *backend) {
 		m, _ := b.newManager(nil)
 		saved := make(chan func() error, 1)

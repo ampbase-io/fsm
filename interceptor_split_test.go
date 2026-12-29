@@ -6,7 +6,7 @@ import (
 	"testing"
 )
 
-func TestReview165SplitReplacement(t *testing.T) {
+func TestSplitReplacementBeginsNothingAfterTheEnd(t *testing.T) {
 	step, cancel := canceledRun(context.Background())
 	defer cancel()
 	replace := func(next TransitionFunc) TransitionFunc {

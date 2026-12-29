@@ -6,7 +6,7 @@ import (
 	"time"
 )
 
-func TestReview165SplitTakeover(t *testing.T) {
+func TestSplitReplacementIsNotRunByTwoNodes(t *testing.T) {
 	register := func(m *Manager, work Transition[orderReq, orderResp]) Start[orderReq, orderResp] {
 		replace := func(next TransitionFunc) TransitionFunc {
 			return func(ctx context.Context, req AnyRequest) (AnyResponse, error) {
