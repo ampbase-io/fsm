@@ -535,26 +535,38 @@ func ifMatch(etag string) func(*s3.PutObjectInput) {
 // putIfAbsent writes an object only if it does not already exist (If-None-Match: *), returning
 // errPreconditionFailed if it does.
 func (s *objectStore) putIfAbsent(ctx context.Context, key string, body []byte) error {
-	switch _, err := s.putConditional(ctx, key, body, ifAbsent); {
+	_, err := s.createObject(ctx, key, body)
+	return err
+}
+
+// createObject is putIfAbsent, returning the new object's ETag.
+func (s *objectStore) createObject(ctx context.Context, key string, body []byte) (string, error) {
+	switch etag, err := s.putConditional(ctx, key, body, ifAbsent); {
 	case err == nil:
-		return nil
+		return etag, nil
 	case isPreconditionFailed(err):
-		return errPreconditionFailed
+		return "", errPreconditionFailed
 	default:
-		return fmt.Errorf("put object %s: %w", key, err)
+		return "", fmt.Errorf("put object %s: %w", key, err)
 	}
 }
 
 // putIfMatch writes an object only if its current ETag matches (If-Match), giving compare-and-
 // swap semantics. Returns errEtagMismatch if the object changed since etag was read.
 func (s *objectStore) putIfMatch(ctx context.Context, key string, body []byte, etag string) error {
-	switch _, err := s.putConditional(ctx, key, body, ifMatch(etag)); {
+	_, err := s.replaceObject(ctx, key, body, etag)
+	return err
+}
+
+// replaceObject is putIfMatch, returning the new object's ETag.
+func (s *objectStore) replaceObject(ctx context.Context, key string, body []byte, etag string) (string, error) {
+	switch next, err := s.putConditional(ctx, key, body, ifMatch(etag)); {
 	case err == nil:
-		return nil
+		return next, nil
 	case isUpdateRefused(err):
-		return errEtagMismatch
+		return "", errEtagMismatch
 	default:
-		return fmt.Errorf("put object %s: %w", key, err)
+		return "", fmt.Errorf("put object %s: %w", key, err)
 	}
 }
 
@@ -597,22 +609,31 @@ func (s *objectStore) deleteObject(ctx context.Context, key string) error {
 // A key whose content can repeat — an empty marker, a fixed sentinel — gets no protection here at
 // all, and must not be deleted through this.
 func (s *objectStore) deleteUnchanged(ctx context.Context, key, etag string) error {
+	_, err := s.deleteMatching(ctx, key, etag)
+	return err
+}
+
+// deleteMatching is deleteUnchanged for a caller that has to know whether the delete was refused, with
+// what is there now left as it is.
+func (s *objectStore) deleteMatching(ctx context.Context, key, etag string) (refused bool, err error) {
 	if etag == "" {
-		return fmt.Errorf("delete object %s: no etag to match", key)
+		return false, fmt.Errorf("delete object %s: no etag to match", key)
 	}
 
 	start := time.Now()
-	_, err := s.client.DeleteObject(ctx, &s3.DeleteObjectInput{
+	_, err = s.client.DeleteObject(ctx, &s3.DeleteObjectInput{
 		Bucket:  &s.cfg.Bucket,
 		Key:     &key,
 		IfMatch: &etag,
 	}, leaderRouted)
 	s.instruments.observeStorage(ctx, "delete", start, err)
 	switch {
-	case err == nil, isPreconditionFailed(err), isConditionalConflict(err), isNoSuchKey(err):
-		return nil
+	case err == nil, isNoSuchKey(err):
+		return false, nil
+	case isPreconditionFailed(err), isConditionalConflict(err):
+		return true, nil
 	default:
-		return fmt.Errorf("delete object %s: %w", key, err)
+		return false, fmt.Errorf("delete object %s: %w", key, err)
 	}
 }
 

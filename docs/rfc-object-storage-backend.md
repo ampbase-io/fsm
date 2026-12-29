@@ -204,13 +204,12 @@ For queued runs, the lock key includes the run version (`locks/<type>/<id>/<acti
 1. Write event:
    PUT fsm/events/<id>/<action>/<run_ver>/<evt_ver>  [If-None-Match: *]
 
-2. Update manifest (CAS):
-   GET fsm/runs/<run_ver>        [X-Tigris-Consistent: true]
-   → read current ETag
+2. Update manifest (CAS), from the body and ETag the owner's last write left:
    Modify: bump latest_event_key, event_count, append to completed_states
            (and, for a repeated transition, count the iteration in iterations)
    PUT fsm/runs/<run_ver>        [If-Match: <etag>]
-   → 412 means concurrent modification → re-read and retry
+   → 412 means concurrent modification → GET fsm/runs/<run_ver> [X-Tigris-Consistent: true] and retry.
+     A write that was not answered is followed by a GET as well
 ```
 
 The retry loop on the manifest CAS is bounded (e.g., 10 attempts). In practice, contention on a single run's manifest is near-zero because a single goroutine drives the run sequentially.
@@ -279,7 +278,7 @@ For any node to resume a run mid-flight, the manifest must contain sufficient st
 - The serialized request resource (`resource` field from `ActiveEvent`)
 - The list of all transitions and which have completed (`transitions`, `completed_states`)
 - The latest response bytes (written into COMPLETE events and the FINISH, also cached in manifest)
-- The retry count for the current transition
+- The retry count and the transition it is of: the retry index a resumed run goes on at in it, unset once its COMPLETE or CANCEL is recorded
 - The error state if the run was halted
 
 On resume, a node deserializes the resource, reconstructs the `Request` object, skips completed transitions, and continues execution from the next uncompleted transition. This is the same logic as the existing `resume()` function, generalized to work from the manifest rather than from BoltDB.

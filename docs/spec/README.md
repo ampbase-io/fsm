@@ -173,7 +173,7 @@ another way:
 ## Keeping it in step
 
 **Last compared with the Go code at `07e08f240489dffe52b8733318699ce6899a9bc5`** (28 December 2026, storage
-generation 1017). What had changed since the runs above was which function ends a registration, refusals in the archive
+generation 1017), and with #168 (generation 1018). What had changed since the runs above was which function ends a registration, refusals in the archive
 pass, that a run is held to its lock (`checkLock`) again as it is claimed, settled and archived, and what a START, a
 renewal and a mid-run event make of an answer. No action or property of the model changed, so its results stand:
 
@@ -192,10 +192,33 @@ renewal and a mid-run event make of an answer. No action or property of the mode
   it registers again, for queued runs that are still returning (`draining`), which is one more guard on `Register`. A
   node that closes sets the expiry of its fenced record to 0 (`fenceSelf`, `clearExpiry`), and the model has no expiry.
   A lost record is put back before that wait (`awaitRuns`), and the model loses none.
+- Generation 1018 (#168) has a COMPLETE and a CANCEL unset the manifest's `retry_count`, and an ERROR name the step
+  it is of (`retried_state`), in the writes they made before. This model has no transitions between START and FINISH,
+  `resume.tla` leaves out ERROR events and the retry count, and nothing either has goes by those fields.
 - What follows a mid-run event that storage did not confirm (#143) is `resume.tla`'s, which has it.
+- The owner of a run writes its manifest from what it remembers of it (`knownObjects`), and reads it once refused. That
+  is the same compare-and-swap: `Flip` and `ClearOwner` compare the manifest's value as they write, and in `resume.tla`
+  `Record`, `Finish` and `Reconcile` do. What it remembers is only written over: an answer such as `FoundRecorded` comes
+  of a read, and after a write that was not answered nothing is remembered.
 
 - Each action names the function it is of. A change to one of those is compared with the action, and the commit
   above is moved on.
+- **A pull request that changes a file in `watched.txt` has to say what that means for the model**, or the `fresh`
+  check fails. Either the commit above is moved, to one that has those files as the pull request has them. Or the
+  description has a line `Model: unaffected — ` and the reason, in a paragraph of its own with a blank line before it.
+  The reason is in plain words: no `<`, and not the form's own. **The top of the description is the place for it.**
+  Further down it counts only if nothing above it is markup that could hide it or make it an example. The check reads
+  no Markdown: it knows code blocks and comments that stand on lines of their own, and refuses any other fence or HTML
+  tag. The failure says so. Only pull requests are checked, drafts and forks included.
+  - **The list is the one of the branch, of where it left `main`, and of `main` as it is**, all taken together. So a
+    branch that is older than a file's place on it is held to it. With no list at any of them the check fails.
+  - **A file that is put back counts as changed**, though the commit above may have it so already.
+  - **It cannot tell whether anyone compared**: a moved line and a reason are both taken at their word. It sees
+    nothing of a change in a file that is not listed, and a function named in the table above is only held to have
+    one of the files that declare its name on the list. A pull request may change the check itself, or what is listed,
+    which is for its reviewer to see.
+  - **A result is of the day it was made.** Nothing runs the check again when `main` moves or gets a longer list. And
+    on a pull request that conflicts with `main` GitHub runs no check at all.
 - `StorageGeneration` is the generation the model was last compared with, and `TestSpecIsOfThisGeneration` fails
   when `storageGeneration` is another.
 - The claim is the one on `main` since #104, which sends one write. The code before it is `second-claim`.

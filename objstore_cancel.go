@@ -196,13 +196,16 @@ func (s *objectStore) cancelOwnedRun(ctx context.Context, token fenceable, cause
 
 	// What is recorded next is for good, and the run rebuilt here has nothing but the manifest to go
 	// by, so the manifest is held to the run's lock first. One it contradicts is left as it is.
-	switch err := s.checkOwnLock(ctx, version, manifest); {
+	lock, err := s.checkOwnLock(ctx, version, manifest)
+	switch {
 	case unusableRecord(err):
 		s.reportUnusableLock(ctx, s.lockKey(lockedRun(version, manifest)), err)
 		return err
 	case err != nil:
 		return err
 	}
+
+	acquisitionOf(token).knowLock(lock.key, lock.etag)
 
 	run := runFromManifest(version, manifest)
 	run.token = token

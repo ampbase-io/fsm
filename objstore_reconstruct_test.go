@@ -611,7 +611,7 @@ func TestCompactRecordDecidesEveryField(t *testing.T) {
 		// In the history record.
 		"resource", "transitions", "latest_response", "final_state", "start_event_key", "delay_until", "run_after", "trace_context",
 		// Of a run in progress.
-		"completed_states", "retry_count", "latest_event_key", "event_count", "iterations", "consumed_signals", "updated_at",
+		"completed_states", "retry_count", "retried_state", "latest_event_key", "event_count", "iterations", "consumed_signals", "updated_at",
 		// Of the run's owner: an archived run has none.
 		"owner_node", "owner_epoch", "lease_epoch",
 		// The run version tells it.

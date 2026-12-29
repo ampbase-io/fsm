@@ -237,7 +237,7 @@ release its format record carries a development generation, counted from 1001 an
 change to what is stored, so two builds with different layouts refuse each other's buckets. JP's rule:
 "Assign generations in merge order, never reusing a generation previously assigned to a different
 storage layout, including unmerged branches."
-`main` is at 1017, and the next unused number is 1018. 2 is reserved for the release. A development
+`main` is at 1018, and the next unused number is 1019. 2 is reserved for the release. A development
 bucket is thrown away, never converted.
 
 **The two lines never share a prefix.** `main` refuses a v0.1.x store. v0.1.0 does not read the
@@ -276,7 +276,7 @@ run's result is its last recorded response; a node that cannot renew its registr
 runs; the list of signals a run left unread stays best effort; nothing starts after a transition until
 its COMPLETE is recorded; a cancel after the last transition is too late, and one before it survives a
 takeover; a queue entry is tied to its owner's node registration, in place of the roster's heartbeat;
-FINISH stops writing the history record, which the archive pass writes. *Reference: Decided on 2026-12-22 and
+a run's owner writes its manifest without reading it first. *Reference: Decided on 2026-12-22 and
 23.*
 
 Deferred on 2026-12-22: a check in v0.1 for the format record. Work on v0.1.x has stopped and no
