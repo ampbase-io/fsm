@@ -35,9 +35,9 @@ moment, and was not tried with the code.
 
 | Configuration | Runs | ACTIVE entry | Transitions | Failed attempts | Dispatches | Distinct states | Depth | Time, 4 cores |
 |---|---|---|---|---|---|---|---|---|
-| `bolt-one` | 1 | its own | 2 | 1 | 3 | 21,920 | 20 | 1 s |
-| `bolt-two` | 2, one after the other | shared | 1 | 1 | 2 | 104,695 | 26 | 2 s |
-| `bolt-apart` | 2, of two actions or stacked in a queue | one each | 1 | none | 2 | 113,687 | 24 | 2 s |
+| `bolt-one` | 1 | its own | 2 | 1 | 3 | 22,820 | 21 | 1 s |
+| `bolt-two` | 2, one after the other | shared | 1 | 1 | 2 | 106,655 | 26 | 2 s |
+| `bolt-apart` | 2, of two actions or stacked in a queue | one each | 1 | none | 2 | 115,931 | 24 | 2 s |
 
 Each has one restart and one write that storage fails or refuses. Run to their end on 29 December 2026, and none found a
 violation. A pull request runs them. Nothing is said beyond these bounds.

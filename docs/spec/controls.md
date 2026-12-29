@@ -1318,8 +1318,8 @@ Of `boltrow.tla`, which `boltrow.md` describes. The steps name the run, and then
 | `Scan 1 2` | `Active` | a Resume reads the record of run 1, for dispatch 2 |
 | `Register 1 1` | `register` | the turn of dispatch 1 has come |
 | `SetRunning 1 1` | `SetRunning` | dispatch 1 executes run 1 |
-| `Complete 1 1` | `canceller`, `record` | a transition ends, and is recorded |
-| `GiveUp 1 1` | `giveUp` | storage refuses what is recorded next, and dispatch 1 gives the run up |
+| `Complete 1 1` | `canceller`, `record` | the last transition ends, and is recorded |
+| `GiveUp 1 1` | `giveUp` | storage refuses its FINISH, and dispatch 1 gives the run up |
 | `Dispatch 1 2` | `resumeOne` | dispatch 2 waits for its turn |
 | `Register 1 2` | `register` | the turn of dispatch 2 has come |
 | `SetRunning 1 2` | `SetRunning` | dispatch 2 executes, though a transition was recorded since it read the record |

@@ -213,7 +213,7 @@ other-finalizers          1 - 1 2 0 false -       2 -     FinalizersOfItsStart
 
 # rule                    the columns of bolt_holds  property
 bolt_broken='
-dispatch-is-never-stale   1 true  2 0 2 0 1 NoneRunAgain
+dispatch-is-never-stale   1 true  1 0 2 0 1 NoneRunAgain
 attempts-uncounted        1 true  1 1 2 0 1 StaleRunsNothing
 settled-row-is-not-asked  1 true  1 0 1 0 1 SettledRunsNothing
 entry-is-not-asked        2 true  1 0 1 0 0 SettledRunsNothing

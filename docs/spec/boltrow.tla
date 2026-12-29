@@ -57,6 +57,7 @@ Halt(r) == entry[Key(r)].halt
 Live(r) == entry[Key(r)].run = r             \* activeIn
 Gone(r) == entry' = [entry EXCEPT ![Key(r)] = [run |-> 0, halt |-> FALSE]]
 Free(r) == {d \in Ids : dispatch[r][d].at = "none"}
+Max(a, b) == IF a > b THEN a ELSE b
 Next1(S) == CHOOSE d \in S : \A x \in S : d <= x
 Fails == failures < MaxFailures /\ failures' = failures + 1
 
@@ -120,6 +121,9 @@ Seen(r, d) ==
     \/ "dispatch-is-never-stale" \notin Broken /\ record[r].ends # dispatch[r][d].ends
     \/ {"dispatch-is-never-stale", "attempts-uncounted"} \cap Broken = {} /\ record[r].tries # dispatch[r][d].tries
 
+(* What a dispatch has left to run is by what it read, and not by the record (remaining, resumeAt). *)
+Left(r, d) == dispatch[r][d].ends < Transitions
+
 Leave(r, d) ==
     /\ executing' = [executing EXCEPT ![r] = IF @ = d THEN 0 ELSE @]
     /\ dispatch' = [dispatch EXCEPT ![r][d].at = "over"]
@@ -144,11 +148,11 @@ SetRunning(r, d) ==
 Ask(r, d) ==
     /\ dispatch[r][d].at = "asks"
     /\ dispatch' = [dispatch EXCEPT ![r][d] = [@ EXCEPT !.at = "executes",
-         !.halted = @ \/ (Live(r) /\ Halt(r) /\ record[r].ends < Transitions /\ "does-not-ask" \notin Broken)]]
+         !.halted = @ \/ (Live(r) /\ Halt(r) /\ Left(r, d) /\ "does-not-ask" \notin Broken)]]
     /\ UNCHANGED <<entry, record, row, executing, accepted, taken, restarts, failures, wrong>>
 
 -----------------------------------------------------------------------------
-Works(r, d) == dispatch[r][d].at = "executes" /\ ~dispatch[r][d].halted /\ record[r].ends < Transitions
+Works(r, d) == dispatch[r][d].at = "executes" /\ ~dispatch[r][d].halted /\ Left(r, d)
 
 (* An attempt fails, and is recorded with its retry index (retry). *)
 Fail(r, d) ==
@@ -161,7 +165,7 @@ Fail(r, d) ==
 (* A transition ends, and that is recorded (canceller). *)
 Complete(r, d) ==
     /\ Works(r, d)
-    /\ record' = [record EXCEPT ![r].ends = @ + 1]
+    /\ record' = [record EXCEPT ![r].ends = Max(@, dispatch[r][d].ends + 1)]
     /\ dispatch' = [dispatch EXCEPT ![r][d].ends = @ + 1]
     /\ Wrong(IF dispatch[r][d].ends < record[r].ends THEN {"runs a recorded transition"} ELSE {})
     /\ UNCHANGED <<entry, row, executing, accepted, taken, restarts, failures>>
@@ -177,7 +181,7 @@ GiveUp(r, d) ==
 (* The finisher's FINISH. One from a run that its entry does not name records nothing (record, errRunSettled). *)
 Finish(r, d) ==
     /\ dispatch[r][d].at = "executes"
-    /\ dispatch[r][d].halted \/ record[r].ends = Transitions
+    /\ dispatch[r][d].halted \/ ~Left(r, d)
     /\ Leave(r, d)
     /\ IF Live(r)
        THEN /\ record' = [record EXCEPT ![r].finish = IF dispatch[r][d].halted THEN "canceled" ELSE "succeeded"]
@@ -230,7 +234,7 @@ CancelStarted(r) ==
     /\ entry' = [entry EXCEPT ![Key(r)].halt = TRUE]
     /\ accepted' = accepted \cup {r}
     /\ dispatch' = [dispatch EXCEPT ![r] = [d \in Ids |->
-         IF executing[r] = d /\ @[d].at \in {"registered", "asks", "executes"} /\ record[r].ends < Transitions
+         IF executing[r] = d /\ @[d].at \in {"registered", "asks", "executes"} /\ Left(r, d)
          THEN [@[d] EXCEPT !.halted = TRUE] ELSE @[d]]]
     /\ UNCHANGED <<record, row, executing, taken, restarts, failures, wrong>>
 
@@ -301,7 +305,7 @@ WaitingHasItsRow ==
         => row[r].state # "none"
 
 (* Once a cancel is taken, no execution that begins after it goes on with a transition, if its dispatch waited. *)
-Ignores(r, d) == r \in accepted /\ dispatch[r][d].at = "executes" /\ record[r].ends < Transitions /\ ~dispatch[r][d].halted
+Ignores(r, d) == r \in accepted /\ dispatch[r][d].at = "executes" /\ Left(r, d) /\ ~dispatch[r][d].halted
 AcceptedIsKept == \A r \in Runs : \A d \in Ids : dispatch[r][d].waited => ~Ignores(r, d)
 
 (* This does not hold, and boltrow.md says when: a run's own Start dispatches it at once, and does not ask. *)
