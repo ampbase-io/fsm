@@ -592,7 +592,12 @@ func (m *Manager) resumeOne[R, W any](f *fsm) func(ctx context.Context, resource
 		}
 		m.logger.DebugContext(ctx, "pruning completed transitions", "completed", resource.completedTransitions)
 
-		remainingTransitions := m.remaining[R, W](ctx, f, resource)
+		remainingTransitions, err := m.remaining[R, W](ctx, f, resource)
+		if err != nil {
+			m.logger.ErrorContext(ctx, "run's record does not tell where it is, unable to resume", "error", err, versionAttr(r.StartVersion))
+			clearRun(r)
+			return fmt.Errorf("run %s: %w", r.StartVersion, err)
+		}
 
 		ctx = asRun(ctx, true, resource.retryCount)
 
@@ -621,10 +626,14 @@ func (m *Manager) resumeOne[R, W any](f *fsm) func(ctx context.Context, resource
 
 // remaining is what a resumed run has left to execute: its recorded transitions from resumeAt
 // on, each as this definition registers it.
-func (m *Manager) remaining[R, W any](ctx context.Context, f *fsm, resource *activeResource) *immutable.List[*transition] {
+func (m *Manager) remaining[R, W any](ctx context.Context, f *fsm, resource *activeResource) (*immutable.List[*transition], error) {
 	recorded := resource.active.Transitions
+	next, err := resumeAt(recorded, resource.completedTransitions, resource.iterations)
+	if err != nil {
+		return nil, err
+	}
 	remaining := immutable.NewList[*transition]()
-	for _, name := range recorded[resumeAt(recorded, resource.completedTransitions, resource.iterations):] {
+	for _, name := range recorded[next:] {
 		t, ok := f.registeredTransitions[f.transitionKey(name)]
 		if !ok {
 			m.logger.WarnContext(ctx, "transition did not exist", slog.Group("fsm", "version", resource.version.String(), "state", name))
@@ -632,7 +641,7 @@ func (m *Manager) remaining[R, W any](ctx context.Context, f *fsm, resource *act
 		}
 		remaining = remaining.Append(t)
 	}
-	return remaining
+	return remaining, nil
 }
 
 // missing stands in for a recorded transition this definition no longer has: it runs nothing

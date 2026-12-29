@@ -22,6 +22,9 @@ var (
 	// completed, so the run is not executed. The other runs were resumed. This one holds its resource, and those
 	// that wait for it wait, until Cancel ends it, which leaves its finalizers out and
 	// keeps no response. One that was canceled before ends as it is resumed.
+	//
+	// On object storage it is of a run whose manifest says that it completed a transition it does not have. The
+	// run is not executed there either, and is given back.
 	ErrRunRecordCorrupt = errors.New("run's record is corrupt")
 
 	// ErrShutdown is the cancel cause of a run stopped because its Manager is shutting down. The

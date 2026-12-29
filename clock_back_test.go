@@ -254,7 +254,7 @@ func TestCorruptRecordIsNotExecuted(t *testing.T) {
 		"a signal before the START":                {events: []event{{kind: signal, early: true}, {kind: complete, state: "a"}}, next: "b"},
 		"two COMPLETEs the wrong way round":        {events: []event{{kind: complete, state: "b"}, {kind: complete, state: "a"}}},
 		"a CANCEL before an earlier COMPLETE":      {events: []event{{kind: canceled, state: "b"}, {kind: complete, state: "a"}}},
-		"an ERROR of a step long past":             {events: []event{{kind: complete, state: "a"}, {kind: complete, state: "b"}, {kind: failed, state: "a"}}},
+		"an ERROR of an earlier step, all through": {events: []event{{kind: complete, state: "a"}, {kind: complete, state: "b"}, {kind: failed, state: "a"}}, next: "done"},
 		"two iterations the wrong way round":       {events: []event{{kind: complete, state: "a"}, {kind: complete, state: "b", iterations: 2}, {kind: complete, state: "b", iterations: 1}}},
 		"an iteration after the last one":          {events: []event{{kind: complete, state: "a"}, {kind: complete, state: "b"}, {kind: complete, state: "b", iterations: 1}}},
 		"a COMPLETE of the step that was canceled": {events: []event{{kind: canceled, state: "a"}, {kind: complete, state: "a"}}, next: "done"},

@@ -914,11 +914,9 @@ func (e *UnrecordableError) Error() string {`,
 		edits: []edit{{
 			file: "interceptor.go",
 			old: `fsmv1.EventType_EVENT_TYPE_CANCEL:
-		*count, *of = 0, ""
-`,
+		if same {`,
 			new: `fsmv1.EventType_EVENT_TYPE_CANCEL:
-		_ = of
-`,
+		if same && false {`,
 		}},
 		caught: []witness{
 			{"TestRetriesAreTheTransitionsOwn/in_the_iteration_after_it/bolt", `found ["initializer 3" "repeated 2 3"`},
@@ -929,8 +927,8 @@ func (e *UnrecordableError) Error() string {`,
 		id: "R59", from: "#168", what: "a resumed run counts one failed attempt too few",
 		edits: []edit{{
 			file: "interceptor.go",
-			old:  `		*count, *of = event.GetRetryCount()+1, event.GetState()`,
-			new:  `		*count, *of = event.GetRetryCount(), event.GetState()`,
+			old:  `		if next := event.GetRetryCount() + 1; `,
+			new:  `		if next := event.GetRetryCount(); `,
 		}},
 		caught: []witness{
 			{"TestRetriesAreTheTransitionsOwn/in_the_transition_that_failed/bolt", `found ["initializer 2" "first 2"`},
@@ -941,8 +939,12 @@ func (e *UnrecordableError) Error() string {`,
 		id: "R60", from: "#168", what: "BoltDB: a dispatch made before attempts failed under another one goes on at the retries it was made from",
 		edits: []edit{{
 			file: "store.go",
-			old:  `		if event.GetType() != fsmv1.EventType_EVENT_TYPE_START {`,
-			new:  `		if event.GetType() != fsmv1.EventType_EVENT_TYPE_START && event.GetType() != fsmv1.EventType_EVENT_TYPE_ERROR {`,
+			old: `		folded.progress++
+`,
+			new: `		if event.GetType() != fsmv1.EventType_EVENT_TYPE_ERROR {
+			folded.progress++
+		}
+`,
 		}},
 		caught: []witness{
 			{"TestStaleDispatchRestoresNoRetries", "attempts at retries [0 1 2 3 0"},
@@ -985,14 +987,48 @@ func (e *UnrecordableError) Error() string {`,
 			if isEventUnder(prefix, k) && !yield(k, v) {`,
 		}, {
 			file: "store.go",
-			old:  `		if !steps.follows(&event) {`,
-			new:  `		if !steps.follows(&event) && false {`,
+			old:  `		switch steps.place(&event) {`,
+			new:  `		switch max(steps.place(&event), inPlace) {`,
 		}},
 		caught: []witness{
 			{"TestCorruptRecordIsNotExecuted/a_COMPLETE_before_the_START", `the run went on at "a", want ""`},
 			{"TestCorruptRecordIsNotExecuted/a_CANCEL_before_the_START", `the run went on at "a", want ""`},
 			{"TestCorruptRecordIsNotExecuted/two_COMPLETEs_the_wrong_way_round", `the run went on at "b", want ""`},
 			{"TestCorruptRecordIsNotExecuted/two_iterations_the_wrong_way_round", `the run went on at "b", want ""`},
+		},
+	},
+	{
+		id: "R64", from: "#168", what: "BoltDB: a transition's failed attempts say nothing of the ones before it, and a COMPLETE out of order has it resumed at no retries",
+		edits: []edit{{
+			file: "store.go",
+			old: `		case ahead:
+			o.moveTo(i)
+		case o.at >= finisher:`,
+			new: `		case ahead:
+		case o.at >= finisher:`,
+		}},
+		caught: []witness{
+			{"TestWhatARecordTells/COMPLETE,_before_one_that_failed", "want corrupt"},
+			{"TestWhatARecordTells/CANCEL,_before_one_that_failed", "want corrupt"},
+		},
+	},
+	{
+		id: "R65", from: "#168", what: "a run whose record has completed a transition that it does not have begins again, or breaks the process",
+		edits: []edit{{
+			file: "store.go",
+			old:  `		switch steps.place(&event) {`,
+			new:  `		switch max(steps.place(&event), inPlace) {`,
+		}, {
+			file: "store.go",
+			old: `	if i < 0 {
+		return 0, fmt.Errorf(`,
+			new: `	if i < 0 && i > 0 {
+		return 0, fmt.Errorf(`,
+		}},
+		caught: []witness{
+			{"TestCompleteOfNoStepIsNotResumed/COMPLETE_x", `ran ["first"`},
+			{"TestManifestOfNoStepIsNotResumed/a_COMPLETE", "Resume = <nil>, want run's record is corrupt"},
+			{"TestResumeAt/an_iteration_of_no_step", "resumeAt = -1, <nil>"},
 		},
 	},
 }
@@ -1095,4 +1131,6 @@ R60 #168
 R61 #168
 R62 #168
 R63 #168
+R64 #168
+R65 #168
 `

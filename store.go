@@ -109,24 +109,29 @@ func historyRunErr(ctx context.Context, s Store, version ulid.ULID) (RunErr, err
 // resumeAt is the index in transitions a run executes next, and resumes at: the one after the
 // last transition it completed, or that one again when it recorded iterations, since only its
 // predicate knows whether another follows. A run completes its transitions in order and both
-// backends list them in completion order, so the last one listed is the furthest reached.
-func resumeAt(transitions, completed []string, iterations map[string]uint32) int {
+// backends list them in completion order, so the last one listed is the furthest reached. It is
+// len(transitions) for a run that is through them, and ErrRunRecordCorrupt if the last one is none of
+// them: then nothing says how much the run has done.
+func resumeAt(transitions, completed []string, iterations map[string]uint32) (int, error) {
 	if len(completed) == 0 {
-		return 0
+		return 0, nil
 	}
 	last := completed[len(completed)-1]
 	i := slices.Index(transitions, last)
-	if _, repeats := iterations[last]; repeats {
-		return i
+	if i < 0 {
+		return 0, fmt.Errorf("%w: it completed %q, which is not one of its transitions", ErrRunRecordCorrupt, last)
 	}
-	return i + 1
+	if _, repeats := iterations[last]; repeats {
+		return i, nil
+	}
+	return i + 1, nil
 }
 
 // nextState is the transition a run is executing or will execute next; empty once every
-// transition ran.
+// transition ran, and for a run whose record does not tell.
 func nextState(transitions, completed []string, iterations map[string]uint32) string {
-	i := resumeAt(transitions, completed, iterations)
-	if i >= len(transitions) {
+	i, err := resumeAt(transitions, completed, iterations)
+	if err != nil || i >= len(transitions) {
 		return ""
 	}
 	return transitions[i]
@@ -780,7 +785,10 @@ func (s *boltStore) Active(ctx context.Context, key fsmKey) ([]*activeResource, 
 // completed, the latest response, the retry count and any halt.
 func (s *boltStore) foldEvents(eventB *bbolt.Bucket, ae *fsmv1.ActiveEvent) (activeResource, error) {
 	folded := activeResource{active: ae}
-	steps := stepOrder{transitions: ae.GetTransitions()}
+	steps := stepOrder{
+		transitions: ae.GetTransitions(),
+		canceling:   ae.GetRequestedHalt() != fsmv1.HaltKind_HALT_KIND_UNSPECIFIED,
+	}
 	started := false
 	for eventKey, eventValue := range runEvents(eventB, ae) {
 		var event fsmv1.StateEvent
@@ -790,15 +798,22 @@ func (s *boltStore) foldEvents(eventB *bbolt.Bucket, ae *fsmv1.ActiveEvent) (act
 		if event.GetType() == fsmv1.EventType_EVENT_TYPE_SIGNAL {
 			continue // wherever it sorts: it does not move the run, and its pending entry is what delivers it
 		}
-		if started = started || bytes.Equal(eventKey, ae.GetStartEvent()); !started {
+		if bytes.Equal(eventKey, ae.GetStartEvent()) {
+			started = true
+			continue
+		}
+		if !started {
 			return activeResource{}, fmt.Errorf("%w: %q sorts before its start", ErrRunRecordCorrupt, eventKey)
 		}
-		if !steps.follows(&event) {
-			return activeResource{}, fmt.Errorf("%w: %q is of a step the run was past", ErrRunRecordCorrupt, eventKey)
-		}
-
-		if event.GetType() != fsmv1.EventType_EVENT_TYPE_START {
-			folded.progress++
+		folded.progress++
+		switch steps.place(&event) {
+		case outOfPlace:
+			return activeResource{}, fmt.Errorf("%w: %q is a %s of %q, where the run records none", ErrRunRecordCorrupt, eventKey, event.GetType(), event.GetState())
+		case repeated:
+			if event.GetResponse() != nil {
+				folded.response = event.GetResponse()
+			}
+			continue
 		}
 		switch event.Type {
 		case fsmv1.EventType_EVENT_TYPE_COMPLETE:
@@ -819,37 +834,78 @@ func (s *boltStore) foldEvents(eventB *bbolt.Bucket, ae *fsmv1.ActiveEvent) (act
 	return folded, nil
 }
 
-// stepOrder follows a run through its transitions, event by event.
+// stepOrder follows a run through the transitions its START recorded, event by event.
 type stepOrder struct {
 	transitions []string
-	at          int    // the transition the run is in, or comes to next
+	canceling   bool   // a cancel was accepted, so the finisher may come next with no event that says so
+	at          int    // the transition the run is in, or comes to next; an ERROR of it says that it got there
 	ended       string // the last one it ended
 	iterations  uint32 // completed in that one
 }
 
-// follows reports whether event may come next in the record. A run ends its transitions in order, so an event of
-// an earlier one is out of place. One more of the last one it ended is not, which an earlier version could record:
-// that does not change where the run is, unless it is an iteration.
-func (o *stepOrder) follows(event *fsmv1.StateEvent) bool {
-	i := slices.Index(o.transitions, event.GetState())
-	if i < 0 {
-		return true // a START, a signal, or a state that says nothing of the order
+// placing is what an event is to the ones before it.
+type placing int
+
+const (
+	outOfPlace placing = iota // no run records it there
+	inPlace
+	repeated // one more of what the run was through with, by a stale dispatch of an earlier version: it moves nothing
+)
+
+// place says what event is, of a run that ends its transitions in order, and goes on to the next.
+func (o *stepOrder) place(event *fsmv1.StateEvent) placing {
+	state, finisher := event.GetState(), len(o.transitions)-1
+	i := slices.Index(o.transitions[min(o.at, len(o.transitions)):], state)
+	ahead := i >= 0
+	i += o.at
+
+	switch n := event.GetIterationsCompleted(); event.GetType() {
+	case fsmv1.EventType_EVENT_TYPE_ERROR:
+		switch {
+		case ahead:
+			o.moveTo(i)
+		case o.at >= finisher:
+			// The finisher's, whose name is that of the End of the definition it ran under, and may be any.
+		case state == o.ended:
+			return repeated
+		case o.canceling:
+			o.moveTo(finisher)
+		default:
+			return outOfPlace
+		}
+		return inPlace
+	case fsmv1.EventType_EVENT_TYPE_CANCEL:
+		if !ahead && state != o.ended {
+			return outOfPlace
+		}
+		o.moveTo(max(o.at, finisher))
+		o.ended = state
+		return inPlace
+	case fsmv1.EventType_EVENT_TYPE_COMPLETE:
+		switch {
+		case !ahead && n == 0 && state == o.ended:
+			return repeated
+		case !ahead, n > 0 && i == o.at && n < o.iterations:
+			return outOfPlace
+		case n > 0 && i == o.at && n == o.iterations:
+			return repeated
+		case n > 0:
+			o.moveTo(i)
+			o.iterations = n
+			return inPlace
+		}
+		o.moveTo(i + 1)
+		o.ended = state
+		return inPlace
 	}
-	n := event.GetIterationsCompleted()
-	iterating := event.GetType() == fsmv1.EventType_EVENT_TYPE_COMPLETE && n > 0
-	switch {
-	case i < o.at && (iterating || event.GetState() != o.ended):
-		return false
-	case iterating && i == o.at && n < o.iterations:
-		return false
-	case iterating:
-		o.at, o.iterations = i, n
-	case event.GetType() == fsmv1.EventType_EVENT_TYPE_COMPLETE:
-		o.at, o.iterations, o.ended = max(o.at, i+1), 0, event.GetState()
-	case event.GetType() == fsmv1.EventType_EVENT_TYPE_CANCEL:
-		o.at, o.iterations, o.ended = len(o.transitions)-1, 0, event.GetState() // on to the finisher
+	return outOfPlace // a run that is not finished has no other
+}
+
+// moveTo has the run at transition i, with no iteration of it completed unless it was there.
+func (o *stepOrder) moveTo(i int) {
+	if i != o.at {
+		o.at, o.iterations = i, 0
 	}
-	return true
 }
 
 // currentState is the transition a run is executing or will execute next, read off its record
