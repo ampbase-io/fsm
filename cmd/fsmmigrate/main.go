@@ -3,6 +3,7 @@
 //
 //	fsmmigrate inventory -bucket b [-prefix fsm/] [-report file] [-migration ulid -out file] [-compare file]
 //	fsmmigrate convert -bucket b -migration ulid [-prefix fsm/] [-apply -inventory file | -apply -resume]
+//	fsmmigrate verify -bucket b -inventory file [-prefix fsm/] [-report file]
 //
 // inventory reads every key under the prefix, reports what a migration would meet and what stops it, and
 // changes nothing. It may run beside a live fleet, whose leases it then reports. With -out it writes the source
@@ -11,7 +12,10 @@
 //
 // convert lists what it would write, and with -apply writes it, with every process of the store stopped. From
 // its first write on there is no way back but a backup. It leaves the store marked as being migrated, which no
-// worker starts on: verifying and activating it are yet to be built.
+// worker starts on.
+//
+// verify reads a converted store whole and holds it to the source inventory. It changes nothing. Activating the
+// store is yet to be built.
 //
 // Credentials and the endpoint come from the AWS SDK's environment. A read-only key is enough
 // for all but -apply.
@@ -68,9 +72,11 @@ func run(ctx context.Context, args []string, out io.Writer, client newClientFunc
 			return runInventory(ctx, args[1:], out, client)
 		case "convert":
 			return runConvert(ctx, args[1:], out, client)
+		case "verify":
+			return runVerify(ctx, args[1:], out, client)
 		}
 	}
-	return errors.New("usage: fsmmigrate inventory|convert [flags]")
+	return errors.New("usage: fsmmigrate inventory|convert|verify [flags]")
 }
 
 // storeFlags is the flags that say which store a command is for.
@@ -221,6 +227,36 @@ func runInventory(ctx context.Context, args []string, out io.Writer, client newC
 	}
 	fmt.Fprintln(out, "inventory:", *outTo)
 	return nil
+}
+
+// runVerify holds a converted store to its source inventory.
+func runVerify(ctx context.Context, args []string, out io.Writer, client newClientFunc) error {
+	flags := newStoreFlags("verify")
+	reportTo := flags.String("report", "", reportUsage)
+	heldTo := flags.String("inventory", "", "the source inventory (required)")
+	b, err := flags.open(ctx, args, client)
+	if err != nil {
+		return err
+	}
+	if err := areNew(*reportTo); err != nil {
+		return err
+	}
+	inv, err := readInventory(*heldTo)
+	if err != nil {
+		return fmt.Errorf("without its source inventory a store cannot be verified: %w", err)
+	}
+
+	r := verify(ctx, b, inv)
+	if err := keepReport(out, *reportTo, "verify", r); err != nil {
+		return err
+	}
+	switch r.Result {
+	case resultVerified:
+		return nil
+	case resultIncomplete:
+		return fmt.Errorf("the store could not be verified: %s", r.Error)
+	}
+	return errRefused
 }
 
 const reportUsage = "where to write the JSON report (default: a file named for the time)"
