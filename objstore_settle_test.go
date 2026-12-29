@@ -279,6 +279,113 @@ func TestSettleOfAChangedRun(t *testing.T) {
 	}
 }
 
+// TestRefusedSettleLeavesAHealthyRun: a settle refused at its write has written a FINISH event, a resource entry and a
+// marker. The run that goes on under its owner is found once, finishes and is archived as if there had been no
+// settle, and the pass clears all three away. Only if its own FINISH event and its history are both lost does
+// the stray one, which tells another end, keep it for an operator, as any owner's that lost the run would.
+func TestRefusedSettleLeavesAHealthyRun(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	for name, lost := range map[string]bool{"finishes": false, "and loses its own finish": true} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			h := newNodeHarness(t)
+			run := h.unowned("subject")
+			plantSentinel(t, h.peer, run.StartVersion, "stop")
+			h.next(putRun(run), after(func() {
+				claimed, err := claimVersion(ctx, h.peer, run.StartVersion, verdicts{})
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				run.token = claimed.token
+			}))
+			if _, err := h.self.settleRun(ctx, settleRequest(run)); !errors.Is(err, ErrSettleRefused) {
+				t.Fatalf("settle: %v, want it refused", err)
+			}
+			list := func(prefix string) []string {
+				t.Helper()
+				keys, err := h.peer.listKeys(ctx, prefix)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return keys
+			}
+			events, markers := h.peer.eventPrefix(run.ID, run.Action, run.StartVersion), h.peer.archiveDuePrefix()
+			var stray string
+			for _, key := range list(events) {
+				if key != string(mustManifest(t, h.peer, run.StartVersion).GetStartEventKey()) {
+					stray = key
+				}
+			}
+			if stray == "" || len(list(markers)) != 1 || len(list("fsm/runs-by-resource/")) != 1 {
+				t.Fatalf("the refused settle left event %q, markers %q and entries %q", stray, list(markers), list("fsm/runs-by-resource/"))
+			}
+			answers := func() string {
+				t.Helper()
+				runs, err := h.peer.Runs(ctx, run.TypeName, run.ID, 0)
+				if err != nil {
+					t.Fatal(err)
+				}
+				result, err := h.peer.RunResult(ctx, run.StartVersion)
+				if err != nil {
+					t.Fatal(err)
+				}
+				outcome, history := outcomeOf(t, h.peer, run)
+				last := history.GetLastEvent()
+				return fmt.Sprintf("%v %q %v %q %q", runs, result, outcome, last.GetState(), last.GetResponse())
+			}
+
+			// The settle's marker falls due first, and is met while the run is live and once it has finished.
+			h.remove(list(markers)[0])
+			if err := h.peer.putIdempotent(ctx, h.peer.archiveDueKey(time.Now().Add(-2*pastRetention).Unix(), run.StartVersion), nil); err != nil {
+				t.Fatal(err)
+			}
+			h.peer.runArchive(ctx)
+			if runs, err := h.peer.Runs(ctx, run.TypeName, run.ID, 0); err != nil || len(runs) != 1 || len(list(markers)) != 1 {
+				t.Errorf("live, the run is listed as %v, %v, with markers %q", runs, err, list(markers))
+			}
+			for _, end := range []*fsmv1.StateEvent{
+				{Type: fsmv1.EventType_EVENT_TYPE_COMPLETE, State: "created"},
+				{Type: fsmv1.EventType_EVENT_TYPE_FINISH, State: "done"},
+			} {
+				end.Id, end.ResourceType, end.Action, end.Response = run.ID, run.TypeName, run.Action, []byte("made")
+				if _, err := h.peer.Append(ctx, run, end); err != nil {
+					t.Fatalf("the owner's %s: %v", end.GetType(), err)
+				}
+			}
+			before := answers()
+			if want := fmt.Sprintf("%v %q %v %q %q", []ulid.ULID{run.StartVersion}, "made", RunErr{}, "done", "made"); before != want {
+				t.Errorf("finished, the run answers %s, want %s", before, want)
+			}
+			ageRun(t, h.peer, run.StartVersion, pastRetention)
+
+			if lost {
+				h.remove(string(mustManifest(t, h.peer, run.StartVersion).GetEndEventKey()))
+				deleteHistory(t, h.peer, run.StartVersion)
+				h.peer.runArchive(ctx)
+				if isArchived(t, h.peer, run.StartVersion) {
+					t.Fatal("the run was archived over an event that tells another end")
+				}
+				if result, err := h.peer.RunResult(ctx, run.StartVersion); err != nil || string(result) != "made" {
+					t.Errorf("kept, the run's result is %q, %v", result, err)
+				}
+				h.remove(stray) // the operator
+			}
+			h.peer.runArchive(ctx)
+			if !isArchived(t, h.peer, run.StartVersion) {
+				t.Fatal("the run was not archived")
+			}
+			if after := answers(); after != before {
+				t.Errorf("archived, the run answers %s, and did %s", after, before)
+			}
+			if left := slices.Concat(list(events), list(markers)); len(left) != 0 {
+				t.Errorf("the pass left %q", left)
+			}
+		})
+	}
+}
+
 // TestSettleRacesACancel: of a settle and the cancel that ends a run before it begins, the one whose write lands
 // first wins. A settle that comes second is told that the run is not there to settle, and the cancel that it had its
 // way: the run ends canceled for the same reason either way.
