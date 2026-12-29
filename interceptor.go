@@ -228,8 +228,12 @@ func retry(tracer trace.Tracer, instruments *instruments, store appender) Transi
 
 			var (
 				retryCount = RetryFromContext(ctx)
-				lastErr    = errors.New("initial error")
+				lastErr    error // of the attempt before, nil if there was none here
 				resp       AnyResponse
+
+				// repeats reports an attempt that failed as the one before it did, going by what the
+				// errors say, since that is all an ERROR event would record.
+				repeats = func(err error) bool { return lastErr != nil && lastErr.Error() == err.Error() }
 
 				// attempt runs the transition once. Its error is permanent when the retries end
 				// with it.
@@ -283,7 +287,7 @@ func retry(tracer trace.Tracer, instruments *instruments, store appender) Transi
 				// recorded, and reports whether the run is still this execution's to retry: an
 				// append refused because the run was taken over or has finished is not.
 				recordError = func(err error) error {
-					if lastErr.Error() == err.Error() {
+					if repeats(err) {
 						return nil
 					}
 					logger.DebugContext(transitionCtx, "recording transition error")
@@ -325,7 +329,7 @@ func retry(tracer trace.Tracer, instruments *instruments, store appender) Transi
 				boff,
 				func(err error, _ time.Duration) {
 					switch {
-					case lastErr.Error() != err.Error(), retryCount%10 == 0:
+					case !repeats(err), retryCount%10 == 0:
 						transitionSpan.SetAttributes(attribute.Int("fsm.retry_count", int(retryCount)))
 						transitionSpan.SetStatus(codes.Error, err.Error())
 						transitionSpan.End()
@@ -353,6 +357,18 @@ func retry(tracer trace.Tracer, instruments *instruments, store appender) Transi
 			return resp, err
 		})
 	})
+}
+
+// recordRetries makes of the recorded retries what event does: count is the retry index a resumed run goes on at in
+// the transition named of, an iteration of a repeated one, or the finisher. The next step has none. An ERROR has
+// the index of the attempt that it is of.
+func recordRetries(count *uint64, of *string, event *fsmv1.StateEvent) {
+	switch event.GetType() {
+	case fsmv1.EventType_EVENT_TYPE_ERROR:
+		*count, *of = event.GetRetryCount()+1, event.GetState()
+	case fsmv1.EventType_EVENT_TYPE_COMPLETE, fsmv1.EventType_EVENT_TYPE_CANCEL:
+		*count, *of = 0, ""
+	}
 }
 
 // endedByContext reports whether the transition's context, not an attempt, ended the retries:
