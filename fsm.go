@@ -324,9 +324,9 @@ type Run struct {
 	// Its caller reports what fails, so the backend does not.
 	pending *pendingAppend
 
-	// ends is how many ends of transitions, iterations included, were recorded when this dispatch was
-	// made. It goes on from there, so it is stale once there are more (boltStore.SetRunning).
-	ends int
+	// progress is how many events in the BoltDB record this dispatch was made from had moved the run on. The
+	// dispatch goes on from there, so it is stale once there are more (boltStore.SetRunning).
+	progress int
 }
 
 // stacks reports whether the run's key carries its version, so it shares its resource with the
@@ -578,7 +578,7 @@ func (m *Manager) resumeOne[R, W any](f *fsm) func(ctx context.Context, resource
 			Exclusive:    startOpt.exclusive,
 			Parent:       startOpt.parent,
 			fsmErr:       resource.fsmError,
-			ends:         len(resource.completedTransitions),
+			progress:     resource.progress,
 		}
 
 		var req R
@@ -620,6 +620,7 @@ func (m *Manager) resumeOne[R, W any](f *fsm) func(ctx context.Context, resource
 			signals:         f.signals,
 			consumedSignals: resource.consumedSignals,
 			admitted:        m.takesSlot(&startOpt),
+			retried:         resource.retried,
 		})
 		return nil
 	}
@@ -920,6 +921,9 @@ type runInstance struct {
 
 	// atOnce is whether the Start that made the run dispatches it, through a runner that waits for nothing (runnerFromOpts).
 	atOnce bool
+
+	// retried is the transition that the retries in a resumed run's context are of (recordRetries), empty if none.
+	retried string
 }
 
 func run(ctx context.Context, request AnyRequest, m *Manager, r runner, ri *runInstance) {
@@ -1062,12 +1066,19 @@ func run(ctx context.Context, request AnyRequest, m *Manager, r runner, ri *runI
 				break
 			}
 			t := ri.steps.Get(i)
+			stepCtx := ctx
+			if t.name != ri.retried {
+				stepCtx = withRetry(stepCtx, 0)
+			}
 			last := i+1 == ri.steps.Len()
-			if !iterate(runCtx, own, ctx, request, t, int(ri.iterations[t.name]), last) {
+			if !iterate(runCtx, own, stepCtx, request, t, int(ri.iterations[t.name]), last) {
 				return
 			}
 		}
 		// The one way out of the steps that is not a stop. The run has its outcome past this, or was stopped.
+		if ri.finisher.name != ri.retried {
+			finalizerCtx = withRetry(finalizerCtx, 0)
+		}
 		if execute(runCtx, own, finalizerCtx, request, ri.finisher, 0, false) == stepStop {
 			return
 		}
@@ -1175,6 +1186,7 @@ func (m *Manager) applyRecordedCancel(ctx context.Context, request AnyRequest, l
 // iterate runs a transition's iterations from first until the run moves on, and reports whether
 // it does: false when the run stopped. last says that only the finisher comes after t.
 func iterate(runCtx, own, ctx context.Context, req AnyRequest, t *transition, first int, last bool) bool {
+	next := withRetry(ctx, 0) // the retries in ctx are the first iteration's
 	for iteration := first; ; iteration++ {
 		switch execute(runCtx, own, ctx, req, t, iteration, last) {
 		case stepStop:
@@ -1182,6 +1194,7 @@ func iterate(runCtx, own, ctx context.Context, req AnyRequest, t *transition, fi
 		case stepNext:
 			return true
 		}
+		ctx = next
 	}
 }
 

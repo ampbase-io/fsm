@@ -25,6 +25,7 @@ type storedObject struct {
 type knownObjects struct {
 	mu       sync.Mutex
 	manifest storedObject
+	retired  bool // the acquisition has no write to come, so no manifest is known again
 	lockKey  string
 	lockETag string
 }
@@ -32,7 +33,17 @@ type knownObjects struct {
 func (k *knownObjects) knowManifest(stored storedObject) {
 	k.mu.Lock()
 	defer k.mu.Unlock()
-	k.manifest = stored
+	if !k.retired {
+		k.manifest = stored
+	}
+}
+
+// retire forgets the manifest for good: a caller may keep the run, and the acquisition with it, long after
+// the lease has gone. The lock's ETag stays, for the cleanup of a run that finished.
+func (k *knownObjects) retire() {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	k.manifest, k.retired = storedObject{}, true
 }
 
 // takeManifest returns the manifest and its ETag, or nil when it is not known.

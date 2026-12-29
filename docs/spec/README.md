@@ -173,7 +173,7 @@ another way:
 ## Keeping it in step
 
 **Last compared with the Go code at `07e08f240489dffe52b8733318699ce6899a9bc5`** (28 December 2026, storage
-generation 1017). What had changed since the runs above was which function ends a registration, refusals in the archive
+generation 1017), and with #168 (generation 1018). What had changed since the runs above was which function ends a registration, refusals in the archive
 pass, that a run is held to its lock (`checkLock`) again as it is claimed, settled and archived, and what a START, a
 renewal and a mid-run event make of an answer. No action or property of the model changed, so its results stand:
 
@@ -192,6 +192,9 @@ renewal and a mid-run event make of an answer. No action or property of the mode
   it registers again, for queued runs that are still returning (`draining`), which is one more guard on `Register`. A
   node that closes sets the expiry of its fenced record to 0 (`fenceSelf`, `clearExpiry`), and the model has no expiry.
   A lost record is put back before that wait (`awaitRuns`), and the model loses none.
+- Generation 1018 (#168) has a COMPLETE and a CANCEL unset the manifest's `retry_count`, and an ERROR name the step
+  it is of (`retried_state`), in the writes they made before. This model has no transitions between START and FINISH,
+  `resume.tla` leaves out ERROR events and the retry count, and nothing either has goes by those fields.
 - Generation 1019 files a history record by the date in UTC. No model has the key of one.
 - What follows a mid-run event that storage did not confirm (#143) is `resume.tla`'s, which has it.
 - The owner of a run writes its manifest from what it remembers of it (`knownObjects`), and reads it once refused. That
