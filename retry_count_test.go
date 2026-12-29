@@ -485,6 +485,47 @@ func TestFirstErrorIsRecordedWhateverItSays(t *testing.T) {
 	}
 }
 
+// TestFinisherTakesNoStepsRetries verifies the finalizers of a run begin at no retries though the definition it is
+// resumed under gives its End the name of the step that the run had failed at.
+func TestFinisherTakesNoStepsRetries(t *testing.T) {
+	runBackends(t, func(t *testing.T, b *backend) {
+		before, stop := b.newManager(nil)
+		reached := make(chan struct{})
+		start, _, err := before.Register[orderReq, orderResp]("renamed").
+			Start("first", noOp[orderReq, orderResp]).
+			To("second", func(ctx context.Context, _ *Request[orderReq, orderResp]) (*Response[orderResp], error) {
+				if n := RetryFromContext(ctx); n < 3 {
+					return nil, fmt.Errorf("attempt %d", n)
+				}
+				close(reached)
+				<-ctx.Done()
+				return nil, ctx.Err()
+			}).End("done").Build(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		version := startStaged(t, start)
+		within(t, reached, 10*time.Second, "the attempt after three failed ones")
+		stop()
+
+		after, _ := b.newManager(nil)
+		found := make(chan uint64, 1)
+		_, resume, err := after.Register[orderReq, orderResp]("renamed").Start("first", noOp[orderReq, orderResp]).
+			End("second", WithFinalizers(func(ctx context.Context, _ *Request[orderReq, orderResp], _ RunErr) { found <- RetryFromContext(ctx) })).
+			Build(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := resume(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		if got := within(t, found, 10*time.Second, "the finalizers"); got != 0 {
+			t.Errorf("the finalizers found %d retries, want none of the step's", got)
+		}
+		waitRun(t, after, version)
+	})
+}
+
 // stopCanceled stops m with a cancel recorded of a run that it executes, and leaves that to the next dispatch to
 // apply. On the object backend another node records it once m has stopped, since m's sweep would apply it. BoltDB
 // has one process, which records it before it stops.

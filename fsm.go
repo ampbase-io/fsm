@@ -959,6 +959,17 @@ type runInstance struct {
 	retried string
 }
 
+// finisherRetried reports whether those retries are the finisher's. A step that is left has them if it has the
+// name: the End of a definition that changed can have the name that a step had.
+func (ri *runInstance) finisherRetried() bool {
+	for i := range ri.steps.Len() {
+		if ri.steps.Get(i).name == ri.retried {
+			return false
+		}
+	}
+	return ri.finisher.name == ri.retried
+}
+
 func run(ctx context.Context, request AnyRequest, m *Manager, r runner, ri *runInstance) {
 	// We create a new context that is not cancelable so that we can control the lifecycle of the FSM
 	// separately from the context that is passed in.
@@ -1109,7 +1120,7 @@ func run(ctx context.Context, request AnyRequest, m *Manager, r runner, ri *runI
 			}
 		}
 		// The one way out of the steps that is not a stop. The run has its outcome past this, or was stopped.
-		if ri.finisher.name != ri.retried {
+		if !ri.finisherRetried() {
 			finalizerCtx = withRetry(finalizerCtx, 0)
 		}
 		if execute(runCtx, own, finalizerCtx, request, ri.finisher, 0, false) == stepStop {
