@@ -69,6 +69,8 @@ End("done", fsm.InterceptAll[Req, Resp](audit)).
 - **They run once per attempt.** Both kinds run inside the retry, so a retried transition calls
   them again, and a retryable error reaches them before it is retried. An error an interceptor
   returns is retried like the handler's.
+- **The response they return is the transition's.** It is recorded, and the next transition finds it in
+  `req.W`, whatever the handler answered. If they return none, `req.W` stays as it was.
 - **FSM-wide interceptors run outside a transition's own.** In the example, `audit` sees
   `create_flag`'s request before `timing` does.
 - **The finisher runs none of them,** and neither does a `RepeatDone`.

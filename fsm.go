@@ -38,6 +38,9 @@ type Request[R, W any] struct {
 	// its own.
 	response []byte
 
+	// answered is the W.Msg that a handler returned last: W has it before the transition's interceptors have.
+	answered *W
+
 	// signals delivers the run's signals; nil for a run whose FSM accepts none.
 	signals *mailbox
 
@@ -456,7 +459,7 @@ func newTransition[R, W any](name string, transitionFn func(context.Context, *Re
 		}
 		res, err := transitionFn(ctx, typed)
 		if res != nil {
-			typed.W = *res
+			typed.W, typed.answered = *res, res.Msg
 		}
 		return res, err
 	})
@@ -470,8 +473,33 @@ func newTransition[R, W any](name string, transitionFn func(context.Context, *Re
 
 	return &transition{
 		name:    name,
-		impl:    untyped,
+		impl:    keepReturned[R, W](untyped),
 		repeats: cfg.repeat != nil,
+	}
+}
+
+// keepReturned has W be what the transition returned, which is what was recorded, whatever its handler answered. If
+// it returned none, W is as it was before.
+func keepReturned[R, W any](transition TransitionFunc) TransitionFunc {
+	return func(ctx context.Context, request AnyRequest) (AnyResponse, error) {
+		req, ok := request.(*Request[R, W])
+		if !ok {
+			return transition(ctx, request)
+		}
+		before := req.W
+		resp, err := transition(ctx, request)
+		if !succeeded(err) {
+			return resp, err
+		}
+		if res, ok := resp.(*Response[W]); ok && res != nil {
+			req.W = *res
+			if res.Msg == nil {
+				req.W.Msg = new(W) // as a restart decodes it
+			}
+		} else if req.W.Msg == req.answered {
+			req.W = before
+		}
+		return resp, err
 	}
 }
 

@@ -950,6 +950,22 @@ func (e *UnrecordableError) Error() string {`,
 			{"TestFinisherThatFailsForGoodGivesTheRunUp/object", "a live node owns the run and does not run it"},
 		},
 	},
+	{
+		id: "R60", from: "#165", what: "the next transition gets what a handler answered where the interceptors returned another response or none, and what is recorded only after a restart",
+		edits: []edit{{
+			file: "fsm.go",
+			old:  `keepReturned[R, W](untyped),`,
+			new:  `untyped,`,
+		}},
+		caught: []witness{
+			{"TestNextTransitionGetsTheReturnedResponse/its_own/bolt", "before the restart it has the handler's, want the interceptor's"},
+			{"TestNextTransitionGetsTheReturnedResponse/its_own/object", "before the restart it has the handler's, want the interceptor's"},
+			{"TestNextTransitionGetsTheReturnedResponse/none/bolt", "before the restart it has the handler's, want the first transition's"},
+			{"TestNextTransitionGetsTheReturnedResponse/none/object", "before the restart it has the handler's, want the first transition's"},
+			{"TestNextTransitionGetsTheReturnedResponse/an_error,_and_none_when_retried/bolt", "before the restart it has the handler's, want the first transition's"},
+			{"TestNextTransitionGetsTheReturnedResponse/an_error,_and_the_repetition_is_over/object", "before the restart it has the handler's, want the first transition's"},
+		},
+	},
 }
 
 // passSeparators has a walk over a run's events yield whatever shares their prefix, which with an id
@@ -1046,4 +1062,5 @@ R56 #157
 R57 #171
 R58 #171
 R59 #171
+R60 #165
 `
