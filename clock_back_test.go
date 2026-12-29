@@ -130,6 +130,34 @@ func TestSignalWithTheClockSetBack(t *testing.T) {
 	}
 }
 
+// TestTwoProcessesInOneMillisecond verifies the events of a run that one process after another records, all in the
+// same millisecond, are read in the order that they were recorded in. Each has its own entropy, which alone would
+// order them by chance.
+func TestTwoProcessesInOneMillisecond(t *testing.T) {
+	s := boltStoreOf(t)
+	oneMillisecond := func() uint64 { return 10_000 }
+	s.versions = newOrderedIDs(oneMillisecond)
+	run := startBoltRun(t, s, "handed on")
+	var recorded []string
+	for i := range 20 {
+		s.versions = newOrderedIDs(oneMillisecond)
+		step := fmt.Sprintf("step %d", i)
+		if _, err := s.Append(context.Background(), run, &fsmv1.StateEvent{
+			Type: fsmv1.EventType_EVENT_TYPE_COMPLETE, Id: run.ID, ResourceType: run.TypeName, Action: run.Action, State: step,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		recorded = append(recorded, step)
+	}
+	active, err := s.Active(context.Background(), fsmKey{typeName: run.TypeName, action: run.Action})
+	if err != nil || len(active) != 1 {
+		t.Fatalf("Active = %d runs, %v", len(active), err)
+	}
+	if got := active[0].completedTransitions; !slices.Equal(got, recorded) {
+		t.Errorf("the run is read out of order: %q, want %q", got, recorded)
+	}
+}
+
 // TestSlowClockOnTheObjectBackend verifies the object backend does not go by the order of a run's event keys, which
 // nodes with their own clocks do not keep: the manifest has the order, for a node that claims the run as for what
 // is told of it once it finished, archived or not, its FINISH event lost included.
