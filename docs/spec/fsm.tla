@@ -8,7 +8,8 @@
 
    A step is one storage request, with whatever its sender does before the next. A compare-and-swap that
    is answered is one step with the read before it: it lands only if what was read is still there, and
-   its sender goes by nothing else that can change back. One that is NOT answered stays in flight, as the
+   its sender goes by nothing else that can change back. So is one that an owner sends without a read, on
+   what it remembers of the manifest (knownObjects): refused, it reads. One that is NOT answered stays in flight, as the
    value it expects and the value it puts, and may land at any later step or never. The expectation is a
    value and not a revision, because on Tigris an ETag is a hash of the body.
 
