@@ -569,8 +569,7 @@ func TestNoStepBeginsAfterTheEnd(t *testing.T) {
 // step under one that is yet to be told does not begin. Nothing of a test's runs between the two, which are one call
 // of the context package's, so this holds the lock that the call needs to tell the derived one.
 func TestNoStepBeginsWhileTheEndIsTold(t *testing.T) {
-	returned, stop := context.WithTimeout(context.Background(), time.Millisecond)
-	defer stop()
+	returned, end := context.WithCancel(context.Background())
 	ctx := rejoin(context.Background(), returned)
 	derived, stopDerived := context.WithCancel(ctx)
 	defer stopDerived()
@@ -581,6 +580,7 @@ func TestNoStepBeginsWhileTheEndIsTold(t *testing.T) {
 	}
 	untold := (*sync.Mutex)(field.Addr().UnsafePointer())
 	untold.Lock()
+	end()
 	<-ctx.Done() // closed before the first of those derived is told
 
 	began, over := false, make(chan struct{})
@@ -603,7 +603,7 @@ func TestNoStepBeginsWhileTheEndIsTold(t *testing.T) {
 	untold.Unlock()
 	<-over
 	if began {
-		t.Error("the handler began after the deadline")
+		t.Error("the handler began after the end")
 	}
 }
 
