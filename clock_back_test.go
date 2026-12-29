@@ -116,7 +116,7 @@ func TestClockSetBackAcrossRestarts(t *testing.T) {
 }
 
 // TestSignalWithTheClockSetBack verifies a signal that a process with its clock behind records does not sort among
-// the run's earlier events, where it would have the run's record not followed.
+// the run's earlier events, where it would make the run's record corrupt.
 func TestSignalWithTheClockSetBack(t *testing.T) {
 	s := boltStoreOf(t)
 	s.versions = newOrderedIDs(func() uint64 { return 10_000 })
@@ -131,9 +131,9 @@ func TestSignalWithTheClockSetBack(t *testing.T) {
 	}
 }
 
-// TestUnfollowedRunKeepsItsCancel verifies a run that was canceled before its record was found not to be followed
+// TestCorruptRunKeepsItsCancel verifies a run that was canceled before its record was found to be corrupt
 // ends with that cancel once it is resumed, without another, and by the next Resume if its FINISH was refused.
-func TestUnfollowedRunKeepsItsCancel(t *testing.T) {
+func TestCorruptRunKeepsItsCancel(t *testing.T) {
 	ctx := context.Background()
 	b := newBoltBackend(t)
 	before, stop := b.newManager(nil)
@@ -155,11 +155,11 @@ func TestUnfollowedRunKeepsItsCancel(t *testing.T) {
 	}
 	_, resume := startedFSM(t, after, "canceled", nil, nil, nil)
 	allow := refuseFinish(t, after.store.(*boltStore), version)
-	if err := resume(ctx); !errors.Is(err, ErrRunUnfollowed) || !errors.Is(err, bbolt.ErrIncompatibleValue) {
+	if err := resume(ctx); !errors.Is(err, ErrRunRecordCorrupt) || !errors.Is(err, bbolt.ErrIncompatibleValue) {
 		t.Errorf("Resume = %v, want the run and why it was not settled", err)
 	}
 	allow()
-	if err := resume(ctx); !errors.Is(err, ErrRunUnfollowed) {
+	if err := resume(ctx); !errors.Is(err, ErrRunRecordCorrupt) {
 		t.Errorf("Resume = %v", err)
 	}
 	mustCancelError(t, waitFor(after, version), "operator", "Wait")
@@ -226,11 +226,11 @@ func TestSlowClockOnTheObjectBackend(t *testing.T) {
 	}
 }
 
-// TestUnfollowedRecordIsNotExecuted verifies what a BoltDB file reads as that an earlier version wrote with its
+// TestCorruptRecordIsNotExecuted verifies what a BoltDB file reads as that an earlier version wrote with its
 // clock set back. A run whose events do not tell where it is is reported by Resume and not executed, since what
 // they hide may be a transition that has completed, and the other runs are resumed. It stays known: Wait and a run
 // that starts after it wait, its resource is held, and a cancel ends it. One that they do tell goes on.
-func TestUnfollowedRecordIsNotExecuted(t *testing.T) {
+func TestCorruptRecordIsNotExecuted(t *testing.T) {
 	const (
 		failed   = fsmv1.EventType_EVENT_TYPE_ERROR
 		complete = fsmv1.EventType_EVENT_TYPE_COMPLETE
@@ -327,7 +327,7 @@ func TestUnfollowedRecordIsNotExecuted(t *testing.T) {
 			after, _ := b.newManager(map[string]int{"never": 1})
 			ran := &steps{}
 			start, resume := build(after, ran)
-			if err := resume(context.Background()); errors.Is(err, ErrRunUnfollowed) != (tc.next == "") || (err != nil) != (tc.next == "") {
+			if err := resume(context.Background()); errors.Is(err, ErrRunRecordCorrupt) != (tc.next == "") || (err != nil) != (tc.next == "") {
 				t.Errorf("Resume = %v", err)
 			}
 			if err := waitFor(after, sound); err != nil {
