@@ -1,0 +1,263 @@
+syntax = "proto3";
+
+// Package fsm.format1.v1 is what v0.1.x stores in object storage: storage format 1. The migration to
+// format 2 reads a bucket with these and nothing else does. They are v0.1.1's definitions word for word,
+// and frozen: fsm.v1 has moved on, and has reserved or reused what these still name. A field that shows
+// as unknown here was not written by v0.1.x.
+package fsm.format1.v1;
+
+// RunManifest is the per-run coordination object for the object storage backend. It is the
+// linearization point for all run state: every state transition is sequenced through a
+// conditional write (If-Match CAS) to this object, and it materializes everything recovery
+// needs so resume never reads the event log.
+message RunManifest {
+  // status is the run's lifecycle state.
+  RunState status = 1;
+
+  string resource_type = 2;
+
+  string resource_id = 3;
+
+  string action = 4;
+
+  bytes run_version = 5;
+
+  bytes start_event_key = 6;
+
+  // end_event_key is set when the FINISH event is recorded.
+  bytes end_event_key = 7;
+
+  bytes latest_event_key = 8;
+
+  int32 event_count = 9;
+
+  repeated string transitions = 10;
+
+  repeated string completed_states = 11;
+
+  // resource is the serialized request (the R in Request[R, W]).
+  bytes resource = 12;
+
+  // latest_response is the serialized response from the most recent COMPLETE event that carries
+  // one. It carries presence as StateEvent.response does: an empty response is not the absence
+  // of one. Manifests written before the field carried presence stored an empty response as
+  // absent and read as none supplied.
+  optional bytes latest_response = 13;
+
+  string queue = 14;
+
+  bytes parent = 15;
+
+  map<string, string> trace_context = 16;
+
+  int64 delay_until = 17;
+
+  bytes run_after = 18;
+
+  uint64 retry_count = 19;
+
+  string error = 20;
+
+  string error_state = 21;
+
+  // Cluster coordination (used from Phase 4 onward). owner_node is a node identity, never a
+  // network address.
+  string owner_node = 22;
+
+  // lease_expiry is Unix milliseconds: lease timeouts are fractions of a minute, where
+  // second granularity would cost up to a second of takeover latency per comparison.
+  int64 lease_expiry = 23;
+
+  int64 lease_epoch = 24;
+
+  int64 created_at = 25;
+
+  int64 updated_at = 26;
+
+  // completed_at is Unix seconds, set once when the run reaches a terminal status. The archive
+  // loop reads it to decide when a completed run has aged past retention. A dedicated field,
+  // rather than reusing updated_at, so a later manifest CAS cannot move the retention clock.
+  int64 completed_at = 27;
+
+  // halt_kind classifies error, as on the StateEvent that recorded it.
+  HaltKind halt_kind = 28;
+
+  // iterations counts the completed iterations of each repeated transition (RepeatWhile), by
+  // name: the index its next iteration runs at. A transition's COMPLETE with zero
+  // iterations_completed removes its entry, so an entry means the transition may still have
+  // iterations to run.
+  map<string, uint32> iterations = 29;
+
+  // consumed_signals are the IDs of consumed signals whose markers may still exist: the latest
+  // COMPLETE's, and any whose marker delete failed. A pending marker whose ID is here is never
+  // offered again. Once a marker is deleted, the next COMPLETE drops its ID.
+  repeated string consumed_signals = 30;
+
+  // exclusive is a queued run that holds its resource's lock rather than stacking behind one.
+  // The finish builds the lock key to delete from here; without it the finish would delete a key
+  // nothing holds and leave the run's own lock for the next start to reap as a terminal one.
+  bool exclusive = 31;
+}
+
+enum RunState {
+  RUN_STATE_UNSPECIFIED = 0;
+  RUN_STATE_PENDING = 1;
+  RUN_STATE_RUNNING = 2;
+  RUN_STATE_COMPLETE = 3;
+  // RUN_STATE_ARCHIVED is a completed run whose events have been swept to
+  // history. Only the object storage backend sets it (via the run manifest).
+  RUN_STATE_ARCHIVED = 4;
+}
+
+message HistoryEvent {
+  ActiveEvent active_event = 1;
+
+  StateEvent last_event = 2;
+}
+
+message ActiveEvent {
+  bytes start_event = 1;
+
+  bytes start_version = 2;
+
+  bytes end_event = 3;
+
+  string action = 4;
+
+  string resource_id = 5;
+
+  bytes resource = 6;
+
+  repeated string transitions = 7;
+
+  EventOptions options = 8;
+
+  map<string, string> trace_context = 9;
+}
+
+message EventOptions {
+  int64 delay_until = 1;
+
+  bytes run_after = 2;
+
+  string queue = 3;
+
+  bytes parent = 4;
+
+  // exclusive is a queued run that holds its resource's lock, so only one run of its type, id
+  // and action is live at a time. Restored on resume, since the run's key depends on it.
+  bool exclusive = 5;
+}
+
+message StateEvent {
+  EventType type = 1;
+
+  string id = 2;
+
+  string resource_type = 3;
+
+  string action = 4;
+
+  string state = 5;
+
+  string error = 6;
+
+  // response is the transition's marshaled response. It carries presence because an absent
+  // response and an empty one differ: a transition that supplies none leaves the run's earlier
+  // response standing, while one that supplies a response marshaling to no bytes (an empty
+  // protobuf message) replaces it. Records written before the field carried presence stored an
+  // empty response as absent and read as none supplied.
+  optional bytes response = 7;
+
+  uint64 retry_count = 8;
+
+  bytes run_version = 9;
+
+  // halt_kind classifies a halted run's error so the typed error is rebuilt the same on every
+  // node. Unspecified on success, and on records written before it was recorded.
+  HaltKind halt_kind = 10;
+
+  // error_state is the state the run halted in. On a FINISH event, state is the finisher's own.
+  string error_state = 11;
+
+  // iterations_completed is, on the COMPLETE of an iteration of a repeated transition
+  // (RepeatWhile), how many of its iterations have completed: that iteration's index plus one.
+  // Zero on every other event, including the COMPLETE a repeated transition records when its
+  // predicate answers RepeatDone, which marks the transition finished.
+  uint32 iterations_completed = 12;
+
+  // signal is, on a SIGNAL event, the signal the run accepted.
+  Signal signal = 13;
+
+  // consumed_signals is, on a COMPLETE, the IDs of the signals the transition received, now
+  // consumed.
+  repeated string consumed_signals = 14;
+
+  // discarded_signals is, on a FINISH, the IDs of signals the run accepted that no transition
+  // consumed, discarded with the run. Best effort: a signal accepted in the moment the run
+  // finishes may be discarded without being listed.
+  repeated string discarded_signals = 15;
+}
+
+// Signal is a named message sent to a run: its ID (a ULID minted when it was accepted), its
+// name as declared on the run's FSM, and its payload encoded with that declaration's codec.
+message Signal {
+  string id = 1;
+
+  string name = 2;
+
+  bytes payload = 3;
+}
+
+// HaltKind is how a run halted: the classification of the error recorded beside it.
+enum HaltKind {
+  // HALT_KIND_UNSPECIFIED is a run that did not halt, or a record from before kinds were
+  // recorded; its error, if any, carries no type.
+  HALT_KIND_UNSPECIFIED = 0;
+  HALT_KIND_CANCELED = 1;
+  HALT_KIND_ABORT = 2;
+  HALT_KIND_UNRECOVERABLE_SYSTEM = 3;
+  HALT_KIND_UNRECOVERABLE_USER = 4;
+  HALT_KIND_HANDOFF = 5;
+  // HALT_KIND_ERROR is a halt whose error is none of the types above.
+  HALT_KIND_ERROR = 6;
+}
+
+enum EventType {
+  EVENT_TYPE_UNSPECIFIED = 0;
+  EVENT_TYPE_START = 1;
+  EVENT_TYPE_ERROR = 2;
+  EVENT_TYPE_COMPLETE = 3;
+  EVENT_TYPE_FINISH = 4;
+  EVENT_TYPE_CANCEL = 5;
+  // EVENT_TYPE_SIGNAL records a signal the run accepted; it is written by the accepting node.
+  EVENT_TYPE_SIGNAL = 6;
+}
+
+// QueueFile is the per-queue coordination object for the object storage backend's cluster-wide
+// concurrency-limited queues (key `queues/<queue_name>`). It is the shared, CAS-serialized view
+// of a queue's admitted (in-flight) runs: a node admits a queued run by CAS-appending a QueueJob
+// iff the roster is below capacity, and removes it on FINISH. Pending queued runs are NOT recorded
+// here — they live under the `locks/` prefix and are admitted by the claim loop when a slot frees.
+message QueueFile {
+  // capacity is the maximum number of concurrently executing runs for this queue, cluster-wide.
+  // Seeded from configuration by the node that first creates the object; authoritative thereafter.
+  int32 capacity = 1;
+
+  // jobs is the roster of currently admitted runs — one entry per in-flight run. len(jobs) is the
+  // queue's in-flight count; admission requires len(jobs) < capacity.
+  repeated QueueJob jobs = 2;
+}
+
+// QueueJob is a single admitted run's slot in a queue roster.
+message QueueJob {
+  bytes run_version = 1;
+
+  // owner_node is the node identity that admitted and owns this slot. It mirrors the run
+  // manifest's lease owner; it is a node identity, never a network address.
+  string owner_node = 2;
+
+  // heartbeat is Unix milliseconds, refreshed by the owner's lease heartbeat. A job whose
+  // heartbeat is older than the lease timeout is stale and its slot is reclaimed.
+  int64 heartbeat = 3;
+}

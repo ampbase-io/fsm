@@ -449,6 +449,12 @@ backend's distributed-execution design is the active work.
   fails each handler with storage's words behind each known error: a new handler goes in its table.
 - `metrics.go` — the OTel `instruments`, built once in `New` from the Meter and threaded like
   the tracer (`Manager`, `retry`, `objectStore`); attribute keys and bucket advice live there.
+- `cmd/fsmmigrate` — `inventory`, which reads a v0.1.x prefix and sends no write. It says whether the store is drained, which
+  is what the move to format 2 rests on (docs/notes/row-11-migration.md; `-drained` makes it the exit status): whatever it
+  cannot read counts as left to run. It also reports what would stop a conversion in place, which is not built. It decodes with `fsm.format1.v1`, v0.1.1's protos word
+  for word: never edit them. Its fixtures (`testdata/format1`) were written by the released v0.1.1 through the nested module
+  `testdata/generate`: add one under a new name, never regenerate or edit one. A finding nobody has listed as harmless
+  (`reportedOnly`) stops the conversion.
 - `fsmtest/fake` — the in-memory S3 (`fake.S3`, which answers as Tigris was recorded to, ETags that
   repeat with the body included, with fault hooks and counters; paginated
   listings and `PageSize`; `DenyDeletes`/`Confine`/`Revoke`/`ClientAs` for what one access key may do;
