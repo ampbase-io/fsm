@@ -60,7 +60,8 @@ type verification struct {
 	inventory *inventory
 	migration ulid.ULID
 
-	owes map[string]owed
+	owes    map[string]owed
+	listing string // a digest
 }
 
 // verifyReport is the record of a verification, passed or not.
@@ -82,6 +83,9 @@ type verifyReport struct {
 
 	// Excluded is how many versions the migration knows too little of, for an operator to acknowledge.
 	Excluded int `json:"excluded"`
+
+	// Listing is a digest of the store as it was listed, which has to be the same when it is activated.
+	Listing string `json:"listing_sha256"`
 
 	Checks   []checkResult `json:"checks"`
 	Findings []finding     `json:"findings"`
@@ -111,7 +115,8 @@ func verify(ctx context.Context, b *bucketReader, inv *inventory) *verifyReport 
 		Schema: verifySchema, Result: resultIncomplete, Tool: toolCommit(), Bucket: b.name, Prefix: b.prefix,
 		Migration: inv.header.Migration, Inventory: inv.digest, SourceTaken: inv.header.Taken, Started: started.UTC().Format(time.RFC3339),
 	}
-	examined, owes, findings, err := (&verification{bucketReader: b, inventory: inv}).run(ctx)
+	v := &verification{bucketReader: b, inventory: inv}
+	examined, owes, findings, err := v.run(ctx)
 	r.Finished = time.Now().UTC().Format(time.RFC3339)
 	if err != nil {
 		r.Error = err.Error()
@@ -141,7 +146,7 @@ func verify(ctx context.Context, b *bucketReader, inv *inventory) *verifyReport 
 			r.Excluded = result.Owed
 		}
 	}
-	r.Findings = findings
+	r.Findings, r.Listing = findings, v.listing
 	r.Result = resultRefused
 	if whole && len(counts) == 0 && len(findings) == 0 {
 		r.Result = resultVerified
@@ -218,6 +223,8 @@ func (v *verification) run(ctx context.Context) (examined []check, owes map[stri
 	if !slices.Equal(objects, again) {
 		return nil, nil, nil, errors.New("the store changed while it was read")
 	}
+
+	v.listing = listingDigest(objects)
 
 	for _, o := range outcomes {
 		if o.check != "" {

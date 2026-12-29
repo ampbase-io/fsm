@@ -93,9 +93,12 @@ func newReport(b *bucketReader, s *source, started, finished time.Time, scanErr 
 	return r
 }
 
+// unknownCommit is what a build says that the toolchain recorded no commit of.
+const unknownCommit = "unknown"
+
 // toolCommit is the commit the toolchain recorded, or that there is none: `go run` records none.
 func toolCommit() string {
-	commit, modified := "unknown", ""
+	commit, modified := unknownCommit, ""
 	if info, ok := debug.ReadBuildInfo(); ok {
 		for _, setting := range info.Settings {
 			switch {

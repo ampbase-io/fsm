@@ -4,6 +4,7 @@
 //	fsmmigrate inventory -bucket b [-prefix fsm/] [-report file] [-migration ulid -out file] [-compare file]
 //	fsmmigrate convert -bucket b -migration ulid [-prefix fsm/] [-apply -inventory file | -apply -resume]
 //	fsmmigrate verify -bucket b -inventory file [-prefix fsm/] [-report file]
+//	fsmmigrate activate -bucket b -verified file -approved file [-excluded n] [-prefix fsm/]
 //
 // inventory reads every key under the prefix, reports what a migration would meet and what stops it, and
 // changes nothing. It may run beside a live fleet, whose leases it then reports. With -out it writes the source
@@ -14,8 +15,9 @@
 // its first write on there is no way back but a backup. It leaves the store marked as being migrated, which no
 // worker starts on.
 //
-// verify reads a converted store whole and holds it to the source inventory. It changes nothing. Activating the
-// store is yet to be built.
+// verify reads a converted store whole and holds it to the source inventory. It changes nothing.
+//
+// activate lets workers start on a store that verify has passed and storageprobe has approved, by one write.
 //
 // Credentials and the endpoint come from the AWS SDK's environment. A read-only key is enough
 // for all but -apply.
@@ -74,9 +76,11 @@ func run(ctx context.Context, args []string, out io.Writer, client newClientFunc
 			return runConvert(ctx, args[1:], out, client)
 		case "verify":
 			return runVerify(ctx, args[1:], out, client)
+		case "activate":
+			return runActivate(ctx, args[1:], out, client)
 		}
 	}
-	return errors.New("usage: fsmmigrate inventory|convert|verify [flags]")
+	return errors.New("usage: fsmmigrate inventory|convert|verify|activate [flags]")
 }
 
 // storeFlags is the flags that say which store a command is for.
@@ -257,6 +261,36 @@ func runVerify(ctx context.Context, args []string, out io.Writer, client newClie
 		return fmt.Errorf("the store could not be verified: %s", r.Error)
 	}
 	return errRefused
+}
+
+// runActivate makes a converted store one that workers start on.
+func runActivate(ctx context.Context, args []string, out io.Writer, client newClientFunc) error {
+	flags := newStoreFlags("activate")
+	var (
+		verified    = flags.String("verified", "", "the report of verify (required)")
+		approved    = flags.String("approved", "", "the report of storageprobe (required)")
+		excluded    = flags.Int("excluded", 0, "how many excluded versions you accept, as verify counts them")
+		development = flags.Bool("development", false, "accept a store no release will read, to be thrown away")
+	)
+	b, err := flags.open(ctx, args, client)
+	if err != nil {
+		return err
+	}
+	if targetGeneration >= firstDevelopmentGeneration && !*development {
+		return fmt.Errorf("this build is of development generation %d, which no release reads: -development accepts that", targetGeneration)
+	}
+	a := &activation{
+		bucketWriter: &bucketWriter{bucketReader: b}, verified: &verifyReport{}, approved: &probeReport{},
+		tool: toolCommit(), acknowledged: *excluded, development: *development,
+	}
+	if err := errors.Join(readReport(*verified, a.verified), readReport(*approved, a.approved)); err != nil {
+		return err
+	}
+	if err := a.run(ctx); err != nil {
+		return fmt.Errorf("not activated: %w", err)
+	}
+	fmt.Fprintln(out, "The store is active. Revoke the migration key before a worker starts")
+	return nil
 }
 
 const reportUsage = "where to write the JSON report (default: a file named for the time)"
