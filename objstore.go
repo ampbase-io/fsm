@@ -462,6 +462,10 @@ const maxConditionalRetries = 5
 
 var errEtagMismatch = errors.New("precondition failed: etag mismatch")
 
+// errNoETag refuses a write or delete that was to be conditioned on an ETag and has none, because what it
+// goes by was answered without one. Storage might read an empty condition as no condition.
+var errNoETag = errors.New("no etag to match")
+
 // expBackoff builds the exponential backoff shared by the store's retry loops: bounded by the
 // caller's wrapper (max retries) or context, never wall-clock. Reset syncs the live interval to
 // InitialInterval — NewExponentialBackOff seeds it from the library default, so a caller that
@@ -501,12 +505,16 @@ func (s *objectStore) waitBackoff(ctx context.Context) backoff.BackOff {
 
 // putConditional issues a conditional PutObject — set applies the condition header — and retries
 // on 409 Conflict, which S3 returns when concurrent conditional writes race on a key. It returns
-// the object's new ETag, or the raw PutObject error; callers map a 412 to their own sentinel.
+// the object's new ETag, or the raw PutObject error; callers map a 412 to their own sentinel. With no
+// condition to send it sends nothing (errNoETag).
 func (s *objectStore) putConditional(ctx context.Context, key string, body []byte, set func(*s3.PutObjectInput)) (string, error) {
 	var etag string
 	op := func() error {
 		in := &s3.PutObjectInput{Bucket: &s.cfg.Bucket, Key: &key, Body: bytes.NewReader(body)}
 		set(in)
+		if in.IfNoneMatch == nil && aws.ToString(in.IfMatch) == "" {
+			return backoff.Permanent(errNoETag)
+		}
 		start := time.Now()
 		out, err := s.client.PutObject(ctx, in, leaderRouted)
 		s.instruments.observeStorage(ctx, "put", start, err)
@@ -617,7 +625,7 @@ func (s *objectStore) deleteUnchanged(ctx context.Context, key, etag string) err
 // what is there now left as it is.
 func (s *objectStore) deleteMatching(ctx context.Context, key, etag string) (refused bool, err error) {
 	if etag == "" {
-		return false, fmt.Errorf("delete object %s: no etag to match", key)
+		return false, fmt.Errorf("delete object %s: %w", key, errNoETag)
 	}
 
 	start := time.Now()
