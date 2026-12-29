@@ -24,10 +24,8 @@ CONSTANTS
                         \* it did not answer
     Cancels,            \* whether an operator may cancel the run, which is accepted before any execution hears of it
     Removable,          \* the steps that the definition of a later build may lack, by number. The finisher is Finisher
-    Unfixed,            \* the executions, by lease epoch, that are of a build that stands in for a finisher it lacks
-                        \* as for any other transition (missing, fsm.go)
-    Gone,               \* what the other builds do with a run whose finisher they lack: "current" ends it with the
-                        \* finalizers of their own definition, "none" with no finalizers, and "refuse" leaves it
+    Unfixed,            \* the executions, by lease epoch, that are of a build before #171, which stands in for a
+                        \* finisher it lacks as for any other transition. Another ends the run in its own End
     Broken              \* rules that are not kept, for the configurations that must fail
 
 VARIABLES
@@ -155,7 +153,6 @@ Resumed(e, m, lacks) ==
               halt |-> IF "outcome-ignored" \in Broken THEN None ELSE m.outcome]
         y == IF p.t > Transitions \/ x.halt # None THEN Ending(e, x) ELSE [x EXCEPT !.at = "body"] IN
     IF NothingLeft(e, m) THEN [x EXCEPT !.at = "returned"]
-    ELSE IF Finisher \in lacks /\ e \notin Unfixed /\ Gone = "refuse" THEN [x EXCEPT !.at = "refuses"]
     ELSE IF y.at = "body" /\ Cancels /\ m.lease # 0 /\ "takes-over-unasked" \notin Broken THEN [y EXCEPT !.at = "asks"]
     ELSE y
 
@@ -397,13 +394,6 @@ GiveUp(e) ==
     /\ At(e, "stopped")
     /\ UNCHANGED <<events, flying, unanswered, applied, dropped, ran, skipped, wrong>>
 
-(* The build lacks the finisher, and leaves the run to one that has it. *)
-HandBack(e) ==
-    /\ exec[e].at = "refuses"
-    /\ manifest' = IF Ours(e) THEN [manifest EXCEPT !.owner = 0, !.writes = @ + 1] ELSE manifest
-    /\ At(e, "stopped")
-    /\ UNCHANGED <<events, flying, unanswered, applied, dropped, ran, skipped, wrong>>
-
 -----------------------------------------------------------------------------
 (* FINISH: the finisher runs the finalizers, and then appendFinish. *)
 
@@ -439,6 +429,17 @@ FinishUnanswered(e) ==
                                event |-> FinishEvent(e)]}
     /\ At(e, "reconcile")
     /\ UNCHANGED <<manifest, events, applied, dropped, ran, skipped, wrong>>
+
+(* Storage refuses the FINISH for good. Nothing comes after a finisher, so the run is given back (finishOrGiveUp). The
+   rule broken: the run loop goes past it, and returns. *)
+FinishGivenUp(e) ==
+    /\ RetryRefused
+    /\ exec[e].at = "finish"
+    /\ IF "failed-finisher-returns" \in Broken
+       THEN At(e, "returned") /\ UNCHANGED manifest
+       ELSE /\ At(e, "stopped")
+            /\ manifest' = IF Ours(e) THEN [manifest EXCEPT !.owner = 0, !.writes = @ + 1] ELSE manifest
+    /\ UNCHANGED <<events, flying, unanswered, applied, dropped, ran, skipped, wrong>>
 
 (* reconcileFinish: its own FINISH is what the manifest names, or the run is given back, or it is another's. *)
 Reconcile(e) ==
@@ -487,7 +488,7 @@ Moves ==
          \/ Body(e) /\ Did(<<IF HasBody(exec[e].place) THEN "Body" ELSE "RepeatDone", e,
                              exec[e].place.t, exec[e].place.i>>)
          \/ Skip(e) /\ Did(<<"Skip", e, exec[e].place.t>>)
-         \/ HandBack(e) /\ Did(<<"HandBack", e>>)
+         \/ FinishGivenUp(e) /\ Did(<<"FinishGivenUp", e>>)
          \/ PutEvent(e) /\ Did(<<"PutEvent", e, exec[e].place.t, exec[e].place.i>>)
          \/ PutEventFails(e) /\ Did(<<"PutEventFails", e, exec[e].place.t, exec[e].place.i>>)
          \/ Record(e) /\ Did(<<"Record", e, exec[e].place.t, exec[e].place.i>>)
@@ -523,7 +524,7 @@ TypeOK ==
     /\ manifest.owner \in {0, manifest.lease}
     /\ \A e \in 1..MaxLease :
          /\ exec[e].at \in {"none", "asks", "body", "refused", "event", "record", "finalizers", "finish", "reconcile",
-                            "releasing", "finished", "won unknown", "stopped", "refuses", "returned"}
+                            "releasing", "finished", "won unknown", "stopped", "returned"}
          /\ exec[e].lacks \subseteq 1..Finisher
          /\ (exec[e].at = "none") = (e > manifest.lease)
 
@@ -594,8 +595,8 @@ EveryCompleteIsRecorded ==
 -----------------------------------------------------------------------------
 (* A change of the definition between owners.
 
-   An execution that returns has recorded the run's FINISH or was stopped. "returned" is where the run loop has nothing
-   left and did neither: nobody executes the run, its owner keeps the lease, and Wait hangs. *)
+   An execution that returns has recorded the run's FINISH, gave the run up, or was stopped. "returned" is where the run loop has nothing
+   left and did none of these: nobody executes the run, its owner keeps the lease, and Wait hangs. *)
 ReturnsForAReason == \A e \in 1..MaxLease : exec[e].at # "returned"
 FixedReturnsForAReason == \A e \in 1..MaxLease : exec[e].at = "returned" => e \in Unfixed
 
@@ -605,12 +606,12 @@ WholeDefinitionEndsIt == \A e \in 1..MaxLease : exec[e].lacks = {} => exec[e].at
 (* No record says that every step is done, the finisher among them, of a run that is not finished. *)
 OnlyAFinishEndsIt == Finished \/ \A k \in 1..Len(manifest.completed) : manifest.completed[k] # Finisher
 
-(* Which finalizers ran is not a rule of the protocol: what a build does whose definition lacks them is Gone. *)
+(* This does not hold: a run ends in the End of the definition it is resumed under. *)
 FinalizersOfItsStart == Finished => Finisher \notin exec[manifest.end].lacks
 
 (* A run that goes on being resumed is finished, if storage answers and no owner stops for good. *)
 Executing(e) ==
-    \/ Body(e) \/ Skip(e) \/ BodyRefused(e) \/ PutEvent(e) \/ Record(e) \/ RecordRefused(e) \/ HandBack(e)
+    \/ Body(e) \/ Skip(e) \/ BodyRefused(e) \/ PutEvent(e) \/ Record(e) \/ RecordRefused(e)
     \/ Finish(e) \/ FinishRefused(e) \/ Finalize(e)
 FairSpec == Spec /\ WF_vars(Claim /\ Next) /\ \A e \in 1..MaxLease : WF_vars(Executing(e) /\ Next)
 IsFinished == <>Finished

@@ -231,7 +231,8 @@ func (o finalizerOption[R, W]) applyEnd(cfg *TransitionConfig[R, W]) *Transition
 // finalizer may wait as long as that work takes. The context ends only when the run is stopped
 // short of finishing: on a shutdown, with cause ErrShutdown, or under the object storage backend
 // on a lost lease, with cause ErrLeaseLost. A finalizer runs again if the run is resumed before
-// its FINISH is recorded.
+// its FINISH is recorded. A run resumed under a definition that has changed since it was started runs the
+// finalizers the definition has then, even if its End has another name.
 type Finalizer[R, W any] func(context.Context, *Request[R, W], RunErr)
 
 type exclusiveOption[R, W any] string
@@ -361,6 +362,7 @@ func (s *fsmTransition[R, W]) End(name string, opts ...EndOption[R, W]) *fsmEnd[
 
 	cfg := TransitionConfig[R, W]{
 		interceptors: []TransitionInterceptorFunc{
+			finishOrGiveUp(s.m.store),
 			retry(s.m.tracer, s.m.instruments, s.m.store),
 		},
 	}
