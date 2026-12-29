@@ -383,6 +383,7 @@ func (m *Manager) ServiceHandler(opts ...connect.HandlerOption) (string, http.Ha
 func (m *Manager) serveAdmin(socket string) error {
 	mux := http.NewServeMux()
 	mux.Handle(m.ServiceHandler())
+	mux.Handle(fsmv1connect.NewFSMOperatorServiceHandler(&adminServer{m: m}))
 	server := &http.Server{Handler: h2c.NewHandler(mux, &http2.Server{})}
 
 	os.Remove(socket)
@@ -677,6 +678,69 @@ func (m *Manager) settlePending(ctx context.Context, version ulid.ULID, cause er
 	if err := m.store.cancelPending(ctx, version, cause); err != nil && !errors.Is(err, ErrFsmNotFound) {
 		m.logger.ErrorContext(ctx, "failed to settle a run canceled before it started", "error", err, versionAttr(version))
 	}
+}
+
+// SettleRequest is a run to settle and what whoever settles it says of it. Every field is required, but for
+// the Action of an FSM registered under an empty one.
+type SettleRequest struct {
+	Version ulid.ULID
+
+	// TypeName, ID and Action are the run's own, as a guard against a version that is another run's.
+	TypeName, ID, Action string
+
+	// Reason is the operator's, for the log. The run's outcome carries its cancel's.
+	Reason string
+
+	Confirmation fsmv1.SettleConfirmation
+}
+
+// errInvalidSettle reports a SettleRequest that lacks something, or names another run than its version does.
+var errInvalidSettle = errors.New("invalid settle request")
+
+func (r SettleRequest) check() error {
+	switch {
+	case r.Version == (ulid.ULID{}), r.TypeName == "", r.ID == "":
+		return fmt.Errorf("%w: it has to name the run's version, type and id", errInvalidSettle)
+	case r.Reason == "":
+		return fmt.Errorf("%w: it has to give a reason", errInvalidSettle)
+	case r.Confirmation != fsmv1.SettleConfirmation_SETTLE_CONFIRMATION_FINALIZERS_WILL_NOT_RUN:
+		return fmt.Errorf("%w: it has to confirm that settle runs no finalizers", errInvalidSettle)
+	}
+	return nil
+}
+
+// settler is a backend on which a run can be out of a cancel's reach for good.
+type settler interface {
+	settleRun(ctx context.Context, req SettleRequest) (state string, err error)
+}
+
+// Settle ends an unfinished run that a cancel does not reach, and returns the transition it had come to. It is
+// an operator's tool for a run that no node can take: one whose manifest names no valid owner, or that has lost
+// its lock, or that no worker can resume. The object storage backend alone has it; on BoltDB the error is
+// errors.ErrUnsupported.
+//
+// Settle runs none of the run's finalizers. An earlier owner may have run some or all of them: they run before the
+// run's end is recorded, and one that died in between left nothing that says so. Look at what is there, and at
+// whose it is by now, before cleaning up by hand, beginning with what the returned transition does.
+//
+// Cancel the run first, and give that time to reach it: a run that a node executes, or can take, then ends with
+// its finalizers. The run gets that cancel's outcome, unless it had halted already, and Reason is only logged. A
+// run that was not canceled is refused, and so is one whose owner is alive: if its handler ignores the cancel,
+// stop that node. A refusal is an ErrSettleRefused and leaves the run as it was. A run that has finished is
+// ErrFsmNotFound. After any other error ask again: the run may have been ended.
+func (m *Manager) Settle(ctx context.Context, req SettleRequest) (state string, err error) {
+	if err := req.check(); err != nil {
+		return "", err
+	}
+	store, ok := m.store.(settler)
+	if !ok {
+		return "", fmt.Errorf("settle a run of this storage backend: %w", errors.ErrUnsupported)
+	}
+	state, err = store.settleRun(ctx, req)
+	if err != nil {
+		m.logger.WarnContext(ctx, "run not settled", "error", err, "reason", req.Reason, versionAttr(req.Version))
+	}
+	return state, err
 }
 
 // cancelRunning halts the run's transitions with an operator's cause, reporting whether this

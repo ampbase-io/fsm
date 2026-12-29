@@ -239,8 +239,10 @@ JP's rule for the numbers, 2026-12-22:
 | 1015 | #116, history reconstruction |
 | 1016 | #124, permanent occupation |
 | 1017 | #148, queue entries tied to their node's registration |
-| 1018 | #168, the retry count of the step a run is in, with its name. **What `main` runs** |
-| 1019 | the next unused |
+| 1018 | #168, the retry count of the step a run is in, with its name |
+| 1019 | never on `main`: the parked conversion's layout, with exclusion records (#183 to #187) |
+| 1020 | #182, history filed by the date in UTC. **What `main` runs** |
+| 1021 | the next unused |
 
 The numbers left out were given to layouts that changed in review, before they merged. None of them is
 used again.
@@ -640,7 +642,7 @@ line naming the operator's reason. Neither is ever invoked by the migration or b
 | Operation | For | Does | The operator asserts |
 |---|---|---|---|
 | **release** | a manifest in a protocol-violation ownership state | sets `generation`, clears the owner. `lease_epoch` is left alone: only an acquisition increments it | no process is executing that run. One that is, is refused at its next manifest mutation, which checks the owner tuple it captured; the next claimant acquires at a higher token |
-| **settle** | a run that cannot be reached to cancel | records a FINISH with a cancellation outcome through the winner rule | the run's finalizers **will not run**; external state they would have released is cleaned up by hand |
+| **settle** | a run that cannot be reached to cancel | records a FINISH with a cancellation outcome through the winner rule | settle itself **skips the run's finalizers**. A previous owner may have performed some or all of their work: external state and current resource ownership are checked before any cleanup by hand |
 
 ## Migration
 

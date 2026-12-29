@@ -14,7 +14,10 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-var _ fsmv1connect.FSMServiceHandler = (*adminServer)(nil)
+var (
+	_ fsmv1connect.FSMServiceHandler         = (*adminServer)(nil)
+	_ fsmv1connect.FSMOperatorServiceHandler = (*adminServer)(nil)
+)
 
 type adminServer struct {
 	m *Manager
@@ -191,6 +194,41 @@ func (s *adminServer) Cancel(ctx context.Context, req *connect.Request[fsmv1.Can
 		return nil, s.internalError(ctx, "cancel the run", err)
 	}
 	return connect.NewResponse(&fsmv1.CancelResponse{}), nil
+}
+
+// Settle ends a run that a cancel does not reach. A finished or unknown run reports CodeNotFound, and one that
+// is not to be settled CodeFailedPrecondition, with the reason.
+func (s *adminServer) Settle(ctx context.Context, req *connect.Request[fsmv1.SettleRequest]) (*connect.Response[fsmv1.SettleResponse], error) {
+	msg := req.Msg
+	version, err := ulid.Parse(msg.GetVersion())
+	if err != nil {
+		return nil, connect.NewError(connect.CodeInvalidArgument, err)
+	}
+
+	state, err := s.m.Settle(ctx, SettleRequest{
+		Version:      version,
+		TypeName:     msg.GetTypeName(),
+		ID:           msg.GetId(),
+		Action:       msg.GetAction(),
+		Reason:       msg.GetReason(),
+		Confirmation: msg.GetConfirmation(),
+	})
+	refused, isRefusal := errors.AsType[*settleRefusal](err)
+	switch {
+	case errors.Is(err, errInvalidSettle):
+		return nil, connect.NewError(connect.CodeInvalidArgument, err)
+	case errors.Is(err, errors.ErrUnsupported):
+		return nil, connect.NewError(connect.CodeUnimplemented, err)
+	case errors.Is(err, ErrFsmNotFound):
+		return nil, connect.NewError(connect.CodeNotFound, ErrFsmNotFound)
+	case isRefusal:
+		return nil, connect.NewError(connect.CodeFailedPrecondition, fmt.Errorf("%w: %s", ErrSettleRefused, refused.reason))
+	case refusedByNode(err) != nil:
+		return nil, connect.NewError(connect.CodeUnavailable, refusedByNode(err))
+	case err != nil:
+		return nil, s.internalError(ctx, "settle the run", err)
+	}
+	return connect.NewResponse(&fsmv1.SettleResponse{State: state}), nil
 }
 
 // Signal records a signal for the run once its name and payload match the run's FSM, and returns

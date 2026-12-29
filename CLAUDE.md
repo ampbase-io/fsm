@@ -44,7 +44,8 @@ backend's distributed-execution design is the active work.
   the validity table (`invalidOwnership`, `claimable`) does not name, is a violation: reported,
   counted, claimed by nobody, never written over — its own node included: every write to an
   unfinished manifest asks `checkOwnership`, and a holder that meets one loses the lease and gives
-  back its queue slot (`endFenced`), since no node will take the run. A manifest that does not name
+  back its queue slot (`endFenced`), since no node will take the run. An operator's settle alone writes over one, to end
+  the run (objstore_settle.go). A manifest that does not name
   its run is unusable to every reader (`getManifest`), and the claim pass counts it (`resolveLock`):
   an owner's write reads it again a few times (`casOwned`) before it gives the run up.
   Epochs come from `nodes-epoch` alone, whose write must be acknowledged. Neither may be deleted or
@@ -218,6 +219,12 @@ backend's distributed-execution design is the active work.
   answered or a lock that cannot be read, and never by a refusal that names another run, which leaves
   no record. An aborted starter writes the marker, deletes its event and link, then its lock; without
   the marker it keeps the lock.
+- `objstore_settle.go` — an operator's settle of a run that no cancel reaches (`Manager.Settle`): a FINISH that runs no
+  finalizers. **It takes no lease**: one CAS from the manifest its conditions were asked of, compared whole, to finished,
+  so that stopping part way leaves no run a worker may take up. It refuses a run that was not canceled first, whose
+  outcome it then is, one whose owner is not known to be dead (`ownerOver`, the claim's own rule), and one that
+  its lock or START contradicts. It sets `generation` and never the owner or `lease_epoch`. No code of the library calls it, and it
+  is a service of its own (`FSMOperatorService`), which `ServiceHandler` must not serve.
 - `objstore_abort.go` — a START that never commits. **A version is used once**: its manifest or an
   abort record (`RUN_STATE_ABORTED`) is created at `runs/<version>`, both conditionally, so one of
   them holds the key for good. `getManifest` is where a record is told from a manifest: it answers
@@ -326,7 +333,7 @@ backend's distributed-execution design is the active work.
   `lockHolder`, which asks it. **A run rebuilt from its manifest has been held to its lock first**:
   the claim asks again in its CAS (`underLock`), and a settle reads the lock (`checkOwnLock`, found by `lockOf`). A lock
   goes only once its version is finished or aborted, so a run with none had it deleted by hand: only a cancel
-  can end it, and what else its START wrote is asked instead (`checkUnlocked`). The queue's name is the one lock option neither key nor body holds. A lock or manifest unusable for good (`unusableRecord`: undecodable,
+  can end it, or an operator's settle once it has started, and what else its START wrote is asked instead (`checkUnlocked`). The queue's name is the one lock option neither key nor body holds. A lock or manifest unusable for good (`unusableRecord`: undecodable,
   malformed, or of another run) is an error to a query and to a START, and costs a claim scan that
   lock alone; it is reported (`fsm.object_storage.violations`) and never deleted. A manifest is unusable in
   one way, `errManifestUnusable`, for the scan and for its owner alike. A manifest storage
@@ -374,7 +381,8 @@ backend's distributed-execution design is the active work.
   through those, so `Wait` is typed cross-node. An error's message reaches an event or an RPC
   response only through `errorText` (`stamp`, retry's ERROR event, the Wait and ListActive replies
   in admin.go): a string that is not valid UTF-8 does not marshal.
-  A run's response is the last one a transition supplied: the COMPLETE event's `response` carries
+  A run's response is the last one a transition supplied, and `W` in memory is that too
+  (`keepReturned`): the COMPLETE event's `response` carries
   presence (`optional bytes`), as does the manifest's `latest_response`, so a response that
   marshals to no bytes replaces an earlier one and a transition that supplies none leaves it
   standing. The finisher puts it on every FINISH, a halted run's included, and the FINISH CAS copies

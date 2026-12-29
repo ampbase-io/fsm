@@ -23,6 +23,8 @@ const _ = connect.IsAtLeastVersion1_13_0
 const (
 	// FSMServiceName is the fully-qualified name of the FSMService service.
 	FSMServiceName = "fsm.v1.FSMService"
+	// FSMOperatorServiceName is the fully-qualified name of the FSMOperatorService service.
+	FSMOperatorServiceName = "fsm.v1.FSMOperatorService"
 )
 
 // These constants are the fully-qualified names of the RPCs defined in this package. They're
@@ -50,6 +52,9 @@ const (
 	FSMServiceRunsProcedure = "/fsm.v1.FSMService/Runs"
 	// FSMServiceHistoryProcedure is the fully-qualified name of the FSMService's History RPC.
 	FSMServiceHistoryProcedure = "/fsm.v1.FSMService/History"
+	// FSMOperatorServiceSettleProcedure is the fully-qualified name of the FSMOperatorService's Settle
+	// RPC.
+	FSMOperatorServiceSettleProcedure = "/fsm.v1.FSMOperatorService/Settle"
 )
 
 // FSMServiceClient is a client for the fsm.v1.FSMService service.
@@ -318,4 +323,78 @@ func (UnimplementedFSMServiceHandler) Runs(context.Context, *connect.Request[v1.
 
 func (UnimplementedFSMServiceHandler) History(context.Context, *connect.Request[v1.HistoryRequest]) (*connect.Response[v1.HistoryEvent], error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("fsm.v1.FSMService.History is not implemented"))
+}
+
+// FSMOperatorServiceClient is a client for the fsm.v1.FSMOperatorService service.
+type FSMOperatorServiceClient interface {
+	// Settle ends an unfinished run that a cancel does not reach. The run has been canceled before, and gets
+	// that cancel's outcome.
+	Settle(context.Context, *connect.Request[v1.SettleRequest]) (*connect.Response[v1.SettleResponse], error)
+}
+
+// NewFSMOperatorServiceClient constructs a client for the fsm.v1.FSMOperatorService service. By
+// default, it uses the Connect protocol with the binary Protobuf Codec, asks for gzipped responses,
+// and sends uncompressed requests. To use the gRPC or gRPC-Web protocols, supply the
+// connect.WithGRPC() or connect.WithGRPCWeb() options.
+//
+// The URL supplied here should be the base URL for the Connect or gRPC server (for example,
+// http://api.acme.com or https://acme.com/grpc).
+func NewFSMOperatorServiceClient(httpClient connect.HTTPClient, baseURL string, opts ...connect.ClientOption) FSMOperatorServiceClient {
+	baseURL = strings.TrimRight(baseURL, "/")
+	fSMOperatorServiceMethods := v1.File_fsm_v1_service_proto.Services().ByName("FSMOperatorService").Methods()
+	return &fSMOperatorServiceClient{
+		settle: connect.NewClient[v1.SettleRequest, v1.SettleResponse](
+			httpClient,
+			baseURL+FSMOperatorServiceSettleProcedure,
+			connect.WithSchema(fSMOperatorServiceMethods.ByName("Settle")),
+			connect.WithClientOptions(opts...),
+		),
+	}
+}
+
+// fSMOperatorServiceClient implements FSMOperatorServiceClient.
+type fSMOperatorServiceClient struct {
+	settle *connect.Client[v1.SettleRequest, v1.SettleResponse]
+}
+
+// Settle calls fsm.v1.FSMOperatorService.Settle.
+func (c *fSMOperatorServiceClient) Settle(ctx context.Context, req *connect.Request[v1.SettleRequest]) (*connect.Response[v1.SettleResponse], error) {
+	return c.settle.CallUnary(ctx, req)
+}
+
+// FSMOperatorServiceHandler is an implementation of the fsm.v1.FSMOperatorService service.
+type FSMOperatorServiceHandler interface {
+	// Settle ends an unfinished run that a cancel does not reach. The run has been canceled before, and gets
+	// that cancel's outcome.
+	Settle(context.Context, *connect.Request[v1.SettleRequest]) (*connect.Response[v1.SettleResponse], error)
+}
+
+// NewFSMOperatorServiceHandler builds an HTTP handler from the service implementation. It returns
+// the path on which to mount the handler and the handler itself.
+//
+// By default, handlers support the Connect, gRPC, and gRPC-Web protocols with the binary Protobuf
+// and JSON codecs. They also support gzip compression.
+func NewFSMOperatorServiceHandler(svc FSMOperatorServiceHandler, opts ...connect.HandlerOption) (string, http.Handler) {
+	fSMOperatorServiceMethods := v1.File_fsm_v1_service_proto.Services().ByName("FSMOperatorService").Methods()
+	fSMOperatorServiceSettleHandler := connect.NewUnaryHandler(
+		FSMOperatorServiceSettleProcedure,
+		svc.Settle,
+		connect.WithSchema(fSMOperatorServiceMethods.ByName("Settle")),
+		connect.WithHandlerOptions(opts...),
+	)
+	return "/fsm.v1.FSMOperatorService/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case FSMOperatorServiceSettleProcedure:
+			fSMOperatorServiceSettleHandler.ServeHTTP(w, r)
+		default:
+			http.NotFound(w, r)
+		}
+	})
+}
+
+// UnimplementedFSMOperatorServiceHandler returns CodeUnimplemented from all methods.
+type UnimplementedFSMOperatorServiceHandler struct{}
+
+func (UnimplementedFSMOperatorServiceHandler) Settle(context.Context, *connect.Request[v1.SettleRequest]) (*connect.Response[v1.SettleResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("fsm.v1.FSMOperatorService.Settle is not implemented"))
 }

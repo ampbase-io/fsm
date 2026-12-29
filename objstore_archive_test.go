@@ -195,7 +195,7 @@ func TestArchiveRepairsMissingHistory(t *testing.T) {
 	ageRun(t, s, run.StartVersion, pastRetention)
 
 	// Simulate a finish that crashed after the manifest flip but before the history write.
-	histKey := s.historyKey(ulid.Time(run.StartVersion.Time()).Format(time.DateOnly), run.StartVersion)
+	histKey := s.historyKey(historyDate(run.StartVersion), run.StartVersion)
 	if err := s.deleteObject(ctx, histKey); err != nil {
 		t.Fatalf("failed to remove history: %v", err)
 	}
@@ -401,7 +401,7 @@ func TestHistoryDuringArchival(t *testing.T) {
 			run := startRun(t, s, "arch-history-race")
 			finishRun(t, s, run)
 			ageRun(t, s, run.StartVersion, pastRetention)
-			date := ulid.Time(run.StartVersion.Time()).Format(time.DateOnly)
+			date := historyDate(run.StartVersion)
 			if err := s.deleteObject(ctx, s.historyKey(date, run.StartVersion)); err != nil {
 				t.Fatalf("failed to delete the history record: %v", err)
 			}

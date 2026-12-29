@@ -388,9 +388,10 @@ func (s *objectStore) eventPrefix(resourceID, action string, runVersion ulid.ULI
 	return s.key("events", escapeSegment(resourceID), escapeSegment(action), runVersion.String()) + "/"
 }
 
-// historyDate is the day a run's history is filed under, the one it was started on.
+// historyDate is the day a run's history is filed under, the one it was started on in UTC: whatever its own
+// time zone, every node looks where any other wrote.
 func historyDate(runVersion ulid.ULID) string {
-	return ulid.Time(runVersion.Time()).Format(time.DateOnly)
+	return ulid.Time(runVersion.Time()).UTC().Format(time.DateOnly)
 }
 
 func (s *objectStore) historyKey(date string, runVersion ulid.ULID) string {

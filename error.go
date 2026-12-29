@@ -53,6 +53,10 @@ var (
 	// with the same id is refused again.
 	ErrIDTooLong = errors.New("resource id is too long")
 
+	// ErrSettleRefused reports a run that Settle leaves as it is: one that somebody may still execute, that was
+	// not canceled first, or whose records contradict each other. The error's text says which.
+	ErrSettleRefused = errors.New("run cannot be settled")
+
 	// errFSMNotRegistered reports that no FSM matches the (type, action) an opaque Start named.
 	errFSMNotRegistered = errors.New("no FSM registered")
 
