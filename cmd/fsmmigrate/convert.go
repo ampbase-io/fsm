@@ -39,6 +39,9 @@ type conversion struct {
 	// migration names the conversion, and its time stands in for any a record does not have.
 	migration ulid.ULID
 
+	// inventory is what the source has to be, still, as the conversion begins. A dry run may have none.
+	inventory *inventory
+
 	manifests map[ulid.ULID]string
 	histories map[ulid.ULID]string
 	locks     []string
@@ -96,6 +99,9 @@ func (c *conversion) claim(ctx context.Context) error {
 	src, err := scan(ctx, c.bucketReader, time.Now())
 	if err != nil {
 		return err
+	}
+	if c.inventory != nil {
+		src.compare(c.bucketReader, c.inventory)
 	}
 	for _, f := range src.findings {
 		if f.stops() {

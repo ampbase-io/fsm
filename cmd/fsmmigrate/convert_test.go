@@ -10,6 +10,7 @@ import (
 	"maps"
 	"net/http"
 	"os"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strconv"
@@ -39,7 +40,25 @@ var convertible = []string{"archived", "complete_lost", "finish_stopped", "finis
 func convertWith(t *testing.T, stored *fake.S3, client *s3.Client, extra ...string) error {
 	t.Helper()
 	args := append([]string{"convert", "-bucket", stored.Bucket(), "-migration", testMigration, "-development"}, extra...)
+	if slices.Contains(extra, "-apply") && !slices.Contains(extra, "-resume") && !slices.Contains(extra, "-inventory") {
+		args = append(args, "-inventory", inventoryOf(t, stored))
+	}
 	return run(t.Context(), args, io.Discard, func(context.Context, string) (*s3.Client, error) { return client, nil })
+}
+
+// inventoryOf writes the inventory of a store, whatever is wrong with it, and returns where.
+func inventoryOf(t *testing.T, stored *fake.S3) string {
+	t.Helper()
+	b := readerOf(stored)
+	src, err := scan(t.Context(), b, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "inventory")
+	if err := writeNew(path, src.inventory(b, testMigration).write); err != nil {
+		t.Fatal(err)
+	}
+	return path
 }
 
 func converted(t *testing.T, f *fixture) *fake.S3 {

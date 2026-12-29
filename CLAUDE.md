@@ -441,7 +441,8 @@ backend's distributed-execution design is the active work.
   (`reportedOnly`) stops the migration. `convert` (convert.go) keeps no journal: **a write of it has one result, whenever it is made**, so
   a time comes from a record or the migration's identifier, never the clock, and one refused or unanswered is settled by
   reading the key. Every run version's key is filled before a lock or a link goes. A history record under another day than its UTC date is copied to that. `targetGeneration` is held to `storageGeneration` by a
-  test: a change that raises the one looks at what its layout asks of a converted store, and raises the other. Nothing verifies or activates a converted store yet.
+  test: a change that raises the one looks at what its layout asks of a converted store, and raises the other. The source inventory (inventory.go) is written by none of the conversion's
+  code, and `convert -apply` begins only from the store it describes. Nothing verifies or activates a converted store yet.
 - `fsmtest/fake` — the in-memory S3 (`fake.S3`, which answers as Tigris was recorded to, ETags that
   repeat with the body included, with fault hooks and counters; paginated
   listings and `PageSize`; `DenyDeletes`/`Confine`/`Revoke`/`ClientAs` for what one access key may do;
