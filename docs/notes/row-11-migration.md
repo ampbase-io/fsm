@@ -42,6 +42,10 @@ counts as something left. Its report lists all of them, under `left`. Settle eac
 
 With something accepted, `-drained` goes on refusing, and that is right: from here on it is the list that decides, not the exit status.
 
+A service that wants to check this for itself, before it opens the new prefix, calls `format1.Left` with the S3 client it already has: it returns the same list. Give it the old
+prefix alone, and keep the new prefix out from under the old one, or the new store's keys count as left. It takes a prefix with nothing under it for drained, where the command refuses it, so a mistyped
+one passes. It does not know what you accepted, and it does not stand in for steps 5 and 6.
+
 **5. Stop the v0.1.x fleet, and revoke every key it had.** List the keys with access to the bucket, and do not go by memory. Try one, and see it refused: a change to a key
 takes about 20 seconds.
 

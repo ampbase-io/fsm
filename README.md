@@ -325,6 +325,7 @@ a drain: stop new starts on the v0.1.x fleet, let its runs finish, confirm with
 `fsmmigrate inventory -drained` that none is left, stop the fleet, and start v0.2.0 on a new, empty
 prefix that no v0.1.x process can write to. The old prefix is kept, read-only, for its history. The
 steps and what is given up are in [docs/notes/row-11-migration.md](docs/notes/row-11-migration.md).
+A service can ask for itself, with its own S3 client, what is left under the old prefix: `format1.Left`.
 
 `New` reads the prefix's format record before it starts, and gives an empty prefix one. It returns
 an error matching `fsm.ErrStorageFormat` for a prefix on another storage format, one being

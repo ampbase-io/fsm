@@ -452,7 +452,9 @@ backend's distributed-execution design is the active work.
   the tracer (`Manager`, `retry`, `objectStore`); attribute keys and bucket advice live there.
 - `cmd/fsmmigrate` — `inventory`, which reads a v0.1.x prefix and sends no write. It says whether the store is drained, which
   is what the move to format 2 rests on (docs/notes/row-11-migration.md; `-drained` makes it the exit status): whatever it
-  cannot read counts as left to run. It also reports what would stop a conversion in place, which is not built. It decodes with `fsm.format1.v1`, v0.1.1's protos word
+  cannot read counts as left to run. `format1.Left` is that answer for a service with its own S3 client, and may be removed once
+  nobody moves from v0.1.x: the command and it are both `internal/inventory`, so there is one rule. A prefix with nothing
+  under it is drained to `Left` and an error to the command. It also reports what would stop a conversion in place, which is not built. It decodes with `fsm.format1.v1`, v0.1.1's protos word
   for word: never edit them. Its fixtures (`testdata/format1`) were written by the released v0.1.1 through the nested module
   `testdata/generate`: add one under a new name, never regenerate or edit one. A finding nobody has listed as harmless
   (`reportedOnly`) stops the conversion.
