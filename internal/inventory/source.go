@@ -1,4 +1,4 @@
-package main
+package inventory
 
 import (
 	"cmp"
@@ -13,6 +13,7 @@ import (
 
 	format1v1 "github.com/ampbase-io/fsm/gen/fsm/format1/v1"
 
+	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/oklog/ulid/v2"
 	"google.golang.org/protobuf/proto"
 )
@@ -95,10 +96,6 @@ func scan(ctx context.Context, b *bucketReader, now time.Time) (*source, error) 
 	var err error
 	if s.keys, err = b.list(ctx); err != nil {
 		return s, err
-	}
-
-	if len(s.keys) == 0 {
-		return s, fmt.Errorf("nothing is stored under %s in %s: is that the store's prefix?", b.prefix, b.name)
 	}
 
 	manifests := map[ulid.ULID]string{}
@@ -433,6 +430,16 @@ func (s *source) relateVersions() {
 			s.found(markerOrphaned, key, "nothing else is stored of run %s", p.version)
 		}
 	}
+}
+
+// Left is what is left to run under the prefix, as the command's report has it, and nothing of a prefix with
+// nothing under it. An error is of a store that was not read whole.
+func Left(ctx context.Context, client *s3.Client, bucket, prefix string) ([]string, error) {
+	s, err := scan(ctx, newReader(client, bucket, prefix), time.Now())
+	if err != nil {
+		return nil, err
+	}
+	return s.left(), nil
 }
 
 // left is what keeps the store from being drained. A run's lease needs no mention: only an unfinished one has any.

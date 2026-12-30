@@ -1,4 +1,4 @@
-package main
+package inventory
 
 import (
 	"context"
@@ -73,5 +73,5 @@ func TestDrained(t *testing.T) {
 func runCommand(t *testing.T, client *s3.Client, args ...string) error {
 	t.Helper()
 	args = append([]string{"inventory", "-report", filepath.Join(t.TempDir(), "report")}, args...)
-	return run(t.Context(), args, io.Discard, func(context.Context, string) (*s3.Client, error) { return client, nil })
+	return Run(t.Context(), args, io.Discard, func(context.Context, string) (*s3.Client, error) { return client, nil })
 }

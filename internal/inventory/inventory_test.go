@@ -1,4 +1,4 @@
-package main
+package inventory
 
 import (
 	"bytes"
@@ -25,6 +25,9 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
+// testdata is the command's, where the fixtures were written.
+var testdata = filepath.Join("..", "..", "cmd", "fsmmigrate", "testdata")
+
 // fixture is a bucket v0.1.1 wrote: see testdata/generate.
 type fixture struct {
 	Library string            `json:"library"`
@@ -36,7 +39,7 @@ type fixture struct {
 
 func load(t *testing.T, name string) *fixture {
 	t.Helper()
-	body, err := os.ReadFile(filepath.Join("testdata", "format1", name+".json"))
+	body, err := os.ReadFile(filepath.Join(testdata, "format1", name+".json"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -449,7 +452,7 @@ func TestCommand(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "report.json")
 	args := []string{"inventory", "-bucket", stored.Bucket(), "-report", path}
 	var out strings.Builder
-	if err := run(t.Context(), args, &out, client); err != nil {
+	if err := Run(t.Context(), args, &out, client); err != nil {
 		t.Fatalf("%v\n%s", err, out.String())
 	}
 	body, err := os.ReadFile(path)
@@ -463,13 +466,13 @@ func TestCommand(t *testing.T) {
 	if len(methods) != 0 || stored.Puts() != puts || stored.Deletes() != 0 || !maps.EqualFunc(before, dump(t, stored), bytes.Equal) {
 		t.Errorf("the command wrote to the store: %q", methods)
 	}
-	if err := run(t.Context(), args, io.Discard, client); !errors.Is(err, os.ErrExist) {
+	if err := Run(t.Context(), args, io.Discard, client); !errors.Is(err, os.ErrExist) {
 		t.Errorf("a second report over the first: %v", err)
 	}
 
 	stored = load(t, "conflict").store(t)
 	args[2], args[4] = stored.Bucket(), path+".2"
-	if err := run(t.Context(), args, io.Discard, client); !errors.Is(err, errRefused) {
+	if err := Run(t.Context(), args, io.Discard, client); !errors.Is(err, errRefused) {
 		t.Errorf("got %v, want a refusal", err)
 	}
 }
@@ -575,10 +578,16 @@ func TestKeyDeletedMeanwhile(t *testing.T) {
 // TestNothingUnderThePrefix: a prefix mistyped is not a store with nothing in the way.
 func TestNothingUnderThePrefix(t *testing.T) {
 	t.Parallel()
-	b := readerOf(load(t, "conflict").store(t))
-	b.prefix = "fms/"
-	if _, err := scan(t.Context(), b, time.Now()); err == nil {
-		t.Fatal("an empty prefix was taken for a store")
+	stored := load(t, "conflict").store(t)
+	path := filepath.Join(t.TempDir(), "report.json")
+	client := func(context.Context, string) (*s3.Client, error) { return stored.Client(), nil }
+	err := Run(t.Context(), []string{"inventory", "-bucket", stored.Bucket(), "-prefix", "fms/", "-report", path}, io.Discard, client)
+	if err == nil || !strings.Contains(err.Error(), "nothing is stored under fms/ in "+stored.Bucket()) {
+		t.Errorf("an empty prefix was taken for a store: %v", err)
+	}
+	var written report
+	if body, err := os.ReadFile(path); err != nil || json.Unmarshal(body, &written) != nil || written.Result != resultIncomplete {
+		t.Errorf("the report is %s (%v)", body, err)
 	}
 }
 
@@ -612,11 +621,11 @@ func TestRunFinishesMeanwhile(t *testing.T) {
 // TestFixturesAreV011s: every fixture says it was written by the library the generator is pinned to.
 func TestFixturesAreV011s(t *testing.T) {
 	t.Parallel()
-	sums, err := os.ReadFile("testdata/generate/go.sum")
+	sums, err := os.ReadFile(filepath.Join(testdata, "generate", "go.sum"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	paths, err := filepath.Glob("testdata/format1/*.json")
+	paths, err := filepath.Glob(filepath.Join(testdata, "format1", "*.json"))
 	if err != nil || len(paths) == 0 {
 		t.Fatalf("no fixtures: %v", err)
 	}

@@ -1,4 +1,6 @@
-package main
+// Package inventory reads a store of storage format 1, which v0.1.x wrote. It is what cmd/fsmmigrate runs, and
+// what package format1 answers from.
+package inventory
 
 import (
 	"context"
@@ -18,6 +20,10 @@ type bucketReader struct {
 	client *s3.Client
 	name   string
 	prefix string
+}
+
+func newReader(client *s3.Client, bucket, prefix string) *bucketReader {
+	return &bucketReader{client: client, name: bucket, prefix: strings.TrimSuffix(prefix, "/") + "/"}
 }
 
 // leaderRouted asks for a read of what was last written, whichever region wrote it.
