@@ -381,6 +381,11 @@ On the object backend a `Start` that fails says whether it is safe to start agai
 | `*fsm.StartUnknownError` | `unknown`, with the version | may exist: storage did not say | not before `Wait` on the version answers: `fsm.ErrStartAborted` means there is no run |
 | any other error | | does not exist and never will | yes, when the cause is one that passes. If it says the resource may stay locked, a `Start` can meet `AlreadyRunningError` for this run until two lease timeouts have gone by |
 
+An RPC client that joins the run an `already_exists` names can find that its `Start` never made it. `Wait`
+then answers `not_found` while there is no run yet, and `aborted` once there never will be one. Start again
+on either: a start that may still commit refuses the new one with `already_exists`. After `unknown`, only
+`aborted` says so.
+
 Storage that does not answer holds a `Start` for one lease timeout at most while it writes, and then
 for about 30 seconds while it settles what became of the writes.
 
@@ -493,6 +498,11 @@ each returns within `DrainTimeout` of its context ending**, and nodes' clocks ag
 
 - A crashed node's slots are given to others `DrainTimeout` after its lease has expired, or as soon as a
   process under the same `NodeID` starts.
+- The runs that were in those slots wait as long before another node takes them, even when the queue has
+  room. So allow the takeover of a queued run `LeaseTimeout`, the crashed node's `DrainTimeout` and a claim
+  pass, which begins at most a quarter over `ClaimInterval` after the last one: about a minute at the
+  defaults (30, 10 and 15 seconds), and longer when the queue is full. A run with no queue does not wait
+  for `DrainTimeout`.
 - A handler that lost its lease and never returns keeps its slot for as long as its node runs. Only
   `fsm.run.overrunning` shows it, and restarting the process frees it.
 - A node that lost its registration takes no new work until its stopped queued runs have returned, or their
@@ -708,3 +718,9 @@ The fakes live in `fsmtest/fake` and do not import `fsm`: a test that builds its
 takes `fake.NewS3(t).Client()` for `ObjectStorageConfig.Client` and `fake.NewBus()` for
 `EventBus`. The S3 fake injects faults — `Conflicts`, `LostPuts`, `ErroredPuts`, `SetPrePut`,
 `SetFailDelete` — and counts `Puts()` and reads, for tests of the conditional-write paths.
+
+`fake.NewS3` answers every request `New` makes as the library needs. Some other S3 test servers leave
+`KeyCount` out of an empty `ListObjectsV2` answer, and `New` then fails with `unusable answer: it does not
+say both how many keys it holds and whether there are more`. The refusal is deliberate: `New` initializes a
+prefix only on proof that it is empty, and the SDK reads any 200, an empty body included, as a page with no
+keys. Such a server has to send both `KeyCount` (`0` when there are none) and `IsTruncated`.

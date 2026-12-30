@@ -351,21 +351,71 @@ func noStep(context.Context, *Request[orderReq, orderResp]) (*Response[orderResp
 	return nil, nil
 }
 
-// TestSecondShutdownLeavesTheManagerUnlocked: it panics, as it always has, and a caller that recovers has not
-// locked up the first, which is waiting for its runs.
-func TestSecondShutdownLeavesTheManagerUnlocked(t *testing.T) {
-	m, stop := newBoltBackend(t).newManager(nil)
-	stop()
-	func() {
+// TestShutdownAgain: a Shutdown after the first, or beside it, does not panic, and returns once the first has,
+// however short its own timeout: not while a handler the first waits for is still running.
+func TestShutdownAgain(t *testing.T) {
+	runBackends(t, testShutdownAgain)
+}
+
+func testShutdownAgain(t *testing.T, b *backend) {
+	// newManager would shut the manager down once more as it cleans up.
+	open := func(t *testing.T) *Manager {
+		m, err := New(b.config(nil))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return m
+	}
+	shutdown := func(t *testing.T, m *Manager, timeout time.Duration) {
 		defer func() {
-			if recover() == nil {
-				t.Error("the second Shutdown did not panic")
+			if p := recover(); p != nil {
+				t.Errorf("Shutdown panicked: %v", p)
 			}
 		}()
-		m.Shutdown(time.Second)
-	}()
-	if !m.mu.TryLock() {
-		t.Fatal("the manager is locked")
+		m.Shutdown(timeout)
 	}
-	m.mu.Unlock()
+
+	t.Run("after the first", func(t *testing.T) {
+		m := open(t)
+		shutdown(t, m, 5*time.Second)
+		shutdown(t, m, 5*time.Second)
+	})
+
+	t.Run("at the same time", func(t *testing.T) {
+		m := open(t)
+		entered, release := make(chan struct{}), make(chan struct{})
+		var returned atomic.Bool
+		start, _, err := m.Register[orderReq, orderResp]("held").
+			Start("work", func(ctx context.Context, _ *Request[orderReq, orderResp]) (*Response[orderResp], error) {
+				close(entered)
+				<-ctx.Done()
+				<-release
+				returned.Store(true)
+				return nil, ctx.Err()
+			}).End("done").Build(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := start(context.Background(), "order-1", NewRequest(&orderReq{}, &orderResp{})); err != nil {
+			t.Fatal(err)
+		}
+		within(t, entered, 5*time.Second, "the handler")
+
+		var calls sync.WaitGroup
+		call := func(timeout time.Duration) {
+			calls.Go(func() {
+				shutdown(t, m, timeout)
+				if !returned.Load() {
+					t.Errorf("Shutdown(%s) returned before the handler had", timeout)
+				}
+			})
+		}
+		call(30 * time.Second)
+		call(30 * time.Second)
+		within(t, m.done, 5*time.Second, "a shutdown to begin")
+		call(0)
+		time.Sleep(50 * time.Millisecond) // for a call that does not wait to return
+		close(release)
+		calls.Wait()
+	})
 }
