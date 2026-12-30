@@ -150,6 +150,9 @@ type Manager struct {
 	done        chan struct{}
 	runsStopped chan struct{}
 
+	// shutdownOnce has one Shutdown stop the runs and close the store, and any other wait for it.
+	shutdownOnce sync.Once
+
 	// claimNudge pulls a claim pass forward after an opaque Start persists an unowned run, so the
 	// accepting node participates in claiming it promptly even with no bus injected — the
 	// same-process counterpart of the bus pending event. Buffered and coalescing; nil-safe to
@@ -219,8 +222,12 @@ type Config struct {
 	// a lost lease, before it is reported: at Error, and in fsm.run.overruns and
 	// fsm.run.overrunning. Nothing else happens to the run. On the object storage backend it is also
 	// how long a dead node's queue slots are kept past the expiry of its lease, for its runs to have
-	// returned: a run that takes longer can execute beside the next one admitted. Defaults to 10
-	// seconds.
+	// returned: a run that takes longer can execute beside the next one admitted. The dead node's own
+	// queued runs wait as long, even when the queue has room: no other node takes one while its entry
+	// stands. So allow a takeover of a queued run LeaseTimeout, the dead node's DrainTimeout and a
+	// claim pass (ClaimInterval and a quarter, plus what the pass takes), and longer if the queue is
+	// full. A run with no queue does not wait for DrainTimeout, and neither does any run once a process
+	// has started under the dead node's NodeID. Defaults to 10 seconds.
 	DrainTimeout time.Duration
 
 	// NodeID uniquely identifies this node in the object storage backend's run leases, for
@@ -431,8 +438,17 @@ func (m *Manager) endStarts() map[ulid.ULID]runHandle {
 
 // Shutdown stops every run this Manager is executing and blocks until they have all stopped. A
 // stopped run's context — its finalizers' included — ends with cause ErrShutdown; the run
-// records nothing and resumes where it left off on the next start or claim.
+// records nothing and resumes where it left off on the next start or claim. A run that has not
+// stopped once timeout is over is left running, and Shutdown returns without it.
+//
+// It may be called again, or by several goroutines at once. The first call does all of it, with its
+// own timeout: any other returns when that one has, whatever timeout it was given, and at once if it
+// already had.
 func (m *Manager) Shutdown(timeout time.Duration) {
+	m.shutdownOnce.Do(func() { m.shutdown(timeout) })
+}
+
+func (m *Manager) shutdown(timeout time.Duration) {
 	m.logger.Info("shutting down", "shutdown_timeout", timeout)
 
 	running := m.stopRuns()

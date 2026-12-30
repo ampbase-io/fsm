@@ -1063,6 +1063,20 @@ func (e *UnrecordableError) Error() string {`,
 			{"TestNextTransitionGetsTheReturnedResponse/an_error,_and_the_repetition_is_over/object", "before the restart it has the handler's, want the first transition's"},
 		},
 	},
+	{
+		id: "R68", from: "#193", what: "a second Shutdown, after the first or beside it, panics",
+		edits: []edit{{
+			file: "manager.go",
+			old:  `m.shutdownOnce.Do(func() { m.shutdown(timeout) })`,
+			new:  `m.shutdown(timeout)`,
+		}},
+		caught: []witness{
+			{"TestShutdownAgain/bolt/after_the_first", "Shutdown panicked: close of closed channel"},
+			{"TestShutdownAgain/bolt/at_the_same_time", "Shutdown panicked: close of closed channel"},
+			{"TestShutdownAgain/object/after_the_first", "Shutdown panicked: close of closed channel"},
+			{"TestShutdownAgain/object/at_the_same_time", "Shutdown panicked: close of closed channel"},
+		},
+	},
 }
 
 // passSeparators has a walk over a run's events yield whatever shares their prefix, which with an id
@@ -1167,4 +1181,5 @@ R64 #168
 R65 #168
 R66 #168
 R67 #165
+R68 #193
 `

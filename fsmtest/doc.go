@@ -16,4 +16,9 @@
 //
 // The fakes themselves live in the fsmtest/fake subpackage, which does not import fsm; a test
 // that builds its own fsm.Config can take fake.NewS3(t).Client() and fake.NewBus() directly.
+//
+// Another S3 test server has to send KeyCount and IsTruncated in every ListObjectsV2 answer, an
+// empty one included. If it leaves either out, fsm.New fails with "unusable answer: it does not say
+// both how many keys it holds and whether there are more": it initializes a prefix only on proof
+// that the prefix is empty. The S3 in fsmtest/fake sends both.
 package fsmtest
